@@ -665,11 +665,17 @@ private struct AboutMonogram: View {
                 .concatenating(CGAffineTransform(
                     translationX: (proxy.size.width - 602 * scale) / 2,
                     y: (proxy.size.height - 714 * scale) / 2))
+            let foregroundColor = colorScheme == .dark ? Color.white : Color(white: 34.0 / 255)
             ZStack {
                 orangePath.applying(transform)
                     .fill(Color(red: 251.0 / 255, green: 102.0 / 255, blue: 19.0 / 255))
+                // 两条描摹路径独立取线，交界处留有发丝缝、会透出页面背景色
+                // （浅色模式呈白边、深色模式呈黑边）。先用同色细描边把前景
+                // 轮廓向外盖住缝隙，再叠实填充；顶点、颜色与版式均不变。
                 foregroundPath.applying(transform)
-                    .fill(colorScheme == .dark ? Color.white : Color(white: 34.0 / 255))
+                    .stroke(foregroundColor, style: StrokeStyle(lineWidth: 5 * scale, lineJoin: .round))
+                foregroundPath.applying(transform)
+                    .fill(foregroundColor)
             }
         }
     }

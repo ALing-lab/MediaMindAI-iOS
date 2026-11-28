@@ -1,0 +1,201 @@
+build	Core logic tests (SwiftPM, macOS)	﻿2026-11-27T19:57:36.1531760Z ##[group]Run swift test
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:57:36.1532460Z ^[[36;1mswift test^[[0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:57:36.1632990Z shell: /bin/bash -e {0}
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:57:36.1634130Z ##[endgroup]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:00.4526610Z Building for debugging...
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:00.4528690Z [Constructing description]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:00.7636860Z [Planning deferred tasks]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:00.8656250Z [11 / 67]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:00.9994300Z [40 / 67] MediaMindAI_MediaMindCoreTests
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:07.3007070Z [42 / 67]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:09.4362500Z [43 / 68] MediaMindCore
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:09.6113260Z [47 / 109]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:09.7168760Z [49 / 109]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:09.8115110Z [53 / 109]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:09.9330580Z [55 / 109]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:10.1235370Z [58 / 109]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:10.2246960Z [61 / 109]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:10.8112760Z [63 / 109]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:10.9468120Z [66 / 109]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:11.0876960Z [67 / 109]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:11.2385090Z [69 / 109]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:11.3421560Z [70 / 109]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:11.5168420Z [73 / 109]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:11.6546380Z [76 / 109]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:12.0312140Z [77 / 109]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:12.2928050Z [78 / 109]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:12.6584710Z [79 / 109]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:16.9107180Z /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Sources/Engine/ExecutionEngine.swift:77:29: ^[[1;33mwarning: ^[[1;39minstance method with 'isolated' parameter cannot be 'nonisolated'; this is an error in the Swift 6 language mode^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:16.9196620Z   ^[[0;36m75 |^[[0;0m     }
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:16.9301780Z   ^[[0;36m76 |^[[0;0m 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:16.9403300Z   ^[[0;36m77 |^[[0;0m     nonisolated public func withPermit<T>(isolation: isolated (any Actor)? = #isolation, skipBackoff: Bool = false, _ op: () async throws -> T) async throws -> T {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:16.9505160Z      ^[[0;36m|^[[0;0m                             `- ^[[1;33mwarning: ^[[1;39minstance method with 'isolated' parameter cannot be 'nonisolated'; this is an error in the Swift 6 language mode^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:16.9607340Z   ^[[0;36m78 |^[[0;0m         try await acquire(skipBackoff: skipBackoff)
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:16.9712120Z   ^[[0;36m79 |^[[0;0m         do {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:16.9810220Z 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:16.9913350Z /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Sources/Engine/ExecutionEngine.swift:298:38: ^[[1;33mwarning: ^[[1;39mmain actor-isolated static property 'shared' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.0016990Z  ^[[0;36m296 |^[[0;0m         runId: String, drive: any CloudDrive, substitutionActions: [String: PlanAction] = [:],
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.0120690Z  ^[[0;36m297 |^[[0;0m         acceptedSubstitutions: Set<String> = [], acceptedUnverifiedAssets: Set<String> = [],
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.0222010Z  ^[[0;36m298 |^[[0;0m         journal: OperationJournal = .shared
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.0323540Z      ^[[0;36m|^[[0;0m                                      `- ^[[1;33mwarning: ^[[1;39mmain actor-isolated static property 'shared' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.0424230Z  ^[[0;36m299 |^[[0;0m     ) async -> RollbackSummary {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.0525960Z  ^[[0;36m300 |^[[0;0m         guard !isRollingBack,
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.0625780Z 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.0729490Z /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Sources/Engine/OperationJournalAndUndo.swift:159:23: ^[[1;39mnote: ^[[1;39mstatic property declared here^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.0829890Z ^[[0;36m157 |^[[0;0m @Observable
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.0931980Z ^[[0;36m158 |^[[0;0m public final class OperationJournal {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.1032370Z ^[[0;36m159 |^[[0;0m     public static let shared = OperationJournal()
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.1154000Z     ^[[0;36m|^[[0;0m                       `- ^[[1;39mnote: ^[[1;39mstatic property declared here^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.1255370Z ^[[0;36m160 |^[[0;0m 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.1356820Z ^[[0;36m161 |^[[0;0m     public private(set) var rows: [JournalRow] = []
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.1457900Z 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.1563950Z /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Sources/Engine/JournalReconciler.swift:48:82: ^[[1;33mwarning: ^[[1;39mmain actor-isolated static property 'shared' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.1661440Z  ^[[0;36m46 |^[[0;0m 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.1754150Z  ^[[0;36m47 |^[[0;0m     @MainActor
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.1874860Z  ^[[0;36m48 |^[[0;0m     public static func uncertainRows(runId: String, journal: OperationJournal = .shared) -> [JournalRow] {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.2176570Z     ^[[0;36m|^[[0;0m                                                                                  `- ^[[1;33mwarning: ^[[1;39mmain actor-isolated static property 'shared' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.2216950Z  ^[[0;36m49 |^[[0;0m         guard !runId.isEmpty else { return [] }
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.2323580Z  ^[[0;36m50 |^[[0;0m         return journal.rows(forRunId: runId).filter {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.2425530Z 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.2542490Z /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Sources/Engine/OperationJournalAndUndo.swift:159:23: ^[[1;39mnote: ^[[1;39mstatic property declared here^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.2670770Z ^[[0;36m157 |^[[0;0m @Observable
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.2793250Z ^[[0;36m158 |^[[0;0m public final class OperationJournal {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.2898660Z ^[[0;36m159 |^[[0;0m     public static let shared = OperationJournal()
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.3001080Z     ^[[0;36m|^[[0;0m                       `- ^[[1;39mnote: ^[[1;39mstatic property declared here^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.3102540Z ^[[0;36m160 |^[[0;0m 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.3207680Z ^[[0;36m161 |^[[0;0m     public private(set) var rows: [JournalRow] = []
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.3310200Z 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.3414580Z /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Sources/Engine/TaskCancellation.swift:126:38: ^[[1;33mwarning: ^[[1;39mmain actor-isolated static property 'shared' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.3539250Z ^[[0;36m124 |^[[0;0m         drive: any CloudDrive,
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.3642050Z ^[[0;36m125 |^[[0;0m         substitutionActions: [String: PlanAction] = [:],
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.3746820Z ^[[0;36m126 |^[[0;0m         journal: OperationJournal = .shared
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.3852650Z     ^[[0;36m|^[[0;0m                                      `- ^[[1;33mwarning: ^[[1;39mmain actor-isolated static property 'shared' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.3951690Z ^[[0;36m127 |^[[0;0m     ) async -> TaskControl {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.4054860Z ^[[0;36m128 |^[[0;0m         guard applyingTasks.insert(control.taskId).inserted else { return controls[control.taskId] ?? control }
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.4156300Z 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.4258210Z /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Sources/Engine/OperationJournalAndUndo.swift:159:23: ^[[1;39mnote: ^[[1;39mstatic property declared here^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.4360370Z ^[[0;36m157 |^[[0;0m @Observable
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.4461830Z ^[[0;36m158 |^[[0;0m public final class OperationJournal {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.4564130Z ^[[0;36m159 |^[[0;0m     public static let shared = OperationJournal()
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.4665940Z     ^[[0;36m|^[[0;0m                       `- ^[[1;39mnote: ^[[1;39mstatic property declared here^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.4768120Z ^[[0;36m160 |^[[0;0m 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.4813340Z ^[[0;36m161 |^[[0;0m     public private(set) var rows: [JournalRow] = []
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:17.4918280Z [84 / 109] MediaMindCore
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:37.8404980Z /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Sources/Scrape/ScannerMovieLooseAndArtwork.swift:1022:17: ^[[1;33mwarning: ^[[1;39mimmutable value 'ref' was never used; consider replacing with '_' or removing it^[[0;0m [#^[]8;;https://docs.swift.org/compiler/documentation/diagnostics/no-usage^[\NoUsage^[]8;;^[\]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:37.8513970Z ^[[0;36m1020 |^[[0;0m         }
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:37.8617480Z ^[[0;36m1021 |^[[0;0m 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:37.8720230Z ^[[0;36m1022 |^[[0;0m         for (n, ref) in newSeasonDirs {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:37.8820930Z      ^[[0;36m|^[[0;0m                 `- ^[[1;33mwarning: ^[[1;39mimmutable value 'ref' was never used; consider replacing with '_' or removing it^[[0;0m [#^[]8;;https://docs.swift.org/compiler/documentation/diagnostics/no-usage^[\NoUsage^[]8;;^[\]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:37.8864230Z ^[[0;36m1023 |^[[0;0m             let posterName = n == 0 ? "season-specials-poster.jpg" : String(format: "season%02d-poster.jpg", n)
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:37.8865180Z ^[[0;36m1024 |^[[0;0m             if fullScrape || !have.contains(posterName) {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:37.8865710Z 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:37.8867240Z /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Sources/TMDB/TmdbNet.swift:455:17: ^[[1;33mwarning: ^[[1;39mno 'async' operations occur within 'await' expression^[[0;0m [#^[]8;;https://docs.swift.org/compiler/documentation/diagnostics/unnecessary-effect-marker^[\UnnecessaryEffectMarker^[]8;;^[\]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:37.8878610Z ^[[0;36m453 |^[[0;0m                 try Task.checkCancellation()
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:37.8879460Z ^[[0;36m454 |^[[0;0m                 guard TmdbNet.looksLikeImage(bytes) else { return nil }
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:37.8880300Z ^[[0;36m455 |^[[0;0m                 await self.store(data: bytes, for: clean)
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:37.8881500Z     ^[[0;36m|^[[0;0m                 `- ^[[1;33mwarning: ^[[1;39mno 'async' operations occur within 'await' expression^[[0;0m [#^[]8;;https://docs.swift.org/compiler/documentation/diagnostics/unnecessary-effect-marker^[\UnnecessaryEffectMarker^[]8;;^[\]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:37.8884320Z ^[[0;36m456 |^[[0;0m                 return bytes
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:37.8895450Z ^[[0;36m457 |^[[0;0m             } catch is CancellationError {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:37.8896560Z 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:37.8897370Z [#NoUsage]: <https://docs.swift.org/compiler/documentation/diagnostics/no-usage>
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:37.8899430Z [#UnnecessaryEffectMarker]: <https://docs.swift.org/compiler/documentation/diagnostics/unnecessary-effect-marker>
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:37.9460320Z [86 / 109] MediaMindCore
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.6540680Z [92 / 109] MediaMindCore
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.6626020Z /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Sources/Engine/ExecutionEngine.swift:77:29: ^[[1;33mwarning: ^[[1;39minstance method with 'isolated' parameter cannot be 'nonisolated'; this is an error in the Swift 6 language mode^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.6697080Z   ^[[0;36m75 |^[[0;0m     }
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.6710050Z   ^[[0;36m76 |^[[0;0m 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.6716820Z   ^[[0;36m77 |^[[0;0m     nonisolated public func withPermit<T>(isolation: isolated (any Actor)? = #isolation, skipBackoff: Bool = false, _ op: () async throws -> T) async throws -> T {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.6820370Z      ^[[0;36m|^[[0;0m                             `- ^[[1;33mwarning: ^[[1;39minstance method with 'isolated' parameter cannot be 'nonisolated'; this is an error in the Swift 6 language mode^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.6923860Z   ^[[0;36m78 |^[[0;0m         try await acquire(skipBackoff: skipBackoff)
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7015640Z   ^[[0;36m79 |^[[0;0m         do {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7116750Z 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7128400Z /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Sources/Engine/ExecutionEngine.swift:298:38: ^[[1;33mwarning: ^[[1;39mmain actor-isolated static property 'shared' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7140330Z  ^[[0;36m296 |^[[0;0m         runId: String, drive: any CloudDrive, substitutionActions: [String: PlanAction] = [:],
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7161390Z  ^[[0;36m297 |^[[0;0m         acceptedSubstitutions: Set<String> = [], acceptedUnverifiedAssets: Set<String> = [],
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7237690Z  ^[[0;36m298 |^[[0;0m         journal: OperationJournal = .shared
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7282340Z      ^[[0;36m|^[[0;0m                                      `- ^[[1;33mwarning: ^[[1;39mmain actor-isolated static property 'shared' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7333160Z  ^[[0;36m299 |^[[0;0m     ) async -> RollbackSummary {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7345200Z  ^[[0;36m300 |^[[0;0m         guard !isRollingBack,
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7366770Z 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7383380Z /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Sources/Engine/OperationJournalAndUndo.swift:159:23: ^[[1;39mnote: ^[[1;39mstatic property declared here^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7399200Z ^[[0;36m157 |^[[0;0m @Observable
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7415850Z ^[[0;36m158 |^[[0;0m public final class OperationJournal {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7424490Z ^[[0;36m159 |^[[0;0m     public static let shared = OperationJournal()
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7435700Z     ^[[0;36m|^[[0;0m                       `- ^[[1;39mnote: ^[[1;39mstatic property declared here^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7447740Z ^[[0;36m160 |^[[0;0m 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7453800Z ^[[0;36m161 |^[[0;0m     public private(set) var rows: [JournalRow] = []
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7479150Z 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7483010Z /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Sources/Engine/JournalReconciler.swift:48:82: ^[[1;33mwarning: ^[[1;39mmain actor-isolated static property 'shared' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7497830Z  ^[[0;36m46 |^[[0;0m 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7499600Z  ^[[0;36m47 |^[[0;0m     @MainActor
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7501760Z  ^[[0;36m48 |^[[0;0m     public static func uncertainRows(runId: String, journal: OperationJournal = .shared) -> [JournalRow] {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7503110Z     ^[[0;36m|^[[0;0m                                                                                  `- ^[[1;33mwarning: ^[[1;39mmain actor-isolated static property 'shared' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7504700Z  ^[[0;36m49 |^[[0;0m         guard !runId.isEmpty else { return [] }
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7509140Z  ^[[0;36m50 |^[[0;0m         return journal.rows(forRunId: runId).filter {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7509810Z 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7511840Z /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Sources/Engine/OperationJournalAndUndo.swift:159:23: ^[[1;39mnote: ^[[1;39mstatic property declared here^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7513930Z ^[[0;36m157 |^[[0;0m @Observable
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7514750Z ^[[0;36m158 |^[[0;0m public final class OperationJournal {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7516080Z ^[[0;36m159 |^[[0;0m     public static let shared = OperationJournal()
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7517300Z     ^[[0;36m|^[[0;0m                       `- ^[[1;39mnote: ^[[1;39mstatic property declared here^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7518390Z ^[[0;36m160 |^[[0;0m 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7519210Z ^[[0;36m161 |^[[0;0m     public private(set) var rows: [JournalRow] = []
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7519830Z 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7522650Z /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Sources/Engine/TaskCancellation.swift:126:38: ^[[1;33mwarning: ^[[1;39mmain actor-isolated static property 'shared' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7525990Z ^[[0;36m124 |^[[0;0m         drive: any CloudDrive,
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7527200Z ^[[0;36m125 |^[[0;0m         substitutionActions: [String: PlanAction] = [:],
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7528690Z ^[[0;36m126 |^[[0;0m         journal: OperationJournal = .shared
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7531340Z     ^[[0;36m|^[[0;0m                                      `- ^[[1;33mwarning: ^[[1;39mmain actor-isolated static property 'shared' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7533910Z ^[[0;36m127 |^[[0;0m     ) async -> TaskControl {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7535650Z ^[[0;36m128 |^[[0;0m         guard applyingTasks.insert(control.taskId).inserted else { return controls[control.taskId] ?? control }
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7538280Z 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7540260Z /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Sources/Engine/OperationJournalAndUndo.swift:159:23: ^[[1;39mnote: ^[[1;39mstatic property declared here^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7546580Z ^[[0;36m157 |^[[0;0m @Observable
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7547660Z ^[[0;36m158 |^[[0;0m public final class OperationJournal {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7549140Z ^[[0;36m159 |^[[0;0m     public static let shared = OperationJournal()
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7550630Z     ^[[0;36m|^[[0;0m                       `- ^[[1;39mnote: ^[[1;39mstatic property declared here^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7552110Z ^[[0;36m160 |^[[0;0m 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:42.7553280Z ^[[0;36m161 |^[[0;0m     public private(set) var rows: [JournalRow] = []
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:43.1509670Z [94 / 109] MediaMindCore
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:43.2668010Z [99 / 110] MediaMindCoreTests-product
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:45.4984940Z [103 / 147]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:45.6138340Z [106 / 147]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:45.7220950Z [107 / 147]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:45.8512700Z [109 / 147]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:45.9582080Z [110 / 147]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:46.0636410Z [112 / 147]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:46.3147850Z [114 / 147]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:46.4086550Z [117 / 147]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:46.5442100Z [119 / 147]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:46.8016400Z [120 / 147]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:47.2368270Z [121 / 147]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:47.3886350Z [123 / 147]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:47.7157750Z [126 / 147]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:48.5009370Z [127 / 147]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:48.6294900Z [128 / 147]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:48.7610760Z [129 / 147]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:53.0849470Z [130 / 147]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:53.2611550Z [131 / 147]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:53.5990650Z [132 / 147]
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:54.0643780Z [136 / 147] MediaMindCoreTests-product
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:56.4861660Z error: SwiftCompile normal arm64 /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Tests/MediaMindCoreTests/ExecReversibleRetentionArtworkTests.swift failed with a nonzero exit code. Command line:     cd /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:56.5057290Z     builtin-SwiftPerFileCompile ExecReversibleRetentionArtworkTests.swift
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:56.5161480Z MediaMindCore.AdaptiveConcurrencyGate.withPermit:2:25: ^[[1;33mwarning: ^[[1;39minstance method with 'isolated' parameter cannot be 'nonisolated'; this is an error in the Swift 6 language mode^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:56.5265040Z ^[[0;36m1 |^[[0;0m actor AdaptiveConcurrencyGate {
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:56.5367570Z ^[[0;36m2 |^[[0;0m nonisolated public func withPermit<T>(isolation: isolated (any Actor)? = #isolation, skipBackoff: Bool = false, _ op: () async throws -> T) async throws -> T}
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:56.5469850Z   ^[[0;36m|^[[0;0m                         `- ^[[1;33mwarning: ^[[1;39minstance method with 'isolated' parameter cannot be 'nonisolated'; this is an error in the Swift 6 language mode^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:56.5573650Z ^[[0;36m3 |^[[0;0m 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:56.5674830Z 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:56.5779280Z /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Tests/MediaMindCoreTests/ExecReversibleRetentionArtworkTests.swift:869:39: ^[[1;31merror: ^[[1;39mmain actor-isolated instance method 'cleanupProtectedTaskIds(records:activeTaskStatuses:)' cannot be called from outside of the actor^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:56.5877250Z  ^[[0;36m867 |^[[0;0m         XCTAssertNotEqual(drive.node(id: dupId)?.parentId, srcDir)
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:56.5984490Z  ^[[0;36m868 |^[[0;0m 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:56.6043930Z  ^[[0;36m869 |^[[0;0m         let protectedRunning = ^[[4;39mengine.cleanupProtectedTaskIds(records: [rec], activeTaskStatuses: ["t-ret-1": "running"])^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:56.6053620Z      ^[[0;36m|^[[0;0m                                       `- ^[[1;31merror: ^[[1;39mmain actor-isolated instance method 'cleanupProtectedTaskIds(records:activeTaskStatuses:)' cannot be called from outside of the actor^[[0;0m
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:56.6055240Z  ^[[0;36m870 |^[[0;0m         XCTAssertTrue(protectedRunning.contains("t-ret-1"))
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:56.6056720Z  ^[[0;36m871 |^[[0;0m 
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:56.6067690Z Failed frontend command:
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:56.6169240Z /Applications/Xcode_27.1.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift-frontend -frontend -c /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/.build/out/Intermediates.noindex/MediaMindAI.build/Debug/MediaMindCoreTests-p.build/DerivedSources/resource_bundle_accessor.swift /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/.build/out/Intermediates.noindex/MediaMindAI.build/Debug/MediaMindCoreTests-p.build/DerivedSources/test_entry_point.swift /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Tests/MediaMindCoreTests/Batch1ScrapeTests.swift /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Tests/MediaMindCoreTests/Batch2ExecTests.swift -primary-file /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Tests/MediaMindCoreTests/Batch3NamingAndDriveTests.swift -primary-file /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Tests/MediaMindCoreTests/Batch5FixturesAndRegressionTests.swift -primary-file /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Tests/MediaMindCoreTests/DrivesTmdbAiCoreSuiteTests.swift -primary-file /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Tests/MediaMindCoreTests/ExecReversibleRetentionArtworkTests.swift /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Tests/MediaMindCoreTests/MediaMindCoreTests.swift /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Tests/MediaMindCoreTests/NamingAndRecognitionSuiteTests.swift /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/Tests/MediaMindCoreTests/ScrapeAndScannerSuiteTests.swift -supplementary-output-file-map /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/.build/out/Intermediates.noindex/MediaMindAI.build/Debug/MediaMindCoreTests-p.build/Objects-normal/arm64/supplementaryOutputs-5 -target arm64-apple-macos14.0 -module-can-import MediaMindCore -module-can-import-version Testing 2084 0 -module-can-import-version XCTest 25229 0 -disable-cross-import-overlay-search -swift-module-cross-import Testing /Applications/Xcode_27.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks/Testing.framework/Modules/Testing.swiftcrossimport/AppKit.swiftoverlay -swift-module-cross-import Testing /Applications/Xcode_27.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks/Testing.framework/Modules/Testing.swiftcrossimport/CoreGraphics.swiftoverlay -swift-module-cross-import Testing /Applications/Xcode_27.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks/Testing.framework/Modules/Testing.swiftcrossimport/CoreImage.swiftoverlay -swift-module-cross-import Testing /Applications/Xcode_27.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks/Testing.framework/Modules/Testing.swiftcrossimport/CoreTransferable.swiftoverlay -swift-module-cross-import Testing /Applications/Xcode_27.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks/Testing.framework/Modules/Testing.swiftcrossimport/Foundation.swiftoverlay -load-resolved-plugin /Applications/Xcode_27.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libFoundationMacros.dylib\#/Applications/Xcode_27.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/bin/swift-plugin-server\#FoundationMacros -load-resolved-plugin /Applications/Xcode_27.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libObservationMacros.dylib\#/Applications/Xcode_27.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/bin/swift-plugin-server\#ObservationMacros -load-resolved-plugin /Applications/Xcode_27.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libPreviewsMacros.dylib\#/Applications/Xcode_27.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/bin/swift-plugin-server\#PreviewsMacros -load-resolved-plugin /Applications/Xcode_27.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftMacros.dylib\#/Applications/Xcode_27.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/bin/swift-plugin-server\#SwiftMacros -load-resolved-plugin /Applications/Xcode_27.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib\#/Applications/Xcode_27.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/bin/swift-plugin-server\#SwiftUIMacros -load-resolved-plugin /Applications/Xcode_27.1.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins/testing/libTestingMacros.dylib\#\#TestingMacros -disable-implicit-swift-modules -Xcc -fno-implicit-modules -Xcc -fno-implicit-module-maps -explicit-swift-module-map-file /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/.build/out/Intermediates.noindex/MediaMindAI.build/Debug/MediaMindCoreTests-p.build/Objects-normal/arm64/MediaMindCoreTests-dependencies-1.json -Xllvm -aarch64-use-tbi -enable-objc-interop -stack-check -sdk /Applications/Xcode_27.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.0.sdk -I /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/.build/out/Products/Debug -Isystem /Applications/Xcode_27.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib -F /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/.build/out/Products/Debug/PackageFrameworks -F /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/.build/out/Products/Debug -F /Applications/Xcode_27.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks -module-cache-path /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/.build/out/Intermediates.noindex/SwiftExplicitPrecompiledModules -color-diagnostics -Xcc -fcolor-diagnostics -enable-testing -g -debug-info-format\=dwarf -dwarf-version\=4 -swift-version 5 -Onone -D SWIFT_PACKAGE -D DEBUG -D SWIFT_MODULE_RESOURCE_BUNDLE_AVAILABLE -D Xcode -serialize-debugging-options -enable-experimental-feature DebugDescriptionMacro -empty-abi-descriptor -validate-clang-modules-once -clang-build-session-file /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/.build/out/ModuleCache.noindex/Session.modulevalidation -Xcc -working-directory -Xcc /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS -enable-anonymous-context-mangled-names -file-compilation-dir /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS -Xcc -D_LIBCPP_HARDENING_MODE\=_LIBCPP_HARDENING_MODE_DEBUG -Xcc -ivfsstatcache -Xcc /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/.build/out/SDKStatCaches.noindex/macosx27.0-26A425-80c5bbf1d171475443272936d42f90a34621a33692987793de5955334bf0a0a8.sdkstatcache -Xcc -fmodules-prune-interval\=86400 -Xcc -fmodules-prune-after\=345600 -Xcc -I/Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/.build/out/Products/Debug/include -Xcc -I/Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/.build/out/Intermediates.noindex/MediaMindAI.build/Debug/MediaMindCoreTests-p.build/DerivedSources-normal/arm64 -Xcc -I/Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/.build/out/Intermediates.noindex/MediaMindAI.build/Debug/MediaMindCoreTests-p.build/DerivedSources/arm64 -Xcc -I/Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/.build/out/Intermediates.noindex/MediaMindAI.build/Debug/MediaMindCoreTests-p.build/DerivedSources -Xcc -DSWIFT_PACKAGE -Xcc -DDEBUG\=1 -no-auto-bridging-header-chaining -module-name MediaMindCoreTests -package-name mediamindai_ios -const-gather-protocols-file /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/.build/out/Intermediates.noindex/MediaMindAI.build/Debug/MediaMindCoreTests-p.build/Objects-normal/arm64/MediaMindCoreTests_const_extract_protocols.json -disable-clang-spi -clang-target arm64-apple-macos27.0 -target-sdk-version 27.0 -target-sdk-name macosx27.0 -in-process-plugin-server-path /Applications/Xcode_27.1.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/libSwiftInProcPluginServer.dylib -parse-as-library -o /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/.build/out/Intermediates.noindex/MediaMindAI.build/Debug/MediaMindCoreTests-p.build/Objects-normal/arm64/Batch3NamingAndDriveTests.o -o /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/.build/out/Intermediates.noindex/MediaMindAI.build/Debug/MediaMindCoreTests-p.build/Objects-normal/arm64/Batch5FixturesAndRegressionTests.o -o /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/.build/out/Intermediates.noindex/MediaMindAI.build/Debug/MediaMindCoreTests-p.build/Objects-normal/arm64/DrivesTmdbAiCoreSuiteTests.o -o /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/.build/out/Intermediates.noindex/MediaMindAI.build/Debug/MediaMindCoreTests-p.build/Objects-normal/arm64/ExecReversibleRetentionArtworkTests.o -debug-module-path /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/.build/out/Intermediates.noindex/MediaMindAI.build/Debug/MediaMindCoreTests-p.build/Objects-normal/arm64/MediaMindCoreTests.swiftmodule -index-unit-output-path /MediaMindAI.build/Debug/MediaMindCoreTests-p.build/Objects-normal/arm64/Batch3NamingAndDriveTests.o -index-unit-output-path /MediaMindAI.build/Debug/MediaMindCoreTests-p.build/Objects-normal/arm64/Batch5FixturesAndRegressionTests.o -index-unit-output-path /MediaMindAI.build/Debug/MediaMindCoreTests-p.build/Objects-normal/arm64/DrivesTmdbAiCoreSuiteTests.o -index-unit-output-path /MediaMindAI.build/Debug/MediaMindCoreTests-p.build/Objects-normal/arm64/ExecReversibleRetentionArtworkTests.o -index-store-path /Users/runner/work/MediaMindAI-iOS/MediaMindAI-iOS/MediaMindAI-iOS/.build/out -index-system-modules
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:56.6354710Z [137 / 147] MediaMindCoreTests-product
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:56.6456940Z error: Build failed
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:56.7313230Z error: fatalError
+build	Core logic tests (SwiftPM, macOS)	2026-11-27T19:58:56.7936100Z ##[error]Process completed with exit code 1.
