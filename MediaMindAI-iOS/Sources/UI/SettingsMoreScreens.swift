@@ -666,14 +666,26 @@ private struct AboutMonogram: View {
                     translationX: (proxy.size.width - 602 * scale) / 2,
                     y: (proxy.size.height - 714 * scale) / 2))
             let foregroundColor = colorScheme == .dark ? Color.white : Color(white: 34.0 / 255)
+            let orangeColor = Color(red: 251.0 / 255, green: 102.0 / 255, blue: 19.0 / 255)
             ZStack {
                 orangePath.applying(transform)
-                    .fill(Color(red: 251.0 / 255, green: 102.0 / 255, blue: 19.0 / 255))
-                // 两条描摹路径独立取线，交界处留有发丝缝、会透出页面背景色
-                // （浅色模式呈白边、深色模式呈黑边）。先用同色细描边把前景
-                // 轮廓向外盖住缝隙，再叠实填充；顶点、颜色与版式均不变。
-                foregroundPath.applying(transform)
-                    .stroke(foregroundColor, style: StrokeStyle(lineWidth: 5 * scale, lineJoin: .round))
+                    .fill(orangeColor)
+                // 陷印层：橙色碎片与前景 M 各自独立描摹，边缘并不重合，交界
+                // 处留有数个单位的缝隙、透出页面背景色（浅色白边/深色黑边）。
+                // 把碎片描边加宽向外扩张，再以「前景轮廓外扩 4 单位」为遮罩，
+                // 只保留前景边缘附近的扩张部分垫满缝隙；随后前景 M 以原轮廓
+                // 盖上，交界只剩前景自身一条抗锯齿边。橙色外轮廓、前景顶点、
+                // 颜色与版式均不变。
+                orangePath.applying(transform)
+                    .stroke(orangeColor, style: StrokeStyle(lineWidth: 16 * scale, lineJoin: .round))
+                    .mask {
+                        ZStack {
+                            foregroundPath.applying(transform)
+                                .fill(Color.black)
+                            foregroundPath.applying(transform)
+                                .stroke(Color.black, style: StrokeStyle(lineWidth: 8 * scale, lineJoin: .round))
+                        }
+                    }
                 foregroundPath.applying(transform)
                     .fill(foregroundColor)
             }
