@@ -171,7 +171,7 @@ public struct CloudTabView: View {
                     endPoint: .bottom
                 )
                 .frame(height: 170)
-                .ignoresSafeArea(edges: .top)
+                .ignoresSafeArea(edges: [.top, .horizontal])
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {

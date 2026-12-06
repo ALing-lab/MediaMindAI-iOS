@@ -197,7 +197,7 @@ public struct TopAmbientGlow: View {
             endPoint: .bottom
         )
         .frame(height: 180)
-        .ignoresSafeArea(edges: .top)
+        .ignoresSafeArea(edges: [.top, .horizontal])
         .allowsHitTesting(false)
     }
 }

@@ -115,7 +115,7 @@ public struct CompletedTaskDetailScreen: View {
                 endPoint: .bottom
             )
             .frame(height: 220)
-            .ignoresSafeArea(edges: .top)
+            .ignoresSafeArea(edges: [.top, .horizontal])
             .allowsHitTesting(false)
 
             ScrollView {
@@ -723,7 +723,7 @@ private struct TaskExecutionLogSheet: View {
                 endPoint: .bottom
             )
             .frame(height: 150)
-            .ignoresSafeArea(edges: .top)
+            .ignoresSafeArea(edges: [.top, .horizontal])
             .allowsHitTesting(false)
 
             VStack(spacing: 0) {
