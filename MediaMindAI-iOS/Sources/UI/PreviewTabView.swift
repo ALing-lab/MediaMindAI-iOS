@@ -40,54 +40,59 @@ public struct PreviewTabView: View {
         planStore.pendingPlans.first { $0.id == planId }
     }
 
+    private var previewPageContent: some View {
+        Group {
+            if let plan = activePlan {
+                let ready = plan.groups.filter { $0.kind != "unmatched" }
+                let manual = plan.groups.filter { $0.kind == "unmatched" }
+                let shown = PreviewFilter.apply(groups: manualTab ? manual : ready, kind: filterKind, query: searchQuery, plan: plan)
+                let sections = PreviewSectionGrouping.sections(plan: plan, groups: shown, bySource: groupBySource)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 14, pinnedViews: [.sectionHeaders]) {
+                        Section {
+                            let conflicts = ConflictDetector.detect(in: plan.actions)
+                            if !manualTab, let conflict = conflicts.first {
+                                Label("检测到 \(conflicts.count) 处命名冲突（如：\(conflict.targetName)），请检查勾选", systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption).foregroundStyle(.orange).padding(.horizontal, 20)
+                            }
+                            if let errorMsg {
+                                Text(errorMsg).font(.footnote).foregroundStyle(MMTheme.redErr).padding(.horizontal, 20)
+                            }
+                            if shown.isEmpty {
+                                ContentUnavailableView(manualTab ? "没有待手动识别的项目" : "暂无匹配作品",
+                                    systemImage: manualTab ? "checkmark.circle" : "film")
+                            }
+                            resultCards(plan: plan, sections: sections)
+                        } header: {
+                            previewHeader(plan: plan, ready: ready, manual: manual)
+                        }
+                    }
+                    .padding(.bottom, 8)
+                }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if showSearch {
+                        searchKeyboardBar
+                    } else {
+                        bottomActions(plan: plan, manual: manual)
+                    }
+                }
+            } else {
+                ContentUnavailableView("暂无待执行内容", systemImage: "film",
+                    description: Text("任务可能已取消或已提交执行，请返回任务中心查看。"))
+            }
+        }
+        .background {
+            ZStack(alignment: .top) {
+                Color(.systemGroupedBackground).ignoresSafeArea()
+                TopAmbientGlow()
+            }
+        }
+    }
+
     public var body: some View {
         NavigationStack {
-            Group {
-                if let plan = activePlan {
-                    let ready = plan.groups.filter { $0.kind != "unmatched" }
-                    let manual = plan.groups.filter { $0.kind == "unmatched" }
-                    let shown = PreviewFilter.apply(groups: manualTab ? manual : ready, kind: filterKind, query: searchQuery, plan: plan)
-                    let sections = PreviewSectionGrouping.sections(plan: plan, groups: shown, bySource: groupBySource)
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 14, pinnedViews: [.sectionHeaders]) {
-                            Section {
-                                let conflicts = ConflictDetector.detect(in: plan.actions)
-                                if !manualTab, let conflict = conflicts.first {
-                                    Label("检测到 \(conflicts.count) 处命名冲突（如：\(conflict.targetName)），请检查勾选", systemImage: "exclamationmark.triangle.fill")
-                                        .font(.caption).foregroundStyle(.orange).padding(.horizontal, 20)
-                                }
-                                if let errorMsg {
-                                    Text(errorMsg).font(.footnote).foregroundStyle(MMTheme.redErr).padding(.horizontal, 20)
-                                }
-                                if shown.isEmpty {
-                                    ContentUnavailableView(manualTab ? "没有待手动识别的项目" : "暂无匹配作品",
-                                        systemImage: manualTab ? "checkmark.circle" : "film")
-                                }
-                                resultCards(plan: plan, sections: sections)
-                            } header: {
-                                previewHeader(plan: plan, ready: ready, manual: manual)
-                            }
-                        }
-                        .padding(.bottom, 8)
-                    }
-                    .safeAreaInset(edge: .bottom, spacing: 0) {
-                        if showSearch {
-                            searchKeyboardBar
-                        } else {
-                            bottomActions(plan: plan, manual: manual)
-                        }
-                    }
-                } else {
-                    ContentUnavailableView("暂无待执行内容", systemImage: "film",
-                        description: Text("任务可能已取消或已提交执行，请返回任务中心查看。"))
-                }
-            }
-            .background {
-                ZStack(alignment: .top) {
-                    Color(.systemGroupedBackground).ignoresSafeArea()
-                    TopAmbientGlow()
-                }
-            }
+            previewPageContent
+            .softTopScrollEdge()
             .navigationTitle("识别结果")
             .navigationBarTitleDisplayMode(.large)
             .toolbar(.hidden, for: .tabBar)

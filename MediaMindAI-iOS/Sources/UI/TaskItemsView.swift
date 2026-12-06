@@ -141,6 +141,7 @@ public struct TaskItemsView: View {
             }
         }
         .bottomFloatingSearch(text: $query, prompt: "搜索文件名")
+        .softTopScrollEdge()
         .navigationTitle("任务操作明细")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {

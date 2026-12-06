@@ -14,7 +14,7 @@ public struct SettingsTabView: View {
             ZStack(alignment: .top) {
                 Color(.systemGroupedBackground).ignoresSafeArea()
                 TopAmbientGlow()
-                settingsScrollContent
+                settingsList.softTopScrollEdge()
             }
             .navigationTitle("设置")
             .confirmationDialog("清除全部本地计划、TMDB 与图片缓存？", isPresented: $showClearConfirm, titleVisibility: .visible) {
@@ -33,19 +33,6 @@ public struct SettingsTabView: View {
                 Button("取消", role: .cancel) {}
             }
         }
-    }
-
-    @ViewBuilder
-    private var settingsScrollContent: some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            settingsList.scrollEdgeEffectStyle(.soft, for: .top)
-        } else {
-            settingsList
-        }
-        #else
-        settingsList
-        #endif
     }
 
     private var settingsList: some View {
@@ -230,6 +217,7 @@ private struct RetentionZoneView: View {
             }
         }
         .onAppear { engineRecords = RetentionZoneEngine.shared.retainedRecords() }
+        .softTopScrollEdge()
         .navigationTitle("保留区")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -380,6 +368,7 @@ private struct AiDiagnosticsAndRulesView: View {
                 Text("AI 识别或手动修正后会自动沉淀混淆片名规则，下次扫描零消耗直接命中。")
             }
         }
+        .softTopScrollEdge()
         .navigationTitle("AI 规则与诊断")
         .navigationBarTitleDisplayMode(.inline)
         .task {
@@ -497,6 +486,7 @@ private struct DistilledRulesLibraryView: View {
             prompt: "搜索原始片名、目标片名或 TMDB ID",
             visible: !rules.isEmpty
         )
+        .softTopScrollEdge()
         .navigationTitle("本地蒸馏规则库")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -642,6 +632,7 @@ private struct AiSettingsView: View {
                 }
             }
         }
+        .softTopScrollEdge()
         .navigationTitle("AI 智能识别")
         .navigationBarTitleDisplayMode(.inline)
         .task {

@@ -138,6 +138,7 @@ public struct FilmLibraryView: View {
             prompt: "搜索片名、年份或 TMDB ID",
             visible: !completedRecords.isEmpty
         )
+        .softTopScrollEdge()
         .navigationTitle("影视库总览")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -258,6 +259,7 @@ public struct CrashReportView: View {
                 ContentUnavailableView("暂无崩溃记录", systemImage: "checkmark.shield", description: Text("应用运行正常，未捕获到异常崩溃堆栈。"))
             }
         }
+        .softTopScrollEdge()
         .navigationTitle("崩溃日志")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

@@ -145,6 +145,7 @@ public struct TmdbSettingsView: View {
                 }
             }
         }
+        .softTopScrollEdge()
         .navigationTitle("TMDB 网络")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -250,6 +251,7 @@ public struct DiagnosticLogView: View {
             }
         }
         .bottomFloatingSearch(text: $searchQuery, prompt: "按标签或关键字搜索日志")
+        .softTopScrollEdge()
         .navigationTitle("诊断日志")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -345,6 +347,7 @@ public struct StorageCacheView: View {
             }
         }
         .onAppear { usage = AppDirs.usage() }
+        .softTopScrollEdge()
         .navigationTitle("存储与缓存")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -414,6 +417,7 @@ public struct HistoryManageView: View {
                 }
             }
         }
+        .softTopScrollEdge()
         .navigationTitle("历史记忆")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -537,6 +541,7 @@ public struct AboutView: View {
                 TopAmbientGlow()
             }
         }
+        .softTopScrollEdge()
         .navigationTitle("关于")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(aboutPortrait && aboutAtTop ? Visibility.hidden : Visibility.automatic,
@@ -651,6 +656,7 @@ private struct AboutLicenseView: View {
         ScrollView {
             Text(license).font(.caption.monospaced()).textSelection(.enabled).padding()
         }
+        .softTopScrollEdge()
         .navigationTitle("开源协议").navigationBarTitleDisplayMode(.inline)
     }
     private var license: String {
@@ -673,6 +679,7 @@ private struct AboutPrivacyView: View {
                 Text("如有隐私相关问题，请联系 65646589@qq.com。")
             }.font(.body).padding(24)
         }
+        .softTopScrollEdge()
         .navigationTitle("隐私政策").navigationBarTitleDisplayMode(.inline)
     }
 }

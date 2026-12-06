@@ -70,12 +70,14 @@ public struct LicensesView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding()
                         }
+                        .softTopScrollEdge()
                         .navigationTitle(f.name)
                         .navigationBarTitleDisplayMode(.inline)
                     }
                 }
             }
         }
+        .softTopScrollEdge()
         .navigationTitle("开源许可与组件声明")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { loadLicenses() }

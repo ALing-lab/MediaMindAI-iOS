@@ -302,6 +302,7 @@ public struct ManualMatchSheet: View {
                 .padding(.vertical, 12)
                 .background(.ultraThinMaterial)
             }
+            .softTopScrollEdge()
             .navigationTitle(useGroupMode && targetGroups.count > 1 ? "联合修正匹配（\(targetGroups.count) 个分组）" : "修正匹配信息")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -700,6 +701,7 @@ public struct EpisodeStrategySheet: View {
                     picked = current
                 }
             }
+            .softTopScrollEdge()
             .navigationTitle("切换剧集策略")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

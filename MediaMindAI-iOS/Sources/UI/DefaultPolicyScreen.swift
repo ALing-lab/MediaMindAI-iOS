@@ -232,6 +232,7 @@ public struct DefaultPolicyScreen: View {
                 }
             }
         }
+        .softTopScrollEdge()
         .navigationTitle(layerNavigationTitle)
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showDestinationPicker) {
@@ -802,6 +803,7 @@ public struct LibraryDestinationSheet: View {
                     }
                 }
             }
+            .softTopScrollEdge()
             .navigationTitle("选择目标目录")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -903,6 +905,7 @@ public struct NfoFieldsSheet: View {
                 .padding(16)
             }
             .background(Color(uiColor: .systemGroupedBackground))
+            .softTopScrollEdge()
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

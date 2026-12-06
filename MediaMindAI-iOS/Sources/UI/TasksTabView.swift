@@ -81,113 +81,118 @@ public struct TasksTabView: View {
         return representativeRuns.filter { $0.id != activeId && ["done", "failed", "stopped", "no_changes"].contains($0.status) }
     }
 
-    public var body: some View {
-        NavigationStack {
-            ZStack(alignment: .top) {
-                Color(.systemGroupedBackground).ignoresSafeArea()
-                TopAmbientGlow()
+    private var taskPageContent: some View {
+        ZStack(alignment: .top) {
+            Color(.systemGroupedBackground).ignoresSafeArea()
+            TopAmbientGlow()
 
-                VStack(spacing: 0) {
-                    // 顶部双标签：进行中 (N) | 已完成
-                    Picker("任务状态", selection: $selectedTab) {
-                        Text(activeCount > 0 ? "进行中 (\(activeCount))" : "进行中").tag(TaskFilterTab.active)
-                        Text("已完成").tag(TaskFilterTab.completed)
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                    .padding(.bottom, 10)
+            VStack(spacing: 0) {
+                // 顶部双标签：进行中 (N) | 已完成
+                Picker("任务状态", selection: $selectedTab) {
+                    Text(activeCount > 0 ? "进行中 (\(activeCount))" : "进行中").tag(TaskFilterTab.active)
+                    Text("已完成").tag(TaskFilterTab.completed)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 10)
 
-                    let uncertain = journal.uncertainRows()
-                    let walUncertain = ReversibleWalStore.shared.uncertainRecords()
-                    let hasBanners = !missingBackupControls.isEmpty || !unverifiedAssetControls.isEmpty || !interruptedUndoControls.isEmpty || reconcileHint != nil || !uncertain.isEmpty || !walUncertain.isEmpty
-                    let isTabEmpty = (selectedTab == .active && activeCount == 0) || (selectedTab == .completed && completedRuns.isEmpty)
+                let uncertain = journal.uncertainRows()
+                let walUncertain = ReversibleWalStore.shared.uncertainRecords()
+                let hasBanners = !missingBackupControls.isEmpty || !unverifiedAssetControls.isEmpty || !interruptedUndoControls.isEmpty || reconcileHint != nil || !uncertain.isEmpty || !walUncertain.isEmpty
+                let isTabEmpty = (selectedTab == .active && activeCount == 0) || (selectedTab == .completed && completedRuns.isEmpty)
 
-                    if isTabEmpty && !hasBanners {
-                        ContentUnavailableView(
-                            selectedTab == .active ? "暂无进行中的任务" : "暂无已完成任务",
-                            systemImage: selectedTab == .active ? "bolt.circle" : "checkmark.circle",
-                            description: Text(selectedTab == .active
-                                              ? "在「云盘」扫描完成后，待执行任务会显示在这里。"
-                                              : "执行完成或已取消的任务记录会归档在这里，可随时查看日志与一键回滚。")
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        ScrollView {
-                            LazyVStack(spacing: 12) {
-                                ForEach(interruptedUndoControls) { control in
-                                    Button("撤销中断，继续处理（\(control.taskId)）") {
-                                        continueUndoPreservingAssets(control, resumeExisting: true)
-                                    }
-                                    .font(.footnote).padding(12)
-                                    .disabled(applyingAssetChoice || engine.isRollingBack)
+                if isTabEmpty && !hasBanners {
+                    ContentUnavailableView(
+                        selectedTab == .active ? "暂无进行中的任务" : "暂无已完成任务",
+                        systemImage: selectedTab == .active ? "bolt.circle" : "checkmark.circle",
+                        description: Text(selectedTab == .active
+                                          ? "在「云盘」扫描完成后，待执行任务会显示在这里。"
+                                          : "执行完成或已取消的任务记录会归档在这里，可随时查看日志与一键回滚。")
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 12) {
+                            ForEach(interruptedUndoControls) { control in
+                                Button("撤销中断，继续处理（\(control.taskId)）") {
+                                    continueUndoPreservingAssets(control, resumeExisting: true)
                                 }
-                                ForEach(unverifiedAssetControls) { control in
-                                    Button("撤销暂停：\(control.unverifiedAssetIds.count) 项旧素材需确认转存") {
-                                        assetChoice = control
-                                    }
-                                    .font(.footnote).padding(12).disabled(applyingAssetChoice)
-                                }
-                                ForEach(missingBackupControls) { control in
-                                    Button("撤销暂停：\(control.missingBackupIds.count) 项备份缺失，选择处理方式") {
-                                        backupChoice = control
-                                    }
-                                    .font(.footnote)
-                                    .padding(12)
-                                }
-
-
-                                if let reconcileHint {
-                                    HStack(spacing: 8) {
-                                        Image(systemName: "info.circle.fill").foregroundStyle(MMTheme.accent)
-                                        Text(reconcileHint).font(.footnote)
-                                        Spacer()
-                                        Button("关闭") { self.reconcileHint = nil }
-                                            .font(.caption)
-                                            .foregroundStyle(MMTheme.accent)
-                                    }
-                                    .padding(12)
-                                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                }
-
-                                if !uncertain.isEmpty || !walUncertain.isEmpty {
-                                    VStack(alignment: .leading, spacing: 10) {
-                                        Label("检测到 \(uncertain.count + walUncertain.count) 条未收口操作日志（可能因断网或中断导致）", systemImage: "exclamationmark.triangle.fill")
-                                            .font(.footnote.weight(.medium))
-                                            .foregroundStyle(.orange)
-                                        Button {
-                                            Task { await runReconcile() }
-                                        } label: {
-                                            HStack(spacing: 6) {
-                                                if reconciling { ProgressView().controlSize(.small) }
-                                                Text(reconciling ? "核实中…" : "核实云端真实状态")
-                                                    .font(.caption.weight(.semibold))
-                                            }
-                                            .padding(.horizontal, 14)
-                                            .padding(.vertical, 8)
-                                            .background(MMTheme.accent, in: Capsule())
-                                            .foregroundStyle(.white)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .disabled(reconciling)
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(14)
-                                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                }
-
-                                if selectedTab == .active {
-                                    activeTabContent
-                                } else {
-                                    completedTabContent
-                                }
+                                .font(.footnote).padding(12)
+                                .disabled(applyingAssetChoice || engine.isRollingBack)
                             }
-                            .padding(.horizontal, 16)
-                            .padding(.bottom, 24)
+                            ForEach(unverifiedAssetControls) { control in
+                                Button("撤销暂停：\(control.unverifiedAssetIds.count) 项旧素材需确认转存") {
+                                    assetChoice = control
+                                }
+                                .font(.footnote).padding(12).disabled(applyingAssetChoice)
+                            }
+                            ForEach(missingBackupControls) { control in
+                                Button("撤销暂停：\(control.missingBackupIds.count) 项备份缺失，选择处理方式") {
+                                    backupChoice = control
+                                }
+                                .font(.footnote)
+                                .padding(12)
+                            }
+
+
+                            if let reconcileHint {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "info.circle.fill").foregroundStyle(MMTheme.accent)
+                                    Text(reconcileHint).font(.footnote)
+                                    Spacer()
+                                    Button("关闭") { self.reconcileHint = nil }
+                                        .font(.caption)
+                                        .foregroundStyle(MMTheme.accent)
+                                }
+                                .padding(12)
+                                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+
+                            if !uncertain.isEmpty || !walUncertain.isEmpty {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Label("检测到 \(uncertain.count + walUncertain.count) 条未收口操作日志（可能因断网或中断导致）", systemImage: "exclamationmark.triangle.fill")
+                                        .font(.footnote.weight(.medium))
+                                        .foregroundStyle(.orange)
+                                    Button {
+                                        Task { await runReconcile() }
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            if reconciling { ProgressView().controlSize(.small) }
+                                            Text(reconciling ? "核实中…" : "核实云端真实状态")
+                                                .font(.caption.weight(.semibold))
+                                        }
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 8)
+                                        .background(MMTheme.accent, in: Capsule())
+                                        .foregroundStyle(.white)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(reconciling)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(14)
+                                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            }
+
+                            if selectedTab == .active {
+                                activeTabContent
+                            } else {
+                                completedTabContent
+                            }
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 24)
                     }
                 }
             }
+        }
+    }
+
+    public var body: some View {
+        NavigationStack {
+            taskPageContent
+            .softTopScrollEdge()
             .navigationTitle("任务中心")
             .navigationBarTitleDisplayMode(.large)
             .fullScreenCover(item: $previewPlan) { plan in

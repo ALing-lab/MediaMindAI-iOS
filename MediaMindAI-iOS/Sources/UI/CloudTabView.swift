@@ -193,6 +193,7 @@ public struct CloudTabView: View {
                     .padding(.bottom, 24)
                 }
             }
+            .softTopScrollEdge()
             .navigationTitle("文件来源")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
@@ -235,6 +236,7 @@ public struct CloudTabView: View {
                             Label("点击网盘卡片右侧「⋮」可重命名、检测连接、重新登录或删除账号。", systemImage: "ellipsis.circle")
                         }
                     }
+                    .softTopScrollEdge()
                     .navigationTitle("帮助")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
@@ -737,6 +739,7 @@ private struct CloudDirectoryBrowserView: View {
 
 
         }
+        .softTopScrollEdge()
         .navigationTitle(currentFolder.name)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(pathStack.count > 1)

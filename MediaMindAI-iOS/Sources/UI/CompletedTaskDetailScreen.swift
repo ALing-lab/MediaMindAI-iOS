@@ -199,6 +199,7 @@ public struct CompletedTaskDetailScreen: View {
                 .padding(.vertical, 10)
             }
         }
+        .softTopScrollEdge()
         .navigationTitle("MediaMind AI 智能整理")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $logRequest) { request in

@@ -83,6 +83,7 @@ public struct MediaDetailView: View {
                     .padding(.vertical, 12)
                 }
                 .background(Color(.systemGroupedBackground))
+                .softTopScrollEdge()
                 .navigationTitle(g.title.isEmpty ? "作品详情" : g.title)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {

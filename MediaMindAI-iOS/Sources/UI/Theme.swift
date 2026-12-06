@@ -182,6 +182,22 @@ extension MMTheme {
     }
 }
 
+extension View {
+    /// 让标题栏下方的滚动内容通过系统模糊渐隐。
+    @ViewBuilder
+    func softTopScrollEdge() -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            scrollEdgeEffectStyle(.soft, for: .top)
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
+    }
+}
+
 /// 统一顶部柔和品牌光晕（用于云盘 / 预览 / 任务 / 设置四大主页面）。
 public struct TopAmbientGlow: View {
     public init() {}

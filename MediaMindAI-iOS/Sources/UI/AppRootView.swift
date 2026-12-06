@@ -59,6 +59,7 @@ public struct AppRootView: View {
                         Label(tab.label, systemImage: tab.icon).tag(tab)
                     }
                 }
+                .softTopScrollEdge()
                 .navigationTitle("")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
