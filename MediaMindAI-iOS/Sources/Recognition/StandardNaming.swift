@@ -169,6 +169,10 @@ public enum StandardNaming {
         return (rx, norm)
     }
 
+    // A dot after a codec number is a release-name delimiter, including before decimal frame rates.
+    private static let codecBeforeFps = try? NSRegularExpression(
+        pattern: #"(?i)(?<![A-Za-z0-9])(?:[hx][. _-]?)?26[45]\.(?=\d{2,3}(?:\.\d{1,3})?\s?(?:fps|帧))"#
+    )
     private static let fpsRegex = try? NSRegularExpression(pattern: #"(?i)(?<![0-9])(?<![0-9]\.)(\d{2,3}(?:\.\d{1,3})?)\s?(?:fps|帧)"#)
     private static let uhdRegex = try? NSRegularExpression(pattern: #"(?i)\#(b)UHD\#(e)"#)
     private static let dvRegex = try? NSRegularExpression(pattern: #"(?i)\#(b)(?:DV|DoVi)\#(e)|Dolby[ ._-]?Vision|杜比视界|杜比世界"#)
@@ -217,7 +221,13 @@ public enum StandardNaming {
         }
 
         public var label: String {
-            [resolution, fps, uhd, hdr, source, audio].filter { !$0.isEmpty }.joined(separator: " ")
+            label(separatedBy: " ")
+        }
+
+        fileprivate func label(separatedBy separator: String) -> String {
+            let hdrTokens = hdr.split(separator: " ").map(String.init)
+            return ([resolution, fps, uhd] + hdrTokens + [source, audio])
+                .filter { !$0.isEmpty }.joined(separator: separator)
         }
 
         /// 按文件级命名偏好过滤版本标签（keep* 开关 + 缺失画质补 SDR + 画质 token 白名单）。
@@ -316,7 +326,9 @@ public enum StandardNaming {
     }
 
     private static func extractFps(_ text: String) -> String {
-        let clean = stripTmdbMark(text)
+        let normalized = stripTmdbMark(text)
+        let clean = codecBeforeFps?.stringByReplacingMatches(in: normalized,
+            range: NSRange(normalized.startIndex..<normalized.endIndex, in: normalized), withTemplate: " ") ?? normalized
         guard let rx = fpsRegex,
               let m = rx.firstMatch(in: clean, range: NSRange(clean.startIndex..<clean.endIndex, in: clean)),
               let r = Range(m.range(at: 1), in: clean) else { return "" }
@@ -481,6 +493,16 @@ public enum StandardNaming {
     /// 任务级命名偏好作用域（1:1 对标 Android `Naming.withSnapshot`），确保 `Scanner.scan` / `replan*` 全程读取用户配置。
     @TaskLocal public static var scopedMoviePrefs: MediaNamingPrefs? = nil
     @TaskLocal public static var scopedTvPrefs: MediaNamingPrefs? = nil
+    @TaskLocal private static var scopedFullFileSeparator = true
+
+    static func withPlanNaming<Result>(movie: MediaNamingPrefs, tv: MediaNamingPrefs, fullFileSeparator: Bool,
+                                       operation: () async throws -> Result) async rethrows -> Result {
+        try await $scopedMoviePrefs.withValue(movie) {
+            try await $scopedTvPrefs.withValue(tv) {
+                try await $scopedFullFileSeparator.withValue(fullFileSeparator, operation: operation)
+            }
+        }
+    }
 
     public static func folderName(
         title: String,
@@ -509,7 +531,8 @@ public enum StandardNaming {
         tmdbId: Int?,
         fileStem: String,
         releaseDirName: String? = nil,
-        options: FileOptions? = nil
+        options: FileOptions? = nil,
+        fullFileSeparator: Bool? = nil
     ) -> String {
         let effOpts = options ?? Self.scopedMoviePrefs?.fileOptions()
         let clean = cleanTitle(title)
@@ -523,20 +546,15 @@ public enum StandardNaming {
         }
         let head = [clean, y, tag].filter { !$0.isEmpty }.joined(separator: sep)
         let parsed = parseVersion(fileStem: fileStem, releaseDirName: releaseDirName)
-        let baseVersion = (effOpts.map { parsed.filteredBy($0) } ?? parsed).label
+        let versionInfo = effOpts.map { parsed.filteredBy($0) } ?? parsed
+        let useCustomSeparator = (fullFileSeparator ?? scopedFullFileSeparator) && sep != " "
+        let version = versionInfo.label(separatedBy: useCustomSeparator ? sep : " ")
         let editionLabel = (effOpts?.keepExtraInfo ?? true) ? EditionParser.parseEditions(fileStem).displayLabel : "" 
 
-        let combinedVersion: String
-        if !baseVersion.isEmpty && !editionLabel.isEmpty {
-            if baseVersion.localizedCaseInsensitiveContains(editionLabel) {
-                combinedVersion = baseVersion
-            } else {
-                combinedVersion = "\(baseVersion) \(editionLabel)"
-            }
-        } else {
-            combinedVersion = !baseVersion.isEmpty ? baseVersion : editionLabel
-        }
-        return combinedVersion.isEmpty ? head : "\(head) - \(combinedVersion)"
+        let edition = !editionLabel.isEmpty && versionInfo.label.localizedCaseInsensitiveContains(editionLabel)
+            ? "" : editionLabel
+        let combinedVersion = [version, edition].filter { !$0.isEmpty }.joined(separator: useCustomSeparator ? sep : " ")
+        return [head, combinedVersion].filter { !$0.isEmpty }.joined(separator: useCustomSeparator ? sep : " - ")
     }
 
     /// 剧集文件名主干：`剧名 - S01E01 {tmdb-ID} - 2160p 60fps HDRVivid DDP5.1`（多集连号支持 `S01E01-E03`）
@@ -549,7 +567,8 @@ public enum StandardNaming {
         fileStem: String,
         releaseDirName: String? = nil,
         options: FileOptions? = nil,
-        year: String = ""
+        year: String = "",
+        fullFileSeparator: Bool? = nil
     ) -> String {
         let effOpts = options ?? Self.scopedTvPrefs?.fileOptions()
         let clean = cleanTitle(title)
@@ -571,10 +590,12 @@ public enum StandardNaming {
         } else {
             titlePart = clean
         }
-        let head = "\(titlePart) - \(seAndTag)"
+        let useCustomSeparator = (fullFileSeparator ?? scopedFullFileSeparator) && sep != " "
+        let sectionSeparator = useCustomSeparator ? sep : " - "
         let parsed = parseVersion(fileStem: fileStem, releaseDirName: releaseDirName)
-        let version = (effOpts.map { parsed.filteredBy($0) } ?? parsed).label
-        return version.isEmpty ? head : "\(head) - \(version)"
+        let version = (effOpts.map { parsed.filteredBy($0) } ?? parsed)
+            .label(separatedBy: useCustomSeparator ? sep : " ")
+        return [titlePart, seAndTag, version].filter { !$0.isEmpty }.joined(separator: sectionSeparator)
     }
 
     /// 判定是否为 BDMV 蓝光原盘根目录（仅命名外层目录，保护内部 BDMV/CERTIFICATE 结构不动）。

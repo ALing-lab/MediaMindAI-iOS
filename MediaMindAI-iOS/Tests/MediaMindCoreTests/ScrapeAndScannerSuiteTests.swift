@@ -597,6 +597,46 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
     }
 
     @MainActor
+    func testNewScanUsesCurrentFileSeparatorAndRematchUsesOriginalPlanSeparator() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PlanAndTaskStore(storageURL: dir)
+        let previous = AppSettings.shared.policies
+        defer { AppSettings.shared.policies = previous }
+
+        let roots = ["show-a", "show-b"].map { PlanRoot(folderId: $0, name: "Show", parentId: "0") }
+        let drive = MockScrapeDrive(tree: [
+            "show-a": [CloudEntry(fileId: "episode-a", fileName: "Show.S01E01.1080p.H.265.25fps.mkv",
+                isDir: false, size: 100, parentFileId: "show-a")],
+            "show-b": [CloudEntry(fileId: "episode-b", fileName: "Show.S01E02.1080p.H.265.25fps.mkv",
+                isDir: false, size: 200, parentFileId: "show-b")],
+        ])
+        let show = MatchInfo(kind: "tv", id: 777, title: "Show")
+        let provider = MockScannerTmdb(movies: [:], shows: ["show": show], seasonCounts: [777: [1: 10]])
+        var defaults = DefaultPolicies()
+        defaults.tvNaming.fileSeparator = "_"
+        AppSettings.shared.policies = defaults
+        let first = try await ScanPlanUpdater.scan(roots: [roots[0]], drive: drive, store: store,
+            tmdbProvider: provider, preflightTmdb: false)
+        let firstEpisode = try XCTUnwrap(first.actions.first { $0.fileId == "episode-a" && $0.op == "rename" })
+        XCTAssertEqual(firstEpisode.newName, "Show_S01E01_{tmdb-777}_1080p_25fps.mkv")
+
+        defaults.tvNaming.fileSeparator = "."
+        AppSettings.shared.policies = defaults
+        let second = try await ScanPlanUpdater.scan(roots: [roots[1]], drive: drive, store: store,
+            tmdbProvider: provider, preflightTmdb: false)
+        let secondEpisode = try XCTUnwrap(second.actions.first { $0.fileId == "episode-b" && $0.op == "rename" })
+        XCTAssertEqual(secondEpisode.newName, "Show.S01E02.{tmdb-777}.1080p.25fps.mkv")
+        XCTAssertNotEqual(first.id, second.id)
+
+        let group = try XCTUnwrap(first.groups.first { $0.kind == "tv" })
+        let corrected = try await Scanner.replanGroup(plan: first, groupId: group.id, info: show,
+            drive: drive, tmdbProvider: provider)
+        XCTAssertEqual(corrected.actions.first { $0.fileId == "episode-a" && $0.op == "rename" }?.newName,
+            firstEpisode.newName)
+    }
+
+    @MainActor
     func testParentAndChildScanMergeWithoutReadingUnchangedSibling() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -908,6 +948,17 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertEqual(frozen.policySnapshot?.defaults.adaptiveTargetDirId, "library-A")
         XCTAssertEqual(frozenDirectory.parentId, "library-A")
         XCTAssertEqual(frozenDirectory.id, oldDirectory.id)
+        let movie = try XCTUnwrap(frozen.groups.first { $0.tmdbId == 27205 })
+        let archivePath = try XCTUnwrap(LibraryDestination.previewDestinations(for: movie, actions: frozen.actions).first)
+        XCTAssertTrue(archivePath.path.hasPrefix("/A/电影/"))
+        XCTAssertTrue(archivePath.selected)
+        let deselected = frozen.actions.map { action in
+            var copy = action
+            if copy.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove { copy.selected = false }
+            return copy
+        }
+        XCTAssertEqual(LibraryDestination.previewDestinations(for: movie, actions: deselected).first,
+            LibraryDestination.PreviewDestination(path: archivePath.path, selected: false))
 
         let combinedRoots = roots + [otherRoot]
         let choice: String
@@ -927,6 +978,9 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             XCTAssertEqual(refreshed.policySnapshot?.defaults.adaptiveTargetDirId, "library-B")
             let directory = try XCTUnwrap(refreshed.actions.first { $0.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir })
             XCTAssertEqual(directory.parentId, "library-B")
+            let group = try XCTUnwrap(refreshed.groups.first { $0.tmdbId == 27205 })
+            let path = try XCTUnwrap(LibraryDestination.previewDestinations(for: group, actions: refreshed.actions).first)
+            XCTAssertTrue(path.path.hasPrefix("/B/电影/"))
             XCTAssertNotEqual(directory.id, oldDirectory.id)
             XCTAssertTrue(refreshed.submittedActionIds?.contains(oldDirectory.id) == true)
             XCTAssertFalse(refreshed.submittedActionIds?.contains(directory.id) == true)

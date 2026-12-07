@@ -176,7 +176,7 @@ public struct MediaNamingPrefs: Codable, Hashable, Sendable {
         return StandardNaming.folderName(title: title, year: isTv ? "2020" : "2019", tmdbId: isTv ? 68809 : 535167, prefs: self)
     }
 
-    public func previewFile(isTv: Bool, renameFiles: Bool) -> String {
+    public func previewFile(isTv: Bool, renameFiles: Bool, fullFileSeparator: Bool = true) -> String {
         let origFile = isTv
             ? "iPartment.5.S05E01.2160p.60fps.HDRVivid.DDP.5.1.mkv"
             : "The.Wandering.Earth.2019.2160p.24fps.UHD.Blu-ray.TrueHD.7.1.mkv"
@@ -191,12 +191,12 @@ public struct MediaNamingPrefs: Codable, Hashable, Sendable {
         if isTv {
             return StandardNaming.episodeFileBase(
                 title: title, season: 5, episode: 1, tmdbId: 68809,
-                fileStem: stem, options: fileOptions(), year: "2020"
+                fileStem: stem, options: fileOptions(), year: "2020", fullFileSeparator: fullFileSeparator
             ) + ext
         } else {
             return StandardNaming.movieFileBase(
                 title: title, year: "2019", tmdbId: 535167,
-                fileStem: stem, options: fileOptions()
+                fileStem: stem, options: fileOptions(), fullFileSeparator: fullFileSeparator
             ) + ext
         }
     }
@@ -499,6 +499,7 @@ public enum PolicyResolver {
     public static func applyOverrides(to plan: ScrapePlan, global: DefaultPolicies) -> ScrapePlan {
         var out = plan
         let reserved = Set(plan.submittedActionIds ?? [])
+        let fullFileSeparator = plan.policySnapshot?.fullFileSeparator == true
         for gIdx in out.groups.indices {
             let group = out.groups[gIdx]
             guard group.kind == "movie" || group.kind == "tv" || group.kind == "collection" else { continue }
@@ -559,7 +560,8 @@ public enum PolicyResolver {
                                 fileStem: oldStem,
                                 releaseDirName: group.folderName,
                                 options: fileOpts,
-                                year: group.year
+                                year: group.year,
+                                fullFileSeparator: fullFileSeparator
                             ) + ext
                         } else {
                             recomputed = StandardNaming.movieFileBase(
@@ -568,7 +570,8 @@ public enum PolicyResolver {
                                 tmdbId: group.tmdbId,
                                 fileStem: oldStem,
                                 releaseDirName: group.folderName,
-                                options: fileOpts
+                                options: fileOpts,
+                                fullFileSeparator: fullFileSeparator
                             ) + ext
                         }
                         out.actions[aIdx].newName = recomputed

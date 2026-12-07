@@ -133,8 +133,8 @@ public enum Scanner {
         let effMoviePrefs = PolicyResolver.resolve(isTv: false, global: global, task: taskPolicy).naming
         let effTvPrefs = PolicyResolver.resolve(isTv: true, global: global, task: taskPolicy).naming
         let defaultTvStrategy = EpisodeStrategy(rawValue: global.episodeStrategy) ?? .original
-        return try await StandardNaming.$scopedMoviePrefs.withValue(effMoviePrefs) {
-            try await StandardNaming.$scopedTvPrefs.withValue(effTvPrefs) {
+        return try await StandardNaming.withPlanNaming(movie: effMoviePrefs, tv: effTvPrefs,
+            fullFileSeparator: captured.fullFileSeparator == true) {
         let fullScrape = global.fullScrape
         let provider: any ScannerTmdbProvider = tmdbProvider ?? RealScannerTmdbProvider(tmdb: tmdb, ai: ai)
         if preflightTmdb {
@@ -450,7 +450,6 @@ public enum Scanner {
         // 原子持久化至独立 PlanStore
         if persistResult { _ = try? PlanStore.shared.save(plan) }
         return plan
-            }
         }
     }
 
@@ -479,18 +478,17 @@ public enum Scanner {
         let mergeMovies = plan.taskPolicy?.mergeMovieSeries ?? global.mergeMovieSeries
         let mergeTv = plan.taskPolicy?.mergeTvSeries ?? global.mergeTvSeries
         let appendTag = (plan.taskPolicy?.movieNaming ?? global.movieNaming).folderTmdbEnabled
-        return try await StandardNaming.$scopedMoviePrefs.withValue(effMovie) {
-            try await StandardNaming.$scopedTvPrefs.withValue(effTv) {
-                let updated = try await ScannerReplan.replanGroup(
-                    plan: plan, groupId: groupId, info: info, cloud: drive,
-                    strategy: strategy, episodeGroupId: episodeGroupId, episodeGroupName: episodeGroupName,
-                    policyOverride: policyOverride, hooks: hooks
-                )
-                let merged = SeriesMerger.mergeIfEnabled(updated, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv)
-                let previousIds = Set(plan.actions.map(\.id))
-                let changedGroups = Set(merged.actions.filter { !previousIds.contains($0.id) }.map(\.groupId))
-                return EpisodeAssets.applyingPolicies(to: merged, global: global, groupIds: changedGroups)
-            }
+        return try await StandardNaming.withPlanNaming(movie: effMovie, tv: effTv,
+            fullFileSeparator: plan.policySnapshot?.fullFileSeparator == true) {
+            let updated = try await ScannerReplan.replanGroup(
+                plan: plan, groupId: groupId, info: info, cloud: drive,
+                strategy: strategy, episodeGroupId: episodeGroupId, episodeGroupName: episodeGroupName,
+                policyOverride: policyOverride, hooks: hooks
+            )
+            let merged = SeriesMerger.mergeIfEnabled(updated, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv)
+            let previousIds = Set(plan.actions.map(\.id))
+            let changedGroups = Set(merged.actions.filter { !previousIds.contains($0.id) }.map(\.groupId))
+            return EpisodeAssets.applyingPolicies(to: merged, global: global, groupIds: changedGroups)
         }
     }
 
@@ -511,16 +509,15 @@ public enum Scanner {
         let mergeMovies = plan.taskPolicy?.mergeMovieSeries ?? global.mergeMovieSeries
         let mergeTv = plan.taskPolicy?.mergeTvSeries ?? global.mergeTvSeries
         let appendTag = (plan.taskPolicy?.movieNaming ?? global.movieNaming).folderTmdbEnabled
-        return try await StandardNaming.$scopedMoviePrefs.withValue(effMovie) {
-            try await StandardNaming.$scopedTvPrefs.withValue(effTv) {
-                let updated = try await ScannerReplan.replanFiles(
-                    plan: plan, actionIds: actionIds, info: info, cloud: drive, hooks: hooks
-                )
-                let merged = SeriesMerger.mergeIfEnabled(updated, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv)
-                let previousIds = Set(plan.actions.map(\.id))
-                let changedGroups = Set(merged.actions.filter { !previousIds.contains($0.id) }.map(\.groupId))
-                return EpisodeAssets.applyingPolicies(to: merged, global: global, groupIds: changedGroups)
-            }
+        return try await StandardNaming.withPlanNaming(movie: effMovie, tv: effTv,
+            fullFileSeparator: plan.policySnapshot?.fullFileSeparator == true) {
+            let updated = try await ScannerReplan.replanFiles(
+                plan: plan, actionIds: actionIds, info: info, cloud: drive, hooks: hooks
+            )
+            let merged = SeriesMerger.mergeIfEnabled(updated, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv)
+            let previousIds = Set(plan.actions.map(\.id))
+            let changedGroups = Set(merged.actions.filter { !previousIds.contains($0.id) }.map(\.groupId))
+            return EpisodeAssets.applyingPolicies(to: merged, global: global, groupIds: changedGroups)
         }
     }
 
@@ -541,16 +538,15 @@ public enum Scanner {
         let mergeMovies = plan.taskPolicy?.mergeMovieSeries ?? global.mergeMovieSeries
         let mergeTv = plan.taskPolicy?.mergeTvSeries ?? global.mergeTvSeries
         let appendTag = (plan.taskPolicy?.movieNaming ?? global.movieNaming).folderTmdbEnabled
-        return try await StandardNaming.$scopedMoviePrefs.withValue(effMovie) {
-            try await StandardNaming.$scopedTvPrefs.withValue(effTv) {
-                let updated = try await ScannerReplan.replanTargetGroups(
-                    plan: plan, targets: targets, info: info, cloud: drive, tmdb: provider, hooks: hooks
-                )
-                let merged = SeriesMerger.mergeIfEnabled(updated, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv)
-                let previousIds = Set(plan.actions.map(\.id))
-                let changedGroups = Set(merged.actions.filter { !previousIds.contains($0.id) }.map(\.groupId))
-                return EpisodeAssets.applyingPolicies(to: merged, global: global, groupIds: changedGroups)
-            }
+        return try await StandardNaming.withPlanNaming(movie: effMovie, tv: effTv,
+            fullFileSeparator: plan.policySnapshot?.fullFileSeparator == true) {
+            let updated = try await ScannerReplan.replanTargetGroups(
+                plan: plan, targets: targets, info: info, cloud: drive, tmdb: provider, hooks: hooks
+            )
+            let merged = SeriesMerger.mergeIfEnabled(updated, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv)
+            let previousIds = Set(plan.actions.map(\.id))
+            let changedGroups = Set(merged.actions.filter { !previousIds.contains($0.id) }.map(\.groupId))
+            return EpisodeAssets.applyingPolicies(to: merged, global: global, groupIds: changedGroups)
         }
     }
 }

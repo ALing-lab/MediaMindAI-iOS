@@ -516,6 +516,41 @@ final class NamingAndRecognitionSuiteTests: XCTestCase {
         XCTAssertTrue(filtered.audio.isEmpty)
     }
 
+    func testFileSeparatorsApplyBetweenNamingFieldsAndVersionTags() {
+        let stem = "Show.S01E03.2160p.SDR.H.265.25fps.DDP5.1"
+        for separator in [".", "_", "-"] {
+            var television = MediaNamingPrefs.tvDefault()
+            television.fileSeparator = separator
+            let expected = ["白色橄榄树", "S01E03-E04", "{tmdb-252774}", "2160p", "25fps", "SDR", "DDP5.1"]
+                .joined(separator: separator)
+            XCTAssertEqual(StandardNaming.episodeFileBase(title: "白色橄榄树", season: 1, episode: 3, episodeEnd: 4,
+                tmdbId: 252774, fileStem: stem, options: television.fileOptions()), expected)
+
+            var movie = MediaNamingPrefs.movieDefault()
+            movie.fileSeparator = separator
+            XCTAssertEqual(StandardNaming.movieFileBase(title: "Test Movie", year: "2025", tmdbId: 123,
+                fileStem: "Test.Movie.2025.1080p.x264.23.976fps", options: movie.fileOptions()),
+                ["Test Movie", "(2025)", "{tmdb-123}", "1080p", "23.976fps"].joined(separator: separator))
+        }
+        var legacy = MediaNamingPrefs.tvDefault()
+        legacy.fileSeparator = "."
+        XCTAssertEqual(StandardNaming.episodeFileBase(title: "白色橄榄树", season: 1, episode: 3, tmdbId: 252774,
+            fileStem: stem, options: legacy.fileOptions(), fullFileSeparator: false),
+            "白色橄榄树 - S01E03.{tmdb-252774} - 2160p 25fps SDR DDP5.1")
+    }
+
+    func testFrameRateParsingKeepsDecimalRatesAfterCodecNumbers() {
+        for (release, fps) in [
+            ("H.265.25fps", "25fps"), ("x264.23.976fps", "23.976fps"),
+            ("H265.59.94fps", "59.94fps"), ("H.264.60帧", "60fps"),
+            ("H.265.10-bit.25fps", "25fps"), ("2160p.29.97fps", "29.97fps"),
+        ] {
+            XCTAssertEqual(StandardNaming.parseVersion(fileStem: release).fps, fps, release)
+        }
+        XCTAssertEqual(StandardNaming.parseVersion(fileStem: "Episode.2160p",
+            releaseDirName: "Show.H.265.25fps").fps, "25fps")
+    }
+
     func testStandardNamingDefaultSdrWhenMissing() {
         let plain = StandardNaming.parseVersion(fileStem: "Inception.2010.1080p.WEB-DL.AAC", releaseDirName: nil)
         XCTAssertTrue(plain.hdr.isEmpty)

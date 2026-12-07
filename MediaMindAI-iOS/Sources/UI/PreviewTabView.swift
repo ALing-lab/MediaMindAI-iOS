@@ -16,9 +16,13 @@ public struct PreviewTabView: View {
 
     @State private var planStore = PlanAndTaskStore.shared
     @State private var manualTab = false
-    @State private var rematchTargets: [PlanGroup] = []
-    @State private var rematchSeasonFilter: Int? = nil
-    @State private var showRematchSheet = false
+    private struct RematchRequest: Identifiable {
+        let id = UUID()
+        let groups: [PlanGroup]
+        let season: Int?
+    }
+
+    @State private var rematchRequest: RematchRequest?
     @State private var rematchApplying = false
     @State private var rematchError: String?
     @State private var editingStrategyGroup: PlanGroup?
@@ -115,51 +119,12 @@ public struct PreviewTabView: View {
                 }
             }
             .onChange(of: manualTab) { _, _ in filterKind = .all; categoryToggleSelected = false }
-            .sheet(isPresented: $showRematchSheet, onDismiss: {
+            .sheet(item: $rematchRequest, onDismiss: {
                 rematchApplying = false
                 rematchError = nil
-                rematchSeasonFilter = nil
-            }) {
-                if let primary = rematchTargets.first {
-                    let submitted = Set(activePlan?.submittedActionIds ?? [])
-                    let hasSubmittedActions = activePlan?.actions.contains { action in
-                        submitted.contains(action.id) && rematchTargets.contains { $0.id == action.groupId }
-                    } ?? false
-                    let useTargetMode = primary.kind == "unmatched" || rematchSeasonFilter != nil || hasSubmittedActions
-                    let targets = useTargetMode
-                        ? buildMatchTargetGroups(for: rematchTargets, plan: activePlan, seasonFilter: rematchSeasonFilter)
-                        : []
-                    let parsedPrimary = MediaParser.parse(primary.folderName)
-                    if useTargetMode && targets.isEmpty {
-                        VStack {
-                            ContentUnavailableView("没有可重新识别的剩余视频", systemImage: "checkmark.circle",
-                                description: Text("已提交的文件请从历史任务重试；剩余素材与目录操作仍可按原计划执行。"))
-                            Button("关闭") { showRematchSheet = false }.padding()
-                        }
-                    } else {
-                        ManualMatchSheet(
-                            initialQuery: parsedPrimary.cleanTitle,
-                            initialKind: primary.kind == "tv" ? "tv" : "movie",
-                            initialYear: primary.year.isEmpty ? (parsedPrimary.year.map { "\($0)" } ?? "") : primary.year,
-                            applying: rematchApplying,
-                            applyError: rematchError,
-                            targetGroups: targets,
-                            onApply: { picked in
-                                if let s = rematchSeasonFilter {
-                                    let seasonOverrides = targets.map {
-                                        GroupMatchOverride(key: $0.key, actionIds: $0.actionIds, season: s)
-                                    }
-                                    applyManualMatch(groups: rematchTargets, match: picked, overrides: seasonOverrides)
-                                } else {
-                                    applyManualMatch(groups: rematchTargets, match: picked, overrides: [])
-                                }
-                            },
-                            onApplyGroups: useTargetMode ? { picked, overrides in
-                                applyManualMatch(groups: rematchTargets, match: picked, overrides: overrides)
-                            } : nil
-                        )
-                    }
-                }
+            }) { request in
+                rematchSheet(for: request)
+                    .interactiveDismissDisabled(rematchApplying)
             }
             .sheet(item: $editingStrategyGroup) { grp in
                 EpisodeStrategySheet(
@@ -183,7 +148,7 @@ public struct PreviewTabView: View {
                         DefaultPolicyScreen(
                             initialCategory: .organize,
                             taskOverride: plan.taskPolicy,
-                            planDefaults: snapshot.defaults
+                            planSnapshot: snapshot
                         ) { updated in
                             applyTaskPolicy(updated, snapshot: snapshot)
                         }
@@ -205,7 +170,7 @@ public struct PreviewTabView: View {
                             filmIsTv: grp.kind == "tv",
                             taskOverride: plan.taskPolicy,
                             filmOverride: grp.policyOverride,
-                            planDefaults: snapshot.defaults
+                            planSnapshot: snapshot
                         ) { override in
                             applyFilmPolicy(groupId: grp.id, override: override, snapshot: snapshot)
                         }
@@ -227,7 +192,7 @@ public struct PreviewTabView: View {
                             filmIsTv: grp.kind == "tv",
                             taskOverride: plan.taskPolicy,
                             filmOverride: grp.policyOverride,
-                            planDefaults: snapshot.defaults
+                            planSnapshot: snapshot
                         ) { updated in
                             applyFilmPolicy(groupId: grp.id, override: updated, snapshot: snapshot)
                         }
@@ -340,6 +305,7 @@ public struct PreviewTabView: View {
                                 group: group,
                                 actions: groupActions,
                                 hasTaskOverride: plan.taskPolicy != nil,
+                                hasArchiveTarget: plan.hasConfiguredArchiveTarget,
                                 isManualMode: manualTab,
                                 isBatchSelected: batchSelectedManualIds.contains(group.id),
                                 onToggleBatchManual: {
@@ -351,9 +317,7 @@ public struct PreviewTabView: View {
                                 },
                                 onToggleGroup: { on in toggleGroup(groupId: group.id, selected: on) },
                                 onRematch: { season in
-                                    rematchTargets = [group]
-                                    rematchSeasonFilter = season
-                                    showRematchSheet = true
+                                    presentRematch(groups: [group], season: season)
                                 },
                                 onParkRetention: {
                                     parkToRetention(plan: plan, group: group, actions: groupActions)
@@ -364,9 +328,7 @@ public struct PreviewTabView: View {
                                         groupId: group.id,
                                         onRematch: {
                                             let latest = activePlan?.groups.first(where: { $0.id == group.id }) ?? group
-                                            rematchTargets = [latest]
-                                            rematchSeasonFilter = nil
-                                            showRematchSheet = true
+                                            presentRematch(groups: [latest])
                                         },
                                         onEditPolicy: {
                                             editingFilmPolicyGroup = activePlan?.groups.first(where: { $0.id == group.id }) ?? group
@@ -416,9 +378,7 @@ public struct PreviewTabView: View {
                 Text("已选 \(batchSelectedManualIds.count) 组待确认项").font(.subheadline).foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    rematchTargets = manual.filter { batchSelectedManualIds.contains($0.id) }
-                    rematchSeasonFilter = nil
-                    showRematchSheet = true
+                    presentRematch(groups: manual.filter { batchSelectedManualIds.contains($0.id) })
                 } label: {
                     Text("批量匹配 (\(batchSelectedManualIds.count))")
                         .fontWeight(.semibold)
@@ -555,8 +515,54 @@ public struct PreviewTabView: View {
         PlanAndTaskStore.shared.savePendingPlan(PlanSelection.set(plan: plan, ids: ids, on: selected))
     }
 
-    private func buildMatchTargetGroups(for groups: [PlanGroup], plan: ScrapePlan?, seasonFilter: Int? = nil) -> [MatchTargetGroup] {
-        guard let plan else { return [] }
+    private func presentRematch(groups: [PlanGroup], season: Int? = nil) {
+        guard !groups.isEmpty else { return }
+        rematchRequest = RematchRequest(groups: groups, season: season)
+    }
+
+    @ViewBuilder
+    private func rematchSheet(for request: RematchRequest) -> some View {
+        if let primary = request.groups.first, let plan = activePlan {
+            let groupIds = Set(request.groups.map(\.id))
+            let submitted = Set(plan.submittedActionIds ?? [])
+            let hasSubmittedActions = plan.actions.contains { action in
+                submitted.contains(action.id) && groupIds.contains(action.groupId)
+            }
+            let useTargetMode = primary.kind == "unmatched" || request.season != nil || hasSubmittedActions
+            let targets = useTargetMode
+                ? buildMatchTargetGroups(for: request.groups, plan: plan, seasonFilter: request.season)
+                : []
+            let parsed = MediaParser.parse(primary.folderName)
+            if useTargetMode && targets.isEmpty {
+                rematchUnavailable("没有可重新识别的剩余视频",
+                    detail: "已提交的文件可在历史任务中查看，剩余操作仍可在原计划预览。")
+            } else {
+                ManualMatchSheet(
+                    initialQuery: parsed.cleanTitle.isEmpty ? primary.title : parsed.cleanTitle,
+                    initialKind: primary.kind == "tv" ? "tv" : "movie",
+                    initialYear: primary.year.isEmpty ? (parsed.year.map { String($0) } ?? "") : primary.year,
+                    applying: $rematchApplying,
+                    applyError: $rematchError,
+                    targetGroups: targets,
+                    onApply: { match in applyManualMatch(groups: request.groups, match: match) },
+                    onApplyGroups: useTargetMode ? { match, overrides in
+                        applyManualMatch(groups: request.groups, match: match, overrides: overrides)
+                    } : nil
+                )
+            }
+        } else {
+            rematchUnavailable("计划已不可用", detail: "请返回任务中心打开待执行计划。")
+        }
+    }
+
+    private func rematchUnavailable(_ title: String, detail: String) -> some View {
+        VStack {
+            ContentUnavailableView(title, systemImage: "film", description: Text(detail))
+            Button("关闭") { rematchRequest = nil }.padding()
+        }
+    }
+
+    private func buildMatchTargetGroups(for groups: [PlanGroup], plan: ScrapePlan, seasonFilter: Int? = nil) -> [MatchTargetGroup] {
         return groups.compactMap { grp in
             let allFiles = plan.manualMatchActions(groupId: grp.id)
             let fileActions: [PlanAction]
@@ -615,7 +621,7 @@ public struct PreviewTabView: View {
                             rematchError = failMsg
                         } else {
                             rematchError = nil
-                            showRematchSheet = false
+                            rematchRequest = nil
                         }
                     }
                 } catch {
@@ -629,7 +635,7 @@ public struct PreviewTabView: View {
         }
         applyManualMatchLocalFallback(groups: groups, match: match)
         batchSelectedManualIds.removeAll()
-        showRematchSheet = false
+        rematchRequest = nil
     }
 
     private func applyEpisodeStrategy(group: PlanGroup, strategy: EpisodeStrategy, episodeGroupId: String?) {
@@ -730,7 +736,8 @@ public struct PreviewTabView: View {
                         fileStem: oldStem,
                         releaseDirName: rawFolder,
                         options: fileOpts,
-                        year: match.year
+                        year: match.year,
+                        fullFileSeparator: snapshot.fullFileSeparator == true
                     ) + ext
                 } else {
                     newName = StandardNaming.movieFileBase(
@@ -739,7 +746,8 @@ public struct PreviewTabView: View {
                         tmdbId: match.id,
                         fileStem: oldStem,
                         releaseDirName: rawFolder,
-                        options: fileOpts
+                        options: fileOpts,
+                        fullFileSeparator: snapshot.fullFileSeparator == true
                     ) + ext
                 }
                 plan.actions[aIdx] = PlanAction(
@@ -790,10 +798,41 @@ public struct PreviewTabView: View {
     }
 }
 
+struct PlannedArchivePathsView: View {
+    let group: PlanGroup
+    let actions: [PlanAction]
+    let hasArchiveTarget: Bool
+
+    var body: some View {
+        let destinations = LibraryDestination.previewDestinations(for: group, actions: actions)
+        if !destinations.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(destinations) { destination in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label(destination.selected ? "计划归档至" : "归档未勾选", systemImage: "folder.badge.arrow.right")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(destination.selected ? MMTheme.accent : .secondary)
+                        Text(destination.path)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else if hasArchiveTarget && group.kind != "unmatched" {
+            Label("本作品暂无归档操作", systemImage: "folder")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
 private struct MediaGroupCardRow<DetailDestination: View>: View {
     let group: PlanGroup
     let actions: [PlanAction]
     let hasTaskOverride: Bool
+    let hasArchiveTarget: Bool
     let isManualMode: Bool
     let isBatchSelected: Bool
     let onToggleBatchManual: () -> Void
@@ -1196,6 +1235,8 @@ private struct MediaGroupCardRow<DetailDestination: View>: View {
                 }
                 .buttonStyle(.plain)
             }
+
+            PlannedArchivePathsView(group: group, actions: actions, hasArchiveTarget: hasArchiveTarget)
 
             Divider().opacity(0.45)
 

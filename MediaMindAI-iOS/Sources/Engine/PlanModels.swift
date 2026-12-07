@@ -301,10 +301,13 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
 public struct PlanPolicySnapshot: Codable, Hashable, Sendable {
     public let defaults: DefaultPolicies
     public let nfoFields: NfoFieldSelection
+    /// Older snapshots omitted this value and used fixed separators around the version section.
+    public let fullFileSeparator: Bool?
 
-    public init(defaults: DefaultPolicies, nfoFields: NfoFieldSelection) {
+    public init(defaults: DefaultPolicies, nfoFields: NfoFieldSelection, fullFileSeparator: Bool? = true) {
         self.defaults = defaults
         self.nfoFields = nfoFields
+        self.fullFileSeparator = fullFileSeparator
     }
 
     public static func capture(defaults: DefaultPolicies? = nil) -> Self {
@@ -333,6 +336,11 @@ public struct ScrapePlan: Identifiable, Codable, Sendable {
     public var submittedActionIds: [String]? = nil
     public var executionRunIds: [String]? = nil
     public var scanPriorRunIds: [String]? = nil
+
+    var hasConfiguredArchiveTarget: Bool {
+        guard let defaults = policySnapshot?.defaults else { return false }
+        return defaults.adaptiveDirectory && !defaults.adaptiveTargetDirId.isEmpty
+    }
 
     /// 历史范围仍保留在计划中供依赖与日志使用，不能作为新的手动识别目标。
     public var submittedSourceIds: Set<String> {

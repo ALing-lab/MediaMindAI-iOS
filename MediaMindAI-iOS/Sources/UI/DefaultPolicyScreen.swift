@@ -68,16 +68,18 @@ public struct DefaultPolicyScreen: View {
     ]
 
     private let planDefaults: DefaultPolicies
+    private let fullFileSeparator: Bool
 
     public init(
         initialCategory: PolicyCategory = .organize,
         taskOverride: PolicyOverride? = nil,
-        planDefaults: DefaultPolicies? = nil,
+        planSnapshot: PlanPolicySnapshot? = nil,
         onTaskOverrideChange: ((PolicyOverride?) -> Void)? = nil
     ) {
         self._category = State(initialValue: initialCategory)
-        let base = planDefaults ?? AppSettings.shared.policies
+        let base = planSnapshot?.defaults ?? AppSettings.shared.policies
         self.planDefaults = base
+        self.fullFileSeparator = planSnapshot.map { $0.fullFileSeparator == true } ?? true
         self._draftPolicies = State(initialValue: base.applying(taskOverride))
         self._hasOverride = State(initialValue: taskOverride != nil)
         self.layerMode = onTaskOverrideChange != nil ? .task : .global
@@ -91,15 +93,16 @@ public struct DefaultPolicyScreen: View {
         filmIsTv: Bool,
         taskOverride: PolicyOverride?,
         filmOverride: PolicyOverride?,
-        planDefaults: DefaultPolicies? = nil,
+        planSnapshot: PlanPolicySnapshot? = nil,
         onFilmOverrideChange: @escaping (PolicyOverride?) -> Void
     ) {
         let safeCategory: PolicyCategory = (!filmIsTv && initialCategory == .episode) ? .organize : initialCategory
         self._category = State(initialValue: safeCategory)
         self._organizeIsTv = State(initialValue: filmIsTv)
         self._scrapeIsTv = State(initialValue: filmIsTv)
-        let defaults = planDefaults ?? AppSettings.shared.policies
+        let defaults = planSnapshot?.defaults ?? AppSettings.shared.policies
         self.planDefaults = defaults
+        self.fullFileSeparator = planSnapshot.map { $0.fullFileSeparator == true } ?? true
         let base = defaults.applying(taskOverride)
         self._draftPolicies = State(initialValue: base.applying(filmOverride))
         self._hasOverride = State(initialValue: filmOverride != nil)
@@ -317,7 +320,8 @@ public struct DefaultPolicyScreen: View {
                     posterLetter: organizeIsTv ? "爱" : "流",
                     posterPath: organizeIsTv ? "/65VjxRnfqguutyL7LdOEQ3UcCUF.jpg" : "/tXuQCgx69DxVgeTsU0TkruR3i9O.jpg",
                     before: prefs.previewFile(isTv: organizeIsTv, renameFiles: false),
-                    after: prefs.previewFile(isTv: organizeIsTv, renameFiles: currentPolicies.renameFiles),
+                    after: prefs.previewFile(isTv: organizeIsTv, renameFiles: currentPolicies.renameFiles,
+                        fullFileSeparator: fullFileSeparator),
                     isFolder: false
                 )
             }

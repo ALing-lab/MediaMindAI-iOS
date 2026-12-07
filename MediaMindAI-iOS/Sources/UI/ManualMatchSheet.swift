@@ -64,8 +64,8 @@ public struct ManualMatchSheet: View {
     public let initialQuery: String
     public let initialKind: String
     public let initialYear: String
-    public let applying: Bool
-    public let applyError: String?
+    @Binding private var applying: Bool
+    @Binding private var applyError: String?
     public let needsEpisode: Bool
     public let initialSeason: Int?
     public let initialEpisode: Int?
@@ -96,8 +96,8 @@ public struct ManualMatchSheet: View {
         initialQuery: String,
         initialKind: String,
         initialYear: String = "",
-        applying: Bool = false,
-        applyError: String? = nil,
+        applying: Binding<Bool> = .constant(false),
+        applyError: Binding<String?> = .constant(nil),
         needsEpisode: Bool = false,
         initialSeason: Int? = nil,
         initialEpisode: Int? = nil,
@@ -109,8 +109,8 @@ public struct ManualMatchSheet: View {
         self.initialQuery = initialQuery
         self.initialKind = initialKind
         self.initialYear = initialYear
-        self.applying = applying
-        self.applyError = applyError
+        self._applying = applying
+        self._applyError = applyError
         self.needsEpisode = needsEpisode
         self.initialSeason = initialSeason
         self.initialEpisode = initialEpisode

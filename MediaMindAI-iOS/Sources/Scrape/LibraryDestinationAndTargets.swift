@@ -5,6 +5,40 @@ import Observation
 public enum LibraryDestination {
     public static let kind = "library_folder_move"
 
+    struct PreviewDestination: Identifiable, Equatable {
+        let path: String
+        var selected: Bool
+        var id: String { path }
+    }
+
+    static func previewDestinations(for group: PlanGroup, actions: [PlanAction]) -> [PreviewDestination] {
+        let pending = actions.filter { $0.groupId == group.id && PlanSelection.executable($0) }
+        let folderRename = pending.first {
+            $0.op == "rename" && $0.kind == "folder" && $0.selected && $0.fileId == group.folderId
+        }
+        var paths: [PreviewDestination] = []
+        for action in pending {
+            let name: String
+            if action.op == "move" && (action.kind == kind || action.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove) {
+                name = folderRename?.newName ?? (group.folderName.isEmpty ? action.newName : group.folderName)
+            } else if action.op == "mkdir", action.kind == "folder", action.mediaKind == "movie",
+                      action.note?.hasPrefix("自适应目录：") == true {
+                name = action.newName
+            } else {
+                continue
+            }
+            guard let label = action.destLabel, !label.isEmpty, !name.isEmpty else { continue }
+            let path = "/" + [label.trimmingCharacters(in: CharacterSet(charactersIn: "/")), name]
+                .filter { !$0.isEmpty }.joined(separator: "/")
+            if let index = paths.firstIndex(where: { $0.path == path }) {
+                paths[index].selected = paths[index].selected || action.selected
+            } else {
+                paths.append(PreviewDestination(path: path, selected: action.selected))
+            }
+        }
+        return paths
+    }
+
     public static func set(plan: ScrapePlan, groupId: String, targetId: String, targetPath: String) throws -> ScrapePlan {
         guard let group = plan.groups.first(where: { $0.id == groupId }) else {
             throw DriveError.invalidInput("影片已不在当前计划中")

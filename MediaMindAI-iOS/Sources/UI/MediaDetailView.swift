@@ -280,6 +280,9 @@ public struct MediaDetailView: View {
                     Spacer(minLength: 0)
                 }
 
+                PlannedArchivePathsView(group: g, actions: actions,
+                    hasArchiveTarget: plan?.hasConfiguredArchiveTarget ?? false)
+
                 // 真实海报 / 背景图 / Logo 横向展示
                 if !showImages.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
