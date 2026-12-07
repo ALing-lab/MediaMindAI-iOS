@@ -130,7 +130,8 @@ final class Batch2ExecTests: XCTestCase {
             descendant.executionSnapshot = parent.executionSnapshot
             pausedDescendant = descendant; store.saveTask(descendant)
         }
-        let unrelated = historyRun("independent-\(UUID().uuidString)", date: 3, account: plan.accountId, plan: planId, status: "paused")
+        var unrelated = historyRun("independent-\(UUID().uuidString)", date: 3, account: plan.accountId, plan: planId, status: "paused")
+        unrelated.executionSnapshot = plan.executionSnapshot(actionIds: [action.id])
         store.saveTask(unrelated)
         defer {
             for item in TaskQueue.shared.items where item.planId == planId { TaskQueue.shared.remove(id: item.id) }
@@ -157,6 +158,80 @@ final class Batch2ExecTests: XCTestCase {
         await engine.stopAndWait()
         XCTAssertEqual(store.tasks.filter { $0.planId == planId }.count, retryFromAncestor ? 4 : 3)
         }
+    }
+
+    @MainActor
+    func testExecutionSnapshotIsDurableBeforePublishingAndRollsBackOnDiskFailure() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PlanAndTaskStore(storageURL: dir)
+        let config = ArtworkRenderConfig(imageQuality: .original, nfoFields: NfoFieldSelection())
+        let artwork = PlanAction(id: "artwork-a", op: "artwork", groupId: "", fileId: nil, parentId: "/movie",
+            oldName: "", newName: "movie.nfo", destParentId: "/movie", destRef: nil, kind: "movie_nfo",
+            mediaKind: "movie", tmdbId: 1, season: nil, episode: nil, artworkUrl: nil, selected: true,
+            done: false, error: nil, note: nil, artworkRenderConfig: config)
+        let plan = ScrapePlan(id: "durable-plan", accountId: "acct", provider: "webdav", createdAt: Date(),
+            roots: [], groups: [], actions: [artwork], flags: [])
+        store.savePlan(plan)
+        var run = historyRun("durable-run", date: 1, account: plan.accountId, plan: plan.id, status: "running")
+        run.executionSnapshot = plan.executionSnapshot(actionIds: [artwork.id])
+        run.queuedItemId = "queued"
+        _ = try store.registerExecution(run, plan: plan, requested: ["artwork-a"])
+
+        let reloaded = PlanAndTaskStore(storageURL: dir)
+        XCTAssertEqual(reloaded.tasks.first?.queuedItemId, "queued")
+        XCTAssertEqual(reloaded.tasks.first?.executionSnapshot?.id, plan.id)
+        XCTAssertEqual(reloaded.tasks.first?.executionSnapshot?.actions.first?.artworkRenderConfig, config)
+        XCTAssertEqual(reloaded.plans.first?.submittedActionIds, ["artwork-a"])
+
+        let plansFile = dir.appendingPathComponent("plans.json")
+        try FileManager.default.removeItem(at: plansFile)
+        try FileManager.default.createDirectory(at: plansFile, withIntermediateDirectories: false)
+        try Data("blocked".utf8).write(to: plansFile.appendingPathComponent("marker"))
+        let second = historyRun("uncommitted-run", date: 2, account: plan.accountId, plan: plan.id, status: "running")
+        XCTAssertThrowsError(try store.registerExecution(second, plan: plan, requested: ["artwork-b"]))
+        let afterFailure = PlanAndTaskStore(storageURL: dir)
+        XCTAssertEqual(afterFailure.tasks.map(\.id), [run.id])
+        XCTAssertEqual(store.plans.first?.submittedActionIds, ["artwork-a"])
+    }
+
+    @MainActor
+    func testLegacyAndChangedQueueEntriesStayQueuedWithoutWriting() throws {
+        let engine = ExecutionEngine.shared
+        guard !engine.isRunning else { throw XCTSkip("另一执行测试仍在运行") }
+        let drive = MockExecDrive()
+        let store = PlanAndTaskStore.shared
+        let action = PlanAction(id: "action", op: "rename", groupId: "", fileId: "/old.mkv", parentId: "/",
+            oldName: "old.mkv", newName: "first.mkv", destParentId: nil, destRef: nil, kind: "file",
+            mediaKind: nil, tmdbId: nil, season: nil, episode: nil, artworkUrl: nil, selected: true,
+            done: false, error: nil, note: nil)
+        var plan = ScrapePlan(id: UUID().uuidString, accountId: drive.accountId, provider: drive.kind.rawValue,
+            createdAt: Date(), roots: [], groups: [], actions: [action], flags: [])
+        let snapshot = PlanPolicySnapshot(defaults: DefaultPolicies(), nfoFields: NfoFieldSelection())
+        plan.policySnapshot = snapshot
+        store.savePlan(plan)
+        let queue = TaskQueue.shared
+        defer {
+            for item in queue.items where item.planId == plan.id { queue.remove(id: item.id) }
+            store.deletePlan(id: plan.id)
+        }
+
+        let legacy = queue.enqueue(plan: plan)
+        XCTAssertFalse(engine.startQueued(legacy, plan: plan, drive: drive))
+        XCTAssertNil(legacy.approval)
+        XCTAssertTrue(queue.items.contains { $0.id == legacy.id })
+
+        let ids = [action.id]
+        let digest = try ExecutionEngine.queueScopeDigest(plan: plan, requestedIds: ids, writeIds: ids,
+            scopeIds: Set(ids), driveBinding: drive.approvalBinding)
+        let approval = QueuedExecutionApproval(scopeDigest: digest, policySnapshot: snapshot)
+        try queue.enqueueApproved(plan: plan, actionIds: ids, approval: approval, retryOfRunId: nil, retryRootRunId: nil)
+        let queued = try XCTUnwrap(queue.items.first { $0.planId == plan.id && $0.approval != nil })
+        plan.actions[0].newName = "second.mkv"
+        store.savePlan(plan)
+        XCTAssertFalse(engine.startQueued(queued, plan: plan, drive: drive))
+        XCTAssertTrue(queue.items.contains { $0.id == queued.id })
+        XCTAssertFalse(store.tasks.contains { $0.planId == plan.id })
     }
 
     @MainActor

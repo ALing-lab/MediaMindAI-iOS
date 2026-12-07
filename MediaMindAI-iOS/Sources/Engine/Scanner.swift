@@ -119,6 +119,7 @@ public enum Scanner {
         taskPolicy: PolicyOverride? = nil,
         globalPolicies: DefaultPolicies? = nil,
         policySnapshot: PlanPolicySnapshot? = nil,
+        planAdaptiveArchive: Bool = true,
         fullDrive: Bool = false,
         preflightTmdb: Bool = false,
         persistResult: Bool = true,
@@ -398,7 +399,9 @@ public enum Scanner {
         let mergeTv = taskPolicy?.mergeTvSeries ?? global.mergeTvSeries
         let appendTag = (taskPolicy?.movieNaming ?? global.movieNaming).folderTmdbEnabled
         plan = SeriesMerger.mergeIfEnabled(plan, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv)
-        plan = await AdaptiveDirectoryPlanner.apply(plan: plan, policies: global, drive: drive)
+        if planAdaptiveArchive {
+            plan = await AdaptiveDirectoryPlanner.apply(plan: plan, policies: global.applying(taskPolicy), drive: drive)
+        }
         plan = await DuplicateRetentionPlanner.apply(plan: plan, policies: global, drive: drive)
         plan = ManualConfirmation.applyGate(to: plan, standardSpec: false)
 
@@ -752,7 +755,9 @@ public enum ScanPlanUpdater {
             await snapshot.overlay(listing, outside: roots, graph: parents)
         }
         try await snapshot.read(roots: union)
-        var plan = try await Scanner.scan(roots: union, drive: snapshot, tmdbProvider: tmdbProvider, taskPolicy: selected.policy, policySnapshot: selected.snapshot, preflightTmdb: preflightTmdb, persistResult: false, onProgress: onProgress)
+        var plan = try await Scanner.scan(roots: union, drive: snapshot, tmdbProvider: tmdbProvider,
+            taskPolicy: selected.policy, policySnapshot: selected.snapshot, planAdaptiveArchive: false,
+            preflightTmdb: preflightTmdb, persistResult: false, onProgress: onProgress)
         guard !plan.flags.contains(where: { $0.contains("只扫描了前") || $0.contains("目录层级太深") }) else {
             throw DriveError.invalidInput("本次扫描未覆盖完整目录，请拆分目录；旧计划未更新")
         }
@@ -787,6 +792,8 @@ public enum ScanPlanUpdater {
             if let new = newByDigest[key]?.first?.1 { originalIds[new] = old[0].1 }
         }
         func original(_ id: String) -> String { allOldFiles[id] != nil ? id : (originalIds[id] ?? id) }
+        var deselectedArchiveGroups = Set<String>()
+        var deselectedArchiveFolders = Set<String>()
         for freshGroup in plan.groups {
             let ids = fileIds(freshGroup, plan: plan)
             let matches = affected.flatMap { old in old.groups.map { (old, $0) } }.filter { old, group in
@@ -847,6 +854,9 @@ public enum ScanPlanUpdater {
                     if plan.flags.contains(where: { $0.contains("批量识别未完成") }) { throw DriveError.invalidInput("原手动编号无法完整继承，旧任务未覆盖，请在原预览中核实") }
                 }
                 let wholeDeselected = !oldActions.isEmpty && oldActions.allSatisfy { !$0.selected }
+                for oldMove in oldActions where oldMove.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove && !oldMove.selected {
+                    if let folderId = oldMove.fileId { deselectedArchiveFolders.insert(folderId) }
+                }
                 for index in plan.actions.indices {
                     let action = plan.actions[index]
                     guard let file = action.fileId, ids.contains(file) else { continue }
@@ -854,6 +864,7 @@ public enum ScanPlanUpdater {
                 }
                 if wholeDeselected {
                     let groupIds = Set(plan.actions.filter { $0.fileId.map { ids.contains($0) } ?? false }.map(\.groupId))
+                    deselectedArchiveGroups.formUnion(groupIds)
                     for index in plan.actions.indices where groupIds.contains(plan.actions[index].groupId) { plan.actions[index].selected = false }
                 }
             } else if let index = plan.groups.firstIndex(where: { $0.id == freshGroup.id }) {
@@ -864,8 +875,22 @@ public enum ScanPlanUpdater {
         }
         let unselected = Set(plan.actions.filter { !$0.selected }.map(\.id))
         plan = PolicyResolver.applyOverrides(to: plan, global: selected.snapshot.defaults)
+        // Restored matches and episode mappings can replace a group's actions. Plan archive moves from the final groups.
+        plan.scanParents = inventory.parents
+        let archivePolicy = selected.snapshot.defaults.applying(plan.taskPolicy)
+        plan = await AdaptiveDirectoryPlanner.apply(plan: plan, policies: archivePolicy, drive: snapshot)
         let requireConfirmation = Set(plan.groups.filter(\.confirmRequired).map(\.id))
-        for index in plan.actions.indices where unselected.contains(plan.actions[index].id) || requireConfirmation.contains(plan.actions[index].groupId) {
+        for index in plan.actions.indices {
+            let action = plan.actions[index]
+            let archiveDeselected = action.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove
+                && (deselectedArchiveGroups.contains(action.groupId) || action.fileId.map { deselectedArchiveFolders.contains($0) } == true)
+            if unselected.contains(action.id) || requireConfirmation.contains(action.groupId) || archiveDeselected {
+                plan.actions[index].selected = false
+            }
+        }
+        let selectedDependencies = Set(plan.actions.filter { $0.selected && PlanSelection.executable($0) }.compactMap(\.destRef))
+        for index in plan.actions.indices where plan.actions[index].kind == AdaptiveDirectoryPlanner.kindCategoryMkdir
+            && !selectedDependencies.contains(plan.actions[index].id) {
             plan.actions[index].selected = false
         }
         try Task.checkCancellation()
@@ -885,8 +910,9 @@ public enum ScanPlanUpdater {
         // 依据源文件与操作角色迁移提交范围，不能依赖重新规划生成的随机动作 ID。
         func operationKey(_ action: PlanAction, oldSource: Bool, context: ScrapePlan) -> String {
             let source = action.fileId.map { oldSource ? $0 : original($0) } ?? "parent:\(action.parentId ?? "")|tmdb:\(action.tmdbId ?? 0)"
-            let destination = action.destParentId ?? action.destLabel
-                ?? action.destRef.flatMap { ref in context.actions.first(where: { $0.id == ref }).map { "\($0.parentId ?? "")/\($0.newName)" } } ?? ""
+            let destination = action.destParentId
+                ?? action.destRef.flatMap { ref in context.actions.first(where: { $0.id == ref }).map { "\($0.parentId ?? "")/\($0.newName)" } }
+                ?? action.destLabel ?? ""
             return "\(source)|\(action.op)|\(action.kind)|\(action.newName)|\(destination)"
         }
         var prior: [String: PlanAction] = [:]

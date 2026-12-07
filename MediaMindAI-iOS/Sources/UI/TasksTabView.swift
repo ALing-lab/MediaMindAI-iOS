@@ -671,10 +671,9 @@ public struct TasksTabView: View {
             reconcileHint = "排队任务的计划或账号不可用，请移出队列后重新扫描"
             return
         }
-        if engine.start(plan: plan, drive: drive, actionIds: item.actionIds,
-                        retryOfRunId: item.retryOfRunId, retryRootRunId: item.retryRootRunId) {
-            queue.remove(id: item.id)
-        } else { reconcileHint = engine.lastStartError ?? "任务未启动，排队记录已保留" }
+        if !engine.startQueued(item, plan: plan, drive: drive) {
+            reconcileHint = engine.lastStartError ?? "任务未启动，排队记录已保留"
+        }
     }
 
     private func queuedTaskCard(_ item: QueuedTaskItem) -> some View {

@@ -40,7 +40,8 @@ public enum SeriesMerger {
                             selected: a.selected, enabled: a.enabled, blocked: a.blocked,
                             done: a.done, error: a.error, note: a.note,
                             metadataSeason: a.metadataSeason, metadataEpisode: a.metadataEpisode,
-                            replaceExisting: a.replaceExisting, folderPath: a.folderPath
+                            replaceExisting: a.replaceExisting, folderPath: a.folderPath,
+                            artworkUrlQuality: a.artworkUrlQuality, artworkRenderConfig: a.artworkRenderConfig
                         )
                         redirectedSeasonMkdir = true
                     }
@@ -256,7 +257,8 @@ public enum SeriesMerger {
                 selected: a.selected, enabled: a.enabled, blocked: a.blocked,
                 done: a.done, error: a.error, note: a.note,
                 metadataSeason: a.metadataSeason, metadataEpisode: a.metadataEpisode,
-                replaceExisting: a.replaceExisting, folderPath: a.folderPath
+                replaceExisting: a.replaceExisting, folderPath: a.folderPath,
+                artworkUrlQuality: a.artworkUrlQuality, artworkRenderConfig: a.artworkRenderConfig
             )
         }
         let newGroups = plan.groups.filter { remap[$0.id] == nil }.map { g -> PlanGroup in

@@ -59,6 +59,10 @@ public struct PreviewTabView: View {
                                 Label("检测到 \(conflicts.count) 处命名冲突（如：\(conflict.targetName)），请检查勾选", systemImage: "exclamationmark.triangle.fill")
                                     .font(.caption).foregroundStyle(.orange).padding(.horizontal, 20)
                             }
+                            if !manualTab, let archiveError = plan.flags.first(where: { $0.hasPrefix("自适应目录：无法读取目标媒体库") }) {
+                                Label(archiveError, systemImage: "folder.badge.questionmark")
+                                    .font(.caption).foregroundStyle(.orange).padding(.horizontal, 20)
+                            }
                             if let errorMsg {
                                 Text(errorMsg).font(.footnote).foregroundStyle(MMTheme.redErr).padding(.horizontal, 20)
                             }
@@ -785,7 +789,7 @@ public struct PreviewTabView: View {
                 if eff.scrapeEnabled && eff.downloadPoster, let pp = match.posterPath,
                    !plan.actions.contains(where: { $0.groupId == gid && $0.newName == "poster.jpg" }) {
                     let url = settings.imageUrl(path: pp, size: eff.imageQuality.posterSize)?.absoluteString
-                    plan.actions.append(PlanAction(id: "act-\(UUID().uuidString.prefix(8).lowercased())", op: "artwork", groupId: gid, fileId: nil, parentId: fid, oldName: "", newName: "poster.jpg", destParentId: fid, destRef: nil, kind: "image", mediaKind: match.kind, tmdbId: match.id, season: nil, episode: nil, artworkUrl: url, selected: true, done: false, error: nil, note: "手动匹配下载海报"))
+                    plan.actions.append(PlanAction(id: "act-\(UUID().uuidString.prefix(8).lowercased())", op: "artwork", groupId: gid, fileId: nil, parentId: fid, oldName: "", newName: "poster.jpg", destParentId: fid, destRef: nil, kind: "image", mediaKind: match.kind, tmdbId: match.id, season: nil, episode: nil, artworkUrl: url, selected: true, done: false, error: nil, note: "手动匹配下载海报", artworkUrlQuality: url == nil ? nil : eff.imageQuality))
                 }
             }
 

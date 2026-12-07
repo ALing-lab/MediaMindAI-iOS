@@ -192,7 +192,9 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
     public let tmdbId: Int?
     public let season: Int?
     public let episode: Int?
-    public let artworkUrl: String?
+    public var artworkUrl: String?
+    public var artworkUrlQuality: ImageQualityOption?
+    public var artworkRenderConfig: ArtworkRenderConfig?
     public var selected: Bool
     public var enabled: Bool
     public var blocked: String?
@@ -230,7 +232,9 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         metadataSeason: Int? = nil,
         metadataEpisode: Int? = nil,
         replaceExisting: Bool = false,
-        folderPath: String? = nil
+        folderPath: String? = nil,
+        artworkUrlQuality: ImageQualityOption? = nil,
+        artworkRenderConfig: ArtworkRenderConfig? = nil
     ) {
         self.id = id
         self.op = op
@@ -248,6 +252,8 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         self.season = season
         self.episode = episode
         self.artworkUrl = artworkUrl
+        self.artworkUrlQuality = artworkUrlQuality
+        self.artworkRenderConfig = artworkRenderConfig
         self.selected = selected
         self.enabled = enabled
         self.blocked = blocked
@@ -262,7 +268,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, op, groupId, fileId, parentId, oldName, newName, destParentId, destRef, destLabel
         case kind, mediaKind, tmdbId, season, episode, artworkUrl, selected, enabled, blocked, done, error, note
-        case metadataSeason, metadataEpisode, replaceExisting, folderPath
+        case metadataSeason, metadataEpisode, replaceExisting, folderPath, artworkUrlQuality, artworkRenderConfig
     }
 
     public init(from decoder: Decoder) throws {
@@ -283,6 +289,8 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         self.season = try c.decodeIfPresent(Int.self, forKey: .season)
         self.episode = try c.decodeIfPresent(Int.self, forKey: .episode)
         self.artworkUrl = try c.decodeIfPresent(String.self, forKey: .artworkUrl)
+        self.artworkUrlQuality = try c.decodeIfPresent(ImageQualityOption.self, forKey: .artworkUrlQuality)
+        self.artworkRenderConfig = try c.decodeIfPresent(ArtworkRenderConfig.self, forKey: .artworkRenderConfig)
         self.selected = try c.decodeIfPresent(Bool.self, forKey: .selected) ?? true
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         self.blocked = try c.decodeIfPresent(String.self, forKey: .blocked)
@@ -316,6 +324,16 @@ public struct PlanPolicySnapshot: Codable, Hashable, Sendable {
     }
 }
 
+public struct ArtworkRenderConfig: Codable, Hashable, Sendable {
+    public let imageQuality: ImageQualityOption
+    public let nfoFields: NfoFieldSelection
+
+    public init(imageQuality: ImageQualityOption, nfoFields: NfoFieldSelection) {
+        self.imageQuality = imageQuality
+        self.nfoFields = nfoFields
+    }
+}
+
 public struct ScrapePlan: Identifiable, Codable, Sendable {
     public let id: String
     public let accountId: String
@@ -338,8 +356,8 @@ public struct ScrapePlan: Identifiable, Codable, Sendable {
     public var scanPriorRunIds: [String]? = nil
 
     var hasConfiguredArchiveTarget: Bool {
-        guard let defaults = policySnapshot?.defaults else { return false }
-        return defaults.adaptiveDirectory && !defaults.adaptiveTargetDirId.isEmpty
+        guard let defaults = policySnapshot?.defaults.applying(taskPolicy) else { return false }
+        return defaults.organizeEnabled && defaults.adaptiveDirectory && !defaults.adaptiveTargetDirId.isEmpty
     }
 
     /// 历史范围仍保留在计划中供依赖与日志使用，不能作为新的手动识别目标。
@@ -380,6 +398,32 @@ public struct ScrapePlan: Identifiable, Codable, Sendable {
         guard policySnapshot == nil else { return self }
         var copy = self
         copy.policySnapshot = fallback()
+        return copy
+    }
+
+    func artworkConfig(for action: PlanAction, group: PlanGroup?, snapshot: PlanPolicySnapshot) -> ArtworkRenderConfig {
+        if let frozen = action.artworkRenderConfig { return frozen }
+        let effective = PolicyResolver.resolve(isTv: (action.mediaKind ?? group?.kind) == "tv",
+            global: snapshot.defaults, task: taskPolicy, film: group?.policyOverride)
+        return ArtworkRenderConfig(imageQuality: effective.imageQuality, nfoFields: snapshot.nfoFields)
+    }
+
+    func freezingArtwork(actionIds: [String]) -> Self {
+        guard let snapshot = policySnapshot else { return self }
+        let selected = Set(actionIds)
+        let groupById = Dictionary(groups.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var copy = self
+        for index in copy.actions.indices {
+            var action = copy.actions[index]
+            guard selected.contains(action.id), action.op == "artwork", action.artworkRenderConfig == nil else { continue }
+            let config = artworkConfig(for: action, group: groupById[action.groupId], snapshot: snapshot)
+            if action.pendingArtworkURL(quality: config.imageQuality) == nil {
+                action.artworkUrl = nil
+                action.artworkUrlQuality = nil
+            }
+            action.artworkRenderConfig = config
+            copy.actions[index] = action
+        }
         return copy
     }
 
@@ -443,6 +487,10 @@ public struct TaskRun: Identifiable, Codable, Sendable {
     /// 仅显式重试关联；每次尝试仍保留独立 ID、快照和可逆日志。
     public var retryOfRunId: String? = nil
     public var retryRootRunId: String? = nil
+    /// Allows a consumed queue entry to be discarded after restart without repeating its writes.
+    public var queuedItemId: String? = nil
+    /// Directory definitions referenced by this attempt without issuing a new mkdir.
+    var reusedDirectoryActions: [PlanAction]? = nil
 
     public var isSuccessful: Bool {
         status == "done" && total > 0 && completed == total && succeeded > 0 && failed == 0
@@ -542,19 +590,22 @@ public final class PlanAndTaskStore {
     }
 
     public func savePlan(_ plan: ScrapePlan) {
+        plans = plansReplacing(plan)
+        if let data = try? JSONEncoder().encode(plans) { try? data.write(to: plansFile, options: .atomic) }
+    }
+
+    private func plansReplacing(_ plan: ScrapePlan) -> [ScrapePlan] {
         var plan = plan
-        if let previous = plans.first(where: { $0.id == plan.id }) {
+        var updated = plans
+        if let index = updated.firstIndex(where: { $0.id == plan.id }) {
             let visible = Set(plan.groups.map(\.id))
             let stillReferenced = Set(plan.actions.map(\.groupId))
-            plan.groups += previous.groups.filter { !visible.contains($0.id) && stillReferenced.contains($0.id) }
-        }
-        if let idx = plans.firstIndex(where: { $0.id == plan.id }) {
-            plans[idx] = plan
+            plan.groups += updated[index].groups.filter { !visible.contains($0.id) && stillReferenced.contains($0.id) }
+            updated[index] = plan
         } else {
-            plans.insert(plan, at: 0)
+            updated.insert(plan, at: 0)
         }
-
-        if let d = try? JSONEncoder().encode(plans) { try? d.write(to: plansFile, options: .atomic) }
+        return updated
     }
 
     public func deletePlan(id: String) {
@@ -657,13 +708,45 @@ public final class PlanAndTaskStore {
     }
 
     public func markExecutionStarted(_ plan: ScrapePlan, requested: [String], runId: String) -> ScrapePlan {
+        let plan = planStartingExecution(plan, requested: requested, runId: runId)
+        savePlan(plan)
+        return plan
+    }
+
+    /// Commit the attempt snapshot before making any cloud writes.
+    func registerExecution(_ run: TaskRun, plan: ScrapePlan, requested: [String]) throws -> ScrapePlan {
+        let plan = planStartingExecution(plan, requested: requested, runId: run.id)
+        let nextPlans = plansReplacing(plan)
+        let nextTasks = [run] + tasks
+        let encoder = JSONEncoder()
+        let planData = try encoder.encode(nextPlans)
+        let taskData = try encoder.encode(nextTasks)
+        let originalTaskData = try encoder.encode(tasks)
+        try taskData.write(to: tasksFile, options: .atomic)
+        do {
+            try planData.write(to: plansFile, options: .atomic)
+        } catch {
+            // If both writes cannot be completed, leave any remaining durable attempt for recovery.
+            let planWriteError = error
+            do {
+                try originalTaskData.write(to: tasksFile, options: .atomic)
+            } catch {
+                tasks = nextTasks
+            }
+            throw planWriteError
+        }
+        tasks = nextTasks
+        plans = nextPlans
+        return plan
+    }
+
+    private func planStartingExecution(_ plan: ScrapePlan, requested: [String], runId: String) -> ScrapePlan {
         var copy = plan
         let reserved = reservedActionIds(planId: plan.id).union(requested)
         let remaining = !remainingGroupIds(in: plan, reserved: reserved).isEmpty
         copy.reviewDisposition = remaining ? "pending" : "started"
         copy.submittedActionIds = reserved.sorted()
         copy.executionRunIds = Array(Set(plan.executionRunIds ?? []).union([runId])).sorted()
-        savePlan(copy)
         return copy
     }
 
@@ -803,12 +886,25 @@ public enum FailedRetry {
     }
 }
 
+extension PlanAction {
+    func pendingArtworkURL(quality: ImageQualityOption) -> String? {
+        guard let artworkUrl, !artworkUrl.isEmpty else { return nil }
+        if artworkRenderConfig != nil { return artworkUrl }
+        if let artworkUrlQuality { return artworkUrlQuality == quality ? artworkUrl : nil }
+        // Older pending plans embedded a TMDB size in generated work posters but did not record it.
+        if kind == "image", newName.lowercased() == "poster.jpg", tmdbId != nil,
+           URL(string: artworkUrl)?.host?.lowercased() == "image.tmdb.org" { return nil }
+        return artworkUrl
+    }
+}
+
 public extension PlanAction {
     func withId(_ id: String) -> PlanAction {
         PlanAction(id: id, op: op, groupId: groupId, fileId: fileId, parentId: parentId, oldName: oldName,
             newName: newName, destParentId: destParentId, destRef: destRef, destLabel: destLabel, kind: kind,
             mediaKind: mediaKind, tmdbId: tmdbId, season: season, episode: episode, artworkUrl: artworkUrl,
             selected: selected, enabled: enabled, blocked: blocked, done: done, error: error, note: note,
-            metadataSeason: metadataSeason, metadataEpisode: metadataEpisode, replaceExisting: replaceExisting, folderPath: folderPath)
+            metadataSeason: metadataSeason, metadataEpisode: metadataEpisode, replaceExisting: replaceExisting,
+            folderPath: folderPath, artworkUrlQuality: artworkUrlQuality, artworkRenderConfig: artworkRenderConfig)
     }
 }

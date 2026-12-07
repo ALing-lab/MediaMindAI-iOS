@@ -945,8 +945,11 @@ public final class ReversibleTransaction: @unchecked Sendable {
             guard let action = actions[primaryId], action.op == "artwork", action.tmdbId != nil else {
                 throw DriveError.invalidInput("这种原文件不能通过刮削重建")
             }
+            guard let config = action.artworkRenderConfig else {
+                throw DriveError.invalidInput("旧任务缺少原素材生成设置。请先恢复「\(original.name)」的原备份，再重新撤销。")
+            }
             _ = try await upload(action: outputId, parent: original.parent, name: original.name) {
-                try await ArtworkFetcher.shared.contentFor(action: action)
+                try await ArtworkFetcher.shared.contentFor(action: action, config: config)
             }
             guard let generated = wal.find(taskId: taskId, actionId: outputId), let genAfter = generated.after else {
                 throw DriveError.invalidInput("补齐日志未提交")

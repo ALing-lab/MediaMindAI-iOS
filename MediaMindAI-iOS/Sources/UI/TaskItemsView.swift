@@ -185,15 +185,11 @@ public struct TaskItemsView: View {
         let orderedSelected = plan.actions.map(\.id).filter { selectedIds.contains($0) }
         let idsToRun = FailedRetry.retryIds(selected: orderedSelected, plan: plan)
         let idSet = Set(idsToRun)
-        guard var retryPlan = store.plans.first(where: { $0.id == plan.id }),
+        guard let retryPlan = store.plans.first(where: { $0.id == plan.id && $0.accountId == plan.accountId }),
               idSet.isSubset(of: Set(retryPlan.actions.map(\.id))) else {
             retryHint = "原计划已变更，请从任务中心重新预览确认"
             return
         }
-        for i in retryPlan.actions.indices where idSet.contains(retryPlan.actions[i].id) {
-            retryPlan.actions[i].selected = true
-        }
-        PlanAndTaskStore.shared.savePlan(retryPlan)
         guard ExecutionEngine.shared.enqueueOrStart(plan: retryPlan, drive: drive, actionIds: idsToRun, retryOfRunId: run.id) else {
             retryHint = ExecutionEngine.shared.lastStartError
             return

@@ -283,6 +283,32 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
 
     // MARK: - 1. GuangyaDrive 纯函数与安全脱敏
 
+    func testGuangyaSmsValidatesCallingCodeAndReportsLengthErrorsBeforeSending() async throws {
+        for (raw, canonical) in [
+            ("138 0013 8000", "+86 13800138000"), ("+86-13800138000", "+86 13800138000"),
+            ("+1 (415) 555-0100", "+1 4155550100"), ("+447911123456", "+44 7911123456"),
+            ("+852 9123 4567", "+852 91234567"), ("+234 803 123 4567", "+234 8031234567"),
+        ] {
+            XCTAssertEqual(try GuangyaDrive.validatedSmsPhone(raw), canonical)
+        }
+        for (raw, message) in [
+            ("1380013800", "位数不足"), ("138001380000", "位数过多"),
+            ("+86 138001380000", "位数过多"), ("+44 791112345", "位数不足"),
+            ("+852 912345678", "位数过多"), ("+999 912345678", "区号 +999 无效"),
+            ("7911123456", "+区号"), ("1380013800X", "无效字符"),
+        ] {
+            XCTAssertThrowsError(try GuangyaDrive.validatedSmsPhone(raw)) { error in
+                XCTAssertTrue(error.localizedDescription.contains(message))
+            }
+        }
+        do {
+            _ = try await GuangyaDrive.sendSmsCode(rawPhone: "138001380000", base: "")
+            XCTFail("发送短信前必须拒绝位数错误的号码")
+        } catch DriveError.invalidInput(let message) {
+            XCTAssertTrue(message.contains("位数过多"))
+        }
+    }
+
     func testGuangyaDriveHelpersAndCredsRedaction() {
         XCTAssertEqual(GuangyaDrive.normalizePhone("138 0013 8000"), "+86 13800138000")
         XCTAssertEqual(GuangyaDrive.normalizePhone("+86-13800138000"), "+86 13800138000")

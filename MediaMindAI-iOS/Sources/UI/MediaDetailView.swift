@@ -22,6 +22,7 @@ public struct MediaDetailView: View {
     @State private var movieMetas: [Int: MatchInfo] = [:]
     @State private var fetchedClearlogoPath: String? = nil
     @State private var fetchedBackdropPath: String? = nil
+    @State private var resolvedMainPoster: (key: String, url: String)?
 
     public init(
         planId: String,
@@ -63,6 +64,8 @@ public struct MediaDetailView: View {
                 let eff = effectivePolicy(for: g)
                 let pageList = pages
                 let safeIndex = min(max(0, currentPageIndex), max(0, pageList.count - 1))
+                let mainPoster = mainArtworkPoster(in: allGroupActions)
+                let mainPosterKey = artworkPreviewKey(mainPoster, quality: eff.imageQuality)
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
@@ -108,6 +111,14 @@ public struct MediaDetailView: View {
                 }
                 .task(id: "\(g.id)-\(g.tmdbId ?? 0)-\(pageList.map(\.id).joined(separator: ","))-\(eff.scrapeEnabled)-\(eff.downloadFanart)-\(eff.downloadClearlogo)-\(eff.downloadEpisodeThumb)-\(eff.episodeNfo)") {
                     await loadMetadata(for: g, pageList: pageList, eff: eff)
+                }
+                .task(id: mainPosterKey) {
+                    guard g.kind != "collection", let plan, let mainPoster else { return }
+                    let snapshot = plan.policySnapshot ?? .capture()
+                    let config = plan.artworkConfig(for: mainPoster, group: g, snapshot: snapshot)
+                    guard let url = await ArtworkFetcher.shared.previewImageUrl(action: mainPoster, config: config),
+                          !Task.isCancelled else { return }
+                    resolvedMainPoster = (mainPosterKey, url)
                 }
             } else {
                 ContentUnavailableView("未找到作品记录", systemImage: "film")
@@ -548,7 +559,10 @@ public struct MediaDetailView: View {
         let showEpThumb = g.kind == "tv" && eff.scrapeEnabled && eff.downloadEpisodeThumb
         let thumbURL: URL? = {
             if let raw = ep.thumbUrl, let u = URL(string: raw) { return u }
-            if let sp = meta?.stillPath { return settings.imageUrl(path: sp, size: "w300") }
+            if let sp = meta?.stillPath {
+                return settings.imageUrl(path: sp,
+                    size: ArtworkFetcher.imageSize(slot: "thumb", quality: eff.imageQuality.rawValue))
+            }
             return nil
         }()
 
@@ -637,6 +651,17 @@ public struct MediaDetailView: View {
 
     // MARK: - 5. 数据组装与 TMDB 元数据按需加载
 
+    private func artworkPreviewKey(_ action: PlanAction?, quality: ImageQualityOption) -> String {
+        "\(action?.id ?? "")|\(action?.tmdbId ?? 0)|\(action?.artworkUrl ?? "")|\(quality.rawValue)"
+    }
+
+    private func mainArtworkPoster(in actions: [PlanAction]) -> PlanAction? {
+        actions.first {
+            $0.op == "artwork" && $0.kind == "image" && $0.season == nil && $0.episode == nil
+                && $0.newName.lowercased().contains("poster") && $0.enabled
+        }
+    }
+
     private func buildBaseArtworkItems(for g: PlanGroup, eff: EffectivePolicy, actions: [PlanAction]) -> [BaseArtworkItem] {
         guard eff.scrapeEnabled else { return [] }
         var items: [BaseArtworkItem] = []
@@ -654,12 +679,11 @@ public struct MediaDetailView: View {
                 ))
             }
         } else if eff.downloadPoster {
-            let act = actions.first {
-                $0.op == "artwork" && $0.kind == "image" && $0.season == nil && $0.episode == nil
-                && $0.newName.lowercased().contains("poster") && $0.enabled
-            }
-            let url = act?.artworkUrl.flatMap(URL.init(string:))
-                ?? g.posterPath.flatMap { settings.imageUrl(path: $0, size: "w342") }
+            let act = mainArtworkPoster(in: actions)
+            let key = artworkPreviewKey(act, quality: eff.imageQuality)
+            let resolved = resolvedMainPoster?.key == key ? resolvedMainPoster?.url : nil
+            let url = (resolved ?? act?.pendingArtworkURL(quality: eff.imageQuality)).flatMap(URL.init(string:))
+                ?? g.posterPath.flatMap { settings.imageUrl(path: $0, size: eff.imageQuality.posterSize) }
             items.append(BaseArtworkItem(
                 id: "poster",
                 fileName: act?.newName ?? "poster.jpg",
@@ -680,8 +704,8 @@ public struct MediaDetailView: View {
                     let backdropPath = g.kind == "collection"
                         ? a.tmdbId.flatMap { movieMetas[$0]?.backdropPath }
                         : fetchedBackdropPath
-                    let url = a.artworkUrl.flatMap(URL.init(string:))
-                        ?? backdropPath.flatMap { settings.imageUrl(path: $0, size: "w780") }
+                    let url = a.pendingArtworkURL(quality: eff.imageQuality).flatMap(URL.init(string:))
+                        ?? backdropPath.flatMap { settings.imageUrl(path: $0, size: eff.imageQuality.backdropSize) }
                     items.append(BaseArtworkItem(
                         id: "fanart-\(a.id)",
                         fileName: a.newName,
@@ -695,7 +719,7 @@ public struct MediaDetailView: View {
                 items.append(BaseArtworkItem(
                     id: "fanart-default",
                     fileName: "fanart.jpg",
-                    url: settings.imageUrl(path: bp, size: "w780"),
+                    url: settings.imageUrl(path: bp, size: eff.imageQuality.backdropSize),
                     placeholder: "photo",
                     isWide: true
                 ))
@@ -704,8 +728,10 @@ public struct MediaDetailView: View {
 
         if eff.downloadClearlogo {
             let act = actions.first { $0.op == "artwork" && $0.kind == "clearlogo" && $0.enabled }
-            let url = act?.artworkUrl.flatMap(URL.init(string:))
-                ?? fetchedClearlogoPath.flatMap { settings.imageUrl(path: $0, size: "w500") }
+            let url = act?.pendingArtworkURL(quality: eff.imageQuality).flatMap(URL.init(string:))
+                ?? fetchedClearlogoPath.flatMap {
+                    settings.imageUrl(path: $0, size: ArtworkFetcher.imageSize(slot: "logo", quality: eff.imageQuality.rawValue))
+                }
             if act != nil || url != nil {
                 items.append(BaseArtworkItem(
                     id: "clearlogo",
@@ -721,6 +747,7 @@ public struct MediaDetailView: View {
     }
 
     private func buildPages(for g: PlanGroup, actions: [PlanAction]) -> [DetailPage] {
+        let imageQuality = effectivePolicy(for: g).imageQuality
         let fileActions = actions.filter { $0.kind == "file" && ($0.op == "rename" || $0.op == "move" || $0.op == "skip") }
         // 按 fileId 去重合并 rename + move，优先保留 rename 的新旧文件名
         var mergedFiles: [String: PlanAction] = [:]
@@ -780,7 +807,7 @@ public struct MediaDetailView: View {
                     movieTmdbId: nil,
                     folderName: folderName,
                     posterFileName: posterFile,
-                    posterUrl: seasonPosterAct?.artworkUrl,
+                    posterUrl: seasonPosterAct?.pendingArtworkURL(quality: imageQuality),
                     nfoFileName: nil,
                     episodes: eps
                 )
@@ -817,7 +844,7 @@ public struct MediaDetailView: View {
                         movieTmdbId: mid,
                         folderName: first?.destLabel ?? g.folderNewName ?? g.folderName,
                         posterFileName: posterAct?.newName ?? "poster.jpg",
-                        posterUrl: posterAct?.artworkUrl,
+                        posterUrl: posterAct?.pendingArtworkURL(quality: imageQuality),
                         nfoFileName: nfoAct?.newName ?? "movie.nfo",
                         episodes: files.map { makeEpisodeItem(from: $0, actions: actions) }
                     )
@@ -867,16 +894,17 @@ public struct MediaDetailView: View {
     }
 
     private func resolvedPagePosterURL(group g: PlanGroup, page: DetailPage) -> URL? {
-        if let s = page.seasonNumber, let sp = seasonMetas[s]?.posterPath, !sp.isEmpty {
-            return settings.imageUrl(path: sp, size: "w342")
-        }
+        let posterSize = effectivePolicy(for: g).imageQuality.posterSize
         if let raw = page.posterUrl, !raw.isEmpty, let u = URL(string: raw) { return u }
+        if let s = page.seasonNumber, let sp = seasonMetas[s]?.posterPath, !sp.isEmpty {
+            return settings.imageUrl(path: sp, size: posterSize)
+        }
         if let mid = page.movieTmdbId, let mp = movieMetas[mid]?.posterPath, !mp.isEmpty {
-            return settings.imageUrl(path: mp, size: "w342")
+            return settings.imageUrl(path: mp, size: posterSize)
         }
         // 单部海报尚未返回时显示占位，避免把合集海报误当成每部电影的海报。
         if g.kind == "collection", page.movieTmdbId != nil { return nil }
-        return g.posterPath.flatMap { settings.imageUrl(path: $0, size: "w342") }
+        return g.posterPath.flatMap { settings.imageUrl(path: $0, size: posterSize) }
     }
 
     private func loadMetadata(for g: PlanGroup, pageList: [DetailPage], eff: EffectivePolicy) async {

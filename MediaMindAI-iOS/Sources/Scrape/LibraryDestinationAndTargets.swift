@@ -27,7 +27,13 @@ public enum LibraryDestination {
             } else {
                 continue
             }
-            guard let label = action.destLabel, !label.isEmpty, !name.isEmpty else { continue }
+            var destination = action.destLabel
+            let legacyPrefix = AdaptiveDirectoryPlanner.legacyMoveNotePrefix
+            if (destination ?? "").isEmpty, action.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove,
+               let note = action.note, note.hasPrefix(legacyPrefix) {
+                destination = String(note.dropFirst(legacyPrefix.count))
+            }
+            guard let label = destination, !label.isEmpty, !name.isEmpty else { continue }
             let path = "/" + [label.trimmingCharacters(in: CharacterSet(charactersIn: "/")), name]
                 .filter { !$0.isEmpty }.joined(separator: "/")
             if let index = paths.firstIndex(where: { $0.path == path }) {

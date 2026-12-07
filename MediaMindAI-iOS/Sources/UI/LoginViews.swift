@@ -68,17 +68,26 @@ public struct GuangyaLoginView: View {
         self.onSuccess = onSuccess
     }
 
+    private enum LoginField: Hashable { case phone, code }
+    @FocusState private var focusedField: LoginField?
     @State private var phone = ""
     @State private var smsCode = ""
     @State private var captchaToken = ""
     @State private var showCaptcha = false
     @State private var challenge: GySmsChallenge?
-    @State private var challengePhone = ""
     @State private var sending = false
     @State private var submitting = false
     @State private var countdown = 0
     @State private var status = "使用手机号和短信验证码登录光鸭云盘"
     @State private var errorMsg: String?
+
+    private var phoneInput: Binding<String> {
+        Binding(get: { phone }, set: { value in
+            guard challenge == nil, !sending, !submitting else { return }
+            phone = value
+            errorMsg = nil
+        })
+    }
 
     public var body: some View {
         Form {
@@ -94,21 +103,25 @@ public struct GuangyaLoginView: View {
             }
 
             Section(footer: Text("直接填 11 位中国大陆手机号（自动补 +86），也支持 +1 / +44 / +852 等国际号码。")) {
-                TextField("手机号（默认 +86）", text: $phone)
-                    .keyboardType(.phonePad)
-                    .onChange(of: phone) { _, newVal in
-                        if challenge != nil, GuangyaDrive.normalizePhone(newVal) != challengePhone {
-                            challenge = nil
-                            countdown = 0
-                            status = "手机号已变更，请重新获取验证码"
-                        }
-                        errorMsg = nil
+                HStack {
+                    TextField("手机号（默认 +86）", text: phoneInput)
+                        .keyboardType(.phonePad)
+                        .textContentType(.telephoneNumber)
+                        .focused($focusedField, equals: .phone)
+                        .disabled(challenge != nil || sending || submitting)
+                    if challenge != nil {
+                        Button("更换号码", action: changePhone)
+                            .buttonStyle(.borderless)
+                            .disabled(sending || submitting)
                     }
+                }
 
                 HStack {
                     TextField("短信验证码", text: $smsCode)
                         .keyboardType(.numberPad)
                         .textContentType(.oneTimeCode)
+                        .focused($focusedField, equals: .code)
+                        .disabled(submitting)
                     Button {
                         Task { await requestSms() }
                     } label: {
@@ -118,7 +131,7 @@ public struct GuangyaLoginView: View {
                             .contentTransition(.identity)
                     }
                     .transaction { $0.animation = nil }
-                    .disabled(sending || countdown > 0 || phone.trimmingCharacters(in: .whitespaces).count < 7)
+                    .disabled(sending || submitting || countdown > 0 || phone.trimmingCharacters(in: .whitespaces).isEmpty)
                     .buttonStyle(.bordered)
                 }
 
@@ -146,7 +159,7 @@ public struct GuangyaLoginView: View {
                         Spacer()
                     }
                 }
-                .disabled(submitting || smsCode.trimmingCharacters(in: .whitespaces).count < 4)
+                .disabled(sending || submitting || challenge == nil || smsCode.trimmingCharacters(in: .whitespaces).count < 4)
             }
         }
         .softTopScrollEdge()
@@ -160,17 +173,44 @@ public struct GuangyaLoginView: View {
         }
     }
 
+    private func changePhone() {
+        guard !sending, !submitting else { return }
+        challenge = nil
+        countdown = 0
+        smsCode = ""
+        captchaToken = ""
+        showCaptcha = false
+        errorMsg = nil
+        status = "请输入新号码并获取验证码"
+        focusedField = .phone
+    }
+
     private func requestSms() async {
+        guard !sending, !submitting, countdown == 0 else { return }
+        let requestedPhone: String
+        do {
+            requestedPhone = try GuangyaDrive.validatedSmsPhone(phone)
+        } catch {
+            errorMsg = error.localizedDescription
+            focusedField = .phone
+            return
+        }
+        focusedField = nil
         sending = true
         errorMsg = nil
         status = "正在发送短信验证码…"
         defer { sending = false }
         do {
-            let res = try await GuangyaDrive.sendSmsCode(rawPhone: phone, captchaToken: captchaToken)
+            let res = try await GuangyaDrive.sendSmsCode(rawPhone: requestedPhone, captchaToken: captchaToken)
+            guard res.phone == requestedPhone, (try? GuangyaDrive.validatedSmsPhone(phone)) == requestedPhone else {
+                status = "请核对号码后重新获取验证码"
+                return
+            }
             challenge = res
-            challengePhone = GuangyaDrive.normalizePhone(phone)
+            smsCode = ""
             countdown = 60
             status = "验证码已发送，请查收短信"
+            focusedField = .code
         } catch let cap as GyCaptchaRequiredError {
             showCaptcha = true
             errorMsg = cap.message
@@ -182,8 +222,9 @@ public struct GuangyaLoginView: View {
     }
 
     private func submitLogin() async {
-        guard let ch = challenge else {
-            errorMsg = "请先点击「获取验证码」后再登录"
+        guard !sending, !submitting else { return }
+        guard let ch = challenge, (try? GuangyaDrive.validatedSmsPhone(phone)) == ch.phone else {
+            errorMsg = "请为当前号码获取验证码后再登录"
             return
         }
         submitting = true

@@ -164,6 +164,7 @@ public enum AdaptiveDirectoryPlanner {
     public static let kindAdaptiveMove = "adaptive_library_move"
     public static var kindManualDestination: String { LibraryDestination.kind }
     private static let autoKinds: Set<String> = [kindCategoryMkdir, kindAdaptiveMove]
+    static let legacyMoveNotePrefix = "自适应归档至 "
 
     public static func categoryDir(for group: PlanGroup) -> String {
         group.kind == "movie" ? "电影" : "剧集"
@@ -187,7 +188,13 @@ public enum AdaptiveDirectoryPlanner {
 
         let targetRootPath = policies.adaptiveTargetDirPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let rootLabel = targetRootPath.isEmpty ? "目标影视库" : targetRootPath
-        let rootEntries = (try? await drive.list(folderId: targetRootId)) ?? []
+        let rootEntries: [CloudEntry]
+        do {
+            rootEntries = try await drive.list(folderId: targetRootId)
+        } catch {
+            stripped.flags.append("自适应目录：无法读取目标媒体库「\(rootLabel)」")
+            return stripped
+        }
         let existingCatDirs = Dictionary(rootEntries.filter(\.isDir).map { ($0.fileName.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
         var catChildrenCache: [String: Set<String>] = [:]
 
@@ -256,7 +263,8 @@ public enum AdaptiveDirectoryPlanner {
                         done: mk.done, error: mk.error,
                         note: "自适应目录：在 \(catPath) 下为每部电影单独建文件夹",
                         metadataSeason: mk.metadataSeason, metadataEpisode: mk.metadataEpisode,
-                        replaceExisting: mk.replaceExisting, folderPath: mk.folderPath
+                        replaceExisting: mk.replaceExisting, folderPath: mk.folderPath,
+                        artworkUrlQuality: mk.artworkUrlQuality, artworkRenderConfig: mk.artworkRenderConfig
                     )
                     redirectedCount += 1
                 }
@@ -274,18 +282,23 @@ public enum AdaptiveDirectoryPlanner {
                 continue
             }
 
-            guard (g.kind == "movie" || g.kind == "tv"), g.tmdbId != nil, let folderId = g.folderId else { continue }
+            guard (g.kind == "movie" || g.kind == "tv"), g.tmdbId != nil, let folderId = g.folderId,
+                  folderId != drive.rootId else { continue }
             let gActions = baseActions.filter { $0.groupId == g.id }
             if gActions.contains(where: { $0.kind == kindManualDestination || $0.done }) { continue }
 
-            let parent = gActions.first(where: { $0.fileId == folderId && $0.kind == "folder" && !($0.parentId ?? "").isEmpty })?.parentId
+            var sourceParent = gActions.first {
+                $0.fileId == folderId && $0.kind == "folder" && !($0.parentId ?? "").isEmpty
+            }?.parentId ?? stripped.scanParents?[folderId]
                 ?? stripped.roots.first(where: { $0.folderId == folderId })?.parentId
-                ?? (folderId.hasPrefix("/") && folderId != "/" ? DrivePaths.parentOf(folderId) : nil)
-            guard let parent, !parent.isEmpty else { continue }
+                ?? (drive.kind.idsArePaths ? DrivePaths.parentOf(folderId) : nil)
+            if sourceParent == nil {
+                sourceParent = try? await drive.parentIdOf(fileId: folderId)
+            }
+            guard let parent = sourceParent, !parent.isEmpty, parent != folderId else { continue }
 
             // 防止移入自身或子目录
-            let normFolder = "/" + folderId.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/"
-            if folderId == targetRootId || (folderId.hasPrefix("/") && targetRootId.hasPrefix(normFolder)) {
+            if ScanPlanUpdater.contains(targetRootId, root: folderId, parents: stripped.scanParents ?? [:], paths: drive.kind.idsArePaths) {
                 newFlags.append("自适应目录：「\(g.folderName)」与目标目录存在包含关系，已留在原地")
                 continue
             }
@@ -294,7 +307,7 @@ public enum AdaptiveDirectoryPlanner {
             let catKey = catName.lowercased()
             let catPath = "\(rootLabel)/\(catName)"
             let existingCat = existingCatDirs[catKey]
-            if let existingCat, parent == existingCat.fileId { continue }
+            if let existingCat, parent == existingCat.fileId || folderId == existingCat.fileId { continue }
 
             let folderFinalName = (g.folderNewName ?? g.folderName).isEmpty ? g.title : (g.folderNewName ?? g.folderName)
             guard !folderFinalName.isEmpty else { continue }
@@ -334,9 +347,9 @@ public enum AdaptiveDirectoryPlanner {
             newActions.append(PlanAction(
                 id: "adaptive-move-\(g.id)", op: "move", groupId: g.id, fileId: folderId, parentId: parent,
                 oldName: folderFinalName, newName: folderFinalName, destParentId: existingCat?.fileId, destRef: catMkdirId,
-                kind: kindAdaptiveMove, mediaKind: g.kind, tmdbId: g.tmdbId, season: nil, episode: nil,
+                destLabel: catPath, kind: kindAdaptiveMove, mediaKind: g.kind, tmdbId: g.tmdbId, season: nil, episode: nil,
                 artworkUrl: nil, selected: true, done: false, error: nil,
-                note: "自适应归档至 \(catPath)"
+                note: legacyMoveNotePrefix + catPath
             ))
         }
 

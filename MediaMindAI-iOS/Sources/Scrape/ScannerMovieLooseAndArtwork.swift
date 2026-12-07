@@ -941,7 +941,7 @@ public enum ScannerMovieLooseAndArtwork {
                 id: aid(), op: "artwork", groupId: gid, fileId: nil, parentId: folderId,
                 oldName: "", newName: name, destParentId: nil, destRef: destRef, destLabel: destLabel,
                 kind: kind, mediaKind: "movie", tmdbId: tmdbId, season: nil, episode: nil, artworkUrl: url,
-                selected: true, enabled: true, blocked: nil, done: false, error: nil, note: nil, replaceExisting: full
+                selected: true, enabled: true, blocked: nil, done: false, error: nil, note: nil, replaceExisting: full, artworkUrlQuality: url == nil ? nil : .standard
             ))
         }
 
@@ -983,7 +983,8 @@ public enum ScannerMovieLooseAndArtwork {
                 id: aid(), op: "artwork", groupId: gid, fileId: nil, parentId: folderId,
                 oldName: "", newName: fn, destParentId: nil, destRef: nil, destLabel: nil,
                 kind: kind, mediaKind: "tv", tmdbId: show.id, season: nil, episode: nil, artworkUrl: url,
-                selected: true, enabled: true, blocked: nil, done: false, error: nil, note: nil, replaceExisting: fullScrape
+                selected: true, enabled: true, blocked: nil, done: false, error: nil, note: nil,
+                replaceExisting: fullScrape, artworkUrlQuality: url == nil ? nil : .standard
             ))
         }
 

@@ -378,6 +378,11 @@ public enum ReversibleOperations {
 }
 
 /// 排队等待执行的整理任务项（1:1 移植自 Android TaskQueue.kt）。
+struct QueuedExecutionApproval: Codable, Hashable, Sendable {
+    let scopeDigest: String
+    let policySnapshot: PlanPolicySnapshot?
+}
+
 public struct QueuedTaskItem: Identifiable, Codable, Hashable, Sendable {
     public let id: String
     public let planId: String
@@ -389,6 +394,7 @@ public struct QueuedTaskItem: Identifiable, Codable, Hashable, Sendable {
     public let enqueuedAt: Date
     public var retryOfRunId: String? = nil
     public var retryRootRunId: String? = nil
+    var approval: QueuedExecutionApproval? = nil
 
     public init(id: String = String(UUID().uuidString.prefix(8).lowercased()), planId: String, accountId: String, provider: String, sourceLabel: String, actionCount: Int, actionIds: [String]? = nil, enqueuedAt: Date = Date(), retryOfRunId: String? = nil, retryRootRunId: String? = nil) {
         self.id = id
@@ -443,36 +449,40 @@ public final class TaskQueue {
 
     @discardableResult
     public func enqueue(plan: ScrapePlan, actionIds: [String]? = nil, retryOfRunId: String? = nil, retryRootRunId: String? = nil) -> QueuedTaskItem {
-        // 固定排队时确认的动作 ID，避免消费队列时执行后来新增的识别结果。
-        let acceptedIds = ExecutionEngine.executableActionIds(plan: plan, requested: actionIds)
-        let actionIds: [String]? = acceptedIds
-        if let existing = items.first(where: { item in
-            guard item.planId == plan.id && item.retryOfRunId == retryOfRunId else { return false }
-            switch (item.actionIds, actionIds) {
-            case (nil, nil): return true
-            case let (a?, b?): return Set(a) == Set(b)
-            default: return false
-            }
+        let accepted = ExecutionEngine.executableActionIds(plan: plan, requested: actionIds)
+        let item = queueItem(plan: plan, actionIds: accepted, retryOfRunId: retryOfRunId, retryRootRunId: retryRootRunId)
+        return (try? insert(item)) ?? item
+    }
+
+    func enqueueApproved(plan: ScrapePlan, actionIds: [String], approval: QueuedExecutionApproval,
+                         retryOfRunId: String?, retryRootRunId: String?) throws {
+        var item = queueItem(plan: plan, actionIds: actionIds, retryOfRunId: retryOfRunId, retryRootRunId: retryRootRunId)
+        item.approval = approval
+        _ = try insert(item)
+    }
+
+    private func queueItem(plan: ScrapePlan, actionIds: [String], retryOfRunId: String?, retryRootRunId: String?) -> QueuedTaskItem {
+        QueuedTaskItem(planId: plan.id, accountId: plan.accountId, provider: plan.provider,
+            sourceLabel: plan.roots.map(\.name).joined(separator: "、"), actionCount: actionIds.count,
+            actionIds: actionIds, retryOfRunId: retryOfRunId, retryRootRunId: retryRootRunId)
+    }
+
+    private func insert(_ item: QueuedTaskItem) throws -> QueuedTaskItem {
+        if let existing = items.first(where: {
+            $0.accountId == item.accountId && $0.planId == item.planId && $0.retryOfRunId == item.retryOfRunId
+                && $0.approval == item.approval && Set($0.actionIds ?? []) == Set(item.actionIds ?? [])
         }) { return existing }
-        let count = acceptedIds.count
-        let item = QueuedTaskItem(
-            planId: plan.id,
-            accountId: plan.accountId,
-            provider: plan.provider,
-            sourceLabel: plan.roots.map(\.name).joined(separator: "、"),
-            actionCount: count,
-            actionIds: actionIds,
-            retryOfRunId: retryOfRunId,
-            retryRootRunId: retryRootRunId
-        )
-        items.append(item)
-        persist()
+        try write(items + [item])
         return item
     }
 
     public func remove(id: String) {
-        items.removeAll { $0.id == id }
-        persist()
+        try? write(items.filter { $0.id != id })
+    }
+
+    private func write(_ items: [QueuedTaskItem]) throws {
+        try JSONEncoder().encode(items).write(to: fileUrl, options: .atomic)
+        self.items = items
     }
 
     public func peekNext() -> QueuedTaskItem? {
@@ -481,19 +491,14 @@ public final class TaskQueue {
 
     public func popNext() -> QueuedTaskItem? {
         guard !items.isEmpty else { return nil }
-        let first = items.removeFirst()
-        persist()
+        let first = items[0]
+        do { try write(Array(items.dropFirst())) }
+        catch { return nil }
         return first
     }
 
     public func clear() {
         items.removeAll()
         try? FileManager.default.removeItem(at: fileUrl)
-    }
-
-    private func persist() {
-        if let data = try? JSONEncoder().encode(items) {
-            try? data.write(to: fileUrl, options: .atomic)
-        }
     }
 }

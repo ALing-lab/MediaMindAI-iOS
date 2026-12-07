@@ -401,7 +401,8 @@ public enum ScannerReplan {
                 error: a.error,
                 note: a.note,
                 metadataSeason: a.metadataSeason, metadataEpisode: a.metadataEpisode,
-                replaceExisting: a.replaceExisting, folderPath: a.folderPath
+                replaceExisting: a.replaceExisting, folderPath: a.folderPath,
+                artworkUrlQuality: a.artworkUrlQuality, artworkRenderConfig: a.artworkRenderConfig
             )
         }
 
@@ -529,7 +530,8 @@ public enum ScannerReplan {
                     season: a.season, episode: a.episode, artworkUrl: a.artworkUrl,
                     selected: a.selected, enabled: a.enabled, blocked: a.blocked, done: a.done, error: a.error, note: a.note,
                     metadataSeason: a.metadataSeason, metadataEpisode: a.metadataEpisode,
-                    replaceExisting: a.replaceExisting, folderPath: a.folderPath
+                    replaceExisting: a.replaceExisting, folderPath: a.folderPath,
+                    artworkUrlQuality: a.artworkUrlQuality, artworkRenderConfig: a.artworkRenderConfig
                 )
             }
             if detachedIds.contains(a.id) { return nil }
@@ -884,7 +886,8 @@ public enum ScannerReplan {
                     selected: mkdir.selected, enabled: mkdir.enabled, blocked: mkdir.blocked,
                     done: mkdir.done, error: mkdir.error, note: mkdir.note,
                 metadataSeason: mkdir.metadataSeason, metadataEpisode: mkdir.metadataEpisode,
-                replaceExisting: mkdir.replaceExisting, folderPath: mkdir.folderPath
+                replaceExisting: mkdir.replaceExisting, folderPath: mkdir.folderPath,
+                artworkUrlQuality: mkdir.artworkUrlQuality, artworkRenderConfig: mkdir.artworkRenderConfig
             ))
             }
         }
@@ -965,7 +968,8 @@ public enum ScannerReplan {
                 selected: a.selected, enabled: a.enabled, blocked: a.blocked,
                 done: a.done, error: a.error, note: a.note,
                 metadataSeason: a.metadataSeason, metadataEpisode: a.metadataEpisode,
-                replaceExisting: a.replaceExisting, folderPath: a.folderPath
+                replaceExisting: a.replaceExisting, folderPath: a.folderPath,
+                artworkUrlQuality: a.artworkUrlQuality, artworkRenderConfig: a.artworkRenderConfig
             )
         }
         let newGroups = plan.groups.filter { remap[$0.id] == nil }.map { g -> PlanGroup in

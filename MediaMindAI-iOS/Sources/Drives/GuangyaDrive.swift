@@ -155,14 +155,50 @@ public actor GuangyaDrive: CloudDrive {
 
     // MARK: - 1. 静态认证、手机号规范化、错误码与 OSS V1 签名
 
-    private static let knownCallingCodes: [String] = [
-        "1", "7",
-        "20", "27", "30", "31", "32", "33", "34", "36", "39", "40", "41", "43", "44", "45", "46", "47", "48", "49",
-        "51", "52", "53", "54", "55", "56", "57", "58", "60", "61", "62", "63", "64", "65", "66",
-        "81", "82", "84", "86", "90", "91", "92", "93", "94", "95", "98",
-        "852", "853", "886", "855", "856", "880", "960", "966", "971", "972",
-    ]
-    private static let explicitIntlRegex = try! NSRegularExpression(pattern: #"^\+(\d{1,3})\s+([\d\s()-]{6,})$"#)
+    // International calling codes and national mobile number lengths from libphonenumber 9.0.18.
+    // Non-geographic codes without a mobile type use the published national number lengths.
+    // https://github.com/google/libphonenumber/blob/v9.0.18/resources/PhoneNumberMetadata.xml
+    private static let smsNumberLengths: [String: [Int]] = {
+        let groups: [(codes: String, lengths: [Int])] = [
+            ("247 290 500 682", [5]),
+            ("298 299 672 681 687", [6]),
+            ("220 238 239 246 248 269 291 297 501 592 597 673 674 676 678 679 680 691 692 960", [7]),
+            ("45 47 53 65 216 222 223 226 227 228 230 232 235 236 253 257 266 267 268 350 356 357 370 371 373 374 378 382 383 386 389 502 503 504 505 506 509 591 598 670 675 686 689 800 808 852 853 965 968 973 974 975 976 993", [8]),
+            ("32 33 34 36 40 41 46 48 51 56 61 66 84 93 94 211 212 213 218 221 224 233 237 240 242 244 245 249 250 251 254 255 256 258 260 261 262 263 264 265 351 352 353 355 375 380 420 421 590 593 594 595 596 886 962 963 966 967 970 971 972 979 992 994 995 996 998", [9]),
+            ("1 7 20 30 44 52 57 58 63 81 90 91 92 98 225 229 234 850 880 964 977", [10]),
+            ("86 888", [11]),
+            ("878", [12]),
+            ("683", [4, 7]),
+            ("677", [5, 7]),
+            ("688", [6, 7]),
+            ("376 508", [6, 9]),
+            ("241 372 507 599 961", [7, 8]),
+            ("231 243 354 423", [7, 9]),
+            ("685", [7, 10]),
+            ("359 377 385 387 855", [8, 9]),
+            ("39 60 82 856 881", [9, 10]),
+            ("31", [9, 11]),
+            ("870", [9, 12]),
+            ("49 54 55", [10, 11]),
+            ("252", [7, 8, 9]),
+            ("64 381", [8, 9, 10]),
+            ("690", [4, 5, 6, 7]),
+            ("95", [7, 8, 9, 10]),
+            ("62", [9, 10, 11, 12]),
+            ("27", [5, 6, 7, 8, 9]),
+            ("358", [6, 7, 8, 9, 10]),
+            ("882", [7, 8, 9, 10, 12]),
+            ("883", [8, 9, 10, 11, 12]),
+            ("43", [7, 8, 9, 10, 11, 12, 13]),
+        ]
+        var result: [String: [Int]] = [:]
+        for group in groups {
+            for code in group.codes.split(separator: " ") {
+                result[String(code)] = group.lengths
+            }
+        }
+        return result
+    }()
     private static let uploadIdRegex = try! NSRegularExpression(pattern: #"<UploadId>([^<]+)</UploadId>"#)
     private static let ossCodeRegex = try! NSRegularExpression(pattern: #"<Code>([^<]+)</Code>"#)
 
@@ -202,32 +238,65 @@ public actor GuangyaDrive: CloudDrive {
         ]
     }
 
-    /// 标准化手机号：中国大陆 11 位自动补 `"+86 "`；国际号保留显式区号空格或按 E.164 前缀表切分。
+    /// 标准化可发送验证码的号码。旧调用者仍可显示未通过校验的原始输入。
     public static func normalizePhone(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ns = trimmed as NSString
-        if let m = explicitIntlRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) {
-            let cc = ns.substring(with: m.range(at: 1))
-            let sub = ns.substring(with: m.range(at: 2)).filter(\.isNumber)
-            if sub.count >= 6 { return "+\(cc) \(sub)" }
+        (try? validatedSmsPhone(raw)) ?? raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func validatedSmsPhone(_ raw: String) throws -> String {
+        let input = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let international = input.hasPrefix("+")
+        let local = international ? input.dropFirst() : input[...]
+        func isDigit(_ character: Character) -> Bool {
+            character.asciiValue.map { (48...57).contains($0) } ?? false
         }
-        let cleaned = trimmed
-            .replacingOccurrences(of: "-", with: "")
-            .replacingOccurrences(of: " ", with: "")
-            .replacingOccurrences(of: "(", with: "")
-            .replacingOccurrences(of: ")", with: "")
-        if cleaned.hasPrefix("+") {
-            let digits = String(cleaned.dropFirst())
-            guard digits.allSatisfy(\.isNumber), digits.count >= 7 else { return trimmed }
-            if let matched = knownCallingCodes.first(where: { digits.hasPrefix($0) && digits.count - $0.count >= 6 }) {
-                return "+\(matched) \(digits.dropFirst(matched.count))"
+        guard local.allSatisfy({ isDigit($0) || $0.isWhitespace || "-().".contains($0) }) else {
+            throw DriveError.invalidInput("手机号含无效字符，请核对输入")
+        }
+        let digits = String(local.filter(isDigit))
+        guard !digits.isEmpty else { throw DriveError.invalidInput("请输入手机号") }
+
+        let callingCode: String
+        let subscriber: Substring
+        if international {
+            let explicitCode = local.prefix(while: isDigit)
+            let separator = local.dropFirst(explicitCode.count).first
+            if (1...3).contains(explicitCode.count),
+               let separator, separator.isWhitespace || "-(".contains(separator) {
+                callingCode = String(explicitCode)
+            } else if let code = (1...min(3, digits.count)).lazy
+                .map({ String(digits.prefix($0)) }).first(where: { smsNumberLengths[$0] != nil }) {
+                callingCode = code
+            } else {
+                throw DriveError.invalidInput("国际区号无效，请核对国家或地区区号")
             }
-            return trimmed
+            subscriber = digits.dropFirst(callingCode.count)
+        } else {
+            guard digits.hasPrefix("1") else {
+                throw DriveError.invalidInput("国际手机号请以 +区号 开头，例如 +44；中国大陆手机号以 1 开头")
+            }
+            callingCode = "86"
+            subscriber = digits[...]
         }
-        if cleaned.count == 11 && cleaned.hasPrefix("1") && cleaned.allSatisfy(\.isNumber) {
-            return "+86 \(cleaned)"
+        guard let lengths = smsNumberLengths[callingCode] else {
+            throw DriveError.invalidInput("区号 +\(callingCode) 无效，请核对国家或地区区号")
         }
-        return trimmed
+        guard lengths.contains(subscriber.count) else {
+            let expected = lengths.map { String($0) }.joined(separator: " 或 ")
+            let issue: String
+            if let min = lengths.first, subscriber.count < min {
+                issue = "位数不足"
+            } else if let max = lengths.last, subscriber.count > max {
+                issue = "位数过多"
+            } else {
+                issue = "位数不符合要求"
+            }
+            throw DriveError.invalidInput("区号 +\(callingCode) 的手机号\(issue)，应为 \(expected) 位，已输入 \(subscriber.count) 位（不含区号）")
+        }
+        if callingCode == "86", !subscriber.hasPrefix("1") {
+            throw DriveError.invalidInput("中国大陆手机号应以 1 开头，请核对号码")
+        }
+        return "+\(callingCode) \(subscriber)"
     }
 
     /// 业务码 → 中文提示（1:1 复刻 Android `GuangyaDrive.errorText` 码表）。
@@ -371,8 +440,7 @@ public actor GuangyaDrive: CloudDrive {
         base: String = accountBase,
         session: URLSession = .shared
     ) async throws -> GySmsChallenge {
-        let phone = normalizePhone(rawPhone)
-        guard phone.count >= 7 else { throw DriveError.invalidInput("请输入有效的手机号") }
+        let phone = try validatedSmsPhone(rawPhone)
         let trimmedBase = base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         var token = captchaToken.trimmingCharacters(in: .whitespacesAndNewlines)
 

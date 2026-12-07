@@ -64,43 +64,52 @@ public actor ArtworkFetcher {
 
     // MARK: - 1. 统一内容生成入口（1:1 对标 ArtworkFetcher.contentFor）
 
-    public func contentFor(action: PlanAction, tmdb: TmdbClient = .shared) async throws -> Data {
+    public func contentFor(action: PlanAction, config: ArtworkRenderConfig?, tmdb: TmdbClient = .shared) async throws -> Data {
         switch action.kind {
         case "image", "clearlogo":
             let url: String
             if let direct = action.artworkUrl, !direct.isEmpty {
                 url = direct
-            } else if let resolved = try await resolveImageUrl(action: action, tmdb: tmdb) {
-                url = resolved
             } else {
-                throw ArtworkUnavailableError("没有可用的图片 URL：\(action.newName)")
+                guard let config else { throw Self.missingRenderConfig }
+                guard let resolved = try await resolveImageUrl(action: action, imageQuality: config.imageQuality, tmdb: tmdb) else {
+                    throw ArtworkUnavailableError("没有可用的图片 URL：\(action.newName)")
+                }
+                url = resolved
             }
             return try await download(url: url)
 
         case "tvshow_nfo":
+            guard let config else { throw Self.missingRenderConfig }
             guard let tid = action.tmdbId else { throw DriveError.invalidInput("无 tmdb id") }
             let xml = try await buildTvshowNfo(tid: tid, tmdb: tmdb)
-            return Data(filterNfo(xml).utf8)
+            return Data(NfoFields.filter(xml: xml, selection: config.nfoFields).utf8)
 
         case "movie_nfo":
+            guard let config else { throw Self.missingRenderConfig }
             guard let mid = action.tmdbId else { throw DriveError.invalidInput("无 tmdb id") }
             let xml = try await buildMovieNfo(mid: mid, tmdb: tmdb)
-            return Data(filterNfo(xml).utf8)
+            return Data(NfoFields.filter(xml: xml, selection: config.nfoFields).utf8)
 
         case "episode_nfo":
+            guard let config else { throw Self.missingRenderConfig }
             let xml = try await buildEpisodeNfo(action: action, tmdb: tmdb)
-            return Data(filterNfo(xml).utf8)
+            return Data(NfoFields.filter(xml: xml, selection: config.nfoFields).utf8)
 
         default:
             throw DriveError.invalidInput("不支持的 artwork kind=\(action.kind)")
         }
     }
 
+    private static var missingRenderConfig: DriveError {
+        .invalidInput("旧任务缺少原素材生成设置，请重新扫描确认后生成素材")
+    }
+
     /// 只读 URL 解析（供预览页展示，不触发下载或上传）。
-    public func previewImageUrl(action: PlanAction, tmdb: TmdbClient = .shared) async -> String? {
+    public func previewImageUrl(action: PlanAction, config: ArtworkRenderConfig, tmdb: TmdbClient = .shared) async -> String? {
         guard action.kind == "image" || action.kind == "clearlogo" else { return nil }
-        if let direct = action.artworkUrl, !direct.isEmpty { return direct }
-        return try? await resolveImageUrl(action: action, tmdb: tmdb)
+        if let direct = action.pendingArtworkURL(quality: config.imageQuality) { return direct }
+        return try? await resolveImageUrl(action: action, imageQuality: config.imageQuality, tmdb: tmdb)
     }
 
     // MARK: - 2. 分辨率档位与多语言评分优选器
@@ -120,15 +129,10 @@ public actor ArtworkFetcher {
         }
     }
 
-    private func resolveImageUrl(action: PlanAction, tmdb: TmdbClient) async throws -> String? {
+    private func resolveImageUrl(action: PlanAction, imageQuality: ImageQualityOption, tmdb: TmdbClient) async throws -> String? {
         guard let tid = action.tmdbId else { return nil }
         let name = action.newName.lowercased()
-        let quality: String?
-        switch AppSettings.shared.imageQuality {
-        case .original: quality = "original"
-        case .compact: quality = "compact"
-        case .standard: quality = nil
-        }
+        let quality = imageQuality.rawValue
 
         if action.episode != nil && name.hasSuffix("-thumb.jpg") {
             let season = action.metadataSeason ?? action.season ?? 1
@@ -449,9 +453,6 @@ public actor ArtworkFetcher {
         return "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<episodedetails>\n" + lines.joined(separator: "\n") + "\n</episodedetails>\n"
     }
 
-    private func filterNfo(_ xml: String) -> String {
-        NfoFields.filter(xml: xml, selection: AppSettings.shared.nfoFields)
-    }
 }
 
 /// 1:1 复刻 Android `MovieNfo`：纯函数构建标准 `movie.nfo`，便于单元测试直接验证。

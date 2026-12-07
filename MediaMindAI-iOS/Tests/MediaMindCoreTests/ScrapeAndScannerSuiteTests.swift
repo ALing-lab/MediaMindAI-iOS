@@ -84,6 +84,71 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertEqual(reloaded.withPolicySnapshot(.capture()).policySnapshot, snapshot)
     }
 
+    func testArtworkRenderingFreezesEachSubmittedBatchAndPreservesFixedURLs() throws {
+        var plan = makeSamplePlan()
+        var defaults = DefaultPolicies()
+        defaults.imageQuality = .original
+        var fields = NfoFieldSelection()
+        fields.plot = false
+        plan.policySnapshot = PlanPolicySnapshot(defaults: defaults, nfoFields: fields)
+        var generated = PlanAction(id: "artwork-a", op: "artwork", groupId: "g1", fileId: nil, parentId: "/movie",
+            oldName: "", newName: "poster.jpg", destParentId: "/movie", destRef: nil, kind: "image", mediaKind: "movie",
+            tmdbId: 1, season: nil, episode: nil, artworkUrl: "https://image.tmdb.org/t/p/w780/new.jpg",
+            selected: true, done: false, error: nil, note: nil, artworkUrlQuality: .standard)
+        var fixed = generated.withId("artwork-b")
+        fixed.artworkUrl = "https://example.com/fixed.jpg"
+        fixed.artworkUrlQuality = nil
+        var legacy = generated.withId("artwork-c")
+        legacy.artworkUrlQuality = nil
+        plan.actions = [generated, fixed, legacy]
+        let first = plan.freezingArtwork(actionIds: [generated.id, legacy.id])
+        generated = first.actions[0]
+        XCTAssertEqual(generated.artworkRenderConfig?.imageQuality, .original)
+        XCTAssertEqual(generated.artworkRenderConfig?.nfoFields.plot, false)
+        XCTAssertNil(generated.artworkUrl)
+        XCTAssertNil(first.actions[2].artworkUrl)
+        XCTAssertNil(first.actions[1].artworkRenderConfig)
+
+        var remainder = first
+        remainder.taskPolicy = PolicyOverride(imageQuality: .compact)
+        let second = remainder.freezingArtwork(actionIds: [generated.id, fixed.id])
+        XCTAssertEqual(second.actions[0].artworkRenderConfig, generated.artworkRenderConfig)
+        XCTAssertEqual(second.actions[1].artworkRenderConfig?.imageQuality, .compact)
+        XCTAssertEqual(second.actions[1].artworkUrl, fixed.artworkUrl)
+        let snapshot = second.executionSnapshot(actionIds: [fixed.id])
+        let restored = try JSONDecoder().decode(ScrapePlan.self, from: JSONEncoder().encode(snapshot))
+        XCTAssertEqual(restored.actions, snapshot.actions)
+    }
+
+    func testHistoricalRetryKeepsOriginalArtworkAndRejectsChangedTargets() throws {
+        var plan = makeSamplePlan()
+        plan = plan.withPolicySnapshot(PlanPolicySnapshot(defaults: DefaultPolicies(), nfoFields: NfoFieldSelection()))
+        let artwork = try XCTUnwrap(plan.actions.first { $0.op == "artwork" })
+        let original = plan.freezingArtwork(actionIds: [artwork.id]).executionSnapshot(actionIds: [artwork.id])
+        let index = try XCTUnwrap(plan.actions.firstIndex { $0.id == artwork.id })
+        let originalAction = try XCTUnwrap(original.actions.first)
+        plan.actions[index].artworkRenderConfig = ArtworkRenderConfig(imageQuality: .original, nfoFields: NfoFieldSelection())
+        plan.actions[index].artworkUrl = "https://example.com/a-different-poster.jpg"
+        let retry = try ExecutionEngine.retryPlan(plan, captured: original, actionIds: [artwork.id])
+        XCTAssertEqual(retry.actions[index].artworkRenderConfig, originalAction.artworkRenderConfig)
+        XCTAssertEqual(retry.actions[index].artworkUrl, originalAction.artworkUrl)
+        plan.actions[index].destParentId = "/different"
+        XCTAssertThrowsError(try ExecutionEngine.retryPlan(plan, captured: original, actionIds: [artwork.id]))
+    }
+
+    func testLegacyNfoWithoutRenderingConfigCannotGenerateNewBytes() async throws {
+        let action = PlanAction(id: "legacy-nfo", op: "artwork", groupId: "", fileId: nil, parentId: "/movie",
+            oldName: "", newName: "movie.nfo", destParentId: "/movie", destRef: nil, kind: "movie_nfo",
+            mediaKind: "movie", tmdbId: 1, season: nil, episode: nil, artworkUrl: nil, selected: true,
+            done: false, error: nil, note: nil)
+        do {
+            _ = try await ArtworkFetcher.shared.contentFor(action: action, config: nil)
+            XCTFail("旧任务缺少素材配置时不能生成新 NFO")
+        } catch DriveError.invalidInput(let message) {
+            XCTAssertTrue(message.contains("原素材生成设置"))
+        }
+    }
+
     func testLegacyZeroRunDecodesWithoutSnapshotAndIsNotSuccess() throws {
         let run = sampleRun(total: 0, completed: 0, succeeded: 0)
         var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(run)) as? [String: Any])
@@ -660,10 +725,18 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
     }
 
     @MainActor
-    func testUnchangedFilesKeepManualMatchOnRescan() async throws {
+    func testUnchangedFilesKeepManualMatchAndArchiveOnRescan() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = PlanAndTaskStore(storageURL: dir)
+        let previous = AppSettings.shared.policies
+        defer { AppSettings.shared.policies = previous }
+        var defaults = DefaultPolicies()
+        defaults.adaptiveDirectory = true
+        defaults.adaptiveTargetDirId = "library"
+        defaults.adaptiveTargetDirPath = "/测试目标库"
+        AppSettings.shared.policies = defaults
+
         let root = PlanRoot(folderId: "root", name: "影视", parentId: "0")
         let folder = CloudEntry(fileId: "show", fileName: "Show", isDir: true, parentFileId: "root")
         let file = CloudEntry(fileId: "manual-video", fileName: "Show.S01E01.mkv", isDir: false, size: 100, parentFileId: "show", etag: "unchanged")
@@ -674,7 +747,42 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         first.groups[index].confidence = "手动"; first.groups[index].tmdbId = 888; first.groups[index].title = "Manual Show"
         store.savePlan(first)
         let second = try await ScanPlanUpdater.scan(roots: [root], drive: drive, store: store, tmdbProvider: provider, preflightTmdb: false)
-        XCTAssertTrue(second.groups.contains { $0.tmdbId == 888 && $0.title == "Manual Show" })
+        let show = try XCTUnwrap(second.groups.first { $0.tmdbId == 888 && $0.title == "Manual Show" })
+        let archive = try XCTUnwrap(second.actions.first {
+            $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove && $0.groupId == show.id
+        })
+        XCTAssertEqual(archive.fileId, "show")
+        XCTAssertEqual(archive.parentId, "root")
+        XCTAssertEqual(archive.destLabel, "测试目标库/剧集")
+        XCTAssertTrue(LibraryDestination.previewDestinations(for: show, actions: second.actions)
+            .contains { $0.path == "/测试目标库/剧集/Manual Show {tmdb-888}" })
+        let prepared = try ExecutionEngine.preparedExecution(plan: second, actionIds: [archive.id], appliedDirectoryIds: [])
+        let dependency = try XCTUnwrap(archive.destRef)
+        XCTAssertEqual(prepared.actionIds, [dependency, archive.id])
+        XCTAssertEqual(second.actions.first { $0.id == dependency }?.parentId, "library")
+    }
+
+    func testAlreadyNamedFolderArchiveUsesScannedParentAndShowsLegacyPath() async throws {
+        var defaults = DefaultPolicies()
+        defaults.adaptiveDirectory = true
+        defaults.adaptiveTargetDirId = "library"
+        defaults.adaptiveTargetDirPath = "/目标库"
+        var plan = makeSamplePlan()
+        plan.actions = []
+        plan.groups[0].folderNewName = nil
+        plan.scanParents = ["f1": "inbox"]
+        let category = CloudEntry(fileId: "category", fileName: "电影", isDir: true, parentFileId: "library")
+        let drive = MockScrapeDrive(tree: ["library": [category]])
+        let archive = await AdaptiveDirectoryPlanner.apply(plan: plan, policies: defaults, drive: drive)
+        var move = try XCTUnwrap(archive.actions.first { $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove })
+        XCTAssertEqual(move.parentId, "inbox")
+        XCTAssertEqual(move.destParentId, "category")
+        XCTAssertNil(move.destRef)
+        XCTAssertEqual(move.destLabel, "目标库/电影")
+        let path = LibraryDestination.previewDestinations(for: archive.groups[0], actions: [move])
+        XCTAssertEqual(path.first?.path, "/目标库/电影/Inception.2010")
+        move.destLabel = nil
+        XCTAssertEqual(LibraryDestination.previewDestinations(for: archive.groups[0], actions: [move]), path)
     }
 
     @MainActor
@@ -1003,6 +1111,33 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             tmdbProvider: provider, preflightTmdb: false)
         try assertNewDirectoryScope(rescanned)
         XCTAssertEqual(reloadedStore.plans.count, 1)
+    }
+
+    func testQueueApprovalDetectsSameIDChangesAndReusedDirectoryChanges() throws {
+        let plan = sharedDirectoryPlan()
+        let ids = ["move-B"]
+        func digest(_ source: ScrapePlan, reused: Set<String> = []) throws -> String {
+            let prepared = try ExecutionEngine.preparedExecution(plan: source, actionIds: ids, appliedDirectoryIds: reused)
+            return try ExecutionEngine.queueScopeDigest(plan: prepared.plan, requestedIds: ids,
+                writeIds: prepared.actionIds, scopeIds: prepared.scopeIds, driveBinding: "test-binding")
+        }
+        let approved = try digest(plan)
+        var unrelated = plan
+        unrelated.actions.append(videoAction(id: "unrelated-later", fileId: "unrelated"))
+        XCTAssertEqual(try digest(unrelated), approved)
+
+        var editedMove = plan
+        let moveIndex = try XCTUnwrap(editedMove.actions.firstIndex { $0.id == "move-B" })
+        editedMove.actions[moveIndex].destParentId = "new-target"
+        XCTAssertNotEqual(try digest(editedMove), approved)
+
+        let reused: Set<String> = ["category"]
+        let withReuse = try digest(plan, reused: reused)
+        XCTAssertNotEqual(withReuse, approved)
+        var editedDirectory = plan
+        let categoryIndex = try XCTUnwrap(editedDirectory.actions.firstIndex { $0.id == "category" })
+        editedDirectory.actions[categoryIndex].newName = "another-category"
+        XCTAssertNotEqual(try digest(editedDirectory, reused: reused), withReuse)
     }
 
     func testQueuedScopeGainsOnlyDirectoryDependenciesAtStart() throws {
