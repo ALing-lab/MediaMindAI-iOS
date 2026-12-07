@@ -179,11 +179,13 @@ public struct PreviewTabView: View {
             .sheet(isPresented: $showTaskPolicySheet) {
                 if let plan = activePlan {
                     NavigationStack {
+                        let snapshot = plan.policySnapshot ?? PlanPolicySnapshot.capture()
                         DefaultPolicyScreen(
                             initialCategory: .organize,
-                            taskOverride: plan.taskPolicy
+                            taskOverride: plan.taskPolicy,
+                            planDefaults: snapshot.defaults
                         ) { updated in
-                            applyTaskPolicy(updated)
+                            applyTaskPolicy(updated, snapshot: snapshot)
                         }
                         .toolbar {
                             ToolbarItem(placement: .confirmationAction) {
@@ -196,14 +198,16 @@ public struct PreviewTabView: View {
             .sheet(item: $editingAssetsGroup) { grp in
                 if let plan = activePlan {
                     NavigationStack {
+                        let snapshot = plan.policySnapshot ?? PlanPolicySnapshot.capture()
                         DefaultPolicyScreen(
                             initialCategory: .scrape,
                             filmTitle: grp.title.isEmpty ? grp.folderName : grp.title,
                             filmIsTv: grp.kind == "tv",
                             taskOverride: plan.taskPolicy,
-                            filmOverride: grp.policyOverride
+                            filmOverride: grp.policyOverride,
+                            planDefaults: snapshot.defaults
                         ) { override in
-                            applyFilmPolicy(groupId: grp.id, override: override)
+                            applyFilmPolicy(groupId: grp.id, override: override, snapshot: snapshot)
                         }
                         .toolbar {
                             ToolbarItem(placement: .confirmationAction) {
@@ -216,14 +220,16 @@ public struct PreviewTabView: View {
             .sheet(item: $editingFilmPolicyGroup) { grp in
                 if let plan = activePlan {
                     NavigationStack {
+                        let snapshot = plan.policySnapshot ?? PlanPolicySnapshot.capture()
                         DefaultPolicyScreen(
                             initialCategory: .organize,
                             filmTitle: grp.title.isEmpty ? grp.folderName : grp.title,
                             filmIsTv: grp.kind == "tv",
                             taskOverride: plan.taskPolicy,
-                            filmOverride: grp.policyOverride
+                            filmOverride: grp.policyOverride,
+                            planDefaults: snapshot.defaults
                         ) { updated in
-                            applyFilmPolicy(groupId: grp.id, override: updated)
+                            applyFilmPolicy(groupId: grp.id, override: updated, snapshot: snapshot)
                         }
                         .toolbar {
                             ToolbarItem(placement: .confirmationAction) {
@@ -467,9 +473,10 @@ public struct PreviewTabView: View {
         }
     }
 
-    private func applyTaskPolicy(_ override: PolicyOverride?) {
-        guard var plan = activePlan else { return }
-        let global = AppSettings.shared.policies
+    private func applyTaskPolicy(_ override: PolicyOverride?, snapshot: PlanPolicySnapshot) {
+        guard let activePlan else { return }
+        var plan = activePlan.withPolicySnapshot(snapshot)
+        let global = plan.policySnapshot?.defaults ?? snapshot.defaults
         plan.taskPolicy = override
         plan = PolicyResolver.applyOverrides(to: plan, global: global)
         let mergeEnabled = plan.taskPolicy?.mergeSeries ?? global.mergeSeries
@@ -480,10 +487,11 @@ public struct PreviewTabView: View {
         PlanAndTaskStore.shared.savePendingPlan(plan)
     }
 
-    private func applyFilmPolicy(groupId: String, override: PolicyOverride?) {
-        guard var plan = activePlan, let idx = plan.groups.firstIndex(where: { $0.id == groupId }) else { return }
+    private func applyFilmPolicy(groupId: String, override: PolicyOverride?, snapshot: PlanPolicySnapshot) {
+        guard let activePlan, let idx = activePlan.groups.firstIndex(where: { $0.id == groupId }) else { return }
+        var plan = activePlan.withPolicySnapshot(snapshot)
         plan.groups[idx].policyOverride = override
-        plan = PolicyResolver.applyOverrides(to: plan, global: AppSettings.shared.policies)
+        plan = PolicyResolver.applyOverrides(to: plan, global: plan.policySnapshot?.defaults ?? snapshot.defaults)
         PlanAndTaskStore.shared.savePendingPlan(plan)
     }
 
@@ -681,8 +689,10 @@ public struct PreviewTabView: View {
     }
 
     private func applyManualMatchLocalFallback(groups: [PlanGroup], match: MatchInfo) {
-        guard var plan = activePlan else { return }
-        let global = AppSettings.shared.policies
+        guard let activePlan else { return }
+        let snapshot = activePlan.policySnapshot ?? .capture()
+        var plan = activePlan.withPolicySnapshot(snapshot)
+        let global = snapshot.defaults
         let targetIds = Set(groups.map(\.id))
 
         for i in plan.groups.indices where targetIds.contains(plan.groups[i].id) {

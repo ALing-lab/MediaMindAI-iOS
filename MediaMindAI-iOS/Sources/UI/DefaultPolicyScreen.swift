@@ -67,13 +67,17 @@ public struct DefaultPolicyScreen: View {
         ("none", "无（保持原语言）"),
     ]
 
+    private let planDefaults: DefaultPolicies
+
     public init(
         initialCategory: PolicyCategory = .organize,
         taskOverride: PolicyOverride? = nil,
+        planDefaults: DefaultPolicies? = nil,
         onTaskOverrideChange: ((PolicyOverride?) -> Void)? = nil
     ) {
         self._category = State(initialValue: initialCategory)
-        let base = AppSettings.shared.policies
+        let base = planDefaults ?? AppSettings.shared.policies
+        self.planDefaults = base
         self._draftPolicies = State(initialValue: base.applying(taskOverride))
         self._hasOverride = State(initialValue: taskOverride != nil)
         self.layerMode = onTaskOverrideChange != nil ? .task : .global
@@ -87,13 +91,16 @@ public struct DefaultPolicyScreen: View {
         filmIsTv: Bool,
         taskOverride: PolicyOverride?,
         filmOverride: PolicyOverride?,
+        planDefaults: DefaultPolicies? = nil,
         onFilmOverrideChange: @escaping (PolicyOverride?) -> Void
     ) {
         let safeCategory: PolicyCategory = (!filmIsTv && initialCategory == .episode) ? .organize : initialCategory
         self._category = State(initialValue: safeCategory)
         self._organizeIsTv = State(initialValue: filmIsTv)
         self._scrapeIsTv = State(initialValue: filmIsTv)
-        let base = AppSettings.shared.policies.applying(taskOverride)
+        let defaults = planDefaults ?? AppSettings.shared.policies
+        self.planDefaults = defaults
+        let base = defaults.applying(taskOverride)
         self._draftPolicies = State(initialValue: base.applying(filmOverride))
         self._hasOverride = State(initialValue: filmOverride != nil)
         self.layerMode = .film(title: filmTitle, isTv: filmIsTv, taskOverride: taskOverride)
@@ -105,9 +112,9 @@ public struct DefaultPolicyScreen: View {
         case .global:
             return settings.policies
         case .task:
-            return settings.policies
+            return planDefaults
         case .film(_, _, let taskOverride):
-            return settings.policies.applying(taskOverride)
+            return planDefaults.applying(taskOverride)
         }
     }
 
@@ -126,7 +133,7 @@ public struct DefaultPolicyScreen: View {
     private var layerFooterText: String {
         switch layerMode {
         case .global:
-            return "全局策略（第 1 层）会在任务生成时同步为该任务的任务策略；任务策略、影片策略优先于全局策略。所有修改实时生效。"
+            return "新扫描使用当前默认规则。已有预览的整理和刮削选项沿用原计划规则。"
         case .task:
             return "当前为任务策略（第 2 层）：仅覆盖本次识别任务，不影响全局默认设置，所有修改实时生效。"
         case .film(let title, _, let taskOverride):
@@ -150,7 +157,7 @@ public struct DefaultPolicyScreen: View {
     private var restoreButtonTitle: String {
         switch layerMode {
         case .global: return "恢复本页默认值"
-        case .task: return "恢复继承全局策略"
+        case .task: return "恢复本计划默认"
         case .film(_, _, let taskOverride):
             return taskOverride != nil ? "恢复继承任务策略" : "恢复继承上层策略"
         }
@@ -266,8 +273,8 @@ public struct DefaultPolicyScreen: View {
         Section {
             if !isScopedOverride {
                 Toggle("启用文件与目录整理", isOn: policiesBinding.organizeEnabled)
-            } else if !settings.policies.organizeEnabled {
-                Label("全局「启用文件与目录整理」总开关已关闭，请在设置 → 整理与命名策略中开启。", systemImage: "info.circle")
+            } else if !basePoliciesForLayer.organizeEnabled {
+                Label("此计划未启用文件与目录整理。可在设置中开启整理后创建新计划。", systemImage: "info.circle")
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
@@ -409,7 +416,7 @@ public struct DefaultPolicyScreen: View {
             if !isScopedOverride {
                 Toggle("启用海报与 NFO 刮削", isOn: policiesBinding.scrapeEnabled)
             } else if !currentPolicies.scrapeEnabled {
-                Label("全局「启用海报与 NFO 刮削」总开关已关闭，请在设置 → 刮削与素材策略中开启。", systemImage: "info.circle")
+                Label("此计划未启用刮削。可在设置中开启刮削后创建新计划。", systemImage: "info.circle")
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
@@ -457,7 +464,7 @@ public struct DefaultPolicyScreen: View {
                 }
 
                 Toggle(scrapeIsTv ? "剧 NFO" : "电影 NFO", isOn: activeMediaDefaultsBinding.nfo)
-                if activeMediaDefaultsBinding.wrappedValue.nfo {
+                if !isScopedOverride && activeMediaDefaultsBinding.wrappedValue.nfo {
                     Button {
                         nfoSheetTitle = scrapeIsTv ? "剧 NFO 基础信息设置" : "电影 NFO 基础信息设置"
                         nfoSheetIsEpisode = false
@@ -492,7 +499,7 @@ public struct DefaultPolicyScreen: View {
                 }
                 Section("集素材设置") {
                     Toggle("集 NFO", isOn: policiesBinding.episodeNfo)
-                    if currentPolicies.episodeNfo {
+                    if !isScopedOverride && currentPolicies.episodeNfo {
                         Button {
                             nfoSheetTitle = "集 NFO 基础信息设置"
                             nfoSheetIsEpisode = true
@@ -555,7 +562,7 @@ public struct DefaultPolicyScreen: View {
             } footer: {
                 Text("开启后：同系列电影归并至带 {tmdb-collection-ID} 的系列目录，不同位置的同剧多季归并至主剧目录并保留实际季号。")
             }
-        } else if case .task = layerMode, settings.policies.mergeSeries {
+        } else if case .task = layerMode, planDefaults.mergeSeries {
             Section {
                 Toggle("合并同系列（电影）", isOn: policiesBinding.mergeMovieSeries)
                 Toggle("合并同系列（剧集）", isOn: policiesBinding.mergeTvSeries)

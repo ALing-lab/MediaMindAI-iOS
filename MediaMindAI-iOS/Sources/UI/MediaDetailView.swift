@@ -46,7 +46,7 @@ public struct MediaDetailView: View {
     private func effectivePolicy(for g: PlanGroup) -> EffectivePolicy {
         PolicyResolver.resolve(
             isTv: g.kind == "tv",
-            global: settings.policies,
+            global: plan?.policySnapshot?.defaults ?? settings.policies,
             task: plan?.taskPolicy,
             film: g.policyOverride
         )
@@ -936,8 +936,10 @@ public struct MediaDetailView: View {
 
     private func toggleFilmPolicyOverride(enabled: Bool) {
         guard var p = plan, let idx = p.groups.firstIndex(where: { $0.id == groupId }) else { return }
+        let snapshot = p.policySnapshot ?? .capture()
+        p = p.withPolicySnapshot(snapshot)
         p.groups[idx].policyOverride = enabled ? (p.groups[idx].policyOverride ?? PolicyOverride()) : nil
-        p = PolicyResolver.applyOverrides(to: p, global: settings.policies)
+        p = PolicyResolver.applyOverrides(to: p, global: snapshot.defaults)
         PlanAndTaskStore.shared.savePendingPlan(p)
     }
 }

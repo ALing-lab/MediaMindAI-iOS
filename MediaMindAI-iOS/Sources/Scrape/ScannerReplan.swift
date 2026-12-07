@@ -439,7 +439,9 @@ public enum ScannerReplan {
             let episodeNfo = oldActions.contains(where: { $0.kind == "episode_nfo" && $0.enabled })
             let thumbnails = oldActions.contains(where: { $0.kind == "image" && $0.episode != nil && $0.enabled })
             if episodeNfo || thumbnails {
-                result = (try? EpisodeAssets.configure(plan: result, groupId: gid, nfo: episodeNfo, thumbnails: thumbnails, fullScrape: AppSettings.shared.policies.fullScrape)) ?? result
+                let fullScrape = plan.policySnapshot?.defaults.fullScrape ?? AppSettings.shared.policies.fullScrape
+                result = (try? EpisodeAssets.configure(plan: result, groupId: gid, nfo: episodeNfo,
+                    thumbnails: thumbnails, fullScrape: fullScrape)) ?? result
             }
         }
 

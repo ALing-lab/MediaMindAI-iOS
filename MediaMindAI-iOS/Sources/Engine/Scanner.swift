@@ -118,6 +118,7 @@ public enum Scanner {
         organizedKeys: Set<String> = [],
         taskPolicy: PolicyOverride? = nil,
         globalPolicies: DefaultPolicies? = nil,
+        policySnapshot: PlanPolicySnapshot? = nil,
         fullDrive: Bool = false,
         preflightTmdb: Bool = false,
         persistResult: Bool = true,
@@ -127,7 +128,8 @@ public enum Scanner {
         let profile = DriveRateProfile.forDrive(drive)
         let prefetchWidth = max(2, min(8, profile.maxConcurrentReads))
         let settings = AppSettings.shared
-        let global = globalPolicies ?? settings.policies
+        let captured = policySnapshot ?? .capture(defaults: globalPolicies)
+        let global = captured.defaults
         let effMoviePrefs = PolicyResolver.resolve(isTv: false, global: global, task: taskPolicy).naming
         let effTvPrefs = PolicyResolver.resolve(isTv: true, global: global, task: taskPolicy).naming
         let defaultTvStrategy = EpisodeStrategy(rawValue: global.episodeStrategy) ?? .original
@@ -390,6 +392,7 @@ public enum Scanner {
             taskPolicy: taskPolicy
         )
 
+        plan.policySnapshot = captured
         let mergeEnabled = taskPolicy?.mergeSeries ?? global.mergeSeries
         let mergeMovies = taskPolicy?.mergeMovieSeries ?? global.mergeMovieSeries
         let mergeTv = taskPolicy?.mergeTvSeries ?? global.mergeTvSeries
@@ -464,7 +467,8 @@ public enum Scanner {
         policyOverride: PolicyOverride? = nil,
         tmdbProvider: (any ScannerTmdbProvider)? = nil
     ) async throws -> ScrapePlan {
-        let global = AppSettings.shared.policies
+        let plan = plan.withPolicySnapshot(.capture())
+        let global = plan.policySnapshot?.defaults ?? AppSettings.shared.policies
         let oldGroup = plan.groups.first(where: { $0.id == groupId })
         let filmOv = policyOverride ?? oldGroup?.policyOverride
         let effMovie = PolicyResolver.resolve(isTv: false, global: global, task: plan.taskPolicy, film: filmOv).naming
@@ -497,7 +501,8 @@ public enum Scanner {
         drive: any CloudDrive,
         tmdbProvider: (any ScannerTmdbProvider)? = nil
     ) async throws -> ScrapePlan {
-        let global = AppSettings.shared.policies
+        let plan = plan.withPolicySnapshot(.capture())
+        let global = plan.policySnapshot?.defaults ?? AppSettings.shared.policies
         let effMovie = PolicyResolver.resolve(isTv: false, global: global, task: plan.taskPolicy).naming
         let effTv = PolicyResolver.resolve(isTv: true, global: global, task: plan.taskPolicy).naming
         let provider = tmdbProvider ?? RealScannerTmdbProvider()
@@ -526,7 +531,8 @@ public enum Scanner {
         drive: any CloudDrive,
         tmdbProvider: (any ScannerTmdbProvider)? = nil
     ) async throws -> ScrapePlan {
-        let global = AppSettings.shared.policies
+        let plan = plan.withPolicySnapshot(.capture())
+        let global = plan.policySnapshot?.defaults ?? AppSettings.shared.policies
         let effMovie = PolicyResolver.resolve(isTv: false, global: global, task: plan.taskPolicy).naming
         let effTv = PolicyResolver.resolve(isTv: true, global: global, task: plan.taskPolicy).naming
         let provider = tmdbProvider ?? RealScannerTmdbProvider()
@@ -554,6 +560,7 @@ public struct ScanPolicyOption: Identifiable, Sendable {
     public let id: String
     public let title: String
     public let policy: PolicyOverride?
+    public let snapshot: PlanPolicySnapshot
 }
 public struct ScanPolicyConflict: Error, Sendable {
     public let options: [ScanPolicyOption]
@@ -675,6 +682,7 @@ public enum ScanPlanUpdater {
                                       onProgress: Scanner.ProgressHandler? = nil, store injectedStore: PlanAndTaskStore? = nil,
                                       tmdbProvider: (any ScannerTmdbProvider)? = nil, preflightTmdb: Bool = true) async throws -> ScrapePlan {
         let store = injectedStore ?? PlanAndTaskStore.shared
+        let currentDefaults = PlanPolicySnapshot.capture()
         let roots = roots.isEmpty ? [PlanRoot(folderId: drive.rootId, name: "根目录")] : roots
         let revision = try store.scanRevision(accountId: drive.accountId)
         let oldPlans = store.pendingPlans.filter { $0.accountId == drive.accountId }
@@ -706,14 +714,26 @@ public enum ScanPlanUpdater {
                 }
             }
         }
-        let policies = Set(affected.map(\.taskPolicy))
-        let selectedPolicy: PolicyOverride?
-        if policies.count > 1 {
-            let options = affected.map { ScanPolicyOption(id: $0.id, title: "采用任务 \($0.id) 的策略", policy: $0.taskPolicy) }
-                + [ScanPolicyOption(id: "defaults", title: "采用当前全局默认策略", policy: nil)]
-            guard let choice = options.first(where: { $0.id == policyChoice }) else { throw ScanPolicyConflict(options: options) }
-            selectedPolicy = choice.policy
-        } else { selectedPolicy = affected.first?.taskPolicy }
+        // Older plans cannot reconstruct historical global values. Preserve their original
+        // actions until this explicit rescan, and use the current defaults only for that rescan.
+        let choices = affected.map { plan in
+            ScanPolicyOption(id: plan.id, title: "采用计划 \(plan.id) 的策略",
+                policy: plan.taskPolicy, snapshot: plan.policySnapshot ?? currentDefaults)
+        }
+        let currentChoice = ScanPolicyOption(id: "defaults", title: "采用当前全局默认策略",
+            policy: nil, snapshot: currentDefaults)
+        let selected: ScanPolicyOption
+        if let first = choices.first, choices.dropFirst().contains(where: {
+            $0.snapshot != first.snapshot || $0.policy != first.policy
+        }) {
+            let options = choices + [currentChoice]
+            guard let choice = options.first(where: { $0.id == policyChoice }) else {
+                throw ScanPolicyConflict(options: options)
+            }
+            selected = choice
+        } else {
+            selected = choices.first ?? currentChoice
+        }
         var union = roots + affected.flatMap(\.roots)
         var seen = Set<String>()
         union = union.filter { seen.insert($0.folderId).inserted }
@@ -736,7 +756,7 @@ public enum ScanPlanUpdater {
             await snapshot.overlay(listing, outside: roots, graph: parents)
         }
         try await snapshot.read(roots: union)
-        var plan = try await Scanner.scan(roots: union, drive: snapshot, tmdbProvider: tmdbProvider, taskPolicy: selectedPolicy, preflightTmdb: preflightTmdb, persistResult: false, onProgress: onProgress)
+        var plan = try await Scanner.scan(roots: union, drive: snapshot, tmdbProvider: tmdbProvider, taskPolicy: selected.policy, policySnapshot: selected.snapshot, preflightTmdb: preflightTmdb, persistResult: false, onProgress: onProgress)
         guard !plan.flags.contains(where: { $0.contains("只扫描了前") || $0.contains("目录层级太深") }) else {
             throw DriveError.invalidInput("本次扫描未覆盖完整目录，请拆分目录；旧计划未更新")
         }
@@ -847,7 +867,7 @@ public enum ScanPlanUpdater {
             }
         }
         let unselected = Set(plan.actions.filter { !$0.selected }.map(\.id))
-        plan = PolicyResolver.applyOverrides(to: plan, global: AppSettings.shared.policies)
+        plan = PolicyResolver.applyOverrides(to: plan, global: selected.snapshot.defaults)
         let requireConfirmation = Set(plan.groups.filter(\.confirmRequired).map(\.id))
         for index in plan.actions.indices where unselected.contains(plan.actions[index].id) || requireConfirmation.contains(plan.actions[index].groupId) {
             plan.actions[index].selected = false
@@ -861,6 +881,7 @@ public enum ScanPlanUpdater {
         var committed = ScrapePlan(id: primary?.id ?? plan.id, accountId: plan.accountId, provider: plan.provider,
             createdAt: primary?.createdAt ?? plan.createdAt, roots: plan.roots, groups: plan.groups, actions: plan.actions,
             flags: plan.flags, taskPolicy: plan.taskPolicy)
+        committed.policySnapshot = plan.policySnapshot
         committed.reviewDisposition = "pending"
         committed.scanListings = sourceListings; committed.scanParents = inventory.parents; committed.scanBinding = drive.approvalBinding
         let oldFileIds = Set(affected.flatMap { files($0.scanListings ?? [:]).keys })

@@ -297,6 +297,22 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
 
 }
 
+/// Defaults captured before scanning or explicitly editing an older plan.
+public struct PlanPolicySnapshot: Codable, Hashable, Sendable {
+    public let defaults: DefaultPolicies
+    public let nfoFields: NfoFieldSelection
+
+    public init(defaults: DefaultPolicies, nfoFields: NfoFieldSelection) {
+        self.defaults = defaults
+        self.nfoFields = nfoFields
+    }
+
+    public static func capture(defaults: DefaultPolicies? = nil) -> Self {
+        let settings = AppSettings.shared
+        return Self(defaults: defaults ?? settings.policies, nfoFields: settings.nfoFields)
+    }
+}
+
 public struct ScrapePlan: Identifiable, Codable, Sendable {
     public let id: String
     public let accountId: String
@@ -307,6 +323,7 @@ public struct ScrapePlan: Identifiable, Codable, Sendable {
     public var actions: [PlanAction]
     public var flags: [String]
     public var taskPolicy: PolicyOverride?
+    public var policySnapshot: PlanPolicySnapshot? = nil
     /// nil 为旧版计划；新扫描明确记为 pending，执行/取消后分别为 started/cancelled。
     public var reviewDisposition: String? = nil
     /// 完整只读扫描的目录快照；旧版本缺少快照时不可静默继承人工设置。
@@ -349,6 +366,13 @@ public struct ScrapePlan: Identifiable, Codable, Sendable {
             keys.insert(group.tmdbId.map { "\(group.kind)-\($0)" } ?? "folder-\(group.folderId ?? group.id)")
         }
         return keys.count
+    }
+
+    public func withPolicySnapshot(_ fallback: @autoclosure () -> PlanPolicySnapshot) -> Self {
+        guard policySnapshot == nil else { return self }
+        var copy = self
+        copy.policySnapshot = fallback()
+        return copy
     }
 
     /// 固定当次执行范围；后续重新识别或勾选不会改变历史记录。
@@ -607,6 +631,7 @@ public final class PlanAndTaskStore {
         next.submittedActionIds = reserved.sorted()
         next.executionRunIds = current.executionRunIds
         next.scanPriorRunIds = current.scanPriorRunIds
+        next.policySnapshot = current.policySnapshot ?? edited.policySnapshot
         next.scanListings = current.scanListings; next.scanParents = current.scanParents; next.scanBinding = current.scanBinding
         savePlan(next)
     }

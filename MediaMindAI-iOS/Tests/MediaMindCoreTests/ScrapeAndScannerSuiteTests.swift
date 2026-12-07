@@ -65,6 +65,25 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertEqual(loaded.executionSnapshot?.groups[0].title, "盗梦空间")
     }
 
+    func testLegacyPlanKeepsActionsUntilAnExplicitPolicyEditCapturesDefaults() throws {
+        let original = makeSamplePlan()
+        let oldJSON = try JSONEncoder().encode(original)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: oldJSON) as? [String: Any])
+        XCTAssertNil(json["policySnapshot"])
+        let decoded = try JSONDecoder().decode(ScrapePlan.self, from: oldJSON)
+        XCTAssertNil(decoded.policySnapshot)
+        XCTAssertEqual(decoded.actions, original.actions)
+
+        var fields = NfoFieldSelection()
+        fields.plot = false
+        let snapshot = PlanPolicySnapshot(defaults: DefaultPolicies(), nfoFields: fields)
+        let captured = decoded.withPolicySnapshot(snapshot)
+        let reloaded = try JSONDecoder().decode(ScrapePlan.self, from: JSONEncoder().encode(captured))
+        XCTAssertEqual(reloaded.policySnapshot, snapshot)
+        XCTAssertEqual(reloaded.actions, original.actions)
+        XCTAssertEqual(reloaded.withPolicySnapshot(.capture()).policySnapshot, snapshot)
+    }
+
     func testLegacyZeroRunDecodesWithoutSnapshotAndIsNotSuccess() throws {
         let run = sampleRun(total: 0, completed: 0, succeeded: 0)
         var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(run)) as? [String: Any])
@@ -560,11 +579,17 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let provider = MockScannerTmdb(movies: [:], shows: ["show": MatchInfo(kind: "tv", id: 777, title: "Show", year: "2020")], seasonCounts: [777: [1: 10]])
         var first = try await ScanPlanUpdater.scan(roots: [root], drive: MockScrapeDrive(tree: ["root": [folder], "show": [episode(1), episode(2)]]),
             store: store, tmdbProvider: provider, preflightTmdb: false)
+        let scannedSnapshot = try XCTUnwrap(first.policySnapshot)
+        var fields = scannedSnapshot.nfoFields
+        fields.plot.toggle()
+        let savedSnapshot = PlanPolicySnapshot(defaults: scannedSnapshot.defaults, nfoFields: fields)
+        first.policySnapshot = savedSnapshot
         for index in first.actions.indices { first.actions[index].selected = false }; store.savePlan(first)
         let second = try await ScanPlanUpdater.scan(roots: [root], drive: MockScrapeDrive(tree: ["root": [folder], "show": [episode(2), episode(3)]]),
             store: store, tmdbProvider: provider, preflightTmdb: false)
         XCTAssertEqual(first.id, second.id)
         XCTAssertEqual(store.plans.count, 1)
+        XCTAssertEqual(second.policySnapshot, savedSnapshot)
         XCTAssertFalse(second.actions.contains { $0.fileId == "e1" })
         XCTAssertTrue(second.actions.contains { $0.fileId == "e3" })
         XCTAssertTrue(second.actions.filter { $0.fileId == "e3" }.allSatisfy { !$0.selected })
@@ -1037,6 +1062,34 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             XCTFail("不同策略必须选择")
         } catch let conflict as ScanPolicyConflict {
             XCTAssertEqual(conflict.options.count, 3)
+            XCTAssertEqual(Set(store.plans.map(\.id)), ["left", "right"])
+        }
+    }
+
+    @MainActor
+    func testOverlappingScansWithDifferentSnapshotsAndNoTaskOverridesAskForPolicy() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PlanAndTaskStore(storageURL: dir)
+        let source = makeSamplePlan()
+        for (id, value) in [("left", true), ("right", false)] {
+            var fields = NfoFieldSelection()
+            fields.plot = value
+            var plan = ScrapePlan(id: id, accountId: "mock-scrape-acct", provider: "123", createdAt: Date(),
+                roots: [PlanRoot(folderId: id, name: id, parentId: "root")], groups: source.groups,
+                actions: source.actions, flags: [])
+            plan.policySnapshot = PlanPolicySnapshot(defaults: DefaultPolicies(), nfoFields: fields)
+            plan.reviewDisposition = "pending"
+            store.savePlan(plan)
+        }
+        let children = ["left", "right"].map { CloudEntry(fileId: $0, fileName: $0, isDir: true, parentFileId: "root") }
+        do {
+            _ = try await ScanPlanUpdater.scan(roots: [PlanRoot(folderId: "root", name: "影视", parentId: "0")],
+                drive: MockScrapeDrive(tree: ["root": children]), store: store, preflightTmdb: false)
+            XCTFail("不同计划快照必须要求选择")
+        } catch let conflict as ScanPolicyConflict {
+            XCTAssertEqual(Set(conflict.options.map(\.id)), ["left", "right", "defaults"])
+            XCTAssertEqual(conflict.options.first(where: { $0.id == "right" })?.snapshot.nfoFields.plot, false)
             XCTAssertEqual(Set(store.plans.map(\.id)), ["left", "right"])
         }
     }
