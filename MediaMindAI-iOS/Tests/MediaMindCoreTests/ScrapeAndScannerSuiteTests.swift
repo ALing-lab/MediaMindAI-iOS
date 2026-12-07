@@ -847,7 +847,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
     }
 
     @MainActor
-    func testChangedLibraryDirectoryGetsFreshIdentityAcrossRepeatedScans() async throws {
+    func testLibraryTargetStaysFrozenUntilPolicySelectionAndGetsFreshDirectoryIdentity() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = PlanAndTaskStore(storageURL: dir)
@@ -859,9 +859,18 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         AppSettings.shared.policies = policies
         let folder = CloudEntry(fileId: "movie", fileName: "Inception", isDir: true, parentFileId: "source")
         let file = CloudEntry(fileId: "video", fileName: "Inception.2010.mkv", isDir: false, size: 100, parentFileId: "movie", etag: "unchanged")
-        let drive = MockScrapeDrive(tree: ["source": [folder], "movie": [file]])
-        let provider = MockScannerTmdb(movies: ["inception": MatchInfo(kind: "movie", id: 27205, title: "盗梦空间", year: "2010")], shows: [:], seasonCounts: [:])
+        let otherFolder = CloudEntry(fileId: "other-movie", fileName: "Interstellar", isDir: true, parentFileId: "other-source")
+        let otherFile = CloudEntry(fileId: "other-video", fileName: "Interstellar.2014.mkv", isDir: false,
+            size: 200, parentFileId: "other-movie", etag: "other-video")
+        let drive = MockScrapeDrive(tree: [
+            "source": [folder], "movie": [file], "other-source": [otherFolder], "other-movie": [otherFile],
+        ])
+        let provider = MockScannerTmdb(movies: [
+            "inception": MatchInfo(kind: "movie", id: 27205, title: "盗梦空间", year: "2010"),
+            "interstellar": MatchInfo(kind: "movie", id: 157336, title: "星际穿越", year: "2014"),
+        ], shows: [:], seasonCounts: [:])
         let roots = [PlanRoot(folderId: "source", name: "电影", parentId: "0")]
+        let otherRoot = PlanRoot(folderId: "other-source", name: "另一批电影", parentId: "0")
         let first = try await ScanPlanUpdater.scan(roots: roots, drive: drive, store: store, tmdbProvider: provider, preflightTmdb: false)
         let oldDirectory = try XCTUnwrap(first.actions.first { $0.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir })
         _ = store.markExecutionStarted(first, requested: [oldDirectory.id], runId: "library-A-run")
@@ -889,13 +898,33 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertTrue(prepared.actionIds.contains(oldDirectory.id))
         policies.adaptiveTargetDirId = "library-B"; policies.adaptiveTargetDirPath = "/B"
         AppSettings.shared.policies = policies
-        var scanStore = store
-        for iteration in 0..<2 {
-            if iteration == 1 {
-                scanStore.deleteTask(id: "library-A-run")
-                scanStore = PlanAndTaskStore(storageURL: dir)
-            }
-            let refreshed = try await ScanPlanUpdater.scan(roots: roots, drive: drive, store: scanStore, tmdbProvider: provider, preflightTmdb: false)
+        let other = try await ScanPlanUpdater.scan(roots: [otherRoot], drive: drive, store: store,
+            tmdbProvider: provider, preflightTmdb: false)
+        XCTAssertEqual(other.policySnapshot?.defaults.adaptiveTargetDirId, "library-B")
+
+        let frozen = try await ScanPlanUpdater.scan(roots: roots, drive: drive, store: store,
+            tmdbProvider: provider, preflightTmdb: false)
+        let frozenDirectory = try XCTUnwrap(frozen.actions.first { $0.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir })
+        XCTAssertEqual(frozen.policySnapshot?.defaults.adaptiveTargetDirId, "library-A")
+        XCTAssertEqual(frozenDirectory.parentId, "library-A")
+        XCTAssertEqual(frozenDirectory.id, oldDirectory.id)
+
+        let combinedRoots = roots + [otherRoot]
+        let choice: String
+        do {
+            _ = try await ScanPlanUpdater.scan(roots: combinedRoots, drive: drive, store: store,
+                tmdbProvider: provider, preflightTmdb: false)
+            XCTFail("合并不同归档目标的计划前应要求选择策略")
+            return
+        } catch let conflict as ScanPolicyConflict {
+            XCTAssertEqual(Set(store.plans.map(\.id)), [first.id, other.id])
+            let useDefaults = try XCTUnwrap(conflict.options.first { $0.id == "defaults" })
+            XCTAssertEqual(useDefaults.snapshot.defaults.adaptiveTargetDirId, "library-B")
+            choice = useDefaults.id
+        }
+
+        func assertNewDirectoryScope(_ refreshed: ScrapePlan) throws {
+            XCTAssertEqual(refreshed.policySnapshot?.defaults.adaptiveTargetDirId, "library-B")
             let directory = try XCTUnwrap(refreshed.actions.first { $0.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir })
             XCTAssertEqual(directory.parentId, "library-B")
             XCTAssertNotEqual(directory.id, oldDirectory.id)
@@ -908,7 +937,18 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             XCTAssertTrue(refreshed.actions.allSatisfy { $0.destRef.map { actionIds.contains($0) } ?? true })
             XCTAssertTrue(refreshed.groups.allSatisfy { Set($0.actionIds).isSubset(of: actionIds) })
         }
-        XCTAssertEqual(scanStore.plans.count, 1)
+
+        let switched = try await ScanPlanUpdater.scan(roots: combinedRoots, drive: drive, policyChoice: choice,
+            store: store, tmdbProvider: provider, preflightTmdb: false)
+        XCTAssertEqual(switched.id, first.id)
+        try assertNewDirectoryScope(switched)
+
+        store.deleteTask(id: "library-A-run")
+        let reloadedStore = PlanAndTaskStore(storageURL: dir)
+        let rescanned = try await ScanPlanUpdater.scan(roots: combinedRoots, drive: drive, store: reloadedStore,
+            tmdbProvider: provider, preflightTmdb: false)
+        try assertNewDirectoryScope(rescanned)
+        XCTAssertEqual(reloadedStore.plans.count, 1)
     }
 
     func testQueuedScopeGainsOnlyDirectoryDependenciesAtStart() throws {
