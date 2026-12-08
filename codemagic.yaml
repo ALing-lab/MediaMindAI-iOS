@@ -1,0 +1,37 @@
+# Codemagic CI — backup lane mirroring .github/workflows/ios.yml
+# (swift test -> unsigned xcodebuild -> unsigned IPA artifact).
+# Requires the app to be added in Codemagic with this repo connected;
+# the free personal plan provides 500 macOS M2 minutes/month.
+workflows:
+  ios-unsigned-ipa:
+    name: iOS Unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    working_directory: MediaMindAI-iOS
+    environment:
+      xcode: latest
+    triggering:
+      events:
+        - push
+    scripts:
+      - name: Core logic tests (SwiftPM)
+        script: swift test
+      - name: Build unsigned app
+        script: |
+          xcodebuild build \
+            -project MediaMindAI.xcodeproj \
+            -scheme MediaMindAI \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO
+      - name: Package unsigned IPA
+        script: |
+          mkdir Payload
+          cp -r build/Build/Products/Release-iphoneos/*.app Payload/
+          zip -r MediaMindAI-unsigned.ipa Payload
+    artifacts:
+      # Primary: relative to the repository root (Codemagic's documented
+      # artifact base). Fallback: relative to the workflow working_directory.
+      - MediaMindAI-iOS/MediaMindAI-unsigned.ipa
+      - MediaMindAI-unsigned.ipa
