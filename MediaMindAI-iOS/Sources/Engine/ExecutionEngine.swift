@@ -398,8 +398,8 @@ public final class ExecutionEngine {
         let prepared = try Self.preparedExecution(plan: source, actionIds: needed, appliedDirectoryIds: applied)
         guard !prepared.actionIds.isEmpty else { throw DriveError.invalidInput("所选操作已完成，没有新的可执行操作") }
         var frozen = prepared.plan
-        if let parent = parentAttempt, var captured = parent.executionSnapshot, let reused = parent.reusedDirectoryActions {
-            captured.actions += reused
+        if let parent = parentAttempt, var captured = parent.executionSnapshot {
+            captured.actions += parent.reusedDirectoryActions ?? []
             // Validate and preserve the earlier target and reused mkdir definitions after expanding dependencies.
             frozen = try Self.retryPlan(frozen, captured: captured, actionIds: prepared.scopeIds.sorted())
         } else if retryOfRunId == nil {

@@ -32,16 +32,6 @@ public struct DefaultPolicyScreen: View {
     @State private var showDestinationPicker: Bool = false
     @State private var nfoSheetTitle: String? = nil
     @State private var nfoSheetIsEpisode: Bool = false
-    private enum PolicyLayerMode {
-        case global
-        case task
-        case film(title: String, isTv: Bool, taskOverride: PolicyOverride?)
-    }
-
-    @State private var draftPolicies: DefaultPolicies
-    @State private var hasOverride: Bool
-    private let layerMode: PolicyLayerMode
-    private let onOverrideChange: ((PolicyOverride?) -> Void)?
 
     private let tmdbStyles: [(value: String, label: String)] = [
         ("{tmdb-id}", "{tmdb-842675}"),
@@ -67,128 +57,12 @@ public struct DefaultPolicyScreen: View {
         ("none", "无（保持原语言）"),
     ]
 
-    private let planDefaults: DefaultPolicies
-    private let fullFileSeparator: Bool
-
-    public init(
-        initialCategory: PolicyCategory = .organize,
-        taskOverride: PolicyOverride? = nil,
-        planSnapshot: PlanPolicySnapshot? = nil,
-        onTaskOverrideChange: ((PolicyOverride?) -> Void)? = nil
-    ) {
+    public init(initialCategory: PolicyCategory = .organize) {
         self._category = State(initialValue: initialCategory)
-        let base = planSnapshot?.defaults ?? AppSettings.shared.policies
-        self.planDefaults = base
-        self.fullFileSeparator = planSnapshot.map { $0.fullFileSeparator == true } ?? true
-        self._draftPolicies = State(initialValue: base.applying(taskOverride))
-        self._hasOverride = State(initialValue: taskOverride != nil)
-        self.layerMode = onTaskOverrideChange != nil ? .task : .global
-        self.onOverrideChange = onTaskOverrideChange
     }
 
-    /// 第 3 层（影片级 · 最高优先）完整策略页：继承「任务策略 > 全局策略」，所有修改实时生成差量覆盖。
-    public init(
-        initialCategory: PolicyCategory = .organize,
-        filmTitle: String,
-        filmIsTv: Bool,
-        taskOverride: PolicyOverride?,
-        filmOverride: PolicyOverride?,
-        planSnapshot: PlanPolicySnapshot? = nil,
-        onFilmOverrideChange: @escaping (PolicyOverride?) -> Void
-    ) {
-        let safeCategory: PolicyCategory = (!filmIsTv && initialCategory == .episode) ? .organize : initialCategory
-        self._category = State(initialValue: safeCategory)
-        self._organizeIsTv = State(initialValue: filmIsTv)
-        self._scrapeIsTv = State(initialValue: filmIsTv)
-        let defaults = planSnapshot?.defaults ?? AppSettings.shared.policies
-        self.planDefaults = defaults
-        self.fullFileSeparator = planSnapshot.map { $0.fullFileSeparator == true } ?? true
-        let base = defaults.applying(taskOverride)
-        self._draftPolicies = State(initialValue: base.applying(filmOverride))
-        self._hasOverride = State(initialValue: filmOverride != nil)
-        self.layerMode = .film(title: filmTitle, isTv: filmIsTv, taskOverride: taskOverride)
-        self.onOverrideChange = onFilmOverrideChange
-    }
-
-    private var basePoliciesForLayer: DefaultPolicies {
-        switch layerMode {
-        case .global:
-            return settings.policies
-        case .task:
-            return planDefaults
-        case .film(_, _, let taskOverride):
-            return planDefaults.applying(taskOverride)
-        }
-    }
-
-    private var isScopedOverride: Bool {
-        if case .global = layerMode { return false }
-        return true
-    }
-
-    private var availableCategories: [PolicyCategory] {
-        if case .film(_, let isTv, _) = layerMode, !isTv {
-            return [.organize, .scrape]
-        }
-        return PolicyCategory.allCases
-    }
-
-    private var layerFooterText: String {
-        switch layerMode {
-        case .global:
-            return "新扫描使用当前默认规则。已有预览的整理和刮削选项沿用原计划规则。"
-        case .task:
-            return "当前为任务策略（第 2 层）：仅覆盖本次识别任务，不影响全局默认设置，所有修改实时生效。"
-        case .film(let title, _, let taskOverride):
-            let display = title.isEmpty ? "当前作品" : "「\(title)」"
-            let parentName = taskOverride != nil ? "任务策略（第 2 层）与全局策略（第 1 层）" : "全局默认策略（第 1 层）"
-            return "当前为影片策略（第 3 层 · 最高优先）：仅覆盖\(display)，优先于\(parentName)，所有修改实时生效。"
-        }
-    }
-
-    private var layerNavigationTitle: String {
-        switch layerMode {
-        case .global:
-            return category.title
-        case .task:
-            return "任务策略"
-        case .film(let title, _, _):
-            return title.isEmpty ? "影片策略" : "影片策略 · \(title)"
-        }
-    }
-
-    private var restoreButtonTitle: String {
-        switch layerMode {
-        case .global: return "恢复本页默认值"
-        case .task: return "恢复本计划默认"
-        case .film(_, _, let taskOverride):
-            return taskOverride != nil ? "恢复继承任务策略" : "恢复继承上层策略"
-        }
-    }
-
-    private var currentPolicies: DefaultPolicies {
-        isScopedOverride ? draftPolicies : settings.policies
-    }
-
-    private var policiesBinding: Binding<DefaultPolicies> {
-        if isScopedOverride {
-            return Binding(
-                get: { draftPolicies },
-                set: { updated in
-                    draftPolicies = updated
-                    let diff = updated.diffOverride(from: basePoliciesForLayer)
-                    if diff == PolicyOverride() {
-                        hasOverride = false
-                        onOverrideChange?(nil)
-                    } else {
-                        hasOverride = true
-                        onOverrideChange?(diff)
-                    }
-                }
-            )
-        }
-        return $settings.policies
-    }
+    private var currentPolicies: DefaultPolicies { settings.policies }
+    private var policiesBinding: Binding<DefaultPolicies> { $settings.policies }
 
     private var activeNamingBinding: Binding<MediaNamingPrefs> {
         organizeIsTv ? policiesBinding.tvNaming : policiesBinding.movieNaming
@@ -202,7 +76,7 @@ public struct DefaultPolicyScreen: View {
         Form {
             Section {
                 Picker("策略分类", selection: $category) {
-                    ForEach(availableCategories) { cat in
+                    ForEach(PolicyCategory.allCases) { cat in
                         Text(cat.title).tag(cat)
                     }
                 }
@@ -210,7 +84,7 @@ public struct DefaultPolicyScreen: View {
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets())
             } footer: {
-                Text(layerFooterText)
+                Text("新扫描使用当前默认规则。已有预览的整理和刮削选项沿用原计划规则。")
             }
 
             switch category {
@@ -222,28 +96,15 @@ public struct DefaultPolicyScreen: View {
                 episodeSections
             }
 
-            if isScopedOverride {
-                if hasOverride {
-                    Section {
-                        Button(restoreButtonTitle, role: .destructive) {
-                            draftPolicies = basePoliciesForLayer
-                            hasOverride = false
-                            onOverrideChange?(nil)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .center)
-                    }
+            Section {
+                Button("恢复本页默认值", role: .destructive) {
+                    resetCurrentCategory()
                 }
-            } else {
-                Section {
-                    Button("恢复本页默认值", role: .destructive) {
-                        resetCurrentCategory()
-                    }
-                    .frame(maxWidth: .infinity, alignment: .center)
-                }
+                .frame(maxWidth: .infinity, alignment: .center)
             }
         }
         .softTopScrollEdge()
-        .navigationTitle(layerNavigationTitle)
+        .navigationTitle(category.title)
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showDestinationPicker) {
             if let acct = AccountStore.shared.activeAccount {
@@ -274,36 +135,22 @@ public struct DefaultPolicyScreen: View {
     @ViewBuilder
     private var organizeSections: some View {
         Section {
-            if !isScopedOverride {
-                Toggle("启用文件与目录整理", isOn: policiesBinding.organizeEnabled)
-            } else if !basePoliciesForLayer.organizeEnabled {
-                Label("此计划未启用文件与目录整理。可在设置中开启整理后创建新计划。", systemImage: "info.circle")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
+            Toggle("启用文件与目录整理", isOn: policiesBinding.organizeEnabled)
             Toggle("文件重命名", isOn: policiesBinding.renameFiles)
             Toggle("文件夹重命名", isOn: policiesBinding.renameFolders)
-            if !isScopedOverride {
-                Toggle("整理季目录", isOn: policiesBinding.seasonFolders)
-            }
+            Toggle("整理季目录", isOn: policiesBinding.seasonFolders)
         } header: {
             Text("整理开关")
         } footer: {
-            if !isScopedOverride {
-                Text("关闭季目录时，依赖该目录的移动和素材操作也会关闭。")
-            }
+            Text("关闭季目录时，依赖该目录的移动和素材操作也会关闭。")
         }
 
         Section("实时命名预览") {
-            if case .film = layerMode {
-                EmptyView()
-            } else {
-                Picker("预览类型", selection: $organizeIsTv) {
-                    Text("电影").tag(false)
-                    Text("剧集").tag(true)
-                }
-                .pickerStyle(.segmented)
+            Picker("预览类型", selection: $organizeIsTv) {
+                Text("电影").tag(false)
+                Text("剧集").tag(true)
             }
+            .pickerStyle(.segmented)
 
             let prefs = organizeIsTv ? currentPolicies.tvNaming : currentPolicies.movieNaming
             VStack(spacing: 12) {
@@ -320,8 +167,7 @@ public struct DefaultPolicyScreen: View {
                     posterLetter: organizeIsTv ? "爱" : "流",
                     posterPath: organizeIsTv ? "/65VjxRnfqguutyL7LdOEQ3UcCUF.jpg" : "/tXuQCgx69DxVgeTsU0TkruR3i9O.jpg",
                     before: prefs.previewFile(isTv: organizeIsTv, renameFiles: false),
-                    after: prefs.previewFile(isTv: organizeIsTv, renameFiles: currentPolicies.renameFiles,
-                        fullFileSeparator: fullFileSeparator),
+                    after: prefs.previewFile(isTv: organizeIsTv, renameFiles: currentPolicies.renameFiles, fullFileSeparator: true),
                     isFolder: false
                 )
             }
@@ -371,44 +217,42 @@ public struct DefaultPolicyScreen: View {
             }
         }
 
-        if !isScopedOverride {
-            Section {
-                Toggle("启用自定义归档目标库", isOn: policiesBinding.adaptiveDirectory)
-                if currentPolicies.adaptiveDirectory {
-                    Button {
-                        showDestinationPicker = true
-                    } label: {
-                        HStack {
-                            Text("目标媒体库目录").foregroundStyle(.primary)
-                            Spacer()
-                            Text(currentPolicies.adaptiveTargetDirPath.isEmpty ? "点击选择" : currentPolicies.adaptiveTargetDirPath)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Image(systemName: "chevron.right")
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
-                    .disabled(AccountStore.shared.activeAccount == nil)
-
-                    if !currentPolicies.adaptiveTargetDirId.isEmpty {
-                        Button("清除已选目标目录", role: .destructive) {
-                            var next = policiesBinding.wrappedValue
-                            next.adaptiveTargetDirId = ""
-                            next.adaptiveTargetDirPath = ""
-                            policiesBinding.wrappedValue = next
-                        }
+        Section {
+            Toggle("启用自定义归档目标库", isOn: policiesBinding.adaptiveDirectory)
+            if currentPolicies.adaptiveDirectory {
+                Button {
+                    showDestinationPicker = true
+                } label: {
+                    HStack {
+                        Text("目标媒体库目录").foregroundStyle(.primary)
+                        Spacer()
+                        Text(currentPolicies.adaptiveTargetDirPath.isEmpty ? "点击选择" : currentPolicies.adaptiveTargetDirPath)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Image(systemName: "chevron.right")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
                     }
                 }
-                Toggle("确定重复项自动移入保留区", isOn: policiesBinding.autoMoveConfirmedDuplicates)
-            } header: {
-                Text("目标库归档与重复处理")
-            } footer: {
-                Text(AccountStore.shared.activeAccount == nil
-                     ? "请先在「网盘账号」中登录一个账号，再选择自定义归档目标目录。"
-                     : "开启目标库归档后，整理完成的作品将按标准分类目录归档至指定根目录；疑似重复仍默认原位保留。")
+                .disabled(AccountStore.shared.activeAccount == nil)
+
+                if !currentPolicies.adaptiveTargetDirId.isEmpty {
+                    Button("清除已选目标目录", role: .destructive) {
+                        var next = policiesBinding.wrappedValue
+                        next.adaptiveTargetDirId = ""
+                        next.adaptiveTargetDirPath = ""
+                        policiesBinding.wrappedValue = next
+                    }
+                }
             }
+            Toggle("确定重复项自动移入保留区", isOn: policiesBinding.autoMoveConfirmedDuplicates)
+        } header: {
+            Text("目标库归档与重复处理")
+        } footer: {
+            Text(AccountStore.shared.activeAccount == nil
+                 ? "请先在「网盘账号」中登录一个账号，再选择自定义归档目标目录。"
+                 : "开启目标库归档后，整理完成的作品将按标准分类目录归档至指定根目录；疑似重复仍默认原位保留。")
         }
     }
 
@@ -417,13 +261,7 @@ public struct DefaultPolicyScreen: View {
     @ViewBuilder
     private var scrapeSections: some View {
         Section {
-            if !isScopedOverride {
-                Toggle("启用海报与 NFO 刮削", isOn: policiesBinding.scrapeEnabled)
-            } else if !currentPolicies.scrapeEnabled {
-                Label("此计划未启用刮削。可在设置中开启刮削后创建新计划。", systemImage: "info.circle")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
+            Toggle("启用海报与 NFO 刮削", isOn: policiesBinding.scrapeEnabled)
             if currentPolicies.scrapeEnabled {
                 Picker("刮削模式", selection: policiesBinding.fullScrape) {
                     Text("只刮削缺失文件").tag(false)
@@ -457,18 +295,14 @@ public struct DefaultPolicyScreen: View {
             }
 
             Section {
-                if case .film = layerMode {
-                    EmptyView()
-                } else {
-                    Picker("素材类型", selection: $scrapeIsTv) {
-                        Text("剧集").tag(true)
-                        Text("电影").tag(false)
-                    }
-                    .pickerStyle(.segmented)
+                Picker("素材类型", selection: $scrapeIsTv) {
+                    Text("剧集").tag(true)
+                    Text("电影").tag(false)
                 }
+                .pickerStyle(.segmented)
 
                 Toggle(scrapeIsTv ? "剧 NFO" : "电影 NFO", isOn: activeMediaDefaultsBinding.nfo)
-                if !isScopedOverride && activeMediaDefaultsBinding.wrappedValue.nfo {
+                if activeMediaDefaultsBinding.wrappedValue.nfo {
                     Button {
                         nfoSheetTitle = scrapeIsTv ? "剧 NFO 基础信息设置" : "电影 NFO 基础信息设置"
                         nfoSheetIsEpisode = false
@@ -503,7 +337,7 @@ public struct DefaultPolicyScreen: View {
                 }
                 Section("集素材设置") {
                     Toggle("集 NFO", isOn: policiesBinding.episodeNfo)
-                    if !isScopedOverride && currentPolicies.episodeNfo {
+                    if currentPolicies.episodeNfo {
                         Button {
                             nfoSheetTitle = "集 NFO 基础信息设置"
                             nfoSheetIsEpisode = true
@@ -558,23 +392,16 @@ public struct DefaultPolicyScreen: View {
             }
         }
 
-        if !isScopedOverride {
-            Section {
-                Toggle("合并同系列（电影合集 / 同剧多季）", isOn: policiesBinding.mergeSeries)
-            } header: {
-                Text("同系列归并")
-            } footer: {
-                Text("开启后：同系列电影归并至带 {tmdb-collection-ID} 的系列目录，不同位置的同剧多季归并至主剧目录并保留实际季号。")
+        Section {
+            Toggle("合并同系列", isOn: policiesBinding.mergeSeries)
+            if currentPolicies.mergeSeries {
+                Toggle("归并电影合集", isOn: policiesBinding.mergeMovieSeries)
+                Toggle("归并同剧多季", isOn: policiesBinding.mergeTvSeries)
             }
-        } else if case .task = layerMode, planDefaults.mergeSeries {
-            Section {
-                Toggle("合并同系列（电影）", isOn: policiesBinding.mergeMovieSeries)
-                Toggle("合并同系列（剧集）", isOn: policiesBinding.mergeTvSeries)
-            } header: {
-                Text("同系列归并")
-            } footer: {
-                Text("可分别控制本次任务中同系列电影合集与跨目录同剧多季是否自动归并。")
-            }
+        } header: {
+            Text("同系列归并")
+        } footer: {
+            Text("同系列电影可归并到合集目录，分散在各目录的同剧多季可归并到主剧目录并保留季号。")
         }
     }
 
@@ -619,6 +446,8 @@ public struct DefaultPolicyScreen: View {
         case .episode:
             settings.policies.episodeStrategy = initial.episodeStrategy
             settings.policies.mergeSeries = initial.mergeSeries
+            settings.policies.mergeMovieSeries = initial.mergeMovieSeries
+            settings.policies.mergeTvSeries = initial.mergeTvSeries
         case .organize:
             settings.policies.organizeEnabled = initial.organizeEnabled
             settings.policies.renameFiles = initial.renameFiles
@@ -641,6 +470,121 @@ public struct DefaultPolicyScreen: View {
             settings.policies.episodeThumb = initial.episodeThumb
             settings.nfoFields = NfoFieldSelection()
         }
+    }
+}
+
+struct FilmPolicyScreen: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var overrides: FilmOverride
+    @State private var showRestoreConfirmation = false
+    @State private var saveError: String?
+
+    private let title: String
+    private let isTv: Bool
+    private let baseline: DefaultPolicies
+    private let save: (PolicyOverride?, PolicyOverride?) throws -> Void
+
+    init(group: PlanGroup, snapshot: PlanPolicySnapshot,
+         save: @escaping (PolicyOverride?, PolicyOverride?) throws -> Void) {
+        self.title = group.title.isEmpty ? group.folderName : group.title
+        self.isTv = group.kind == "tv"
+        self.save = save
+        self._overrides = State(initialValue: FilmOverride(group.policyOverride))
+        self.baseline = snapshot.defaults
+    }
+
+    private var effective: DefaultPolicies { baseline.applying(overrides.policy) }
+
+    private var policies: Binding<DefaultPolicies> {
+        Binding(
+            get: { effective },
+            set: { updated in
+                var edited = overrides
+                edited.updateAssets(updated, baseline: baseline, isTv: isTv)
+                apply(edited)
+            }
+        )
+    }
+
+    private var media: Binding<MediaDefaults> { isTv ? policies.tv : policies.movie }
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("刮削素材", isOn: policies.scrapeEnabled)
+            } header: {
+                if !title.isEmpty { Text(title) }
+            } footer: {
+                Text("关闭后停止写入 NFO 和下载图片，仍可按计划整理和归档。")
+            }
+
+            if effective.scrapeEnabled {
+                Section("作品素材") {
+                    Toggle("NFO", isOn: media.nfo)
+                    Toggle("海报", isOn: media.poster)
+                    Toggle("背景图", isOn: media.fanart)
+                    Toggle("透明 Logo", isOn: media.logo)
+                }
+                if isTv {
+                    Section("季与分集素材") {
+                        Toggle("季海报", isOn: policies.seasonPoster)
+                        Toggle("单集 NFO", isOn: policies.episodeNfo)
+                        Toggle("单集缩略图", isOn: policies.episodeThumb)
+                    }
+                }
+            }
+
+            if overrides.policy != nil {
+                Section {
+                    if overrides.legacyOverride != nil {
+                        Label("含旧版自定义", systemImage: "slider.horizontal.3")
+                            .foregroundStyle(.secondary)
+                    }
+                    Button("恢复本计划默认", role: .destructive) {
+                        showRestoreConfirmation = true
+                    }
+                }
+            }
+        }
+        .softTopScrollEdge()
+        .navigationTitle("作品设置")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("完成") { dismiss() }
+            }
+        }
+        .confirmationDialog("恢复本计划默认", isPresented: $showRestoreConfirmation, titleVisibility: .visible) {
+            Button("恢复默认", role: .destructive) { apply(FilmOverride()) }
+        } message: {
+            Text("此作品将使用计划保存的命名和刮削规则。已确认的识别与剧集组会保留。")
+        }
+        .alert("作品设置未保存", isPresented: Binding(
+            get: { saveError != nil },
+            set: { if !$0 { saveError = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(saveError ?? "")
+        }
+    }
+
+    private func apply(_ updated: FilmOverride) {
+        guard updated != overrides else { return }
+        do {
+            try save(updated.policy, overrides.policy)
+            overrides = updated
+        } catch {
+            saveError = error.localizedDescription
+        }
+    }
+}
+
+extension PlanGroup {
+    var filmPolicyBadge: String? {
+        let override = FilmOverride(policyOverride)
+        if override.legacyOverride != nil { return "含旧版自定义" }
+        return override.policy == nil ? nil : "已自定义"
     }
 }
 

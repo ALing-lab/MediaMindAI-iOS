@@ -143,6 +143,47 @@ final class Batch1ScrapeTests: XCTestCase {
         return ScrapePlan(id: "episode-plan", accountId: "a", provider: "webdav", createdAt: Date(), roots: [], groups: [group], actions: actions, flags: [])
     }
 
+    func testFilmScrapingSwitchPreservesNamesAndMovesAndKeepsSeasonPosterIndependent() throws {
+        let file = makeAction(id: "file", op: "rename", fileId: "/show/01.mkv", parentId: "/show",
+            oldName: "01.mkv", newName: "人工命名.S01E01.mkv", season: 1, episode: 1)
+        let move = makeAction(id: "archive", op: "move", fileId: "/show", destParentId: "/library", kind: "folder")
+        let poster = makeAction(id: "poster", op: "artwork", oldName: "", newName: "poster.jpg", kind: "image", selected: false, enabled: false)
+        let seasonPoster = makeAction(id: "season-poster", op: "artwork", oldName: "", newName: "season01-poster.jpg",
+            kind: "image", season: 1, selected: false, enabled: false)
+        var plan = episodeAssetPlan(actions: [file, move, poster, seasonPoster])
+        var defaults = DefaultPolicies()
+        defaults.scrapeEnabled = false
+        defaults.episodeNfo = false
+        defaults.episodeThumb = false
+        defaults.seasonPoster = true
+        let baseline = PlanPolicySnapshot(defaults: defaults, nfoFields: NfoFieldSelection())
+        plan.policySnapshot = baseline
+        let work = PolicyOverride(scrapeEnabled: true, tvAssets: MediaPolicyOverride(poster: false))
+        let enabled = plan.editingFilmPolicy(groupId: "g1", override: work, fallback: baseline)
+        XCTAssertEqual(enabled.actions.first { $0.id == file.id }, file)
+        XCTAssertEqual(enabled.actions.first { $0.id == move.id }, move)
+        XCTAssertEqual(enabled.actions.first { $0.id == poster.id }?.enabled, false)
+        XCTAssertEqual(enabled.actions.first { $0.id == seasonPoster.id }?.enabled, true)
+        XCTAssertEqual(enabled.actions.first { $0.id == seasonPoster.id }?.selected, true)
+
+        let restored = enabled.editingFilmPolicy(groupId: "g1", override: nil, fallback: baseline)
+        XCTAssertNil(restored.groups.first?.policyOverride)
+        XCTAssertEqual(restored.actions.first { $0.id == file.id }, file)
+        XCTAssertEqual(restored.actions.first { $0.id == move.id }, move)
+        XCTAssertTrue(restored.actions.filter { $0.op == "artwork" }.allSatisfy { !$0.enabled && !$0.selected })
+    }
+
+    func testSeriesGroupingPreservesDifferentWorkOverrides() {
+        var plan = episodeAssetPlan(actions: [])
+        plan.groups[0].policyOverride = PolicyOverride(imageQuality: .compact)
+        plan.groups.append(PlanGroup(id: "g2", kind: "tv", tmdbId: 1399, title: "Show", year: "2020",
+            posterPath: nil, folderId: "/show2", folderName: "Show 2", folderNewName: nil, rating: nil,
+            confidence: nil, note: nil, warn: nil, actionIds: []))
+        let result = SeriesMerger.mergeIfEnabled(plan, enabled: true, appendTag: false)
+        XCTAssertEqual(result.groups, plan.groups)
+        XCTAssertTrue(result.actions.isEmpty)
+    }
+
     func testEpisodePolicyCreatesMissingAssetsAndTracksDisabledOrganizing() throws {
         let video = makeAction(id: "video", op: "rename", fileId: "/show/S01E01.mkv", parentId: "/show",
             oldName: "S01E01.mkv", newName: "Show.S01E01.mkv", season: 1, episode: 1)

@@ -15,10 +15,14 @@ private final class MockCloudDrive: CloudDrive, @unchecked Sendable {
     var renamed: [(String, String)] = []
     var moved: [(String, String)] = []
     var trashed: [String] = []
+    var unreadableFolder: String?
     var listingByFolder: [String: [CloudEntry]] = [:]
 
     func ping() async -> Bool { true }
-    func list(folderId: String) async throws -> [CloudEntry] { listingByFolder[folderId] ?? [] }
+    func list(folderId: String) async throws -> [CloudEntry] {
+        if folderId == unreadableFolder { throw DriveError.network("分类目录暂不可读") }
+        return listingByFolder[folderId] ?? []
+    }
     func mkdir(parentId: String, name: String) async throws -> String {
         let p = DrivePaths.join(parent: parentId, name: name)
         callOrder.append("mkdir:\(p)")
@@ -300,6 +304,16 @@ final class MediaMindCoreTests: XCTestCase {
         let out = await AdaptiveDirectoryPlanner.apply(plan: plan, policies: policies, drive: drive)
         XCTAssertEqual(out.actions.filter { $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove }.count, 1)
         XCTAssertTrue(out.flags.contains { $0.contains("Existing (2020)") && $0.contains("留在原地") })
+
+        drive.unreadableFolder = "/Library/电影"
+        let unavailable = await AdaptiveDirectoryPlanner.apply(plan: plan, policies: policies, drive: drive)
+        XCTAssertTrue(unavailable.actions.isEmpty)
+        XCTAssertEqual(unavailable.flags.filter { $0.contains("无法读取") }.count, 1)
+
+        drive.listingByFolder["/Library"] = [CloudEntry(fileId: "/Library/电影", fileName: "电影", isDir: false)]
+        let occupied = await AdaptiveDirectoryPlanner.apply(plan: plan, policies: policies, drive: drive)
+        XCTAssertTrue(occupied.actions.isEmpty)
+        XCTAssertEqual(occupied.flags.filter { $0.contains("名称冲突") }.count, 1)
     }
 
     func testCertPinningNormalizationAndFingerprint() {

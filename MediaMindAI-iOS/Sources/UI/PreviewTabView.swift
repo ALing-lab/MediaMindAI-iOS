@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// 识别结果预览页（1:1 对标 Android ScrapeScreens + FilmPolicySheets：任务级第 2 层策略 + 影片级第 3 层策略实时重算 + 冲突预警 + 批量手动修正 + 保留区）。
+/// 识别结果预览、作品策略调整、冲突预警、批量手动修正与保留区。
 public struct PreviewTabView: View {
     public let onStartExecution: () -> Void
     private let planId: String
@@ -30,13 +30,11 @@ public struct PreviewTabView: View {
     @State private var strategyLoadEpoch = 0
     @State private var strategyApplying = false
     @State private var strategyError: String?
-    @State private var showTaskPolicySheet = false
     @State private var filterKind: PreviewFilterKind = .all
     @State private var categoryToggleSelected = false
     @State private var groupBySource = false
-    @State private var editingAssetsGroup: PlanGroup?
     @State private var searchQuery = ""
-    @State private var editingFilmPolicyGroup: PlanGroup?
+    @State private var filmPolicyRequest: FilmPolicyRequest?
     @State private var batchSelectedManualIds: Set<String> = []
     @State private var errorMsg: String?
 
@@ -145,66 +143,10 @@ public struct PreviewTabView: View {
                     }
                 )
             }
-            .sheet(isPresented: $showTaskPolicySheet) {
-                if let plan = activePlan {
-                    NavigationStack {
-                        let snapshot = plan.policySnapshot ?? PlanPolicySnapshot.capture()
-                        DefaultPolicyScreen(
-                            initialCategory: .organize,
-                            taskOverride: plan.taskPolicy,
-                            planSnapshot: snapshot
-                        ) { updated in
-                            applyTaskPolicy(updated, snapshot: snapshot)
-                        }
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("完成") { showTaskPolicySheet = false }
-                            }
-                        }
-                    }
-                }
-            }
-            .sheet(item: $editingAssetsGroup) { grp in
-                if let plan = activePlan {
-                    NavigationStack {
-                        let snapshot = plan.policySnapshot ?? PlanPolicySnapshot.capture()
-                        DefaultPolicyScreen(
-                            initialCategory: .scrape,
-                            filmTitle: grp.title.isEmpty ? grp.folderName : grp.title,
-                            filmIsTv: grp.kind == "tv",
-                            taskOverride: plan.taskPolicy,
-                            filmOverride: grp.policyOverride,
-                            planSnapshot: snapshot
-                        ) { override in
-                            applyFilmPolicy(groupId: grp.id, override: override, snapshot: snapshot)
-                        }
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("完成") { editingAssetsGroup = nil }
-                            }
-                        }
-                    }
-                }
-            }
-            .sheet(item: $editingFilmPolicyGroup) { grp in
-                if let plan = activePlan {
-                    NavigationStack {
-                        let snapshot = plan.policySnapshot ?? PlanPolicySnapshot.capture()
-                        DefaultPolicyScreen(
-                            initialCategory: .organize,
-                            filmTitle: grp.title.isEmpty ? grp.folderName : grp.title,
-                            filmIsTv: grp.kind == "tv",
-                            taskOverride: plan.taskPolicy,
-                            filmOverride: grp.policyOverride,
-                            planSnapshot: snapshot
-                        ) { updated in
-                            applyFilmPolicy(groupId: grp.id, override: updated, snapshot: snapshot)
-                        }
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("完成") { editingFilmPolicyGroup = nil }
-                            }
-                        }
+            .sheet(item: $filmPolicyRequest) { request in
+                NavigationStack {
+                    FilmPolicyScreen(group: request.group, snapshot: request.baseline) { override, previous in
+                        try applyFilmPolicy(request, override: override, previous: previous)
                     }
                 }
             }
@@ -308,7 +250,6 @@ public struct PreviewTabView: View {
                             MediaGroupCardRow(
                                 group: group,
                                 actions: groupActions,
-                                hasTaskOverride: plan.taskPolicy != nil,
                                 hasArchiveTarget: plan.hasConfiguredArchiveTarget,
                                 isManualMode: manualTab,
                                 isBatchSelected: batchSelectedManualIds.contains(group.id),
@@ -335,10 +276,7 @@ public struct PreviewTabView: View {
                                             presentRematch(groups: [latest])
                                         },
                                         onEditPolicy: {
-                                            editingFilmPolicyGroup = activePlan?.groups.first(where: { $0.id == group.id }) ?? group
-                                        },
-                                        onEditAssets: {
-                                            editingAssetsGroup = activePlan?.groups.first(where: { $0.id == group.id }) ?? group
+                                            presentFilmPolicy(groupId: group.id)
                                         },
                                         onEditEpisodeStrategy: group.kind == "tv" ? {
                                             let latest = activePlan?.groups.first(where: { $0.id == group.id }) ?? group
@@ -395,68 +333,45 @@ public struct PreviewTabView: View {
             .padding()
             .background(.bar)
         } else if !manualTab {
-            HStack(spacing: 12) {
-                Button {
-                    showTaskPolicySheet = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(MMTheme.accent)
-                        Text("任务策略")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(Color(.label))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 38)
-                    .background(Color(.secondarySystemGroupedBackground), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8))
-                    .shadow(color: .black.opacity(0.05), radius: 6, y: 2)
+            Button {
+                execute(plan: plan)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: ExecutionEngine.shared.isRunning ? "text.badge.plus" : "play.fill")
+                    Text(ExecutionEngine.shared.isRunning ? "加入队列" : "立即执行")
                 }
-                .buttonStyle(.plain)
-
-                Button {
-                    execute(plan: plan)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: ExecutionEngine.shared.isRunning ? "text.badge.plus" : "play.fill")
-                        Text(ExecutionEngine.shared.isRunning ? "加入队列" : "立即执行")
-                    }
-                    .font(.footnote.weight(.semibold))
-                    .frame(maxWidth: .infinity).frame(height: 38)
-                    .foregroundStyle(.white).background(MMTheme.accent, in: Capsule())
-                    .shadow(color: MMTheme.accent.opacity(0.28), radius: 8, y: 3)
-                }
-                .buttonStyle(.plain)
-                .disabled(selectedCount == 0)
-                .opacity(selectedCount == 0 ? 0.5 : 1)
+                .font(.footnote.weight(.semibold))
+                .frame(maxWidth: .infinity).frame(height: 38)
+                .foregroundStyle(.white).background(MMTheme.accent, in: Capsule())
+                .shadow(color: MMTheme.accent.opacity(0.28), radius: 8, y: 3)
             }
+            .buttonStyle(.plain)
+            .disabled(selectedCount == 0)
+            .opacity(selectedCount == 0 ? 0.5 : 1)
             .padding(.horizontal, 20)
             .padding(.vertical, 8)
             .background(.bar)
         }
     }
 
-    private func applyTaskPolicy(_ override: PolicyOverride?, snapshot: PlanPolicySnapshot) {
-        guard let activePlan else { return }
-        var plan = activePlan.withPolicySnapshot(snapshot)
-        let global = plan.policySnapshot?.defaults ?? snapshot.defaults
-        plan.taskPolicy = override
-        plan = PolicyResolver.applyOverrides(to: plan, global: global)
-        let mergeEnabled = plan.taskPolicy?.mergeSeries ?? global.mergeSeries
-        let mergeMovies = plan.taskPolicy?.mergeMovieSeries ?? global.mergeMovieSeries
-        let mergeTv = plan.taskPolicy?.mergeTvSeries ?? global.mergeTvSeries
-        let appendTag = (plan.taskPolicy?.movieNaming ?? global.movieNaming).folderTmdbEnabled
-        plan = SeriesMerger.mergeIfEnabled(plan, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv)
-        PlanAndTaskStore.shared.savePendingPlan(plan)
+    private func presentFilmPolicy(groupId: String) {
+        guard let plan = activePlan, let group = plan.groups.first(where: { $0.id == groupId }) else { return }
+        let snapshot = plan.policySnapshot ?? PlanPolicySnapshot.capture()
+        filmPolicyRequest = FilmPolicyRequest(group: group, fallback: snapshot, baseline: snapshot.applying(plan.taskPolicy))
     }
 
-    private func applyFilmPolicy(groupId: String, override: PolicyOverride?, snapshot: PlanPolicySnapshot) {
-        guard let activePlan, let idx = activePlan.groups.firstIndex(where: { $0.id == groupId }) else { return }
-        var plan = activePlan.withPolicySnapshot(snapshot)
-        plan.groups[idx].policyOverride = override
-        plan = PolicyResolver.applyOverrides(to: plan, global: plan.policySnapshot?.defaults ?? snapshot.defaults)
-        PlanAndTaskStore.shared.savePendingPlan(plan)
+    private func applyFilmPolicy(_ request: FilmPolicyRequest, override: PolicyOverride?, previous: PolicyOverride?) throws {
+        let group = request.group
+        guard let activePlan, let current = activePlan.groups.first(where: { $0.id == group.id }) else {
+            throw DriveError.invalidInput("作品已从当前计划移除，请重新打开预览")
+        }
+        let currentBaseline = (activePlan.policySnapshot ?? request.fallback).applying(activePlan.taskPolicy)
+        guard currentBaseline == request.baseline, current.kind == group.kind, current.tmdbId == group.tmdbId,
+              FilmOverride(current.policyOverride).policy == previous else {
+            throw DriveError.invalidInput("计划或作品设置已更新，请重新打开作品设置")
+        }
+        let edited = activePlan.editingFilmPolicy(groupId: group.id, override: override, fallback: request.fallback)
+        try PlanAndTaskStore.shared.saveEditedPlan(edited, original: activePlan)
     }
 
     private func execute(plan: ScrapePlan) {
@@ -832,10 +747,17 @@ struct PlannedArchivePathsView: View {
     }
 }
 
+private struct FilmPolicyRequest: Identifiable {
+    let group: PlanGroup
+    let fallback: PlanPolicySnapshot
+    let baseline: PlanPolicySnapshot
+
+    var id: String { group.id }
+}
+
 private struct MediaGroupCardRow<DetailDestination: View>: View {
     let group: PlanGroup
     let actions: [PlanAction]
-    let hasTaskOverride: Bool
     let hasArchiveTarget: Bool
     let isManualMode: Bool
     let isBatchSelected: Bool
@@ -1134,10 +1056,8 @@ private struct MediaGroupCardRow<DetailDestination: View>: View {
                                 }
                             }
 
-                            if group.policyOverride != nil {
-                                Text("已启用影片级策略覆盖").font(.caption2).foregroundStyle(MMTheme.accent)
-                            } else if hasTaskOverride {
-                                Text("继承任务级策略").font(.caption2).foregroundStyle(.secondary)
+                            if let badge = group.filmPolicyBadge {
+                                Text(badge).font(.caption2).foregroundStyle(MMTheme.accent)
                             }
 
                             if let warn = group.warn {

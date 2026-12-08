@@ -170,13 +170,14 @@ public enum AdaptiveDirectoryPlanner {
         group.kind == "movie" ? "电影" : "剧集"
     }
 
-    public static func apply(plan: ScrapePlan, policies: DefaultPolicies, drive: any CloudDrive) async -> ScrapePlan {
-        let baseActions = plan.actions.filter { !autoKinds.contains($0.kind) }
-        let baseFlags = plan.flags.filter { !$0.hasPrefix("自适应目录：") }
+    public static func apply(plan: ScrapePlan, policies: DefaultPolicies, drive: any CloudDrive,
+                             replacingGroupId: String? = nil) async -> ScrapePlan {
+        let baseActions = plan.actions.filter { !(autoKinds.contains($0.kind) && (replacingGroupId == nil || $0.groupId == replacingGroupId)) }
+        let baseFlags = plan.flags.filter { replacingGroupId != nil || !$0.hasPrefix("自适应目录：") }
         var stripped = plan
         stripped.actions = baseActions
         stripped.flags = baseFlags
-        for i in stripped.groups.indices {
+        for i in stripped.groups.indices where replacingGroupId == nil || stripped.groups[i].id == replacingGroupId {
             let gid = stripped.groups[i].id
             stripped.groups[i].actionIds = baseActions.filter { $0.groupId == gid }.map(\.id)
         }
@@ -203,7 +204,48 @@ public enum AdaptiveDirectoryPlanner {
         var newFlags = baseFlags
         var createdCatMkdir: [String: String] = [:]
 
-        for g in stripped.groups {
+        for item in baseActions where item.kind == kindCategoryMkdir && item.parentId == targetRootId {
+            createdCatMkdir[item.newName] = item.id
+        }
+        func newCategoryId(_ name: String) -> String {
+            let preferred = "adaptive-mkdir-\(name)"
+            return baseActions.contains { $0.id == preferred } ? UUID().uuidString : preferred
+        }
+        func reservedNames(_ category: String) -> Set<String> {
+            guard let replacingGroupId else { return [] }
+            return Set(baseActions.filter {
+                $0.groupId != replacingGroupId && $0.destLabel == "\(rootLabel)/\(category)"
+                    && ($0.op == "move" || $0.op == "mkdir")
+            }.map { $0.newName.lowercased() })
+        }
+
+        var unavailableCategories = Set<String>()
+        func canArchive(in name: String) async -> Bool {
+            let key = name.lowercased()
+            if unavailableCategories.contains(key) { return false }
+            if catChildrenCache[key] != nil { return true }
+            let matches = rootEntries.filter { $0.fileName.lowercased() == key }
+            if matches.isEmpty {
+                catChildrenCache[key] = reservedNames(name)
+                return true
+            }
+            guard matches.count == 1, let category = matches.first, category.isDir else {
+                unavailableCategories.insert(key)
+                newFlags.append("自适应目录：目标库中的「\(name)」存在名称冲突，已跳过该分类归档")
+                return false
+            }
+            do {
+                let children = try await drive.list(folderId: category.fileId)
+                catChildrenCache[key] = Set(children.map { $0.fileName.lowercased() }).union(reservedNames(name))
+                return true
+            } catch {
+                unavailableCategories.insert(key)
+                newFlags.append("自适应目录：无法读取「\(rootLabel)/\(name)」，已跳过该分类归档")
+                return false
+            }
+        }
+
+        for g in stripped.groups where replacingGroupId == nil || g.id == replacingGroupId {
             // 拆开归档：多部电影合集/系列大文件夹不移动外层目录，改为将每部电影独立建子文件夹放到 目标库/电影/ 根目录
             if g.kind == "collection" || (g.kind == "movie" && g.tmdbId == nil) {
                 let perMovieMkIndices = newActions.indices.filter { idx in
@@ -215,14 +257,7 @@ public enum AdaptiveDirectoryPlanner {
                 let catKey = catName.lowercased()
                 let catPath = "\(rootLabel)/\(catName)"
                 let existingCat = existingCatDirs[catKey]
-                if catChildrenCache[catKey] == nil {
-                    if let existingCat {
-                        let kids = (try? await drive.list(folderId: existingCat.fileId)) ?? []
-                        catChildrenCache[catKey] = Set(kids.map { $0.fileName.lowercased() })
-                    } else {
-                        catChildrenCache[catKey] = []
-                    }
-                }
+                guard await canArchive(in: catName) else { continue }
                 var redirectedCount = 0
                 var catMkdirId: String? = nil
                 for idx in perMovieMkIndices {
@@ -237,7 +272,7 @@ public enum AdaptiveDirectoryPlanner {
                         if let existingMk = createdCatMkdir[catName] {
                             catMkdirId = existingMk
                         } else {
-                            let mid = "adaptive-mkdir-\(catName)"
+                            let mid = newCategoryId(catName)
                             createdCatMkdir[catName] = mid
                             catMkdirId = mid
                             prependedCatMkdirs.append(PlanAction(
@@ -312,14 +347,7 @@ public enum AdaptiveDirectoryPlanner {
             let folderFinalName = (g.folderNewName ?? g.folderName).isEmpty ? g.title : (g.folderNewName ?? g.folderName)
             guard !folderFinalName.isEmpty else { continue }
 
-            if catChildrenCache[catKey] == nil {
-                if let existingCat {
-                    let kids = (try? await drive.list(folderId: existingCat.fileId)) ?? []
-                    catChildrenCache[catKey] = Set(kids.map { $0.fileName.lowercased() })
-                } else {
-                    catChildrenCache[catKey] = []
-                }
-            }
+            guard await canArchive(in: catName) else { continue }
             if catChildrenCache[catKey]?.contains(folderFinalName.lowercased()) == true {
                 newFlags.append("自适应目录：目标「\(catPath)」已存在同名目录「\(folderFinalName)」，已留在原地")
                 continue
@@ -331,7 +359,7 @@ public enum AdaptiveDirectoryPlanner {
                 if let existingMk = createdCatMkdir[catName] {
                     catMkdirId = existingMk
                 } else {
-                    let mid = "adaptive-mkdir-\(catName)"
+                    let mid = newCategoryId(catName)
                     createdCatMkdir[catName] = mid
                     catMkdirId = mid
                     prependedCatMkdirs.append(PlanAction(
@@ -356,7 +384,7 @@ public enum AdaptiveDirectoryPlanner {
         stripped.actions = prependedCatMkdirs + newActions
         var seenFlags: Set<String> = []
         stripped.flags = newFlags.filter { seenFlags.insert($0).inserted }
-        for i in stripped.groups.indices {
+        for i in stripped.groups.indices where replacingGroupId == nil || stripped.groups[i].id == replacingGroupId {
             let gid = stripped.groups[i].id
             stripped.groups[i].actionIds = newActions.filter { $0.groupId == gid }.map(\.id)
         }

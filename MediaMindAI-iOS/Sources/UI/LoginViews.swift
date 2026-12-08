@@ -74,6 +74,8 @@ public struct GuangyaLoginView: View {
     @State private var smsCode = ""
     @State private var captchaToken = ""
     @State private var showCaptcha = false
+    @State private var smsDeviceId = GuangyaDrive.randomDeviceId()
+    @State private var resendAfter: Date?
     @State private var challenge: GySmsChallenge?
     @State private var sending = false
     @State private var submitting = false
@@ -84,6 +86,10 @@ public struct GuangyaLoginView: View {
     private var phoneInput: Binding<String> {
         Binding(get: { phone }, set: { value in
             guard challenge == nil, !sending, !submitting else { return }
+            if (try? GuangyaDrive.validatedSmsPhone(value)) != (try? GuangyaDrive.validatedSmsPhone(phone)) {
+                captchaToken = ""
+                showCaptcha = false
+            }
             phone = value
             errorMsg = nil
         })
@@ -165,17 +171,21 @@ public struct GuangyaLoginView: View {
         .softTopScrollEdge()
         .navigationTitle("光鸭云盘登录")
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: countdown) {
-            guard countdown > 0 else { return }
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
-            guard !Task.isCancelled else { return }
-            if countdown > 0 { countdown -= 1 }
+        .task(id: resendAfter) {
+            guard let deadline = resendAfter else { return }
+            while !Task.isCancelled {
+                countdown = max(0, Int(ceil(deadline.timeIntervalSinceNow)))
+                if countdown == 0 { return }
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+            }
         }
     }
 
     private func changePhone() {
         guard !sending, !submitting else { return }
         challenge = nil
+        smsDeviceId = GuangyaDrive.randomDeviceId()
+        resendAfter = nil
         countdown = 0
         smsCode = ""
         captchaToken = ""
@@ -198,16 +208,18 @@ public struct GuangyaLoginView: View {
         focusedField = nil
         sending = true
         errorMsg = nil
+        let codeBeforeSend = smsCode
         status = "正在发送短信验证码…"
         defer { sending = false }
         do {
-            let res = try await GuangyaDrive.sendSmsCode(rawPhone: requestedPhone, captchaToken: captchaToken)
+            let res = try await GuangyaDrive.sendSmsCode(rawPhone: requestedPhone, deviceId: smsDeviceId, captchaToken: captchaToken)
             guard res.phone == requestedPhone, (try? GuangyaDrive.validatedSmsPhone(phone)) == requestedPhone else {
                 status = "请核对号码后重新获取验证码"
                 return
             }
             challenge = res
-            smsCode = ""
+            resendAfter = Date().addingTimeInterval(60)
+            if smsCode == codeBeforeSend { smsCode = "" }
             countdown = 60
             status = "验证码已发送，请查收短信"
             focusedField = .code

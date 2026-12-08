@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 /// 作品完整详情页：
-/// - 顶部作品头卡 + 快捷调整（含第 3 层影片策略覆盖实时开关）
+/// - 顶部作品头卡 + 快捷调整
 /// - 基础素材真实预览卡（海报 / 背景图 / Logo / 主 NFO，关闭项自动隐藏，无勾选项）
 /// - 下方可左滑切换的季卡（剧集）或单部电影卡（系列合集）：完整展示对应季/电影海报、文件夹、季 NFO、每集 TMDB 标题、拟整理文件名/原文件名，以及按开关显隐的集 NFO 与集缩略图。
 public struct MediaDetailView: View {
@@ -10,7 +10,6 @@ public struct MediaDetailView: View {
     public let groupId: String
     public let onRematch: () -> Void
     public let onEditPolicy: () -> Void
-    public let onEditAssets: () -> Void
     public let onEditEpisodeStrategy: (() -> Void)?
 
     @State private var planStore = PlanAndTaskStore.shared
@@ -29,14 +28,12 @@ public struct MediaDetailView: View {
         groupId: String,
         onRematch: @escaping () -> Void,
         onEditPolicy: @escaping () -> Void,
-        onEditAssets: @escaping () -> Void,
         onEditEpisodeStrategy: (() -> Void)? = nil
     ) {
         self.planId = planId
         self.groupId = groupId
         self.onRematch = onRematch
         self.onEditPolicy = onEditPolicy
-        self.onEditAssets = onEditAssets
         self.onEditEpisodeStrategy = onEditEpisodeStrategy
     }
 
@@ -167,8 +164,8 @@ public struct MediaDetailView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                if g.policyOverride != nil {
-                    Label("已启用第 3 层影片策略覆盖", systemImage: "slider.horizontal.3")
+                if let badge = g.filmPolicyBadge {
+                    Label(badge, systemImage: "slider.horizontal.3")
                         .font(.caption2)
                         .foregroundStyle(MMTheme.accent)
                 }
@@ -185,7 +182,7 @@ public struct MediaDetailView: View {
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
-    // MARK: - 2. 快捷调整卡片（保留第 3 层影片策略覆盖开关与精确命名）
+    // MARK: - 2. 快捷调整
 
     private func quickActionsCard(for g: PlanGroup) -> some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -196,41 +193,14 @@ public struct MediaDetailView: View {
                 .padding(.bottom, 6)
 
             VStack(spacing: 0) {
-                HStack(spacing: 12) {
-                    Image(systemName: "switch.2")
-                        .foregroundStyle(MMTheme.accent)
-                        .frame(width: 22)
-                    Toggle("启用第 3 层影片策略覆盖", isOn: Binding(
-                        get: { g.policyOverride != nil },
-                        set: { enabled in toggleFilmPolicyOverride(enabled: enabled) }
-                    ))
-                    .font(.subheadline)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                quickActionRow(icon: "slider.horizontal.3", title: "作品设置", action: onEditPolicy)
 
-                if g.policyOverride != nil {
+                if g.kind == "tv", let onEditEpisodeStrategy {
                     Divider().padding(.leading, 44)
-                    quickActionRow(icon: "slider.horizontal.3", title: "调整作品命名与整理策略", action: onEditPolicy)
-
-                    Divider().padding(.leading, 44)
-                    quickActionRow(icon: "photo.on.rectangle.angled", title: "自定义 NFO 与海报素材", action: onEditAssets)
-
-                    if g.kind == "tv", let onEditEpisodeStrategy {
-                        Divider().padding(.leading, 44)
-                        quickActionRow(icon: "list.number", title: "切换剧集策略 / TMDB 剧集组", action: onEditEpisodeStrategy)
-                    }
+                    quickActionRow(icon: "list.number", title: "切换剧集策略 / TMDB 剧集组", action: onEditEpisodeStrategy)
                 }
             }
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-
-            Text(g.policyOverride == nil
-                 ? "已关闭第 3 层影片策略覆盖，当前直接复用任务策略或全局默认策略。"
-                 : "已开启第 3 层影片策略覆盖，可单独调整此作品的命名与刮削素材。")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 14)
-                .padding(.top, 6)
         }
     }
 
@@ -965,14 +935,7 @@ public struct MediaDetailView: View {
         }
     }
 
-    private func toggleFilmPolicyOverride(enabled: Bool) {
-        guard var p = plan, let idx = p.groups.firstIndex(where: { $0.id == groupId }) else { return }
-        let snapshot = p.policySnapshot ?? .capture()
-        p = p.withPolicySnapshot(snapshot)
-        p.groups[idx].policyOverride = enabled ? (p.groups[idx].policyOverride ?? PolicyOverride()) : nil
-        p = PolicyResolver.applyOverrides(to: p, global: snapshot.defaults)
-        PlanAndTaskStore.shared.savePendingPlan(p)
-    }
+
 }
 
 // MARK: - 内部视图模型

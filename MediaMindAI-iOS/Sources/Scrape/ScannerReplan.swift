@@ -502,15 +502,27 @@ public enum ScannerReplan {
         }
         let temporaryId = "manual-\(UUID().uuidString.lowercased())"
         let origGroup = plan.groups.first(where: { $0.id == source.groupId })
+        let sameWork = origGroup?.kind == info.kind && origGroup?.tmdbId == info.id
         var detachedIds: Set<String> = [actionId]
         if source.op != "unmatched" {
             let ls0 = MediaParser.splitNameExt(source.oldName).0.lowercased()
-            for a in plan.actions where a.groupId == source.groupId && !a.done {
+            let episodeFiles = plan.actions.filter {
+                $0.groupId == source.groupId && $0.kind == "file" && $0.season == source.season && $0.episode == source.episode
+            }
+            let sourceActions = episodeFiles.filter { $0.fileId == source.fileId }
+            let hasOtherVersion = episodeFiles.contains { $0.fileId != nil && $0.fileId != source.fileId }
+            for a in plan.actions where a.groupId == source.groupId {
                 if let fid = source.fileId, a.fileId == fid {
                     detachedIds.insert(a.id)
                 } else if a.op == "artwork", source.season != nil, source.episode != nil,
                           a.season == source.season, a.episode == source.episode {
-                    detachedIds.insert(a.id)
+                    let suffix = a.kind == "episode_nfo" ? "nfo" : "thumb"
+                    if !hasOtherVersion || sourceActions.contains(where: { a.id == "episode-\($0.id)-\(suffix)" }) {
+                        detachedIds.insert(a.id)
+                    } else if !episodeFiles.contains(where: { a.id == "episode-\($0.id)-\(suffix)" }) {
+                        // An older sidecar with no source identity could belong to either version.
+                        throw DriveError.invalidInput("同集多版本素材的来源不明确，请按作品重新识别")
+                    }
                 } else if (a.kind == "subtitle" || a.kind == "companion"),
                           a.parentId == source.parentId, !ls0.isEmpty {
                     let lc = MediaParser.splitNameExt(a.oldName).0.lowercased()
@@ -519,6 +531,10 @@ public enum ScannerReplan {
                     }
                 }
             }
+        }
+        let reserved = Set(plan.submittedActionIds ?? [])
+        guard !plan.actions.contains(where: { detachedIds.contains($0.id) && ($0.done || reserved.contains($0.id)) }) else {
+            throw ScannerReplanError.fileAlreadyProcessed
         }
         var working = plan
         working.actions = plan.actions.compactMap { a -> PlanAction? in
@@ -552,18 +568,22 @@ public enum ScannerReplan {
             note: nil,
             warn: nil,
             actionIds: [actionId],
-            policyOverride: nil,
+            policyOverride: sameWork ? origGroup?.policyOverride : nil,
             sourceRootId: origGroup?.sourceRootId
         ))
 
-        var result = try await replanLoose(
-            plan: working,
-            groupId: temporaryId,
-            info: info,
-            cloud: cloud,
-            episodeOverride: episodeOverride,
-            hooks: hooks
-        )
+        var result: ScrapePlan
+        if sameWork, let override = origGroup?.policyOverride, let snapshot = plan.policySnapshot {
+            let policies = snapshot.defaults.applying(plan.taskPolicy).applying(override)
+            result = try await StandardNaming.withPlanNaming(movie: policies.movieNaming, tv: policies.tvNaming,
+                fullFileSeparator: snapshot.fullFileSeparator == true) {
+                try await replanLoose(plan: working, groupId: temporaryId, info: info, cloud: cloud,
+                    episodeOverride: episodeOverride, hooks: hooks)
+            }
+        } else {
+            result = try await replanLoose(plan: working, groupId: temporaryId, info: info, cloud: cloud,
+                episodeOverride: episodeOverride, hooks: hooks)
+        }
         let sourceGroup = source.groupId
         if let srcSeason = source.season {
             let stillHasSeasonVideo = result.actions.contains {
@@ -571,7 +591,7 @@ public enum ScannerReplan {
             }
             if !stillHasSeasonVideo {
                 result.actions.removeAll { a in
-                    a.groupId == sourceGroup && !a.done && a.season == srcSeason && (a.op == "mkdir" || a.op == "artwork")
+                    a.groupId == sourceGroup && !a.done && !reserved.contains(a.id) && a.season == srcSeason && (a.op == "mkdir" || a.op == "artwork")
                 }
             }
         }
@@ -918,6 +938,7 @@ public enum ScannerReplan {
             var copy = g
             if copy.folderName.isEmpty { copy.folderName = parentLabel }
             copy.sourceRootId = copy.sourceRootId ?? oldGroup?.sourceRootId
+            copy.policyOverride = oldGroup?.policyOverride
             if (copy.folderPath ?? "").isEmpty { copy.folderPath = oldGroup?.folderPath }
             return copy
         }
@@ -950,6 +971,7 @@ public enum ScannerReplan {
         var mergedPrimary: [String: PlanGroup] = [:]
         for (_, bucket) in buckets where bucket.count > 1 {
             var primary = bucket[0]
+            guard bucket.dropFirst().allSatisfy({ $0.policyOverride == primary.policyOverride }) else { continue }
             if primary.note?.contains("剧集单集") == true { primary.note = nil }
             mergedPrimary[primary.id] = primary
             for extra in bucket.dropFirst() {

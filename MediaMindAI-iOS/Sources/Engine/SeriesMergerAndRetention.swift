@@ -23,7 +23,7 @@ public enum SeriesMerger {
         let byShow = Dictionary(grouping: tvGroups) { $0.tmdbId ?? -1 }.filter { $0.key > 0 && $0.value.count >= 2 }
         for (showId, list) in byShow {
             let primary = list[0]
-            guard let primaryFolderId = primary.folderId else { continue }
+            guard sharesOverrides(list, with: primary), let primaryFolderId = primary.folderId else { continue }
             for dup in list.dropFirst() {
                 guard let dupFolderId = dup.folderId, dupFolderId != primaryFolderId else { continue }
 
@@ -136,6 +136,7 @@ public enum SeriesMerger {
         let movieColGroups = doMovies ? out.groups.filter { $0.kind == "movie" && $0.collectionId != nil && $0.folderId != nil } : []
         let byCol = Dictionary(grouping: movieColGroups) { $0.collectionId ?? -1 }.filter { $0.key > 0 && $0.value.count >= 2 }
         for (cid, list) in byCol {
+            guard sharesOverrides(list, with: list[0]) else { continue }
             // 仅当这些电影目录共享同一个父目录时才建合集文件夹，避免跨磁盘/跨根目录误移
             let parents = Set(list.compactMap { g in out.actions.first(where: { $0.fileId == g.folderId })?.parentId })
             guard parents.count == 1, let sharedParent = parents.first else { continue }
@@ -215,6 +216,7 @@ public enum SeriesMerger {
         let byShow = Dictionary(grouping: tvGroups) { $0.tmdbId ?? -1 }
         for (_, bucket) in byShow where bucket.count >= 2 {
             let primary = bucket[0]
+            guard sharesOverrides(bucket, with: primary) else { continue }
             for extra in bucket.dropFirst() {
                 remap[extra.id] = primary.id
                 // 避免副目录与主目录重命名为相同剧集目录名，并去重副目录重复的整剧级素材
@@ -236,6 +238,7 @@ public enum SeriesMerger {
         let movieGroups = mergeMovies ? plan.groups.filter { $0.kind == "movie" && ($0.collectionId ?? 0) > 0 } : []
         let byCollection = Dictionary(grouping: movieGroups) { $0.collectionId ?? -1 }
         for (_, bucket) in byCollection where bucket.count >= 2 {
+            guard sharesOverrides(bucket, with: bucket[0]) else { continue }
             let primary = bucket[0]
             let colName = bucket.compactMap(\.collectionName).first(where: { !$0.isEmpty }) ?? primary.title
             upgradedCollectionTitle[primary.id] = colName
@@ -275,6 +278,14 @@ public enum SeriesMerger {
         out.groups = newGroups
         out.flags.append(contentsOf: extraFlags)
         return out
+    }
+
+    private static func sharesOverrides(_ groups: [PlanGroup], with primary: PlanGroup) -> Bool {
+        let policy = FilmOverride(primary.policyOverride).policy
+        return groups.dropFirst().allSatisfy { group in
+            FilmOverride(group.policyOverride).policy == policy
+                && (group.kind != "tv" || (group.episodeStrategy == primary.episodeStrategy && group.episodeGroupId == primary.episodeGroupId))
+        }
     }
 }
 

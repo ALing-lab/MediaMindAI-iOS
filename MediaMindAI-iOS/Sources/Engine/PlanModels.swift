@@ -203,7 +203,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
     public var note: String?
     public let metadataSeason: Int?
     public let metadataEpisode: Int?
-    public let replaceExisting: Bool
+    public internal(set) var replaceExisting: Bool
     public var folderPath: String?
 
     public init(
@@ -322,6 +322,10 @@ public struct PlanPolicySnapshot: Codable, Hashable, Sendable {
         let settings = AppSettings.shared
         return Self(defaults: defaults ?? settings.policies, nfoFields: settings.nfoFields)
     }
+
+    func applying(_ legacyTaskPolicy: PolicyOverride?) -> Self {
+        Self(defaults: defaults.applying(legacyTaskPolicy), nfoFields: nfoFields, fullFileSeparator: fullFileSeparator)
+    }
 }
 
 public struct ArtworkRenderConfig: Codable, Hashable, Sendable {
@@ -399,6 +403,64 @@ public struct ScrapePlan: Identifiable, Codable, Sendable {
         var copy = self
         copy.policySnapshot = fallback()
         return copy
+    }
+
+    func consolidatingLegacyTaskPolicy() -> Self {
+        guard let snapshot = policySnapshot, let taskPolicy else { return self }
+        var copy = self
+        copy.policySnapshot = snapshot.applying(taskPolicy)
+        copy.taskPolicy = nil
+        return copy
+    }
+
+    func editingFilmPolicy(groupId: String, override: PolicyOverride?, fallback: PlanPolicySnapshot) -> Self {
+        guard let index = groups.firstIndex(where: { $0.id == groupId }) else { return self }
+        var edited = withPolicySnapshot(fallback).consolidatingLegacyTaskPolicy()
+        guard let snapshot = edited.policySnapshot else { return self }
+        let group = edited.groups[index]
+        guard group.policyOverride != override else { return self }
+        let oldPolicy = PolicyResolver.resolve(isTv: group.kind == "tv", global: snapshot.defaults, film: group.policyOverride)
+        let newPolicy = PolicyResolver.resolve(isTv: group.kind == "tv", global: snapshot.defaults, film: override)
+        let replanOrganization = oldPolicy.naming != newPolicy.naming || oldPolicy.organizeEnabled != newPolicy.organizeEnabled
+            || oldPolicy.renameFiles != newPolicy.renameFiles || oldPolicy.renameFolders != newPolicy.renameFolders
+            || oldPolicy.seasonFolders != newPolicy.seasonFolders
+        edited.groups[index].policyOverride = override
+        let reserved = Set(submittedActionIds ?? [])
+        let originals = Dictionary(actions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let hadSelection = actions.contains {
+            $0.groupId == groupId && $0.selected && $0.op != "delete" && $0.kind != "cleanup"
+                && PlanSelection.executable($0) && !reserved.contains($0.id)
+        }
+        edited = PolicyResolver.applyOverrides(to: edited, global: snapshot.defaults, groupIds: [groupId],
+            replanOrganization: replanOrganization)
+        for i in edited.actions.indices {
+            let action = edited.actions[i]
+            if let previous = originals[action.id],
+               previous.groupId != groupId || previous.done || reserved.contains(previous.id)
+                    || (!replanOrganization && action.op != "artwork") {
+                edited.actions[i] = previous
+            } else if action.groupId == groupId {
+                if !hadSelection || group.confirmRequired || originals[action.id].map({ $0.enabled && !$0.selected }) == true {
+                    edited.actions[i].selected = false
+                }
+                if action.op == "artwork", oldPolicy.fullScrape != newPolicy.fullScrape, action.artworkRenderConfig == nil {
+                    edited.actions[i].replaceExisting = newPolicy.fullScrape
+                }
+            }
+        }
+        // Deselect dependents as well when their directory is no longer selected.
+        let deselectedDirectories = edited.actions.filter {
+            $0.groupId == groupId && $0.op == "mkdir" && !$0.selected && !$0.done && !reserved.contains($0.id)
+        }.map(\.id)
+        if !deselectedDirectories.isEmpty {
+            let reconciled = PlanSelection.set(plan: edited, ids: deselectedDirectories, on: false)
+            for i in edited.actions.indices where edited.actions[i].groupId == groupId
+                && !edited.actions[i].done && !reserved.contains(edited.actions[i].id)
+                && (replanOrganization || edited.actions[i].op == "artwork") {
+                edited.actions[i].selected = reconciled.actions[i].selected
+            }
+        }
+        return edited
     }
 
     func artworkConfig(for action: PlanAction, group: PlanGroup?, snapshot: PlanPolicySnapshot) -> ArtworkRenderConfig {
@@ -664,12 +726,15 @@ public final class PlanAndTaskStore {
     }
 
     public func saveEditedPlan(_ edited: ScrapePlan, original: ScrapePlan) throws {
-        guard let current = plans.first(where: { $0.id == original.id }),
+        guard edited.id == original.id, let current = plans.first(where: { $0.id == original.id }),
               pendingPlans.contains(where: { $0.id == original.id }) else { throw DriveError.invalidInput("计划已被合并或开始执行，请重新打开预览") }
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         guard try encoder.encode(pendingProjection(current)) == encoder.encode(original) else { throw DriveError.invalidInput("计划已更新，本次旧识别结果未覆盖新计划，请重新打开预览") }
         guard !reintroducesSubmittedSource(edited, current: current) else { throw DriveError.invalidInput("识别结果包含已提交的源文件，请从历史任务重试该文件，或重新打开预览识别剩余文件") }
-        savePendingPlan(edited)
+        let next = plansReplacing(mergingPendingPlan(edited.consolidatingLegacyTaskPolicy(), into: current))
+        let data = try encoder.encode(next)
+        try data.write(to: plansFile, options: .atomic)
+        plans = next
     }
 
     private func reintroducesSubmittedSource(_ edited: ScrapePlan, current: ScrapePlan) -> Bool {
@@ -684,15 +749,25 @@ public final class PlanAndTaskStore {
     public func savePendingPlan(_ edited: ScrapePlan) {
         guard let current = plans.first(where: { $0.id == edited.id }), pendingPlans.contains(where: { $0.id == edited.id }) else { return }
         guard !reintroducesSubmittedSource(edited, current: current) else { return }
+        savePlan(mergingPendingPlan(edited, into: current))
+    }
+
+    private func mergingPendingPlan(_ edited: ScrapePlan, into current: ScrapePlan) -> ScrapePlan {
         let reserved = reservedActionIds(planId: edited.id)
         var next = edited
         next.actions = edited.actions.filter { !reserved.contains($0.id) } + current.actions.filter { reserved.contains($0.id) }
         next.submittedActionIds = reserved.sorted()
         next.executionRunIds = current.executionRunIds
         next.scanPriorRunIds = current.scanPriorRunIds
-        next.policySnapshot = current.policySnapshot ?? edited.policySnapshot
+        if edited.taskPolicy == nil, let snapshot = edited.policySnapshot {
+            // Keep the original snapshot authoritative, including the old task's stored defaults.
+            next.policySnapshot = current.consolidatingLegacyTaskPolicy().policySnapshot ?? snapshot
+        } else {
+            next.policySnapshot = current.policySnapshot ?? edited.policySnapshot
+            if next.taskPolicy == nil { next.taskPolicy = current.taskPolicy }
+        }
         next.scanListings = current.scanListings; next.scanParents = current.scanParents; next.scanBinding = current.scanBinding
-        savePlan(next)
+        return next
     }
 
     public var pendingPlans: [ScrapePlan] {

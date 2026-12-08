@@ -1,7 +1,7 @@
 import Foundation
 
 /// 1:1 复刻自 Android `DefaultPolicies.kt` + `NfoFields.kt`：
-/// 完整三级策略覆盖体系（影片/分组级 > 任务/计划级 > 全局默认级）+ 电影/剧集独立命名偏好 + NFO 字段过滤。
+/// 全局默认与作品调整。旧任务覆盖仍可解码，兼容已保存的计划与执行记录。
 
 public struct MediaDefaults: Codable, Hashable, Sendable {
     public var nfo: Bool
@@ -278,7 +278,7 @@ public extension DefaultPolicies {
         }
     }
 
-    /// 将第 2 层（任务策略）或第 3 层（影片策略）覆写合并到当前基准策略副本，供完整策略页展示与实时编辑。
+    /// 将策略覆盖合并到基准副本。
     func applying(_ override: PolicyOverride?) -> DefaultPolicies {
         guard let ov = override else { return self }
         var out = self
@@ -342,8 +342,7 @@ public extension DefaultPolicies {
     }
 }
 
-/// 第 2 层（任务/计划级）与第 3 层（影片/分组级）可覆写策略切片。
-/// 非 nil 字段优先生效，nil 字段自动向下继承上一层策略。
+/// 作品覆盖与旧任务覆盖使用的存储结构。nil 字段继承基准规则。
 public struct PolicyOverride: Codable, Hashable, Sendable {
     public var organizeEnabled: Bool?
     public var scrapeEnabled: Bool?
@@ -429,6 +428,72 @@ public struct PolicyOverride: Codable, Hashable, Sendable {
     }
 }
 
+/// Keeps the work editor's editable choices separate from older overrides. The plan
+/// still encodes a flat PolicyOverride so existing saved execution approvals remain valid.
+struct FilmOverride: Equatable, Sendable {
+    private var assets: PolicyOverride
+    let legacyOverride: PolicyOverride?
+
+    init(_ stored: PolicyOverride? = nil) {
+        var legacy = stored ?? PolicyOverride()
+        assets = PolicyOverride(scrapeEnabled: legacy.scrapeEnabled, seasonPoster: legacy.seasonPoster,
+            episodeNfo: legacy.episodeNfo, downloadEpisodeThumb: legacy.downloadEpisodeThumb,
+            movieAssets: legacy.movieAssets, tvAssets: legacy.tvAssets)
+        legacy.scrapeEnabled = nil
+        legacy.seasonPoster = nil
+        legacy.episodeNfo = nil
+        legacy.downloadEpisodeThumb = nil
+        legacy.movieAssets = nil
+        legacy.tvAssets = nil
+        legacyOverride = legacy == PolicyOverride() ? nil : legacy
+    }
+
+    var policy: PolicyOverride? {
+        var combined = legacyOverride ?? PolicyOverride()
+        combined.scrapeEnabled = assets.scrapeEnabled
+        combined.seasonPoster = assets.seasonPoster
+        combined.episodeNfo = assets.episodeNfo
+        combined.downloadEpisodeThumb = assets.downloadEpisodeThumb
+        combined.movieAssets = assets.movieAssets
+        combined.tvAssets = assets.tvAssets
+        return combined == PolicyOverride() ? nil : combined
+    }
+
+    mutating func updateAssets(_ updated: DefaultPolicies, baseline: DefaultPolicies, isTv: Bool) {
+        let previous = baseline.applying(policy)
+        let inherited = baseline.applying(legacyOverride)
+        if previous.scrapeEnabled != updated.scrapeEnabled {
+            assets.scrapeEnabled = updated.scrapeEnabled == inherited.scrapeEnabled ? nil : updated.scrapeEnabled
+        }
+        if isTv {
+            if previous.seasonPoster != updated.seasonPoster {
+                assets.seasonPoster = updated.seasonPoster == inherited.seasonPoster ? nil : updated.seasonPoster
+            }
+            if previous.episodeNfo != updated.episodeNfo {
+                assets.episodeNfo = updated.episodeNfo == inherited.episodeNfo ? nil : updated.episodeNfo
+            }
+            if previous.episodeThumb != updated.episodeThumb {
+                assets.downloadEpisodeThumb = updated.episodeThumb == inherited.episodeThumb ? nil : updated.episodeThumb
+            }
+        }
+        let before = isTv ? previous.tv : previous.movie
+        let after = isTv ? updated.tv : updated.movie
+        guard before != after else { return }
+        let desired = after.diffOverride(from: isTv ? inherited.tv : inherited.movie)
+        var media = (isTv ? assets.tvAssets : assets.movieAssets) ?? MediaPolicyOverride()
+        if before.nfo != after.nfo { media.nfo = desired.nfo }
+        if before.poster != after.poster { media.poster = desired.poster }
+        if before.fanart != after.fanart { media.fanart = desired.fanart }
+        if before.logo != after.logo { media.logo = desired.logo }
+        let override = media == MediaPolicyOverride() ? nil : media
+        if isTv {
+            assets.tvAssets = override
+        } else {
+            assets.movieAssets = override
+        }
+    }
+}
+
 /// 合并后的生效策略快照（由 `PolicyResolver` 按 影片级 > 任务级 > 全局级 解析生成）。
 public struct EffectivePolicy: Hashable, Sendable {
     public let organizeEnabled: Bool
@@ -450,6 +515,24 @@ public struct EffectivePolicy: Hashable, Sendable {
     public let seasonPoster: Bool
     public let episodeNfo: Bool
     public let sourceLayer: String // "影片策略" | "任务策略" | "全局策略"
+}
+
+extension EffectivePolicy {
+    func allowsArtwork(_ action: PlanAction) -> Bool {
+        guard scrapeEnabled else { return false }
+        switch action.kind {
+        case "movie_nfo", "tvshow_nfo": return writeNfo
+        case "episode_nfo": return episodeNfo
+        case "clearlogo": return downloadClearlogo
+        case "image":
+            let name = action.newName.lowercased()
+            if ExistingAssets.imageRole(of: name) == "background" { return downloadFanart }
+            if action.episode != nil { return downloadEpisodeThumb }
+            if name.contains("season") && name.contains("poster") { return seasonPoster }
+            return downloadPoster
+        default: return true
+        }
+    }
 }
 
 /// 三级策略优先级解析器：影片/分组策略（Layer 3） > 任务/计划策略（Layer 2） > 全局默认策略（Layer 1）。
@@ -495,18 +578,24 @@ public enum PolicyResolver {
         )
     }
 
-    /// 当用户在预览页修改「任务策略」或单部「影片策略」后，按三级优先级即时重算计划中对应分组的文件名与开关状态。
-    public static func applyOverrides(to plan: ScrapePlan, global: DefaultPolicies) -> ScrapePlan {
+    /// 仅更新仍可编辑的作品操作。读取旧计划时仍支持其任务策略。
+    public static func applyOverrides(to plan: ScrapePlan, global: DefaultPolicies, groupIds: Set<String>? = nil,
+                                      replanOrganization: Bool = true) -> ScrapePlan {
         var out = plan
         let reserved = Set(plan.submittedActionIds ?? [])
         let fullFileSeparator = plan.policySnapshot?.fullFileSeparator == true
         for gIdx in out.groups.indices {
             let group = out.groups[gIdx]
+            guard groupIds?.contains(group.id) ?? true else { continue }
             guard group.kind == "movie" || group.kind == "tv" || group.kind == "collection" else { continue }
             let isTv = group.kind == "tv"
             let isCollection = group.kind == "collection"
             let eff = resolve(isTv: isTv, global: global, task: out.taskPolicy, film: group.policyOverride)
             let fileOpts = eff.naming.fileOptions()
+            let wasSelected = groupIds == nil || (!group.confirmRequired && plan.actions.contains {
+                $0.groupId == group.id && $0.selected && $0.op != "delete" && $0.kind != "cleanup"
+                    && PlanSelection.executable($0) && !reserved.contains($0.id)
+            })
 
             let targetFolder: String = {
                 if isCollection {
@@ -517,7 +606,9 @@ public enum PolicyResolver {
                 }
                 return StandardNaming.folderName(title: group.title, year: group.year, tmdbId: group.tmdbId, prefs: eff.naming)
             }()
-            out.groups[gIdx].folderNewName = (eff.organizeEnabled && eff.renameFolders && targetFolder != group.folderName) ? targetFolder : nil
+            if replanOrganization {
+                out.groups[gIdx].folderNewName = (eff.organizeEnabled && eff.renameFolders && targetFolder != group.folderName) ? targetFolder : nil
+            }
 
             let hasCollectionMkdir = isCollection && out.actions.contains(where: {
                 $0.groupId == group.id && $0.op == "mkdir" && $0.mediaKind == "collection"
@@ -526,11 +617,22 @@ public enum PolicyResolver {
             var disabledSeasonIds: [String] = []
             for aIdx in out.actions.indices where out.actions[aIdx].groupId == group.id && !out.actions[aIdx].done && !reserved.contains(out.actions[aIdx].id) {
                 let act = out.actions[aIdx]
+                let maySelect = wasSelected && (groupIds == nil || (!act.enabled || act.selected))
+                if act.op == "artwork" {
+                    let enabled = eff.allowsArtwork(act)
+                    out.actions[aIdx].enabled = enabled
+                    out.actions[aIdx].selected = enabled && maySelect
+                    if !eff.fullScrape && act.artworkRenderConfig == nil {
+                        out.actions[aIdx].replaceExisting = false
+                    }
+                    continue
+                }
+                guard replanOrganization else { continue }
                 if isCollection && hasCollectionMkdir && act.op == "mkdir" && act.mediaKind == "collection" {
                     out.actions[aIdx].newName = targetFolder
                     let enableFolder = eff.organizeEnabled && eff.renameFolders
                     out.actions[aIdx].enabled = enableFolder
-                    out.actions[aIdx].selected = enableFolder
+                    out.actions[aIdx].selected = enableFolder && maySelect
                     if !enableFolder { disabledMkdirIds.append(act.id) }
                 } else if act.op == "rename" && act.kind == "folder" {
                     if act.fileId == group.folderId && act.season == nil && (!isCollection || !hasCollectionMkdir) {
@@ -538,12 +640,12 @@ public enum PolicyResolver {
                     }
                     let enableFolder = eff.organizeEnabled && eff.renameFolders && (act.season == nil || eff.seasonFolders)
                     out.actions[aIdx].enabled = enableFolder
-                    out.actions[aIdx].selected = enableFolder
+                    out.actions[aIdx].selected = enableFolder && maySelect
                     if act.season != nil && !enableFolder { disabledSeasonIds.append(act.id) }
                 } else if isTv && act.season != nil && ((act.op == "mkdir" && act.kind == "folder") || (act.op == "move" && act.kind != "folder")) {
                     let enableSeason = eff.organizeEnabled && eff.seasonFolders
                     out.actions[aIdx].enabled = enableSeason
-                    out.actions[aIdx].selected = enableSeason
+                    out.actions[aIdx].selected = enableSeason && maySelect
                     if !enableSeason { disabledSeasonIds.append(act.id) }
                 } else if act.op == "rename" && act.kind == "file" {
                     if !isCollection {
@@ -578,32 +680,7 @@ public enum PolicyResolver {
                     }
                     let enableFile = eff.organizeEnabled && eff.renameFiles
                     out.actions[aIdx].enabled = enableFile
-                    out.actions[aIdx].selected = enableFile
-                } else if act.op == "artwork" {
-                    let enableArt: Bool
-                    switch act.kind {
-                    case "movie_nfo", "tvshow_nfo":
-                        enableArt = eff.scrapeEnabled && eff.writeNfo
-                    case "episode_nfo":
-                        enableArt = eff.scrapeEnabled && eff.episodeNfo
-                    case "clearlogo":
-                        enableArt = eff.scrapeEnabled && eff.downloadClearlogo
-                    case "image":
-                        let low = act.newName.lowercased()
-                        if low.hasPrefix("fanart") || low.hasPrefix("backdrop") {
-                            enableArt = eff.scrapeEnabled && eff.downloadFanart
-                        } else if act.episode != nil {
-                            enableArt = eff.scrapeEnabled && eff.downloadEpisodeThumb
-                        } else if low.contains("season") && low.contains("poster") {
-                            enableArt = eff.scrapeEnabled && eff.seasonPoster
-                        } else {
-                            enableArt = eff.scrapeEnabled && eff.downloadPoster
-                        }
-                    default:
-                        enableArt = eff.scrapeEnabled
-                    }
-                    out.actions[aIdx].enabled = enableArt
-                    out.actions[aIdx].selected = enableArt
+                    out.actions[aIdx].selected = enableFile && maySelect
                 }
             }
             let cascadeDisable = disabledMkdirIds + disabledSeasonIds
@@ -611,7 +688,7 @@ public enum PolicyResolver {
                 out = PlanSelection.setEnabled(plan: out, ids: cascadeDisable, enabled: false)
             }
         }
-        return EpisodeAssets.applyingPolicies(to: out, global: global)
+        return EpisodeAssets.applyingPolicies(to: out, global: global, groupIds: groupIds)
     }
 }
 

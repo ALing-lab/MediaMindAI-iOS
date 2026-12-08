@@ -331,7 +331,7 @@ public enum PreviewFilter {
             case .variety: kindOk = variety
             case .collection: kindOk = g.kind == "collection"
             case .warning: kindOk = (g.warn != nil && !(g.warn ?? "").isEmpty) || g.kind == "unmatched"
-            case .customPolicy: kindOk = g.policyOverride != nil
+            case .customPolicy: kindOk = FilmOverride(g.policyOverride).policy != nil
             }
             guard kindOk else { return false }
             guard !q.isEmpty else { return true }

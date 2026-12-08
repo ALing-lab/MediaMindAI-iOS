@@ -66,7 +66,7 @@ public struct SettingsTabView: View {
                 }
             }
 
-            Section("扫描与默认整理策略（第 1 层 · 全局）") {
+            Section("扫描与全局策略") {
                 Toggle("自动防风控限速（AIMD）", isOn: $settings.scanAutomatic)
                 NavigationLink {
                     DefaultPolicyScreen(initialCategory: .organize)
