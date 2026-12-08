@@ -30,7 +30,12 @@ public enum PlanSelection {
             return c
         }
         let expanded = set(plan: scratch, ids: ids, on: enabled)
-        let affected = Set(expanded.actions.filter { $0.selected == enabled && configurable($0) }.map(\.id))
+        // Category selection follows references. It must not disable the directory itself.
+        let requested = Set(ids)
+        let affected = Set(expanded.actions.filter {
+            $0.selected == enabled && configurable($0)
+                && ($0.kind != AdaptiveDirectoryPlanner.kindCategoryMkdir || requested.contains($0.id))
+        }.map(\.id))
         var out = plan
         out.actions = plan.actions.map { act in
             guard affected.contains(act.id) else { return act }
@@ -39,6 +44,7 @@ public enum PlanSelection {
             c.selected = enabled
             return c
         }
+        out.actions = selectingReferencedCategories(in: out.actions)
         return out
     }
 
@@ -117,27 +123,27 @@ public enum PlanSelection {
             }
         }
 
-        var updated = plan.actions.map { act -> PlanAction in
+        let updated = plan.actions.map { act -> PlanAction in
             guard target.contains(act.id) && executable(act) else { return act }
             var c = act
             c.selected = on
             return c
         }
 
-        // 共享分类目录 mkdir（groupId 为空）：只要仍有已勾选移动依赖它就保持勾选，全部取消时一并取消
-        if updated.contains(where: { $0.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir }) {
-            let activeRefs = Set(updated.filter { $0.selected && ($0.op == "move" || $0.op == "mkdir") }.compactMap(\.destRef))
-            updated = updated.map { a in
-                guard a.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir && executable(a) else { return a }
-                var c = a
-                c.selected = activeRefs.contains(a.id)
-                return c
-            }
-        }
-
         var out = plan
-        out.actions = updated
+        out.actions = selectingReferencedCategories(in: updated)
         return out
+    }
+
+    private static func selectingReferencedCategories(in actions: [PlanAction]) -> [PlanAction] {
+        guard actions.contains(where: { $0.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir }) else { return actions }
+        let activeRefs = Set(actions.filter { $0.selected && ($0.op == "move" || $0.op == "mkdir") }.compactMap(\.destRef))
+        return actions.map { action in
+            guard action.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir && executable(action) else { return action }
+            var copy = action
+            copy.selected = activeRefs.contains(action.id)
+            return copy
+        }
     }
 
     public static func setAll(plan: ScrapePlan, on: Bool, filter: (PlanAction) -> Bool = { _ in true }) -> ScrapePlan {

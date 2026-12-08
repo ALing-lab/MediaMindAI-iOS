@@ -171,8 +171,13 @@ public enum AdaptiveDirectoryPlanner {
     }
 
     public static func apply(plan: ScrapePlan, policies: DefaultPolicies, drive: any CloudDrive,
-                             replacingGroupId: String? = nil) async -> ScrapePlan {
-        let baseActions = plan.actions.filter { !(autoKinds.contains($0.kind) && (replacingGroupId == nil || $0.groupId == replacingGroupId)) }
+                             replacingGroupId: String? = nil, previousSourceParent: String? = nil) async -> ScrapePlan {
+        let submitted = Set(plan.submittedActionIds ?? [])
+        let redirectedRefs = Set(plan.actions.filter { $0.op == "mkdir" && $0.kind == "folder" }.compactMap(\.destRef))
+        let baseActions = plan.actions.filter { action in
+            !(autoKinds.contains(action.kind) && (replacingGroupId == nil || action.groupId == replacingGroupId)
+                && !action.done && !submitted.contains(action.id) && !redirectedRefs.contains(action.id))
+        }
         let baseFlags = plan.flags.filter { replacingGroupId != nil || !$0.hasPrefix("自适应目录：") }
         var stripped = plan
         stripped.actions = baseActions
@@ -204,7 +209,8 @@ public enum AdaptiveDirectoryPlanner {
         var newFlags = baseFlags
         var createdCatMkdir: [String: String] = [:]
 
-        for item in baseActions where item.kind == kindCategoryMkdir && item.parentId == targetRootId {
+        for item in baseActions where item.kind == kindCategoryMkdir && item.parentId == targetRootId
+            && item.enabled && item.blocked == nil {
             createdCatMkdir[item.newName] = item.id
         }
         func newCategoryId(_ name: String) -> String {
@@ -246,11 +252,18 @@ public enum AdaptiveDirectoryPlanner {
         }
 
         for g in stripped.groups where replacingGroupId == nil || g.id == replacingGroupId {
-            // 拆开归档：多部电影合集/系列大文件夹不移动外层目录，改为将每部电影独立建子文件夹放到 目标库/电影/ 根目录
-            if g.kind == "collection" || (g.kind == "movie" && g.tmdbId == nil) {
+            let actions = newActions.filter { $0.groupId == g.id }
+            guard !actions.contains(where: { $0.kind == kindManualDestination || $0.done || submitted.contains($0.id) }) else { continue }
+            // Collections and loose movies already plan their own folders. Redirect those
+            // mkdirs without moving a source folder that can contain unrelated videos.
+            let splitMovies = g.kind == "collection" || (g.kind == "movie" && g.tmdbId == nil)
+            let looseMovie = g.kind == "movie" && g.folderId == nil
+            if splitMovies || looseMovie {
                 let perMovieMkIndices = newActions.indices.filter { idx in
                     let a = newActions[idx]
-                    return a.groupId == g.id && a.op == "mkdir" && a.kind == "folder" && a.mediaKind == "movie" && !a.done
+                    return a.groupId == g.id && a.op == "mkdir" && a.kind == "folder" && a.mediaKind == "movie"
+                        && a.note?.hasPrefix("自适应目录：") != true
+                        && (splitMovies || (a.season == nil && a.destRef == nil && a.destLabel == nil))
                 }
                 guard !perMovieMkIndices.isEmpty else { continue }
                 let catName = "电影"
@@ -296,14 +309,15 @@ public enum AdaptiveDirectoryPlanner {
                         season: mk.season, episode: mk.episode, artworkUrl: mk.artworkUrl,
                         selected: mk.selected, enabled: mk.enabled, blocked: mk.blocked,
                         done: mk.done, error: mk.error,
-                        note: "自适应目录：在 \(catPath) 下为每部电影单独建文件夹",
+                        note: "自适应目录：在 \(catPath) 下建立电影文件夹",
                         metadataSeason: mk.metadataSeason, metadataEpisode: mk.metadataEpisode,
                         replaceExisting: mk.replaceExisting, folderPath: mk.folderPath,
-                        artworkUrlQuality: mk.artworkUrlQuality, artworkRenderConfig: mk.artworkRenderConfig
+                        artworkUrlQuality: mk.artworkUrlQuality, artworkRenderConfig: mk.artworkRenderConfig,
+                        artworkScanState: mk.artworkScanState
                     )
                     redirectedCount += 1
                 }
-                if redirectedCount > 0 {
+                if splitMovies && redirectedCount > 0 {
                     if let outerFid = g.folderId {
                         newActions.removeAll { a in
                             a.groupId == g.id && a.op == "rename" && a.kind == "folder" && a.fileId == outerFid && !a.done
@@ -319,16 +333,13 @@ public enum AdaptiveDirectoryPlanner {
 
             guard (g.kind == "movie" || g.kind == "tv"), g.tmdbId != nil, let folderId = g.folderId,
                   folderId != drive.rootId else { continue }
-            let gActions = baseActions.filter { $0.groupId == g.id }
-            if gActions.contains(where: { $0.kind == kindManualDestination || $0.done }) { continue }
-
-            var sourceParent = gActions.first {
+            var sourceParent = actions.first {
                 $0.fileId == folderId && $0.kind == "folder" && !($0.parentId ?? "").isEmpty
             }?.parentId ?? stripped.scanParents?[folderId]
                 ?? stripped.roots.first(where: { $0.folderId == folderId })?.parentId
                 ?? (drive.kind.idsArePaths ? DrivePaths.parentOf(folderId) : nil)
             if sourceParent == nil {
-                sourceParent = try? await drive.parentIdOf(fileId: folderId)
+                sourceParent = (try? await drive.parentIdOf(fileId: folderId)) ?? previousSourceParent
             }
             guard let parent = sourceParent, !parent.isEmpty, parent != folderId else { continue }
 

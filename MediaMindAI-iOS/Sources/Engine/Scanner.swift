@@ -136,7 +136,7 @@ public enum Scanner {
         let defaultTvStrategy = EpisodeStrategy(rawValue: global.episodeStrategy) ?? .original
         return try await StandardNaming.withPlanNaming(movie: effMoviePrefs, tv: effTvPrefs,
             fullFileSeparator: captured.fullFileSeparator == true) {
-        let fullScrape = global.fullScrape
+        let fullScrape = taskPolicy?.fullScrape ?? global.fullScrape
         let provider: any ScannerTmdbProvider = tmdbProvider ?? RealScannerTmdbProvider(tmdb: tmdb, ai: ai)
         if preflightTmdb {
             onProgress?("检查 TMDB 连接…", 0)
@@ -459,6 +459,59 @@ public enum Scanner {
         return resolved
     }
 
+    private static func restoringArchive(
+        in updated: ScrapePlan, original: ScrapePlan, replacedGroup: PlanGroup? = nil,
+        policies: DefaultPolicies, drive: any CloudDrive
+    ) async -> ScrapePlan {
+        guard updated.hasConfiguredArchiveTarget else { return updated }
+        let oldIds = Set(original.actions.map(\.id))
+        let originalGroups = Set(original.groups.map(\.id))
+        let freshGroups = Set(updated.actions.filter { !oldIds.contains($0.id) }.map(\.groupId))
+        let reserved = Set(original.submittedActionIds ?? [])
+        let previousMove = original.actions.first {
+            $0.groupId == replacedGroup?.id && $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove
+        }
+        let previousChoices = original.actions.filter {
+            $0.groupId == replacedGroup?.id && PlanSelection.executable($0) && $0.kind != "cleanup" && $0.op != "delete"
+        }
+        let workWasDeselected = !previousChoices.isEmpty && previousChoices.allSatisfy { !$0.selected }
+
+        let archiveDrive = ScanSnapshotDrive(drive)
+        var result = updated
+        var categoryRefs = Set([previousMove?.destRef].compactMap { $0 })
+        for group in updated.groups where group.kind == "movie" || group.kind == "tv" || group.kind == "collection" {
+            let sameFolder = replacedGroup?.folderId != nil && replacedGroup?.folderId == group.folderId
+            // A file/season edit can leave a shared source folder with its original group.
+            // Only rebuild the archive for the replaced folder or for a new work.
+            guard (sameFolder && (freshGroups.contains(group.id) || group.id == replacedGroup?.id))
+                || (freshGroups.contains(group.id) && (!originalGroups.contains(group.id) || group.id == replacedGroup?.id))
+            else { continue }
+            guard !result.actions.contains(where: { $0.groupId == group.id && ($0.done || reserved.contains($0.id)) }) else { continue }
+            let sourceParent = sameFolder && previousMove?.fileId == group.folderId ? previousMove?.parentId : nil
+            result = await AdaptiveDirectoryPlanner.apply(plan: result, policies: policies, drive: archiveDrive,
+                replacingGroupId: group.id, previousSourceParent: sourceParent)
+            for index in result.actions.indices where result.actions[index].groupId == group.id {
+                let action = result.actions[index]
+                let isMove = action.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove
+                let isFolder = action.op == "mkdir" && action.note?.hasPrefix("自适应目录：") == true
+                if (isMove || isFolder), let reference = action.destRef { categoryRefs.insert(reference) }
+                if workWasDeselected || (group.confirmRequired && (isMove || isFolder))
+                    || (sameFolder && isMove && previousMove?.selected == false) {
+                    result.actions[index].selected = false
+                }
+            }
+        }
+        let needed = Set(result.actions.filter { $0.enabled && $0.selected && !$0.done }.compactMap(\.destRef))
+        for index in result.actions.indices {
+            let action = result.actions[index]
+            if action.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir && categoryRefs.contains(action.id)
+                && !action.done && !reserved.contains(action.id) {
+                result.actions[index].selected = needed.contains(action.id)
+            }
+        }
+        return result
+    }
+
     // MARK: - 手动重规划快捷入口（1:1 委托 ScannerReplan + ScannerMovieLooseAndArtwork）
 
     public static func replanGroup(
@@ -493,30 +546,9 @@ public enum Scanner {
                 strategy: strategy, episodeGroupId: episodeGroupId, episodeGroupName: episodeGroupName,
                 policyOverride: policyOverride, hooks: hooks
             )
-            var organized = updated
-            if planAdaptiveArchive, let folder = oldGroup?.folderId,
-               let group = updated.groups.first(where: { $0.folderId == folder && $0.tmdbId == info.id && $0.kind == info.kind }) {
-                let previousMove = plan.actions.first { $0.groupId == groupId && $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove }
-                organized = await AdaptiveDirectoryPlanner.apply(plan: updated, policies: global.applying(plan.taskPolicy),
-                    drive: drive, replacingGroupId: group.id)
-                let oldChoices = plan.actions.filter {
-                    $0.groupId == groupId && PlanSelection.executable($0) && $0.kind != "cleanup" && $0.op != "delete"
-                }
-                if previousMove?.selected == false || group.confirmRequired || (!oldChoices.isEmpty && oldChoices.allSatisfy({ !$0.selected })) {
-                    for i in organized.actions.indices where organized.actions[i].kind == AdaptiveDirectoryPlanner.kindAdaptiveMove
-                        && organized.actions[i].groupId == group.id {
-                        organized.actions[i].selected = false
-                    }
-                }
-                let needed = Set(organized.actions.filter { $0.enabled && $0.selected && !$0.done }.compactMap(\.destRef))
-                let reserved = Set(plan.submittedActionIds ?? [])
-                let refs = Set(organized.actions.filter { $0.groupId == group.id }.compactMap(\.destRef))
-                for i in organized.actions.indices where organized.actions[i].kind == AdaptiveDirectoryPlanner.kindCategoryMkdir
-                    && !organized.actions[i].done && !reserved.contains(organized.actions[i].id)
-                    && (refs.contains(organized.actions[i].id) || organized.actions[i].id == previousMove?.destRef) {
-                    organized.actions[i].selected = needed.contains(organized.actions[i].id)
-                }
-            }
+            let organized = planAdaptiveArchive
+                ? await restoringArchive(in: updated, original: plan, replacedGroup: oldGroup, policies: global, drive: drive)
+                : updated
             let merged = SeriesMerger.mergeIfEnabled(organized, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv)
             return applyingReplanSwitches(to: merged, original: plan, global: global)
         }
@@ -544,7 +576,8 @@ public enum Scanner {
             let updated = try await ScannerReplan.replanFiles(
                 plan: plan, actionIds: actionIds, info: info, cloud: drive, hooks: hooks
             )
-            let merged = SeriesMerger.mergeIfEnabled(updated, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv)
+            let organized = await restoringArchive(in: updated, original: plan, policies: global, drive: drive)
+            let merged = SeriesMerger.mergeIfEnabled(organized, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv)
             return applyingReplanSwitches(to: merged, original: plan, global: global)
         }
     }
@@ -554,7 +587,8 @@ public enum Scanner {
         targets: [GroupMatchOverride],
         info: MatchInfo,
         drive: any CloudDrive,
-        tmdbProvider: (any ScannerTmdbProvider)? = nil
+        tmdbProvider: (any ScannerTmdbProvider)? = nil,
+        planAdaptiveArchive: Bool = true
     ) async throws -> ScrapePlan {
         let plan = plan.withPolicySnapshot(.capture()).consolidatingLegacyTaskPolicy()
         let global = plan.policySnapshot?.defaults ?? AppSettings.shared.policies
@@ -571,7 +605,10 @@ public enum Scanner {
             let updated = try await ScannerReplan.replanTargetGroups(
                 plan: plan, targets: targets, info: info, cloud: drive, tmdb: provider, hooks: hooks
             )
-            let merged = SeriesMerger.mergeIfEnabled(updated, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv)
+            let organized = planAdaptiveArchive
+                ? await restoringArchive(in: updated, original: plan, policies: global, drive: drive)
+                : updated
+            let merged = SeriesMerger.mergeIfEnabled(organized, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv)
             return applyingReplanSwitches(to: merged, original: plan, global: global)
         }
     }
@@ -859,7 +896,11 @@ public enum ScanPlanUpdater {
             }
             let manual = oldGroup.confidence == "手动"
             if manual || (oldGroup.tmdbId == freshGroup.tmdbId && oldGroup.kind == freshGroup.kind) {
-                if let index = plan.groups.firstIndex(where: { $0.id == freshGroup.id }) { plan.groups[index].policyOverride = oldGroup.policyOverride }
+                if let index = plan.groups.firstIndex(where: { $0.id == freshGroup.id }) {
+                    plan.groups[index].policyOverride = oldGroup.policyOverride
+                    // Strategy replanning inherits its input's confidence. Carry forward the verified manual choice.
+                    if manual { plan.groups[index].confidence = oldGroup.confidence }
+                }
                 if let id = oldGroup.tmdbId, ["movie", "tv"].contains(oldGroup.kind),
                    manual || oldGroup.policyOverride != nil || oldGroup.episodeStrategy != "original" || oldGroup.episodeGroupId != nil {
                     let info = MatchInfo(kind: oldGroup.kind, id: id, title: oldGroup.title, year: oldGroup.year,
@@ -879,13 +920,15 @@ public enum ScanPlanUpdater {
                 }
                 if !numbering.isEmpty, let id = oldGroup.tmdbId, oldGroup.kind == "tv" {
                     let info = MatchInfo(kind: "tv", id: id, title: oldGroup.title, year: oldGroup.year, posterPath: oldGroup.posterPath, genreIds: oldGroup.genreIds)
-                    plan = try await Scanner.replanTargetGroups(plan: plan, targets: numbering, info: info, drive: snapshot, tmdbProvider: tmdbProvider)
+                    plan = try await Scanner.replanTargetGroups(plan: plan, targets: numbering, info: info, drive: snapshot,
+                        tmdbProvider: tmdbProvider, planAdaptiveArchive: false)
                     if plan.flags.contains(where: { $0.contains("批量识别未完成") }) { throw DriveError.invalidInput("原手动编号无法完整继承，旧任务未覆盖，请在原预览中核实") }
                 }
                 // Artwork has no fileId. Match its target inside this verified work, including the parent mkdir.
                 let skippedAssets = Set(matches.flatMap { old, group in
                     old.actions.filter {
-                        $0.groupId == group.id && $0.op == "artwork" && $0.enabled && !$0.selected && !$0.done
+                        $0.groupId == group.id && $0.op == "artwork" && !$0.done
+                            && (($0.enabled && !$0.selected) || $0.artworkScanState?.selectionBeforeSkipping == false)
                             && !(old.submittedActionIds ?? []).contains($0.id)
                     }.map { operationKey($0, oldSource: true, context: old) }
                 })
@@ -897,6 +940,9 @@ public enum ScanPlanUpdater {
                     }.map(\.id))
                     for i in plan.actions.indices where skippedIds.contains(plan.actions[i].id) {
                         plan.actions[i].selected = false
+                        if !plan.actions[i].enabled && plan.actions[i].artworkScanState?.alreadyPresent == true {
+                            plan.actions[i].artworkScanState?.selectionBeforeSkipping = false
+                        }
                     }
                 }
                 let wholeDeselected = !oldActions.isEmpty && oldActions.allSatisfy { !$0.selected }
@@ -919,7 +965,9 @@ public enum ScanPlanUpdater {
                 for index in plan.actions.indices where plan.actions[index].groupId == freshGroup.id { plan.actions[index].selected = false }
             }
         }
-        let unselected = Set(plan.actions.filter { !$0.selected }.map(\.id))
+        let unselected = Set(plan.actions.filter {
+            !$0.selected && ($0.enabled || $0.artworkScanState?.alreadyPresent != true)
+        }.map(\.id))
         plan = PolicyResolver.applyOverrides(to: plan, global: selected.snapshot.defaults)
         // Restored matches and episode mappings can replace a group's actions. Plan archive moves from the final groups.
         plan.scanParents = inventory.parents

@@ -176,6 +176,11 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
 
 }
 
+public struct ArtworkScanState: Codable, Hashable, Sendable {
+    public let alreadyPresent: Bool
+    var selectionBeforeSkipping: Bool?
+}
+
 public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
     public let id: String
     public let op: String // "mkdir" | "rename" | "move" | "artwork" | "trash" | "delete" | "skip" | "unmatched"
@@ -194,6 +199,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
     public let episode: Int?
     public var artworkUrl: String?
     public var artworkUrlQuality: ImageQualityOption?
+    public var artworkScanState: ArtworkScanState?
     public var artworkRenderConfig: ArtworkRenderConfig?
     public var selected: Bool
     public var enabled: Bool
@@ -234,7 +240,8 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         replaceExisting: Bool = false,
         folderPath: String? = nil,
         artworkUrlQuality: ImageQualityOption? = nil,
-        artworkRenderConfig: ArtworkRenderConfig? = nil
+        artworkRenderConfig: ArtworkRenderConfig? = nil,
+        artworkScanState: ArtworkScanState? = nil
     ) {
         self.id = id
         self.op = op
@@ -253,6 +260,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         self.episode = episode
         self.artworkUrl = artworkUrl
         self.artworkUrlQuality = artworkUrlQuality
+        self.artworkScanState = artworkScanState
         self.artworkRenderConfig = artworkRenderConfig
         self.selected = selected
         self.enabled = enabled
@@ -268,7 +276,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, op, groupId, fileId, parentId, oldName, newName, destParentId, destRef, destLabel
         case kind, mediaKind, tmdbId, season, episode, artworkUrl, selected, enabled, blocked, done, error, note
-        case metadataSeason, metadataEpisode, replaceExisting, folderPath, artworkUrlQuality, artworkRenderConfig
+        case metadataSeason, metadataEpisode, replaceExisting, folderPath, artworkUrlQuality, artworkRenderConfig, artworkScanState
     }
 
     public init(from decoder: Decoder) throws {
@@ -290,6 +298,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         self.episode = try c.decodeIfPresent(Int.self, forKey: .episode)
         self.artworkUrl = try c.decodeIfPresent(String.self, forKey: .artworkUrl)
         self.artworkUrlQuality = try c.decodeIfPresent(ImageQualityOption.self, forKey: .artworkUrlQuality)
+        self.artworkScanState = try c.decodeIfPresent(ArtworkScanState.self, forKey: .artworkScanState)
         self.artworkRenderConfig = try c.decodeIfPresent(ArtworkRenderConfig.self, forKey: .artworkRenderConfig)
         self.selected = try c.decodeIfPresent(Bool.self, forKey: .selected) ?? true
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
@@ -414,53 +423,89 @@ public struct ScrapePlan: Identifiable, Codable, Sendable {
     }
 
     func editingFilmPolicy(groupId: String, override: PolicyOverride?, fallback: PlanPolicySnapshot) -> Self {
-        guard let index = groups.firstIndex(where: { $0.id == groupId }) else { return self }
+        editingFilmPolicies([groupId: override], fallback: fallback)
+    }
+
+    fileprivate func editingFilmPolicies(_ overrides: [String: PolicyOverride?], fallback: PlanPolicySnapshot) -> Self {
         var edited = withPolicySnapshot(fallback).consolidatingLegacyTaskPolicy()
         guard let snapshot = edited.policySnapshot else { return self }
-        let group = edited.groups[index]
-        guard group.policyOverride != override else { return self }
-        let oldPolicy = PolicyResolver.resolve(isTv: group.kind == "tv", global: snapshot.defaults, film: group.policyOverride)
-        let newPolicy = PolicyResolver.resolve(isTv: group.kind == "tv", global: snapshot.defaults, film: override)
-        let replanOrganization = oldPolicy.naming != newPolicy.naming || oldPolicy.organizeEnabled != newPolicy.organizeEnabled
-            || oldPolicy.renameFiles != newPolicy.renameFiles || oldPolicy.renameFolders != newPolicy.renameFolders
-            || oldPolicy.seasonFolders != newPolicy.seasonFolders
-        edited.groups[index].policyOverride = override
+        var editedGroups = Set<String>()
+        var organizationGroups = Set<String>()
+        var replacementModes: [String: Bool] = [:]
+
+        for index in edited.groups.indices {
+            let group = edited.groups[index]
+            guard let override = overrides[group.id], group.policyOverride != override else { continue }
+            let oldPolicy = PolicyResolver.resolve(isTv: group.kind == "tv", global: snapshot.defaults, film: group.policyOverride)
+            let newPolicy = PolicyResolver.resolve(isTv: group.kind == "tv", global: snapshot.defaults, film: override)
+            if oldPolicy.naming != newPolicy.naming || oldPolicy.organizeEnabled != newPolicy.organizeEnabled
+                || oldPolicy.renameFiles != newPolicy.renameFiles || oldPolicy.renameFolders != newPolicy.renameFolders
+                || oldPolicy.seasonFolders != newPolicy.seasonFolders {
+                organizationGroups.insert(group.id)
+            }
+            if oldPolicy.fullScrape != newPolicy.fullScrape {
+                replacementModes[group.id] = newPolicy.fullScrape
+            }
+            edited.groups[index].policyOverride = override
+            editedGroups.insert(group.id)
+        }
+        guard !editedGroups.isEmpty else { return self }
+
         let reserved = Set(submittedActionIds ?? [])
         let originals = Dictionary(actions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let hadSelection = actions.contains {
-            $0.groupId == groupId && $0.selected && $0.op != "delete" && $0.kind != "cleanup"
-                && PlanSelection.executable($0) && !reserved.contains($0.id)
+        let previouslySelected = Set(selectedFilmActions.map(\.groupId))
+        let awaitingConfirmation = Set(groups.filter(\.confirmRequired).map(\.id))
+        let artworkGroups = editedGroups.subtracting(organizationGroups)
+        if !organizationGroups.isEmpty {
+            edited = PolicyResolver.applyOverrides(to: edited, global: snapshot.defaults, groupIds: organizationGroups)
         }
-        edited = PolicyResolver.applyOverrides(to: edited, global: snapshot.defaults, groupIds: [groupId],
-            replanOrganization: replanOrganization)
+        if !artworkGroups.isEmpty {
+            edited = PolicyResolver.applyOverrides(to: edited, global: snapshot.defaults, groupIds: artworkGroups, replanOrganization: false)
+        }
+
         for i in edited.actions.indices {
             let action = edited.actions[i]
-            if let previous = originals[action.id],
-               previous.groupId != groupId || previous.done || reserved.contains(previous.id)
-                    || (!replanOrganization && action.op != "artwork") {
+            let previous = originals[action.id]
+            if let previous,
+               !editedGroups.contains(previous.groupId) || previous.done || reserved.contains(previous.id)
+                    || (!organizationGroups.contains(previous.groupId) && action.op != "artwork") {
                 edited.actions[i] = previous
-            } else if action.groupId == groupId {
-                if !hadSelection || group.confirmRequired || originals[action.id].map({ $0.enabled && !$0.selected }) == true {
+            } else if editedGroups.contains(action.groupId) {
+                if !previouslySelected.contains(action.groupId) || awaitingConfirmation.contains(action.groupId)
+                    || previous.map({ $0.enabled && !$0.selected }) == true {
                     edited.actions[i].selected = false
                 }
-                if action.op == "artwork", oldPolicy.fullScrape != newPolicy.fullScrape, action.artworkRenderConfig == nil {
-                    edited.actions[i].replaceExisting = newPolicy.fullScrape
+                if action.op == "artwork", let replace = replacementModes[action.groupId], action.artworkRenderConfig == nil {
+                    edited.actions[i].replaceExisting = replace
                 }
             }
         }
         // Deselect dependents as well when their directory is no longer selected.
         let deselectedDirectories = edited.actions.filter {
-            $0.groupId == groupId && $0.op == "mkdir" && !$0.selected && !$0.done && !reserved.contains($0.id)
+            editedGroups.contains($0.groupId) && $0.op == "mkdir" && !$0.selected && !$0.done && !reserved.contains($0.id)
         }.map(\.id)
         if !deselectedDirectories.isEmpty {
             let reconciled = PlanSelection.set(plan: edited, ids: deselectedDirectories, on: false)
-            for i in edited.actions.indices where edited.actions[i].groupId == groupId
+            for i in edited.actions.indices where editedGroups.contains(edited.actions[i].groupId)
                 && !edited.actions[i].done && !reserved.contains(edited.actions[i].id)
-                && (replanOrganization || edited.actions[i].op == "artwork") {
+                && (organizationGroups.contains(edited.actions[i].groupId) || edited.actions[i].op == "artwork") {
                 edited.actions[i].selected = reconciled.actions[i].selected
             }
         }
         return edited
+    }
+
+    fileprivate var selectedFilmActions: [PlanAction] {
+        let reserved = Set(submittedActionIds ?? [])
+        return actions.filter {
+            $0.selected && $0.op != "delete" && $0.kind != "cleanup"
+                && PlanSelection.executable($0) && !reserved.contains($0.id)
+        }
+    }
+
+    var hasSelectedWorksForBatchScrape: Bool {
+        let selected = Set(selectedFilmActions.map(\.groupId))
+        return groups.contains { BatchScrapeEdit.supports($0) && selected.contains($0.id) }
     }
 
     func artworkConfig(for action: PlanAction, group: PlanGroup?, snapshot: PlanPolicySnapshot) -> ArtworkRenderConfig {
@@ -527,6 +572,78 @@ public struct ScrapePlan: Identifiable, Codable, Sendable {
         self.actions = actions
         self.flags = flags
         self.taskPolicy = taskPolicy
+    }
+}
+
+struct BatchScrapeEdit: Identifiable {
+    enum Mode: CaseIterable, Hashable {
+        case disabled, missingOnly
+
+        var title: String {
+            switch self {
+            case .disabled: return "关闭刮削"
+            case .missingOnly: return "只补缺失素材"
+            }
+        }
+    }
+
+    struct Change: Identifiable {
+        let group: PlanGroup
+        let override: PolicyOverride?
+        let conflicts: [String]
+
+        var id: String { group.id }
+    }
+
+    let id = UUID()
+    let original: ScrapePlan
+    let mode: Mode
+    let changes: [Change]
+    private let fallback: PlanPolicySnapshot
+
+    static func supports(_ group: PlanGroup) -> Bool {
+        !group.confirmRequired && ["movie", "tv", "collection"].contains(group.kind)
+    }
+
+    init(plan: ScrapePlan, mode: Mode, fallback: PlanPolicySnapshot) {
+        original = plan
+        self.mode = mode
+        self.fallback = fallback
+        let baseline = (plan.policySnapshot ?? fallback).defaults.applying(plan.taskPolicy)
+        let selectedByGroup = Dictionary(grouping: plan.selectedFilmActions, by: \.groupId)
+        let enableScraping = mode == .missingOnly
+        changes = plan.groups.compactMap { group in
+            guard Self.supports(group), let selected = selectedByGroup[group.id] else { return nil }
+            let prior = group.policyOverride ?? PolicyOverride()
+            let current = baseline.applying(prior)
+            var patch = prior
+            var conflicts: [String] = []
+            if current.scrapeEnabled != enableScraping {
+                patch.scrapeEnabled = baseline.scrapeEnabled == enableScraping ? nil : enableScraping
+                if prior.scrapeEnabled != nil { conflicts.append("覆盖此作品的刮削开关") }
+                if !enableScraping {
+                    let count = selected.filter { $0.op == "artwork" }.count
+                    if count > 0 { conflicts.append("取消 \(count) 项已勾选素材") }
+                }
+            }
+            if mode == .missingOnly && current.fullScrape {
+                patch.fullScrape = baseline.fullScrape ? false : nil
+                if prior.fullScrape == true { conflicts.append("覆盖此作品的完整刮削设置") }
+                let skipped = selected.filter { $0.op == "artwork" && $0.artworkScanState?.alreadyPresent == true }.count
+                if skipped > 0 { conflicts.append("跳过已存在的 \(skipped) 项已勾选素材") }
+            }
+            guard patch != prior else { return nil }
+            return Change(group: group, override: patch == PolicyOverride() ? nil : patch, conflicts: conflicts)
+        }
+    }
+
+    var conflicts: [Change] { changes.filter { !$0.conflicts.isEmpty } }
+
+    func applying(includingConflicts: Bool) -> ScrapePlan? {
+        let accepted = changes.filter { includingConflicts || $0.conflicts.isEmpty }
+        guard !accepted.isEmpty else { return nil }
+        let overrides = Dictionary(accepted.map { ($0.id, $0.override) }, uniquingKeysWith: { first, _ in first })
+        return original.editingFilmPolicies(overrides, fallback: fallback)
     }
 }
 
@@ -980,6 +1097,6 @@ public extension PlanAction {
             mediaKind: mediaKind, tmdbId: tmdbId, season: season, episode: episode, artworkUrl: artworkUrl,
             selected: selected, enabled: enabled, blocked: blocked, done: done, error: error, note: note,
             metadataSeason: metadataSeason, metadataEpisode: metadataEpisode, replaceExisting: replaceExisting,
-            folderPath: folderPath, artworkUrlQuality: artworkUrlQuality, artworkRenderConfig: artworkRenderConfig)
+            folderPath: folderPath, artworkUrlQuality: artworkUrlQuality, artworkRenderConfig: artworkRenderConfig, artworkScanState: artworkScanState)
     }
 }

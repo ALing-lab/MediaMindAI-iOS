@@ -163,6 +163,7 @@ public enum ScannerReplan {
                 }
                 var copy = candidate
                 copy.policyOverride = policyOverride ?? old.policyOverride
+                if strategy != nil || policyOverride != nil { copy.confidence = old.confidence }
                 copy.sourceRootId = old.sourceRootId
                 return copy
             }
@@ -170,7 +171,10 @@ public enum ScannerReplan {
         }
 
         let oldActions = plan.actions.filter { $0.groupId == groupId }
-        let parentId = oldActions.first(where: { $0.fileId == folderId && $0.kind == "folder" })?.parentId
+        let parentId = oldActions.first {
+            $0.fileId == folderId && $0.parentId != nil
+                && ($0.kind == "folder" || $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove || $0.kind == LibraryDestination.kind)
+        }?.parentId ?? plan.scanParents?[folderId] ?? plan.roots.first { $0.folderId == folderId }?.parentId
         let items = try await cloud.list(folderId: folderId)
         let folder = CloudEntry(fileId: folderId, fileName: old.folderName, isDir: true, parentFileId: parentId)
         let toMovie = info.kind == "movie"
@@ -402,7 +406,8 @@ public enum ScannerReplan {
                 note: a.note,
                 metadataSeason: a.metadataSeason, metadataEpisode: a.metadataEpisode,
                 replaceExisting: a.replaceExisting, folderPath: a.folderPath,
-                artworkUrlQuality: a.artworkUrlQuality, artworkRenderConfig: a.artworkRenderConfig
+                artworkUrlQuality: a.artworkUrlQuality, artworkRenderConfig: a.artworkRenderConfig,
+                artworkScanState: a.artworkScanState
             )
         }
 
@@ -547,7 +552,8 @@ public enum ScannerReplan {
                     selected: a.selected, enabled: a.enabled, blocked: a.blocked, done: a.done, error: a.error, note: a.note,
                     metadataSeason: a.metadataSeason, metadataEpisode: a.metadataEpisode,
                     replaceExisting: a.replaceExisting, folderPath: a.folderPath,
-                    artworkUrlQuality: a.artworkUrlQuality, artworkRenderConfig: a.artworkRenderConfig
+                    artworkUrlQuality: a.artworkUrlQuality, artworkRenderConfig: a.artworkRenderConfig,
+                    artworkScanState: a.artworkScanState
                 )
             }
             if detachedIds.contains(a.id) { return nil }
@@ -907,7 +913,8 @@ public enum ScannerReplan {
                     done: mkdir.done, error: mkdir.error, note: mkdir.note,
                 metadataSeason: mkdir.metadataSeason, metadataEpisode: mkdir.metadataEpisode,
                 replaceExisting: mkdir.replaceExisting, folderPath: mkdir.folderPath,
-                artworkUrlQuality: mkdir.artworkUrlQuality, artworkRenderConfig: mkdir.artworkRenderConfig
+                artworkUrlQuality: mkdir.artworkUrlQuality, artworkRenderConfig: mkdir.artworkRenderConfig,
+                artworkScanState: mkdir.artworkScanState
             ))
             }
         }
@@ -939,6 +946,7 @@ public enum ScannerReplan {
             if copy.folderName.isEmpty { copy.folderName = parentLabel }
             copy.sourceRootId = copy.sourceRootId ?? oldGroup?.sourceRootId
             copy.policyOverride = oldGroup?.policyOverride
+            copy.confidence = "手动"
             if (copy.folderPath ?? "").isEmpty { copy.folderPath = oldGroup?.folderPath }
             return copy
         }
@@ -991,7 +999,8 @@ public enum ScannerReplan {
                 done: a.done, error: a.error, note: a.note,
                 metadataSeason: a.metadataSeason, metadataEpisode: a.metadataEpisode,
                 replaceExisting: a.replaceExisting, folderPath: a.folderPath,
-                artworkUrlQuality: a.artworkUrlQuality, artworkRenderConfig: a.artworkRenderConfig
+                artworkUrlQuality: a.artworkUrlQuality, artworkRenderConfig: a.artworkRenderConfig,
+                artworkScanState: a.artworkScanState
             )
         }
         let newGroups = plan.groups.filter { remap[$0.id] == nil }.map { g -> PlanGroup in

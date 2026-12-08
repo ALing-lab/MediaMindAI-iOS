@@ -35,6 +35,8 @@ public struct PreviewTabView: View {
     @State private var groupBySource = false
     @State private var searchQuery = ""
     @State private var filmPolicyRequest: FilmPolicyRequest?
+    @State private var batchScrapeEdit: BatchScrapeEdit?
+    @State private var batchScrapeNotice: String?
     @State private var batchSelectedManualIds: Set<String> = []
     @State private var errorMsg: String?
 
@@ -57,7 +59,7 @@ public struct PreviewTabView: View {
                                 Label("检测到 \(conflicts.count) 处命名冲突（如：\(conflict.targetName)），请检查勾选", systemImage: "exclamationmark.triangle.fill")
                                     .font(.caption).foregroundStyle(.orange).padding(.horizontal, 20)
                             }
-                            if !manualTab, let archiveError = plan.flags.first(where: { $0.hasPrefix("自适应目录：无法读取目标媒体库") }) {
+                            if !manualTab, let archiveError = plan.flags.first(where: { $0.hasPrefix("自适应目录：无法读取") }) {
                                 Label(archiveError, systemImage: "folder.badge.questionmark")
                                     .font(.caption).foregroundStyle(.orange).padding(.horizontal, 20)
                             }
@@ -145,10 +147,21 @@ public struct PreviewTabView: View {
             }
             .sheet(item: $filmPolicyRequest) { request in
                 NavigationStack {
-                    FilmPolicyScreen(group: request.group, snapshot: request.baseline) { override, previous in
+                    FilmPolicyScreen(group: request.group, snapshot: request.baseline, hasArtworkInventory: request.hasArtworkInventory) { override, previous in
                         try applyFilmPolicy(request, override: override, previous: previous)
                     }
                 }
+            }
+            .sheet(item: $batchScrapeEdit, onDismiss: { batchScrapeNotice = nil }) { edit in
+                batchScrapeReview(edit)
+            }
+            .alert("批量刮削", isPresented: Binding(
+                get: { batchScrapeEdit == nil && batchScrapeNotice != nil },
+                set: { if !$0 { batchScrapeNotice = nil } }
+            )) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(batchScrapeNotice ?? "")
             }
         }
     }
@@ -333,31 +346,119 @@ public struct PreviewTabView: View {
             .padding()
             .background(.bar)
         } else if !manualTab {
-            Button {
-                execute(plan: plan)
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: ExecutionEngine.shared.isRunning ? "text.badge.plus" : "play.fill")
-                    Text(ExecutionEngine.shared.isRunning ? "加入队列" : "立即执行")
+            HStack(spacing: 10) {
+                Menu {
+                    Section("对所有已勾选作品") {
+                        ForEach(BatchScrapeEdit.Mode.allCases, id: \.self) { mode in
+                            Button(mode.title) { prepareBatchScraping(mode) }
+                        }
+                    }
+                } label: {
+                    Label("批量刮削", systemImage: "slider.horizontal.3")
+                        .font(.footnote.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                        .background(.thinMaterial, in: Capsule())
                 }
-                .font(.footnote.weight(.semibold))
-                .frame(maxWidth: .infinity).frame(height: 38)
-                .foregroundStyle(.white).background(MMTheme.accent, in: Capsule())
-                .shadow(color: MMTheme.accent.opacity(0.28), radius: 8, y: 3)
+                .disabled(!plan.hasSelectedWorksForBatchScrape)
+                .accessibilityHint("应用到当前计划中已勾选的作品，包括被筛选隐藏的作品")
+
+                Button {
+                    execute(plan: plan)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: ExecutionEngine.shared.isRunning ? "text.badge.plus" : "play.fill")
+                        Text(ExecutionEngine.shared.isRunning ? "加入队列" : "立即执行")
+                    }
+                    .font(.footnote.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 38)
+                    .foregroundStyle(.white).background(MMTheme.accent, in: Capsule())
+                    .shadow(color: MMTheme.accent.opacity(0.28), radius: 8, y: 3)
+                }
+                .buttonStyle(.plain)
+                .disabled(selectedCount == 0)
+                .opacity(selectedCount == 0 ? 0.5 : 1)
             }
-            .buttonStyle(.plain)
-            .disabled(selectedCount == 0)
-            .opacity(selectedCount == 0 ? 0.5 : 1)
             .padding(.horizontal, 20)
             .padding(.vertical, 8)
             .background(.bar)
         }
     }
 
+    private func prepareBatchScraping(_ mode: BatchScrapeEdit.Mode) {
+        guard let plan = activePlan else { return }
+        let fallback = plan.policySnapshot ?? PlanPolicySnapshot.capture()
+        let edit = BatchScrapeEdit(plan: plan, mode: mode, fallback: fallback)
+        guard !edit.changes.isEmpty else {
+            batchScrapeNotice = "已勾选作品的刮削设置无需更改。"
+            return
+        }
+        if edit.conflicts.isEmpty {
+            applyBatchScraping(edit, includingConflicts: false)
+        } else {
+            batchScrapeEdit = edit
+        }
+    }
+
+    private func applyBatchScraping(_ edit: BatchScrapeEdit, includingConflicts: Bool) {
+        guard let updated = edit.applying(includingConflicts: includingConflicts) else { return }
+        do {
+            try planStore.saveEditedPlan(updated, original: edit.original)
+            batchScrapeNotice = nil
+            batchScrapeEdit = nil
+        } catch {
+            batchScrapeNotice = error.localizedDescription
+        }
+    }
+
+    private func batchScrapeReview(_ edit: BatchScrapeEdit) -> some View {
+        let conflicts = edit.conflicts
+        let unaffectedCount = edit.changes.count - conflicts.count
+        return NavigationStack {
+            List {
+                Section {
+                    if unaffectedCount > 0 {
+                        Button("保留这些作品，仅修改其余 \(unaffectedCount) 部") {
+                            applyBatchScraping(edit, includingConflicts: false)
+                        }
+                    }
+                    Button("应用到全部 \(edit.changes.count) 部") {
+                        applyBatchScraping(edit, includingConflicts: true)
+                    }
+                    if let batchScrapeNotice {
+                        Text(batchScrapeNotice).font(.footnote).foregroundStyle(MMTheme.redErr)
+                    }
+                }
+                Section("受影响作品（\(conflicts.count) 部）") {
+                    ForEach(conflicts) { change in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(change.group.title.isEmpty ? change.group.folderName : change.group.title)
+                            if let path = change.group.folderPath, !path.isEmpty {
+                                Text(path).font(.caption).foregroundStyle(.secondary)
+                            }
+                            ForEach(change.conflicts, id: \.self) { reason in
+                                Text(reason).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+            .softTopScrollEdge()
+            .navigationTitle(edit.mode.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { batchScrapeEdit = nil }
+                }
+            }
+        }
+    }
+
     private func presentFilmPolicy(groupId: String) {
         guard let plan = activePlan, let group = plan.groups.first(where: { $0.id == groupId }) else { return }
         let snapshot = plan.policySnapshot ?? PlanPolicySnapshot.capture()
-        filmPolicyRequest = FilmPolicyRequest(group: group, fallback: snapshot, baseline: snapshot.applying(plan.taskPolicy))
+        let hasInventory = plan.actions.contains { $0.groupId == group.id && $0.artworkScanState != nil }
+        filmPolicyRequest = FilmPolicyRequest(group: group, fallback: snapshot, baseline: snapshot.applying(plan.taskPolicy),
+            hasArtworkInventory: hasInventory)
     }
 
     private func applyFilmPolicy(_ request: FilmPolicyRequest, override: PolicyOverride?, previous: PolicyOverride?) throws {
@@ -550,6 +651,10 @@ public struct PreviewTabView: View {
                     }
                 }
             }
+            return
+        }
+        if let activePlan, activePlan.withPolicySnapshot(.capture()).hasConfiguredArchiveTarget {
+            rematchError = "无法连接云盘核对归档目录，请检查账号后重试。"
             return
         }
         applyManualMatchLocalFallback(groups: groups, match: match)
@@ -751,6 +856,7 @@ private struct FilmPolicyRequest: Identifiable {
     let group: PlanGroup
     let fallback: PlanPolicySnapshot
     let baseline: PlanPolicySnapshot
+    let hasArtworkInventory: Bool
 
     var id: String { group.id }
 }

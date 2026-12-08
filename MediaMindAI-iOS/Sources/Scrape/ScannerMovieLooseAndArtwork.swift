@@ -936,21 +936,20 @@ public enum ScannerMovieLooseAndArtwork {
             f == "movie.nfo" || (f.hasSuffix(".nfo") && videoStems.contains(stemBeforeLastDot(f)))
         }
 
-        func add(_ name: String, kind: String, url: String? = nil) {
+        func add(_ name: String, kind: String, present: Bool, url: String? = nil) {
             actions.append(PlanAction(
                 id: aid(), op: "artwork", groupId: gid, fileId: nil, parentId: folderId,
                 oldName: "", newName: name, destParentId: nil, destRef: destRef, destLabel: destLabel,
                 kind: kind, mediaKind: "movie", tmdbId: tmdbId, season: nil, episode: nil, artworkUrl: url,
-                selected: true, enabled: true, blocked: nil, done: false, error: nil, note: nil, replaceExisting: full, artworkUrlQuality: url == nil ? nil : .standard
+                selected: full || !present, enabled: full || !present, blocked: nil, done: false, error: nil, note: nil, replaceExisting: full, artworkUrlQuality: url == nil ? nil : .standard,
+                artworkScanState: ArtworkScanState(alreadyPresent: present)
             ))
         }
 
-        if full || !hasPoster {
-            add("poster.jpg", kind: "image", url: posterPath.map { "https://image.tmdb.org/t/p/w780\($0)" })
-        }
-        if full || !hasFanart { add("fanart.jpg", kind: "image") }
-        if full || !hasLogo { add("clearlogo.png", kind: "clearlogo") }
-        if full || !hasNfo { add("movie.nfo", kind: "movie_nfo") }
+        add("poster.jpg", kind: "image", present: hasPoster, url: posterPath.map { "https://image.tmdb.org/t/p/w780\($0)" })
+        add("fanart.jpg", kind: "image", present: hasFanart)
+        add("clearlogo.png", kind: "clearlogo", present: hasLogo)
+        add("movie.nfo", kind: "movie_nfo", present: hasNfo)
     }
 
     public static func planTvArtwork(
@@ -977,59 +976,34 @@ public enum ScannerMovieLooseAndArtwork {
                 return !have.contains(fn)
             }
         }
-        func addImage(_ fn: String, url: String?, kind: String = "image") {
-            guard fullScrape || missing(fn) else { return }
+        func add(_ name: String, kind: String, present: Bool, season: Int? = nil, url: String? = nil) {
+            let enabled = fullScrape || !present
             actions.append(PlanAction(
                 id: aid(), op: "artwork", groupId: gid, fileId: nil, parentId: folderId,
-                oldName: "", newName: fn, destParentId: nil, destRef: nil, destLabel: nil,
-                kind: kind, mediaKind: "tv", tmdbId: show.id, season: nil, episode: nil, artworkUrl: url,
-                selected: true, enabled: true, blocked: nil, done: false, error: nil, note: nil,
-                replaceExisting: fullScrape, artworkUrlQuality: url == nil ? nil : .standard
+                oldName: "", newName: name, destParentId: nil, destRef: nil, destLabel: nil,
+                kind: kind, mediaKind: "tv", tmdbId: show.id, season: season, episode: nil, artworkUrl: url,
+                selected: enabled, enabled: enabled, blocked: nil, done: false, error: nil,
+                note: season == nil ? nil : "季海报（执行时下载）", replaceExisting: fullScrape,
+                artworkUrlQuality: url == nil ? nil : .standard, artworkScanState: ArtworkScanState(alreadyPresent: present)
             ))
         }
 
-        addImage("poster.jpg", url: show.posterPath.map { "https://image.tmdb.org/t/p/w780\($0)" })
-        addImage("fanart.jpg", url: nil)
-        addImage("backdrop.jpg", url: nil)
-        addImage("clearlogo.png", url: nil, kind: "clearlogo")
-        if fullScrape || missing("tvshow.nfo") {
-            actions.append(PlanAction(
-                id: aid(), op: "artwork", groupId: gid, fileId: nil, parentId: folderId,
-                oldName: "", newName: "tvshow.nfo", destParentId: nil, destRef: nil, destLabel: nil,
-                kind: "tvshow_nfo", mediaKind: "tv", tmdbId: show.id, season: nil, episode: nil, artworkUrl: nil,
-                selected: true, enabled: true, blocked: nil, done: false, error: nil, note: nil, replaceExisting: fullScrape
-            ))
-        }
+        add("poster.jpg", kind: "image", present: !missing("poster.jpg"), url: show.posterPath.map { "https://image.tmdb.org/t/p/w780\($0)" })
+        add("fanart.jpg", kind: "image", present: !missing("fanart.jpg"))
+        add("backdrop.jpg", kind: "image", present: !missing("backdrop.jpg"))
+        add("clearlogo.png", kind: "clearlogo", present: !missing("clearlogo.png"))
+        add("tvshow.nfo", kind: "tvshow_nfo", present: !missing("tvshow.nfo"))
 
-        for d in items where d.isDir {
-            guard let n = MediaParser.seasonFromName(d.fileName) else { continue }
-            let posterName = n == 0 ? "season-specials-poster.jpg" : String(format: "season%02d-poster.jpg", n)
-            let seasonPosterRx = try? NSRegularExpression(pattern: "(?i)season0*\(n)(?:-poster)?\\.(jpg|jpeg|png|webp)")
-            let hasInRoot = have.contains(posterName) || have.contains { f in
-                let ns = f as NSString
-                return seasonPosterRx?.firstMatch(in: f, range: NSRange(location: 0, length: ns.length)) != nil
-            }
-            let hasInSeason = (seasonItems[d.fileId] ?? []).contains(where: { !$0.isDir && ExistingAssets.imageRole(of: $0.fileName) == "poster" })
-            if fullScrape || (!hasInSeason && !hasInRoot) {
-                actions.append(PlanAction(
-                    id: aid(), op: "artwork", groupId: gid, fileId: nil, parentId: folderId,
-                    oldName: "", newName: posterName, destParentId: nil, destRef: nil, destLabel: nil,
-                    kind: "image", mediaKind: "tv", tmdbId: show.id, season: n, episode: nil, artworkUrl: nil,
-                    selected: true, enabled: true, blocked: nil, done: false, error: nil, note: "季海报（执行时下载）", replaceExisting: fullScrape
-                ))
-            }
-        }
-
-        for (n, ref) in newSeasonDirs {
-            let posterName = n == 0 ? "season-specials-poster.jpg" : String(format: "season%02d-poster.jpg", n)
-            if fullScrape || !have.contains(posterName) {
-                actions.append(PlanAction(
-                    id: aid(), op: "artwork", groupId: gid, fileId: nil, parentId: folderId,
-                    oldName: "", newName: posterName, destParentId: nil, destRef: nil, destLabel: nil,
-                    kind: "image", mediaKind: "tv", tmdbId: show.id, season: n, episode: nil, artworkUrl: nil,
-                    selected: true, enabled: true, blocked: nil, done: false, error: nil, note: "季海报（执行时下载）", replaceExisting: fullScrape
-                ))
-            }
+        let directories = Dictionary(grouping: items.filter(\.isDir), by: { MediaParser.seasonFromName($0.fileName) })
+        let seasons = Set(directories.keys.compactMap { $0 }).union(newSeasonDirs.keys)
+        for season in seasons.sorted() {
+            let name = season == 0 ? "season-specials-poster.jpg" : String(format: "season%02d-poster.jpg", season)
+            let pattern = "^season0*\(season)(?:-poster)?\\.(?:jpg|jpeg|png|webp)$"
+            let present = have.contains(name) || have.contains { $0.range(of: pattern, options: .regularExpression) != nil }
+                || (directories[season] ?? []).contains { dir in
+                    (seasonItems[dir.fileId] ?? []).contains { !$0.isDir && ExistingAssets.imageRole(of: $0.fileName) == "poster" }
+                }
+            add(name, kind: "image", present: present, season: season)
         }
     }
 

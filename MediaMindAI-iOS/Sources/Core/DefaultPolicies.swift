@@ -436,10 +436,11 @@ struct FilmOverride: Equatable, Sendable {
 
     init(_ stored: PolicyOverride? = nil) {
         var legacy = stored ?? PolicyOverride()
-        assets = PolicyOverride(scrapeEnabled: legacy.scrapeEnabled, seasonPoster: legacy.seasonPoster,
+        assets = PolicyOverride(scrapeEnabled: legacy.scrapeEnabled, fullScrape: legacy.fullScrape, seasonPoster: legacy.seasonPoster,
             episodeNfo: legacy.episodeNfo, downloadEpisodeThumb: legacy.downloadEpisodeThumb,
             movieAssets: legacy.movieAssets, tvAssets: legacy.tvAssets)
         legacy.scrapeEnabled = nil
+        legacy.fullScrape = nil
         legacy.seasonPoster = nil
         legacy.episodeNfo = nil
         legacy.downloadEpisodeThumb = nil
@@ -451,6 +452,7 @@ struct FilmOverride: Equatable, Sendable {
     var policy: PolicyOverride? {
         var combined = legacyOverride ?? PolicyOverride()
         combined.scrapeEnabled = assets.scrapeEnabled
+        combined.fullScrape = assets.fullScrape
         combined.seasonPoster = assets.seasonPoster
         combined.episodeNfo = assets.episodeNfo
         combined.downloadEpisodeThumb = assets.downloadEpisodeThumb
@@ -462,6 +464,9 @@ struct FilmOverride: Equatable, Sendable {
     mutating func updateAssets(_ updated: DefaultPolicies, baseline: DefaultPolicies, isTv: Bool) {
         let previous = baseline.applying(policy)
         let inherited = baseline.applying(legacyOverride)
+        if previous.fullScrape != updated.fullScrape {
+            assets.fullScrape = updated.fullScrape == inherited.fullScrape ? nil : updated.fullScrape
+        }
         if previous.scrapeEnabled != updated.scrapeEnabled {
             assets.scrapeEnabled = updated.scrapeEnabled == inherited.scrapeEnabled ? nil : updated.scrapeEnabled
         }
@@ -519,7 +524,7 @@ public struct EffectivePolicy: Hashable, Sendable {
 
 extension EffectivePolicy {
     func allowsArtwork(_ action: PlanAction) -> Bool {
-        guard scrapeEnabled else { return false }
+        guard scrapeEnabled, fullScrape || action.artworkScanState?.alreadyPresent != true else { return false }
         switch action.kind {
         case "movie_nfo", "tvshow_nfo": return writeNfo
         case "episode_nfo": return episodeNfo
@@ -622,7 +627,16 @@ public enum PolicyResolver {
                     let enabled = eff.allowsArtwork(act)
                     out.actions[aIdx].enabled = enabled
                     out.actions[aIdx].selected = enabled && maySelect
-                    if !eff.fullScrape && act.artworkRenderConfig == nil {
+                    if var scan = act.artworkScanState, act.artworkRenderConfig == nil {
+                        if scan.alreadyPresent && !eff.fullScrape && act.enabled {
+                            scan.selectionBeforeSkipping = act.selected
+                        } else if enabled, let selection = scan.selectionBeforeSkipping {
+                            out.actions[aIdx].selected = maySelect && selection
+                            scan.selectionBeforeSkipping = nil
+                        }
+                        out.actions[aIdx].artworkScanState = scan
+                        out.actions[aIdx].replaceExisting = eff.fullScrape
+                    } else if !eff.fullScrape && act.artworkRenderConfig == nil {
                         out.actions[aIdx].replaceExisting = false
                     }
                     continue

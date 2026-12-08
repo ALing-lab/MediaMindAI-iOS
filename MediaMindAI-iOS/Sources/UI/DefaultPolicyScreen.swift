@@ -482,15 +482,17 @@ struct FilmPolicyScreen: View {
     private let title: String
     private let isTv: Bool
     private let baseline: DefaultPolicies
+    private let hasArtworkInventory: Bool
     private let save: (PolicyOverride?, PolicyOverride?) throws -> Void
 
-    init(group: PlanGroup, snapshot: PlanPolicySnapshot,
+    init(group: PlanGroup, snapshot: PlanPolicySnapshot, hasArtworkInventory: Bool,
          save: @escaping (PolicyOverride?, PolicyOverride?) throws -> Void) {
         self.title = group.title.isEmpty ? group.folderName : group.title
         self.isTv = group.kind == "tv"
         self.save = save
         self._overrides = State(initialValue: FilmOverride(group.policyOverride))
         self.baseline = snapshot.defaults
+        self.hasArtworkInventory = hasArtworkInventory
     }
 
     private var effective: DefaultPolicies { baseline.applying(overrides.policy) }
@@ -519,11 +521,24 @@ struct FilmPolicyScreen: View {
             }
 
             if effective.scrapeEnabled {
-                Section("作品素材") {
+                Section {
+                    Picker("素材写入", selection: policies.fullScrape) {
+                        Text("只补缺失").tag(false)
+                        Text("完整刮削").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityLabel("作品素材写入模式")
                     Toggle("NFO", isOn: media.nfo)
                     Toggle("海报", isOn: media.poster)
                     Toggle("背景图", isOn: media.fanart)
                     Toggle("透明 Logo", isOn: media.logo)
+                } header: {
+                    Text("作品素材")
+                } footer: {
+                    Text(effective.fullScrape ? "执行时重新写入已勾选的素材，同名旧文件先备份。" : "跳过扫描时已发现的素材，执行时再次检查同名文件。")
+                    if !hasArtworkInventory {
+                        Text("当前清单仅包含原计划生成的素材项。重新扫描可更新素材清单。")
+                    }
                 }
                 if isTv {
                     Section("季与分集素材") {

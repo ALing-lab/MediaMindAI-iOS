@@ -173,6 +173,111 @@ final class Batch1ScrapeTests: XCTestCase {
         XCTAssertTrue(restored.actions.filter { $0.op == "artwork" }.allSatisfy { !$0.enabled && !$0.selected })
     }
 
+    func testBatchMissingOnlyKeepsUnrelatedOverridesAndCanSkipExplicitConflicts() throws {
+        let first = makeAction(id: "rename-a", op: "rename", fileId: "/show/a.mkv")
+        let second = makeAction(id: "rename-b", op: "rename", groupId: "g2", fileId: "/show2/b.mkv")
+        let unchecked = makeAction(id: "rename-c", op: "rename", groupId: "g3", fileId: "/show3/c.mkv", selected: false)
+        var poster = makeAction(id: "poster", op: "artwork", newName: "poster.jpg", kind: "image")
+        poster.replaceExisting = true
+        var historical = makeAction(id: "old-nfo", op: "artwork", newName: "tvshow.nfo", kind: "tvshow_nfo")
+        historical.replaceExisting = true
+        let uncheckedPoster = makeAction(id: "unchecked-poster", op: "artwork", newName: "fanart.jpg", kind: "image", selected: false)
+        var plan = episodeAssetPlan(actions: [first, second, unchecked, poster, historical, uncheckedPoster])
+        plan.submittedActionIds = [historical.id]
+        plan.groups[0].episodeGroupId = "special-order"
+        plan.groups[0].policyOverride = PolicyOverride(imageQuality: .compact, seasonPoster: false, tvAssets: MediaPolicyOverride(fanart: true))
+        for (id, action) in [("g2", second), ("g3", unchecked)] {
+            plan.groups.append(PlanGroup(id: id, kind: "movie", tmdbId: 100, title: id, year: "", posterPath: nil,
+                folderId: action.fileId, folderName: id, folderNewName: nil, rating: nil, confidence: "高", note: nil, warn: nil,
+                actionIds: [action.id], policyOverride: PolicyOverride(fullScrape: true)))
+        }
+        let snapshot = PlanPolicySnapshot(defaults: DefaultPolicies(), nfoFields: NfoFieldSelection())
+        plan.policySnapshot = snapshot
+        plan.taskPolicy = PolicyOverride(fullScrape: true)
+        let edit = BatchScrapeEdit(plan: plan, mode: .missingOnly, fallback: snapshot)
+        XCTAssertEqual(edit.changes.map(\.id), ["g1", "g2"])
+        XCTAssertEqual(edit.conflicts.map(\.id), ["g2"])
+
+        let kept = try XCTUnwrap(edit.applying(includingConflicts: false))
+        XCTAssertNil(kept.taskPolicy)
+        XCTAssertEqual(kept.policySnapshot?.defaults.fullScrape, true)
+        XCTAssertEqual(kept.groups[0].policyOverride?.fullScrape, false)
+        XCTAssertEqual(kept.groups[0].policyOverride?.seasonPoster, false)
+        XCTAssertEqual(kept.groups[0].policyOverride?.imageQuality, .compact)
+        XCTAssertEqual(kept.groups[0].episodeGroupId, "special-order")
+        XCTAssertEqual(kept.groups[1], plan.groups[1])
+        XCTAssertEqual(kept.groups[2], plan.groups[2])
+        XCTAssertEqual(kept.actions.first { $0.id == historical.id }, historical)
+        XCTAssertEqual(kept.actions.first { $0.id == poster.id }?.replaceExisting, false)
+        XCTAssertEqual(kept.actions.first { $0.id == uncheckedPoster.id }?.selected, false)
+        let changedAll = try XCTUnwrap(edit.applying(includingConflicts: true))
+        XCTAssertEqual(changedAll.groups[1].policyOverride?.fullScrape, false)
+        XCTAssertNil(FilmOverride(changedAll.groups[1].policyOverride).legacyOverride)
+        XCTAssertEqual(changedAll.groups[2], plan.groups[2])
+    }
+
+    func testBatchDisableReportsSelectedArtworkAndKeepsOrganizationActions() throws {
+        let move = makeAction(id: "archive", op: "move", fileId: "/show", destParentId: "/library", kind: "folder")
+        let poster = makeAction(id: "poster", op: "artwork", newName: "poster.jpg", kind: "image")
+        var plan = episodeAssetPlan(actions: [move, poster])
+        plan.groups[0].policyOverride = PolicyOverride(fullScrape: true, seasonPoster: false)
+        let snapshot = PlanPolicySnapshot(defaults: DefaultPolicies(), nfoFields: NfoFieldSelection())
+        let edit = BatchScrapeEdit(plan: plan, mode: .disabled, fallback: snapshot)
+        XCTAssertEqual(edit.conflicts.first?.conflicts, ["取消 1 项已勾选素材"])
+        XCTAssertNil(edit.applying(includingConflicts: false))
+        let edited = try XCTUnwrap(edit.applying(includingConflicts: true))
+        XCTAssertEqual(edited.actions.first { $0.id == move.id }, move)
+        XCTAssertEqual(edited.actions.first { $0.id == poster.id }?.enabled, false)
+        XCTAssertEqual(edited.actions.first { $0.id == poster.id }?.selected, false)
+        XCTAssertEqual(edited.groups[0].policyOverride?.fullScrape, true)
+        XCTAssertEqual(edited.groups[0].policyOverride?.seasonPoster, false)
+        XCTAssertTrue(BatchScrapeEdit(plan: edited, mode: .disabled, fallback: snapshot).changes.isEmpty)
+    }
+
+    func testFilmScrapeModeRestoresExistingArtworkAndExplicitSelection() throws {
+        let file = makeAction(id: "file", op: "rename", fileId: "/show/video.mkv")
+        let season = CloudEntry(fileId: "s1", fileName: "Season 01", isDir: true)
+        var actions = [file]
+        ScannerMovieLooseAndArtwork.planTvArtwork(folderId: "/show", folderName: "Show",
+            show: MatchInfo(kind: "tv", id: 1399, title: "Show"), gid: "g1", fullScrape: false,
+            actions: &actions, items: [season, CloudEntry(fileId: "cover", fileName: "folder.jpg", isDir: false)],
+            seasonItems: ["s1": [CloudEntry(fileId: "poster", fileName: "poster.png", isDir: false)]])
+        var plan = episodeAssetPlan(actions: actions)
+        let snapshot = PlanPolicySnapshot(defaults: DefaultPolicies(), nfoFields: NfoFieldSelection())
+        plan.policySnapshot = snapshot
+        let existing = actions.filter { $0.artworkScanState?.alreadyPresent == true }
+        XCTAssertEqual(Set(existing.map(\.newName)), ["poster.jpg", "season01-poster.jpg"])
+        XCTAssertTrue(existing.allSatisfy { !$0.enabled && !$0.selected })
+        var edit = FilmOverride()
+        var desired = snapshot.defaults
+        desired.fullScrape = true
+        edit.updateAssets(desired, baseline: snapshot.defaults, isTv: true)
+        var full = plan.editingFilmPolicy(groupId: "g1", override: edit.policy, fallback: snapshot)
+        for original in existing {
+            let target = try XCTUnwrap(full.actions.first { $0.id == original.id })
+            XCTAssertTrue(target.selected && target.enabled && target.replaceExisting)
+        }
+        let index = try XCTUnwrap(full.actions.firstIndex { $0.newName == "season01-poster.jpg" })
+        full.actions[index].selected = false
+        let missing = full.editingFilmPolicy(groupId: "g1", override: nil, fallback: snapshot)
+        XCTAssertTrue(missing.actions.filter { $0.artworkScanState?.alreadyPresent == true }.allSatisfy { !$0.selected && !$0.enabled })
+        let decoded = try JSONDecoder().decode(ScrapePlan.self, from: JSONEncoder().encode(missing))
+        let again = decoded.editingFilmPolicy(groupId: "g1", override: edit.policy, fallback: snapshot)
+        XCTAssertEqual(again.actions.first { $0.newName == "season01-poster.jpg" }?.selected, false)
+        XCTAssertEqual(again.actions.first { $0.newName == "poster.jpg" }?.selected, true)
+        XCTAssertEqual(again.actions.first { $0.id == file.id }, file)
+    }
+
+    func testMovieArtworkInventoryIncludesExistingAlternateNames() {
+        let video = CloudEntry(fileId: "movie", fileName: "Example.mkv", isDir: false)
+        var actions: [PlanAction] = []
+        ScannerMovieLooseAndArtwork.planMovieArtwork(folderId: "dir", tmdbId: 12, posterPath: nil, gid: "g1",
+            actions: &actions, items: [video, CloudEntry(fileId: "poster", fileName: "cover.webp", isDir: false),
+                CloudEntry(fileId: "nfo", fileName: "Example.nfo", isDir: false)])
+        XCTAssertEqual(Set(actions.filter { !$0.selected && $0.artworkScanState?.alreadyPresent == true }.map(\.newName)), ["poster.jpg", "movie.nfo"])
+        XCTAssertEqual(Set(actions.filter(\.selected).map(\.newName)), ["fanart.jpg", "clearlogo.png"])
+    }
+
     func testSeriesGroupingPreservesDifferentWorkOverrides() {
         var plan = episodeAssetPlan(actions: [])
         plan.groups[0].policyOverride = PolicyOverride(imageQuality: .compact)
