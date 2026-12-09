@@ -58,7 +58,10 @@ public actor AdaptiveConcurrencyGate {
                 let now = DispatchTime.now().uptimeNanoseconds
                 if backoffUntilNs > now {
                     let wait = min(backoffUntilNs - now, 250_000_000)
-                    try await Task.sleep(nanoseconds: wait)
+                    do {
+                        defer { ExecutionMetrics.current?.record(.writeBackoff, since: now) }
+                        try await Task.sleep(nanoseconds: wait)
+                    }
                     continue
                 }
             }
@@ -754,7 +757,8 @@ public final class ExecutionEngine {
         }
         currentRun = run
 
-        activeTask = Task {
+        let metrics = ExecutionMetrics()
+        activeTask = ExecutionMetrics.$current.withValue(metrics) { Task {
             let profile = DriveRateProfile.forDrive(drive)
             let gate = AdaptiveConcurrencyGate(levels: profile.writeConcurrencyLevels)
             let journal = OperationJournal.shared
@@ -795,7 +799,10 @@ public final class ExecutionEngine {
                 }
             }
             var newlyOkIds: [String] = []
-            let tx = ReversibleTransaction(taskId: runId, drive: drive, cancellationCheck: { Task.isCancelled })
+            let priorBackups = Dictionary(priorApplied.filter { $0.operation == "backup" && $0.state == "applied" }
+                .map { ($0.actionId, $0) }, uniquingKeysWith: { _, newer in newer })
+            let tx = ReversibleTransaction(taskId: runId, drive: drive, priorBackups: priorBackups,
+                                           cancellationCheck: { Task.isCancelled })
             var settled = !ordered.contains { planActions[$0]?.op != "artwork" }
             var deferredConflicts = Set<String>()
             var deferredByDep: [String: String] = [:]
@@ -1233,6 +1240,7 @@ public final class ExecutionEngine {
 
             // MARK: 主游标状态机循环
             var cursor = 0
+            var phaseStarted = DispatchTime.now().uptimeNanoseconds
             while cursor < ordered.count {
                 if let ctrl = TaskCancellation.shared.controls[runId], ctrl.state != "completed" {
                     stopRequested = true
@@ -1244,7 +1252,14 @@ public final class ExecutionEngine {
                 let id = ordered[cursor]
                 if batchConsumed.contains(id) { cursor += 1; continue }
                 let action = planActions[id]
-                currentPhase = action.map { ExecPhases.of($0.op) }
+                let nextPhase = action.map { ExecPhases.of($0.op) }
+                if nextPhase != currentPhase {
+                    if let currentPhase {
+                        metrics.record(currentPhase == ExecPhases.artwork ? .artwork : .organize, since: phaseStarted)
+                    }
+                    phaseStarted = DispatchTime.now().uptimeNanoseconds
+                    currentPhase = nextPhase
+                }
 
                 // 上传阶段前统一等待一次网盘后台落盘
                 if action?.op == "artwork" && !settled {
@@ -1535,6 +1550,9 @@ public final class ExecutionEngine {
                 cursor += 1
             }
 
+            if let currentPhase {
+                metrics.record(currentPhase == ExecPhases.artwork ? .artwork : .organize, since: phaseStarted)
+            }
             lastPeakConcurrency = await gate.peakActive
             lastConcurrencyLimit = await gate.currentLimit
 
@@ -1598,6 +1616,7 @@ public final class ExecutionEngine {
                 }
             }
 
+            await NetLog.shared.line("执行性能", "任务 \(runId) · \(metrics.summary())")
             activeTask = nil
             isRunning = false
             if !pausedForConflicts && !pausedForRecovery { isPaused = false }
@@ -1617,7 +1636,7 @@ public final class ExecutionEngine {
                     if isRunning || TaskQueue.shared.peekNext()?.id == candidate.id { break }
                 }
             }
-        }
+        } }
         return true
     }
 

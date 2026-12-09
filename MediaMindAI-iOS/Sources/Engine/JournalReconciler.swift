@@ -137,6 +137,13 @@ public enum JournalReconciler {
             }
 
             // 2. 正向中断核实（prepared / uncertain）
+            if lacksUploadCreationProof(operation: row.op, drive: drive),
+               afterList.contains(where: { $0.fileName.caseInsensitiveCompare(row.newName) == .orderedSame }) {
+                stillUncertain += 1
+                entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.op,
+                    outcome: "uncertain", detail: "缺少本次上传的创建回执，保留待核实"))
+                continue
+            }
             if let hit = exactAfter, exactBefore == nil {
                 await MainActor.run { store.markApplied(rowId: row.id, createdId: hit.fileId) }
                 applied += 1
@@ -165,6 +172,11 @@ public enum JournalReconciler {
     }
 
     /// 同步核实 `ReversibleWalStore` 中处于 `prepared` / `uncertain` / `undo_prepared` 的可逆事务行。
+    // A path and matching bytes do not identify the writer after an interrupted upload.
+    private static func lacksUploadCreationProof(operation: String, drive: any CloudDrive) -> Bool {
+        drive.kind.idsArePaths && (operation == "upload" || operation == "artwork")
+    }
+
     public static func reconcileReversibleWal(
         taskId: String,
         drive: any CloudDrive,
@@ -203,6 +215,14 @@ public enum JournalReconciler {
             if (row.before != nil && beforeList == nil) || (row.after != nil && afterList == nil) {
                 still += 1
                 entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation, outcome: "uncertain", detail: "读取远端目录失败，维持待核实状态"))
+                continue
+            }
+            if row.state != "undo_prepared", lacksUploadCreationProof(operation: row.operation, drive: drive),
+               let after = row.after,
+               afterList?.contains(where: { $0.fileName.caseInsensitiveCompare(after.name) == .orderedSame }) == true {
+                still += 1
+                entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation,
+                    outcome: "uncertain", detail: "缺少本次上传的创建回执，保留待核实"))
                 continue
             }
             // 上传后发现同名但大小不同的文件时，不得把它核实为成功或未写入。
@@ -433,6 +453,10 @@ public enum JournalReconciler {
             let target = destination.filter { $0.fileName.caseInsensitiveCompare(after.name) == .orderedSame }
             guard target.count <= 1, source.count <= 1 else {
                 unresolved(row, "源或目标存在同名歧义，未自动判定"); continue
+            }
+            if !target.isEmpty, lacksUploadCreationProof(operation: row.operation, drive: drive) {
+                unresolved(row, "缺少本次上传的创建回执，保留待核实")
+                continue
             }
             let targetId = drive.kind.idsArePaths ? DrivePaths.join(parent: after.parent, name: after.name) : after.id
             var outcome: String?

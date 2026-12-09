@@ -52,7 +52,146 @@ private final class GuangyaRefusalProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
+private final class WebDAVUploadWireProtocol: URLProtocol, @unchecked Sendable {
+    static let filePath = "/dav/Season%2001/%E7%AC%AC%201%20%E9%9B%86%20100%25.nfo"
+    private static let lock = NSLock()
+    private static var trace: [String: [String]] = [:]
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host?.hasSuffix(".webdav-upload.test") == true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    static func requests(host: String) -> [String] { lock.withLock { trace[host] ?? [] } }
+    static func clear(host: String) { _ = lock.withLock { trace.removeValue(forKey: host) } }
+
+    override func startLoading() {
+        guard let url = request.url, let host = url.host,
+              let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath else { return }
+        let method = request.httpMethod ?? ""
+        let depth = request.value(forHTTPHeaderField: "Depth") ?? ""
+        let condition = request.value(forHTTPHeaderField: "If-None-Match") ?? ""
+        let uploaded = Self.lock.withLock {
+            let hadPut = Self.trace[host, default: []].contains("PUT *")
+            Self.trace[host, default: []].append(method == "PUT" ? "PUT " + condition : method + " " + depth)
+            return hadPut
+        }
+        let scenario = host.split(separator: ".").first
+        let status: Int
+        let body: String
+        if method == "PUT" {
+            status = path == Self.filePath && condition == "*" ? (scenario == "collision" ? 412 : 201) : 400
+            body = ""
+        } else if method == "PROPFIND", depth == "1", path == "/dav/Season%2001/" {
+            status = 207
+            let folder = element(path: path, type: "<d:collection/>")
+            body = multistatus(folder + (uploaded ? element(path: Self.filePath, type: "", size: 3) : ""))
+        } else if method == "PROPFIND", depth == "0", path == Self.filePath {
+            if !uploaded || scenario == "missing" {
+                status = 404
+                body = ""
+            } else if scenario == "unsupported" {
+                status = 405
+                body = ""
+            } else {
+                status = 207
+                let size = scenario == "badsize" ? 2 : 3
+                let file = element(path: path, type: "", size: scenario == "incomplete" ? nil : size)
+                body = multistatus(scenario == "duplicate" ? file + file : file)
+            }
+        } else {
+            status = 400
+            body = ""
+        }
+        guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil) else { return }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !body.isEmpty { client?.urlProtocol(self, didLoad: Data(body.utf8)) }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+
+    private func multistatus(_ response: String) -> String {
+        "<d:multistatus xmlns:d=\"DAV:\">" + response + "</d:multistatus>"
+    }
+
+    private func element(path: String, type: String, size: Int? = nil) -> String {
+        let length = size.map { "<d:getcontentlength>\($0)</d:getcontentlength>" } ?? ""
+        return "<d:response><d:href>\(path)</d:href><d:propstat><d:prop><d:resourcetype>\(type)</d:resourcetype>\(length)"
+            + "<d:getetag>asset-version</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+    }
+}
+
 final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
+
+    private func exerciseWebDAVUpload(_ scenario: String) async throws -> (
+        created: Bool?, row: ReversibleWalRecord, requests: [String], metrics: String
+    ) {
+        let host = "\(scenario).\(UUID().uuidString.lowercased()).webdav-upload.test"
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [WebDAVUploadWireProtocol.self]
+        let session = URLSession(configuration: config)
+        let walURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {
+            WebDAVUploadWireProtocol.clear(host: host)
+            session.invalidateAndCancel()
+            try? FileManager.default.removeItem(at: walURL)
+        }
+        let raw = try WebDavDrive(accountId: host, baseUrl: "https://\(host)/dav", username: "", password: "", session: session)
+        let drive = PacedDrive(delegate: raw)
+        let wal = ReversibleWalStore(storageURL: walURL)
+        let tx = ReversibleTransaction(taskId: "webdav-wire", drive: drive, wal: wal)
+        let metrics = ExecutionMetrics()
+        let created: Bool?
+        do {
+            created = try await ExecutionMetrics.$current.withValue(metrics) {
+                try await tx.upload(action: "asset", parent: "/Season 01", name: "第 1 集 100%.nfo") { Data("abc".utf8) }
+            }
+        } catch {
+            if !["missing", "badsize", "duplicate"].contains(scenario) { throw error }
+            created = nil
+        }
+        let row = try XCTUnwrap(wal.find(taskId: "webdav-wire", actionId: "asset"))
+        return (created, row, WebDAVUploadWireProtocol.requests(host: host), metrics.summary())
+    }
+
+    func testWebDAVWriteBackUsesDepthZeroAndPreservesDirectoryBudget() async throws {
+        let result = try await exerciseWebDAVUpload("success")
+        XCTAssertEqual(result.created, true)
+        XCTAssertEqual(result.row.state, "applied")
+        XCTAssertEqual(result.row.after?.id, "/Season 01/第 1 集 100%.nfo")
+        XCTAssertEqual(result.row.after?.etag, "asset-version")
+        XCTAssertEqual(result.requests, ["PROPFIND 1", "PROPFIND 1", "PROPFIND 0", "PUT *", "PROPFIND 0"])
+        XCTAssertTrue(result.metrics.contains("目录查询 2 次"))
+        XCTAssertTrue(result.metrics.contains("单文件核验 1 次"))
+    }
+
+    func testWebDAVDepthZeroCompatibilityFallbackUsesDirectoryReadBack() async throws {
+        for scenario in ["unsupported", "incomplete"] {
+            let result = try await exerciseWebDAVUpload(scenario)
+            XCTAssertEqual(result.created, true, scenario)
+            XCTAssertEqual(result.row.state, "applied", scenario)
+            XCTAssertEqual(result.row.after?.size, 3, scenario)
+            XCTAssertEqual(Array(result.requests.suffix(2)), ["PROPFIND 0", "PROPFIND 1"], scenario)
+            XCTAssertTrue(result.metrics.contains("目录查询 3 次"), scenario)
+        }
+    }
+
+    func testWebDAVUnverifiedWriteBackStaysUncertainAndConflictSkipsReadBack() async throws {
+        for scenario in ["missing", "badsize", "duplicate"] {
+            let result = try await exerciseWebDAVUpload(scenario)
+            XCTAssertNil(result.created, scenario)
+            XCTAssertEqual(result.row.state, "uncertain", scenario)
+            XCTAssertEqual(result.row.mayStillComplete, true, scenario)
+            XCTAssertEqual(result.requests, ["PROPFIND 1", "PROPFIND 1", "PROPFIND 0", "PUT *", "PROPFIND 0"], scenario)
+        }
+        let collision = try await exerciseWebDAVUpload("collision")
+        XCTAssertEqual(collision.created, false)
+        XCTAssertEqual(collision.row.state, "skipped")
+        XCTAssertEqual(collision.requests, ["PROPFIND 1", "PROPFIND 1", "PROPFIND 0", "PUT *"])
+    }
+
 
     func testGuangyaRenameMarksOnlyItsOwn127ResponseAsExplicitRefusal() async throws {
         let config = URLSessionConfiguration.ephemeral
@@ -115,7 +254,7 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
         func rename(fileId: String, newName: String) async throws -> String { throw DriveError.unsupported("not used") }
         func mkdir(parentId: String, name: String) async throws -> String { throw DriveError.unsupported("not used") }
         func move(fileId: String, destParentId: String) async throws -> String { throw DriveError.unsupported("not used") }
-        func upload(parentId: String, name: String, data: Data) async throws -> String { throw DriveError.unsupported("not used") }
+        func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt { throw DriveError.unsupported("not used") }
     }
 
     private struct BackgroundDelegateDrive: CloudDrive {
@@ -125,7 +264,7 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
         func rename(fileId: String, newName: String) async throws -> String { throw DriveError.unsupported("not used") }
         func mkdir(parentId: String, name: String) async throws -> String { throw DriveError.unsupported("not used") }
         func move(fileId: String, destParentId: String) async throws -> String { throw DriveError.unsupported("not used") }
-        func upload(parentId: String, name: String, data: Data) async throws -> String { throw DriveError.unsupported("not used") }
+        func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt { throw DriveError.unsupported("not used") }
         func pendingOperationState(taskId: String, operation: String) async throws -> PendingOperationState {
             guard taskId == "task" && operation == "move" else { throw DriveError.invalidInput("delegate arguments lost") }
             return .failed

@@ -394,7 +394,7 @@ public final class Pan123Drive: CloudDrive, @unchecked Sendable {
         return "已移入回收站"
     }
 
-    public func upload(parentId: String, name: String, data: Data) async throws -> String {
+    public func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt {
         let pid = try requireId(parentId, fallback: "0")
         let md5 = Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let reqRes = try await request(
@@ -414,7 +414,7 @@ public final class Pan123Drive: CloudDrive, @unchecked Sendable {
             throw DriveError.api(code: -1, message: "123 上传初始化返回为空")
         }
         if (ud["Reuse"] as? Bool) == true {
-            return "秒传"
+            return .created(fileId: Self.jsonInt64(ud, "FileId").map(String.init))
         }
         guard let bucket = Self.jsonStr(ud, "Bucket"), !bucket.isEmpty,
               let key = Self.jsonStr(ud, "Key"), !key.isEmpty,
@@ -476,7 +476,7 @@ public final class Pan123Drive: CloudDrive, @unchecked Sendable {
             try await putToStorage(url: putUrlStr, data: data)
             try await completeUpload(fileId: fileId, bucket: bucket, key: key, node: node, uploadId: uploadId, multipart: false)
         }
-        return "ok"
+        return .created(fileId: String(fileId))
     }
 
     private func putToStorage(url: String, data: Data) async throws {

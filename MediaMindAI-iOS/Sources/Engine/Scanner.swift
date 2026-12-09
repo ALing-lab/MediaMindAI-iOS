@@ -689,7 +689,7 @@ public actor ScanSnapshotDrive: CloudDrive {
     public func rename(fileId: String, newName: String) async throws -> String { throw DriveError.unsupported("扫描快照禁止写入") }
     public func mkdir(parentId: String, name: String) async throws -> String { throw DriveError.unsupported("扫描快照禁止写入") }
     public func move(fileId: String, destParentId: String) async throws -> String { throw DriveError.unsupported("扫描快照禁止写入") }
-    public func upload(parentId: String, name: String, data: Data) async throws -> String { throw DriveError.unsupported("扫描快照禁止写入") }
+    public func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt { throw DriveError.unsupported("扫描快照禁止写入") }
 }
 
 public enum ScanPlanUpdater {

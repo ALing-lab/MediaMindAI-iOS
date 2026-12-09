@@ -632,7 +632,7 @@ private struct TaskLogEntry: Identifiable {
     let statusColor: Color
     let detail: String
     let error: String?
-    let timestamp: Date
+    let timestamp: Date?
 }
 
 private struct TaskExecutionLogSheet: View {
@@ -658,11 +658,15 @@ private struct TaskExecutionLogSheet: View {
             first.sequence >= second.sequence ? first : second
         })
 
+        let journalDirectoryIds = Set(journalRows.filter { $0.op == "mkdir" }.map(\.actionId))
+        let directoryIds = journalDirectoryIds.union(walRows.filter { $0.operation == "mkdir" }.map(\.actionId))
+
         for row in journalRows {
             seenActionIds.insert(row.actionId)
             let isScrape = row.op == "artwork"
             let title = humanTitle(op: row.op, kind: row.kind, newName: row.newName)
-            let wal = walByAction[row.actionId]
+            let final = row.op == "mkdir" ? walByAction[row.actionId + ":finalize"] : nil
+            let wal = final ?? walByAction[row.actionId]
             let status = TaskLogStatus(journalState: row.status.rawValue, journalError: row.error, walState: wal?.state, walError: wal?.error)
             let (stLabel, stColor) = statusPresentation(status)
             let detail: String = {
@@ -679,18 +683,22 @@ private struct TaskExecutionLogSheet: View {
                 statusColor: stColor,
                 detail: status.note.map { detail + "\n" + $0 } ?? detail,
                 error: status.error,
-                timestamp: row.timestamp
+                timestamp: final?.updatedAt ?? row.timestamp
             ))
         }
 
         for row in walRows where !seenActionIds.contains(row.actionId) {
+            let isFinalize = row.actionId.hasSuffix(":finalize")
+            if isFinalize, directoryIds.contains(String(row.actionId.dropLast(":finalize".count))) { continue }
+            let final = row.operation == "mkdir" ? walByAction[row.actionId + ":finalize"] : nil
+            let displayed = final ?? row
             let isScrape = row.operation == "artwork" || row.operation == "upload"
-            let primaryName = row.after?.name ?? row.before?.name ?? row.actionId
-            let title = humanTitle(op: row.operation, kind: "", newName: primaryName)
-            let status = TaskLogStatus(walState: row.state, walError: row.error)
+            let primaryName = displayed.after?.name ?? displayed.before?.name ?? row.actionId
+            let title = humanTitle(op: isFinalize ? "mkdir" : row.operation, kind: displayed.after?.directory == true ? "folder" : "", newName: primaryName)
+            let status = TaskLogStatus(walState: displayed.state, walError: displayed.error)
             let (stLabel, stColor) = statusPresentation(status)
             let detail: String = {
-                if let b = row.before?.name, let a = row.after?.name, !b.isEmpty, !a.isEmpty, b != a {
+                if row.operation != "mkdir", !isFinalize, let b = row.before?.name, let a = row.after?.name, !b.isEmpty, !a.isEmpty, b != a {
                     return "\(b) → \(a)"
                 }
                 return primaryName
@@ -703,7 +711,7 @@ private struct TaskExecutionLogSheet: View {
                 statusColor: stColor,
                 detail: status.note.map { detail + "\n" + $0 } ?? detail,
                 error: status.error,
-                timestamp: run.startedAt
+                timestamp: displayed.updatedAt
             ))
         }
 
@@ -777,9 +785,11 @@ private struct TaskExecutionLogSheet: View {
                                             .font(.caption.weight(.semibold))
                                             .foregroundStyle(entry.statusColor)
                                         Spacer()
-                                        Text(Self.logTimeFormatter.string(from: entry.timestamp))
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.secondary)
+                                        if let timestamp = entry.timestamp {
+                                            Text(Self.logTimeFormatter.string(from: timestamp))
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
                                     }
 
                                     if !entry.detail.isEmpty {
@@ -816,6 +826,8 @@ private struct TaskExecutionLogSheet: View {
         case "mkdir":
             return low.hasPrefix("season") ? "创建季文件夹" : "创建作品文件夹"
         case "move":
+            if kind == LibraryDestination.kind || kind == AdaptiveDirectoryPlanner.kindAdaptiveMove { return "归档作品" }
+            if ["folder", "disc_folder", "leftover"].contains(kind) { return "移动作品文件夹" }
             return kind == "subtitle" ? "移动字幕文件" : "移动视频文件"
         case "rename":
             if kind == "folder" { return "重命名文件夹" }

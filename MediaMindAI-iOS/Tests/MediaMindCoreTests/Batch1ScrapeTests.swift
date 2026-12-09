@@ -20,7 +20,7 @@ final class Batch1ScrapeTests: XCTestCase {
         func rename(fileId: String, newName: String) async throws -> String { fileId }
         func mkdir(parentId: String, name: String) async throws -> String { DrivePaths.join(parent: parentId, name: name) }
         func move(fileId: String, destParentId: String) async throws -> String { fileId }
-        func upload(parentId: String, name: String, data: Data) async throws -> String { DrivePaths.join(parent: parentId, name: name) }
+        func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt { .created(fileId: DrivePaths.join(parent: parentId, name: name)) }
     }
 
     private func makeAction(

@@ -977,7 +977,7 @@ public actor GuangyaDrive: CloudDrive {
         throw DriveError.api(code: -3, message: "光鸭后台\(what)任务超时（仍在处理中，可稍后在网页端确认）")
     }
 
-    public func upload(parentId: String, name: String, data: Data) async throws -> String {
+    public func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt {
         let md5 = Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let o = try await api("/v2/get_res_center_token", body: [
             "capacity": 2,
@@ -995,7 +995,7 @@ public actor GuangyaDrive: CloudDrive {
         let code = Self.jsonInt(o, "code") ?? 0
         let msg = (o["msg"] as? String) ?? ""
         if code == Self.codeUploadDone || msg.contains("秒传") || msg.contains("上传已完成") {
-            do { return try await waitUploaded(taskId: taskId) }
+            do { return .created(fileId: try await waitUploaded(taskId: taskId)) }
             catch { throw GuangyaPendingOperationError(error, taskId: taskId, operation: "upload") }
         }
 
@@ -1018,7 +1018,7 @@ public actor GuangyaDrive: CloudDrive {
         }
         do {
             try await ossMultipartUpload(target: target, data: data)
-            return try await waitUploaded(taskId: taskId)
+            return .created(fileId: try await waitUploaded(taskId: taskId))
         } catch { throw GuangyaPendingOperationError(error, taskId: taskId, operation: "upload") }
     }
 

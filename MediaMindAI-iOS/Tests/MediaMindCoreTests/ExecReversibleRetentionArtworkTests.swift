@@ -37,6 +37,9 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
         private var nodes: [String: Node] = [:]
         var trashedIds: [String] = []
         var truncateUploadsForTest = false
+        var uploadRaceForTest = false
+        private var listCallCount = 0
+        var listCalls: Int { lock.withLock { listCallCount } }
         var renameErrorBeforeWriteForTest: Error?
         var listErrorAfterRenameForTest: Error?
         var moveMutationForTest: ((inout Node) -> Void)?
@@ -125,6 +128,7 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
 
         func list(folderId: String) async throws -> [CloudEntry] {
             try lock.withLock {
+                listCallCount += 1
                 if let failure = pendingListErrorForTest {
                     pendingListErrorForTest = nil
                     throw failure
@@ -185,8 +189,13 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
             }
         }
 
-        func upload(parentId: String, name: String, data: Data) async throws -> String {
+        func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt {
             lock.withLock {
+                if uploadRaceForTest {
+                    let id = DrivePaths.join(parent: parentId, name: name)
+                    nodes[id] = Node(id: id, parentId: parentId, name: name, isDir: false, size: Int64(data.count), data: data)
+                    return .alreadyExists
+                }
                 if let existing = nodes.values.first(where: { $0.parentId == parentId && $0.name == name }) {
                     var updated = existing
                     updated.size = Int64(data.count)
@@ -194,11 +203,11 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
                     updated.etag = "\"etag-u-\(seq + 1)\""
                     seq += 1
                     nodes[existing.id] = updated
-                    return existing.id
+                    return .created(fileId: existing.id)
                 }
                 let nid = nextIdLocked(prefix: "u")
                 nodes[nid] = Node(id: nid, parentId: parentId, name: name, isDir: false, size: Int64(data.count) - (truncateUploadsForTest ? 1 : 0), etag: "\"etag-\(nid)\"", data: data)
-                return nid
+                return .created(fileId: nid)
             }
         }
 
@@ -600,6 +609,81 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
         XCTAssertEqual(wal.find(taskId: "cancel-before-write", actionId: "rename")?.state, "not_applied")
         XCTAssertEqual(drive.node(id: fileId)?.name, "original.mkv")
         XCTAssertEqual(drive.renameCallsForTest, 0)
+    }
+
+    func testOrdinaryUploadAndRenameUseThreeAndTwoDirectoryReads() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let wal = ReversibleWalStore(storageURL: url)
+        let drive = InMemoryCloudDrive()
+        let tx = ReversibleTransaction(taskId: "reads", drive: drive, wal: wal)
+        let uploaded = try await tx.upload(action: "asset", parent: "0", name: "asset.nfo") { Data("asset".utf8) }
+        XCTAssertTrue(uploaded)
+        XCTAssertEqual(drive.listCalls, 3)
+        let fileId = drive.seedFile(parentId: "0", name: "old.mkv")
+        _ = try await tx.rename(action: "rename", id: fileId, parent: "0", name: "new.mkv")
+        XCTAssertEqual(drive.listCalls, 5)
+    }
+
+    func testWebDAVUploadRefusalNeverRecordsAnotherClientsFileAsCreated() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let wal = ReversibleWalStore(storageURL: url)
+        let drive = InMemoryCloudDrive(kind: .webdav, rootId: "/")
+        drive.uploadRaceForTest = true
+        let tx = ReversibleTransaction(taskId: "collision", drive: drive, wal: wal)
+        let content = Data("identical NFO".utf8)
+        let uploaded = try await tx.upload(action: "asset", parent: "/", name: "asset.nfo") { content }
+        XCTAssertFalse(uploaded)
+        XCTAssertEqual(wal.find(taskId: "collision", actionId: "asset")?.state, "skipped")
+        _ = try await tx.undo()
+        XCTAssertEqual(drive.node(id: "/asset.nfo")?.data, content)
+    }
+
+    func testUploadConflictAfterBackupPreservesBackupOnRetry() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let wal = ReversibleWalStore(storageURL: url)
+        let drive = InMemoryCloudDrive(kind: .webdav, rootId: "/")
+        let originalId = drive.seedFile(id: "original", parentId: "/", name: "asset.nfo")
+        drive.uploadRaceForTest = true
+        let tx = ReversibleTransaction(taskId: "replace", drive: drive, wal: wal)
+        do {
+            _ = try await tx.upload(action: "asset", parent: "/", name: "asset.nfo", replaceExisting: true) { Data("new".utf8) }
+            XCTFail("替换遇到同名拒绝应报告冲突")
+        } catch { }
+        let backup = try XCTUnwrap(wal.find(taskId: "replace", actionId: "asset:backup"))
+        XCTAssertEqual(backup.state, "applied")
+        XCTAssertEqual(wal.find(taskId: "replace", actionId: "asset")?.state, "not_applied")
+
+        let retry = ReversibleTransaction(taskId: "replacement-retry", drive: drive, wal: wal, priorBackups: [backup.actionId: backup])
+        do {
+            _ = try await retry.upload(action: "asset", parent: "/", name: "asset.nfo", replaceExisting: true) { Data("new".utf8) }
+            XCTFail("已有备份时不能再次把其他客户端的文件移走")
+        } catch { }
+        XCTAssertEqual(drive.node(id: originalId)?.parentId, backup.after?.parent)
+        XCTAssertNotNil(drive.node(id: "/asset.nfo"))
+        XCTAssertTrue(wal.rows(taskId: "replacement-retry").isEmpty)
+    }
+
+    func testInterruptedWebDAVUploadWithMatchingDigestRemainsUncertainInBothChecks() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let originalWal = ReversibleWalStore(storageURL: url)
+        let drive = InMemoryCloudDrive(kind: .webdav, rootId: "/")
+        let content = Data("abc".utf8)
+        let digest = "900150983cd24fb0d6963f7d28e17f72"
+        drive.seedFile(id: "/asset.nfo", parentId: "/", name: "asset.nfo", size: Int64(content.count),
+                       contentHash: digest, hashAlgorithm: "MD5", data: content)
+        _ = try originalWal.prepare(taskId: "interrupted", accountId: drive.accountId, actionId: "asset", operation: "upload",
+            before: nil, after: RemoteSnapshot(id: "", parent: "/", name: "asset.nfo", directory: false,
+                                                size: Int64(content.count), contentMD5: digest))
+        let wal = ReversibleWalStore(storageURL: url)
+        let automatic = await JournalReconciler.reconcileForwardAutomatically(taskId: "interrupted", drive: drive, wal: wal)
+        let manual = await JournalReconciler.reconcileReversibleWal(taskId: "interrupted", drive: drive, wal: wal)
+        XCTAssertEqual(automatic.stillUncertain, 1)
+        XCTAssertEqual(manual.stillUncertain, 1)
+        XCTAssertTrue(wal.hasUncertain(taskId: "interrupted"))
     }
 
     func testTruncatedUploadRemainsUncertain() async throws {

@@ -151,6 +151,7 @@ public struct ReversibleWalRecord: Identifiable, Codable, Hashable, Sendable {
     public var before: RemoteSnapshot?
     public var after: RemoteSnapshot?
     public var undoResult: RemoteSnapshot?
+    public var updatedAt: Date? = nil
     /// 撤销前落盘的旧素材转存意图，供移动成功但终态未落盘时核实。
     public var preserveUnverifiedAsset: Bool? = nil
     /// 服务端已受理的后台操作仍可能稍后落地；不能凭目标暂时为空自动重发。
@@ -323,13 +324,15 @@ public final class ReversibleWalStore: @unchecked Sendable {
             before: before,
             after: after
         )
-        records.append(rec)
+        var dated = rec
+        dated.updatedAt = Date()
+        records.append(dated)
         persistLocked()
         if let err = _lastStorageError {
             records.removeAll { $0.id == rec.id }
             throw DriveError.invalidInput(err)
         }
-        return rec
+        return dated
     }
 
     /// 提交失败时保留原内存状态；调用方必须停止，不得把未落盘状态当作成功。
@@ -341,6 +344,7 @@ public final class ReversibleWalStore: @unchecked Sendable {
         }
         let previous = records[idx]
         mutate(&records[idx])
+        records[idx].updatedAt = Date()
         persistLocked()
         if let error = _lastStorageError {
             records[idx] = previous
@@ -433,16 +437,19 @@ public final class ReversibleTransaction: @unchecked Sendable {
     public let wal: ReversibleWalStore
     public let cancellationCheck: @Sendable () -> Bool
     private let backupDirCoalescer = BackupDirCoalescer()
+    private let priorBackups: [String: ReversibleWalRecord]
 
     public init(
         taskId: String,
         drive: any CloudDrive,
         wal: ReversibleWalStore = .shared,
+        priorBackups: [String: ReversibleWalRecord] = [:],
         cancellationCheck: @escaping @Sendable () -> Bool = { false }
     ) {
         self.taskId = taskId
         self.drive = drive
         self.wal = wal
+        self.priorBackups = priorBackups
         self.cancellationCheck = cancellationCheck
     }
 
@@ -457,33 +464,24 @@ public final class ReversibleTransaction: @unchecked Sendable {
     }
 
     private func snapshot(id: String, parent: String) async throws -> RemoteSnapshot {
-        let list = try await drive.list(folderId: parent)
-        let matches = list.filter { $0.fileId == id }
+        try snapshot(id: id, parent: parent, entries: await drive.list(folderId: parent))
+    }
+
+    private func snapshot(id: String, parent: String, entries: [CloudEntry]) throws -> RemoteSnapshot {
+        let matches = entries.filter { $0.fileId == id }
         guard matches.count == 1 else {
             throw DriveError.invalidInput("找不到待操作对象，未写入云盘")
         }
         return RemoteSnapshot.from(matches[0], parent: parent)
     }
 
-    private func uniqueTarget(parent: String, name: String) async throws -> CloudEntry? {
-        let found = try await drive.list(folderId: parent).filter { $0.fileName.caseInsensitiveCompare(name) == .orderedSame }
-        guard found.count <= 1 else {
-            throw DriveError.invalidInput("目标有多个同名对象，未写入，请先手动核实")
-        }
-        return found.first
-    }
-
     @discardableResult
-    private func verify(_ s: RemoteSnapshot) async throws -> RemoteSnapshot {
-        let now = try await snapshot(id: s.id, parent: s.parent)
-        let ok = now.name == s.name
-            && now.directory == s.directory
-            && (s.directory || now.size == s.size)
-            && (s.directory || s.etag?.isEmpty != false || now.etag == s.etag)
-        guard ok else {
+    private func verify(_ expected: RemoteSnapshot) async throws -> RemoteSnapshot {
+        let current = try await snapshot(id: expected.id, parent: expected.parent)
+        guard matchesSnapshotContents(expected, current) else {
             throw DriveError.invalidInput("对象已被修改，请核实后再处理")
         }
-        return now
+        return current
     }
 
     private func known(action: String) throws -> ReversibleWalRecord? {
@@ -507,16 +505,35 @@ public final class ReversibleTransaction: @unchecked Sendable {
     }
 
     private func write(_ row: ReversibleWalRecord, block: () async throws -> String) async throws -> String {
+        let result = try await writeVerified(row, operation: block) { id in
+            guard let parent = row.after?.parent else { throw DriveError.invalidInput("日志缺少预期状态") }
+            return try await snapshot(id: id, parent: parent)
+        }
+        guard let result else { throw DriveError.invalidInput("网盘拒绝写入") }
+        return result
+    }
+
+    private func writeVerified<Receipt>(
+        _ row: ReversibleWalRecord,
+        skipIfOccupied: Bool = false,
+        operation: () async throws -> Receipt,
+        readBack: (Receipt) async throws -> RemoteSnapshot?
+    ) async throws -> String? {
         if cancellationCheck() {
             try wal.change(row, state: "not_applied", error: "任务已取消，未发送写请求")
             throw DriveError.invalidInput("任务已取消，未发送写请求")
         }
         var blockReturned = false
         do {
-            let id = try await block()
+            let receipt = try await operation()
             blockReturned = true
             guard let intended = row.after else { throw DriveError.invalidInput("日志缺少预期状态") }
-            var after = try await snapshot(id: id, parent: intended.parent).with(workLabel: intended.workLabel)
+            guard let observed = try await readBack(receipt) else {
+                let note = skipIfOccupied ? "已存在，未覆盖" : "上传位置已被占用，未覆盖"
+                try wal.change(row, state: skipIfOccupied ? "skipped" : "not_applied", error: note)
+                return nil
+            }
+            var after = observed.with(workLabel: intended.workLabel)
             guard after.name == intended.name && after.directory == intended.directory
                 && (row.operation != "upload" || after.size == intended.size) else {
                 throw DriveError.invalidInput("网盘操作尚未生效，请稍后核实")
@@ -528,7 +545,7 @@ public final class ReversibleTransaction: @unchecked Sendable {
                 after = after.with(contentMD5: expected)
             }
             try wal.change(row, state: "applied", after: after)
-            return id
+            return after.id
         } catch is CancellationError {
             try? wal.change(row, state: "uncertain", error: "请求中断，需核实远端状态", mayStillComplete: blockReturned ? true : nil)
             throw CancellationError()
@@ -568,9 +585,9 @@ public final class ReversibleTransaction: @unchecked Sendable {
 
     public func rename(action: String, id: String, parent: String, name: String, operation: String = "rename") async throws -> String {
         if let existing = try known(action: action) { return try await replay(existing) }
-        let current = try await snapshot(id: id, parent: parent)
-        let before = try retrySourceSnapshot(action: action, current: current)
         let siblings = try await drive.list(folderId: parent)
+        let current = try snapshot(id: id, parent: parent, entries: siblings)
+        let before = try retrySourceSnapshot(action: action, current: current)
         guard !siblings.contains(where: { $0.fileId != id && $0.fileName.caseInsensitiveCompare(name) == .orderedSame }) else {
             throw DriveError.invalidInput("目标名称已存在，未覆盖")
         }
@@ -580,9 +597,13 @@ public final class ReversibleTransaction: @unchecked Sendable {
         }
     }
 
-    public func move(action: String, id: String, parent: String, dest: String, operation: String = "move", workLabel: String? = nil) async throws -> String {
+    public func move(action: String, id: String, parent: String, dest: String, operation: String = "move", workLabel: String? = nil,
+                     expectedSource: RemoteSnapshot? = nil) async throws -> String {
         if let existing = try known(action: action) { return try await replay(existing) }
         let current = try await snapshot(id: id, parent: parent).with(workLabel: workLabel)
+        if let expectedSource, !matchesSnapshotContents(expectedSource, current) {
+            throw DriveError.invalidInput("准备备份期间原文件已被修改，未移动")
+        }
         let before = try retrySourceSnapshot(action: action, current: current)
         let destList = try await drive.list(folderId: dest)
         guard !destList.contains(where: { $0.fileId != id && $0.fileName.caseInsensitiveCompare(before.name) == .orderedSame }) else {
@@ -681,7 +702,7 @@ public final class ReversibleTransaction: @unchecked Sendable {
                     try? wal.change(current, state: current.state, mayStillComplete: true)
                 }
             }
-            await Task { await self.reconcileBatch(prepared: prepared, dest: dest, errorMsg: "请求中断，需核实远端状态") }.value
+            await Task { [prepared] in await self.reconcileBatch(prepared: prepared, dest: dest, errorMsg: "请求中断，需核实远端状态") }.value
             throw CancellationError()
         } catch {
             if batchReturned || error is GuangyaPendingOperationError {
@@ -727,7 +748,7 @@ public final class ReversibleTransaction: @unchecked Sendable {
             _ = try await verify(temp)
             return try await rename(action: finalAction, id: temp.id, parent: parent, name: name, operation: operation == "undo_stash" ? "undo_stash" : "rename")
         }
-        if let found = try await uniqueTarget(parent: parent, name: name) {
+        if let found = try await drive.uniqueEntry(parentId: parent, name: name) {
             guard found.isDir else { throw DriveError.invalidInput("目录名称已被文件占用") }
             guard operation != "undo_stash" else { throw DriveError.invalidInput("撤销暂存位置已被占用") }
             let s = RemoteSnapshot.from(found, parent: parent)
@@ -761,10 +782,21 @@ public final class ReversibleTransaction: @unchecked Sendable {
         bytes: () async throws -> Data
     ) async throws -> Bool {
         if let existing = try known(action: action) {
+            if existing.state == "skipped" { return false }
             _ = try await replay(existing)
-            return existing.state != "skipped"
+            return true
         }
-        let found = try await uniqueTarget(parent: parent, name: name)
+        let backupAction = "\(action):backup"
+        let priorBackup = try known(action: backupAction) ?? priorBackups[backupAction]
+        if let priorBackup {
+            guard priorBackup.accountId == drive.accountId, priorBackup.state == "applied",
+                  priorBackup.before?.parent == parent, priorBackup.before?.name == name else {
+                throw DriveError.invalidInput("原素材备份与当前上传目标不一致，请核实后重试")
+            }
+            _ = try await replay(priorBackup)
+        }
+
+        let found = try await drive.uniqueEntry(parentId: parent, name: name)
         guard found?.isDir != true else { throw DriveError.invalidInput("素材目标被目录占用，未覆盖") }
         if let found, !replaceExisting {
             let s = RemoteSnapshot.from(found, parent: parent)
@@ -772,12 +804,17 @@ public final class ReversibleTransaction: @unchecked Sendable {
             try wal.change(row, state: "skipped", after: s)
             return false
         }
+        if priorBackup != nil, found != nil {
+            throw DriveError.invalidInput("原素材备份已保留，上传目标被其他文件占用")
+        }
         let approved = found.map { RemoteSnapshot.from($0, parent: parent) }
         let content = try await bytes()
-        let current = try await uniqueTarget(parent: parent, name: name)
+        let current = try await drive.uniqueEntry(parentId: parent, name: name)
         if let approved {
-            guard current?.fileId == approved.id else { throw DriveError.invalidInput("下载期间原文件已被替换，未覆盖") }
-            _ = try await verify(approved)
+            guard let current, current.fileId == approved.id,
+                  matchesSnapshotContents(approved, RemoteSnapshot.from(current, parent: parent)) else {
+                throw DriveError.invalidInput("下载期间原文件已被替换或修改，未覆盖")
+            }
         } else {
             guard current == nil else { throw DriveError.invalidInput("下载期间目标位置出现新文件，未覆盖") }
         }
@@ -796,21 +833,37 @@ public final class ReversibleTransaction: @unchecked Sendable {
             let backup = try await backupDirCoalescer.run(key: locAction) {
                 try await self.mkdir(action: locAction, parent: work, name: StandardNaming.cleanTitle(scope.locationLabel))
             }
-            _ = try await move(action: "\(action):backup", id: found.fileId, parent: parent, dest: backup, operation: "backup", workLabel: scope.workLabel)
-        }
-        guard try await uniqueTarget(parent: parent, name: name) == nil else {
-            throw DriveError.invalidInput("上传位置已被占用，未覆盖")
+            _ = try await move(action: backupAction, id: found.fileId, parent: parent, dest: backup,
+                               operation: "backup", workLabel: scope.workLabel, expectedSource: approved)
+            guard try await drive.uniqueEntry(parentId: parent, name: name) == nil else {
+                throw DriveError.invalidInput("上传位置已被占用，未覆盖")
+            }
         }
         let row = try wal.prepare(
             taskId: taskId, accountId: drive.accountId, actionId: action, operation: "upload",
             before: nil, after: RemoteSnapshot(id: "", parent: parent, name: name, directory: false, size: Int64(content.count),
                 contentMD5: Insecure.MD5.hash(data: content).map { String(format: "%02x", $0) }.joined())
         )
-        _ = try await write(row) {
-            _ = try await self.drive.upload(parentId: parent, name: name, data: content)
-            let items = try await self.drive.list(folderId: parent).filter { $0.fileName == name && !$0.isDir }
-            guard items.count == 1 else { throw DriveError.invalidInput("上传结果待核实") }
-            return items[0].fileId
+        let created = try await writeVerified(row, skipIfOccupied: !replaceExisting, operation: {
+            try await self.drive.upload(parentId: parent, name: name, data: content)
+        }, readBack: { receipt in
+            guard case let .created(fileId, _) = receipt else { return nil }
+            var observed: CloudEntry?
+            if let fileId, drive.capabilities.supportsUploadedEntryLookup {
+                observed = try await drive.uploadedEntry(fileId: fileId, parentId: parent, name: name)
+            }
+            if observed == nil {
+                observed = try await drive.uniqueEntry(parentId: parent, name: name)
+            }
+            guard let entry = observed, entry.fileName == name, !entry.isDir,
+                  fileId == nil || entry.fileId == fileId else {
+                throw DriveError.invalidInput("上传结果待核实")
+            }
+            return RemoteSnapshot.from(entry, parent: parent)
+        })
+        if created == nil {
+            guard !replaceExisting else { throw DriveError.invalidInput("上传位置已被占用，未覆盖") }
+            return false
         }
         return true
     }

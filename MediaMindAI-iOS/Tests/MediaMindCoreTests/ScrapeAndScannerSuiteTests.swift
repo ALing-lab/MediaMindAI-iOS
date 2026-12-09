@@ -1527,7 +1527,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         func rename(fileId: String, newName: String) async throws -> String { writes += 1; return fileId }
         func mkdir(parentId: String, name: String) async throws -> String { writes += 1; return name }
         func move(fileId: String, destParentId: String) async throws -> String { writes += 1; return fileId }
-        func upload(parentId: String, name: String, data: Data) async throws -> String { writes += 1; return name }
+        func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt { writes += 1; return .created(fileId: name) }
     }
 
     @MainActor
@@ -1732,7 +1732,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         func rename(fileId: String, newName: String) async throws -> String { fileId }
         func mkdir(parentId: String, name: String) async throws -> String { "dir_\(parentId)_\(name)" }
         func move(fileId: String, destParentId: String) async throws -> String { fileId }
-        func upload(parentId: String, name: String, data: Data) async throws -> String { "up_\(name)" }
+        func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt { .created(fileId: "up_\(name)") }
         func trash(fileId: String) async throws -> String { "ok" }
     }
 

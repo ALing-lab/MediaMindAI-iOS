@@ -229,9 +229,42 @@ public actor AsyncSemaphore {
     }
 }
 
+/// Per-execution timings inherited by task-group workers.
+final class ExecutionMetrics: @unchecked Sendable {
+    @TaskLocal static var current: ExecutionMetrics?
+    enum Activity { case directory, uploadedEntry, upload, readWait, writeBackoff, organize, artwork }
+    private struct Measurement {
+        var count = 0
+        var nanoseconds: UInt64 = 0
+    }
+    private let started = DispatchTime.now().uptimeNanoseconds
+    private let lock = NSLock()
+    private var measurements: [Activity: Measurement] = [:]
+
+    func record(_ activity: Activity, since start: UInt64) {
+        let elapsed = DispatchTime.now().uptimeNanoseconds - start
+        lock.withLock {
+            measurements[activity, default: Measurement()].count += 1
+            measurements[activity, default: Measurement()].nanoseconds += elapsed
+        }
+    }
+
+    func summary() -> String {
+        let snapshot = lock.withLock { measurements }
+        func count(_ activity: Activity) -> Int { snapshot[activity]?.count ?? 0 }
+        func ms(_ activity: Activity) -> UInt64 { (snapshot[activity]?.nanoseconds ?? 0) / 1_000_000 }
+        let total = (DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
+        return "目录查询 \(count(.directory)) 次/\(ms(.directory))ms · 单文件核验 \(count(.uploadedEntry)) 次/\(ms(.uploadedEntry))ms · "
+            + "上传 \(count(.upload)) 次/\(ms(.upload))ms · "
+            + "读排队与节流 \(ms(.readWait))ms · 写退避 \(ms(.writeBackoff))ms · "
+            + "整理 \(ms(.organize))ms · 刮削 \(ms(.artwork))ms · 总耗时 \(total)ms"
+    }
+}
+
 /// 网盘读限速包装器（对标 Android PacedDrive + DrivePacer：自动模式走 AIMD，手动模式尊重用户选定的扫描档位）。
 public final class PacedDrive: CloudDrive, @unchecked Sendable {
     private let delegate: any CloudDrive
+    public var capabilities: DriveCapabilities { delegate.capabilities }
     public let profile: DriveRateProfile
     private let rate: AdaptiveReadRate
     private let semaphore: AsyncSemaphore
@@ -267,7 +300,9 @@ public final class PacedDrive: CloudDrive, @unchecked Sendable {
     public var isLanEndpoint: Bool { delegate.isLanEndpoint }
     public var trashSupport: TrashSupport { delegate.trashSupport }
 
-    private func pacedRead<T>(_ op: () async throws -> T) async throws -> T {
+    private func pacedRead<T>(activity: ExecutionMetrics.Activity? = nil, _ op: () async throws -> T) async throws -> T {
+        let metrics = activity == nil ? nil : ExecutionMetrics.current
+        let queuedAt = DispatchTime.now().uptimeNanoseconds
         let isAuto = AppSettings.shared.scanAutomatic
         let delayMs: UInt64
         if isAuto {
@@ -280,9 +315,15 @@ public final class PacedDrive: CloudDrive, @unchecked Sendable {
         defer { Task { await activeSem.release() } }
 
         let waitNs = await slotCoordinator.reserveWaitNs(delayMs: delayMs)
-        if waitNs > 0 { try await Task.sleep(nanoseconds: waitNs) }
-
+        do {
+            if waitNs > 0 { try await Task.sleep(nanoseconds: waitNs) }
+        } catch {
+            metrics?.record(.readWait, since: queuedAt)
+            throw error
+        }
+        metrics?.record(.readWait, since: queuedAt)
         let started = DispatchTime.now().uptimeNanoseconds
+        defer { if let activity { metrics?.record(activity, since: started) } }
         do {
             let result = try await op()
             if isAuto {
@@ -314,7 +355,19 @@ public final class PacedDrive: CloudDrive, @unchecked Sendable {
 
     public func list(folderId: String) async throws -> [CloudEntry] {
         try await validateBinding()
-        return try await pacedRead { try await delegate.list(folderId: folderId) }
+        return try await pacedRead(activity: .directory) { try await delegate.list(folderId: folderId) }
+    }
+
+    public func uniqueEntry(parentId: String, name: String) async throws -> CloudEntry? {
+        try await validateBinding()
+        return try await pacedRead(activity: .directory) { try await delegate.uniqueEntry(parentId: parentId, name: name) }
+    }
+
+    public func uploadedEntry(fileId: String, parentId: String, name: String) async throws -> CloudEntry? {
+        try await validateBinding()
+        return try await pacedRead(activity: .uploadedEntry) {
+            try await delegate.uploadedEntry(fileId: fileId, parentId: parentId, name: name)
+        }
     }
 
     public func assetMD5(fileId: String, parentId: String, expectedSize: Int64) async throws -> String? {
@@ -351,8 +404,10 @@ public final class PacedDrive: CloudDrive, @unchecked Sendable {
         return try await delegate.moveBatch(fileIds: fileIds, destParentId: destParentId)
     }
 
-    public func upload(parentId: String, name: String, data: Data) async throws -> String {
+    public func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt {
         try await validateBinding()
+        let started = DispatchTime.now().uptimeNanoseconds
+        defer { ExecutionMetrics.current?.record(.upload, since: started) }
         return try await delegate.upload(parentId: parentId, name: name, data: data)
     }
 

@@ -127,7 +127,28 @@ public enum PendingOperationState: String, Sendable {
 }
 
 /// 统一网盘读写协议（对标 Android CloudDrive）。
+public enum UploadReceipt: Sendable {
+    case created(fileId: String?, entry: CloudEntry? = nil)
+    case alreadyExists
+}
+
+public struct DriveCapabilities: Sendable {
+    public let supportsAtomicNoOverwrite: Bool
+    public let returnsVerifiedUploadSnapshot: Bool
+    public let maxUploadConcurrency: Int?
+    public let supportsUploadedEntryLookup: Bool
+
+    public init(supportsAtomicNoOverwrite: Bool = false, returnsVerifiedUploadSnapshot: Bool = false,
+                maxUploadConcurrency: Int? = nil, supportsUploadedEntryLookup: Bool = false) {
+        self.supportsAtomicNoOverwrite = supportsAtomicNoOverwrite
+        self.returnsVerifiedUploadSnapshot = returnsVerifiedUploadSnapshot
+        self.maxUploadConcurrency = maxUploadConcurrency
+        self.supportsUploadedEntryLookup = supportsUploadedEntryLookup
+    }
+}
+
 public protocol CloudDrive: Sendable {
+    var capabilities: DriveCapabilities { get }
     var kind: ProviderKind { get }
     var accountId: String { get }
     /// 本地密钥 HMAC 绑定的账号凭据/端点指纹，防止扫描确认后凭据被替换（对标 Android `approvalBinding`）。
@@ -138,11 +159,15 @@ public protocol CloudDrive: Sendable {
     var trashSupport: TrashSupport { get }
 
     func list(folderId: String) async throws -> [CloudEntry]
+    func uniqueEntry(parentId: String, name: String) async throws -> CloudEntry?
+    /// Lookup after a successful create receipt. Return nil to use the directory check.
+    /// A missing or ambiguous object must throw instead of accepting the receipt.
+    func uploadedEntry(fileId: String, parentId: String, name: String) async throws -> CloudEntry?
     func rename(fileId: String, newName: String) async throws -> String
     func mkdir(parentId: String, name: String) async throws -> String
     func move(fileId: String, destParentId: String) async throws -> String
     func moveBatch(fileIds: [String], destParentId: String) async throws -> [String: String]
-    func upload(parentId: String, name: String, data: Data) async throws -> String
+    func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt
     func trash(fileId: String) async throws -> String
     func parentIdOf(fileId: String) async throws -> String?
     func assetMD5(fileId: String, parentId: String, expectedSize: Int64) async throws -> String?
@@ -152,6 +177,18 @@ public protocol CloudDrive: Sendable {
 }
 
 public extension CloudDrive {
+    var capabilities: DriveCapabilities { DriveCapabilities() }
+
+    func uploadedEntry(fileId: String, parentId: String, name: String) async throws -> CloudEntry? { nil }
+
+    func uniqueEntry(parentId: String, name: String) async throws -> CloudEntry? {
+        let found = try await list(folderId: parentId).filter { $0.fileName.caseInsensitiveCompare(name) == .orderedSame }
+        guard found.count <= 1 else {
+            throw DriveError.invalidInput("目标有多个同名对象，未写入，请先手动核实")
+        }
+        return found.first
+    }
+
     var approvalBinding: String { "" }
     var rootId: String { kind.rootId }
     var writeIntervalMs: UInt64 { 200 }

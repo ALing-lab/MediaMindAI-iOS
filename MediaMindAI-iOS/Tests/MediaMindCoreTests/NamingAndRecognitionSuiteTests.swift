@@ -78,7 +78,7 @@ final class NamingAndRecognitionSuiteTests: XCTestCase {
         func rename(fileId: String, newName: String) async throws -> String { throw DriveError.unsupported("test") }
         func mkdir(parentId: String, name: String) async throws -> String { throw DriveError.unsupported("test") }
         func move(fileId: String, destParentId: String) async throws -> String { throw DriveError.unsupported("test") }
-        func upload(parentId: String, name: String, data: Data) async throws -> String { throw DriveError.unsupported("test") }
+        func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt { throw DriveError.unsupported("test") }
     }
 
     func testAutomaticStableRenameConfirmsAppliedOrUnchangedWithoutWriting() async throws {

@@ -67,6 +67,7 @@ public final class WebDavDrive: CloudDrive, @unchecked Sendable {
     public let isLanEndpoint: Bool
     public let trashSupport: TrashSupport = .permanent
     public let writeIntervalMs: UInt64 = 100
+    public let capabilities = DriveCapabilities(supportsUploadedEntryLookup: true)
 
     public static let tag = "WebDAV"
     private static let maxPropfindBytes = 8 * 1024 * 1024
@@ -281,6 +282,8 @@ public final class WebDavDrive: CloudDrive, @unchecked Sendable {
         let id: String
         let isDir: Bool
         let size: Int64
+        let hasVerifiedType: Bool
+        let hasVerifiedSize: Bool
         let etag: String?
         let contentHash: String?
         let hashAlgorithm: String?
@@ -393,6 +396,34 @@ public final class WebDavDrive: CloudDrive, @unchecked Sendable {
         }
     }
 
+    public func uploadedEntry(fileId: String, parentId: String, name: String) async throws -> CloudEntry? {
+        try Self.validateExecName(name)
+        let parent = try norm(parentId)
+        let path = DrivePaths.join(parent: parent, name: name)
+        guard fileId == path else {
+            throw DriveError.invalidInput("WebDAV 上传回执与目标路径不一致")
+        }
+        let code: Int
+        let props: [Prop]
+        do {
+            (code, props) = try await propfind(path: path, depth: 0, asDir: false)
+        } catch let DriveError.api(code, _) where code == 405 || code == 501 {
+            return nil
+        }
+        if code == 404 {
+            throw DriveError.api(code: 404, message: "WebDAV 上传后目标暂未可见，需核实")
+        }
+        let matches = props.filter { $0.id == path }
+        guard matches.count == 1, let entry = matches.first, !entry.isDir else {
+            throw DriveError.invalidInput("WebDAV 上传后无法唯一确认目标文件")
+        }
+        // A server may ignore Depth or omit properties. Reuse the existing directory check in that case.
+        guard props.count == 1, entry.hasVerifiedType, entry.hasVerifiedSize else { return nil }
+        return CloudEntry(fileId: path, fileName: name, isDir: false, size: entry.size,
+                          parentFileId: parent, etag: entry.etag, contentHash: entry.contentHash,
+                          hashAlgorithm: entry.hashAlgorithm)
+    }
+
     public func rename(fileId: String, newName: String) async throws -> String {
         try Self.validateExecName(newName)
         let from = try norm(fileId)
@@ -477,11 +508,11 @@ public final class WebDavDrive: CloudDrive, @unchecked Sendable {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    public func upload(parentId: String, name: String, data: Data) async throws -> String {
+    public func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt {
         try Self.validateExecName(name)
         let path = DrivePaths.join(parent: try norm(parentId), name: name)
         if try await stat(path) != nil {
-            return "已存在"
+            return .alreadyExists
         }
         let ext = (name as NSString).pathExtension.lowercased()
         let contentType: String
@@ -499,9 +530,9 @@ public final class WebDavDrive: CloudDrive, @unchecked Sendable {
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         switch status {
         case 200, 201, 204:
-            return path
+            return .created(fileId: path)
         case 412:
-            return "已存在"
+            return .alreadyExists
         default:
             try await fail("上传", status: status)
         }
@@ -584,12 +615,15 @@ private final class WebDavMultistatusParser: NSObject, XMLParserDelegate {
     private var respHasGoodProps = false
     private var respIsDir = false
     private var respSize: Int64 = 0
+    private var respHasVerifiedType = false
+    private var respHasVerifiedSize = false
     private var respEtag: String?
     private var respDigest: (algorithm: String, digest: String)?
 
     // 当前 <d:propstat> 字段（需待 propstat 结束确认 2xx 后再合并）
     private var psStatus = ""
     private var psIsDir = false
+    private var psHasResourceType = false
     private var psSize: Int64?
     private var psEtag: String?
     private var psChecksums: String?
@@ -628,12 +662,15 @@ private final class WebDavMultistatusParser: NSObject, XMLParserDelegate {
             respHasGoodProps = false
             respIsDir = false
             respSize = 0
+            respHasVerifiedType = false
+            respHasVerifiedSize = false
             respEtag = nil
             respDigest = nil
         } else if local == "propstat" && inResponse {
             inPropstat = true
             psStatus = ""
             psIsDir = false
+            psHasResourceType = false
             psSize = nil
             psEtag = nil
             psChecksums = nil
@@ -660,6 +697,8 @@ private final class WebDavMultistatusParser: NSObject, XMLParserDelegate {
                 switch local {
                 case "status" where parent == "propstat":
                     psStatus = currentText
+                case "resourcetype" where parent == "prop":
+                    psHasResourceType = true
                 case "getcontentlength":
                     if let v = Int64(currentText.trimmingCharacters(in: .whitespacesAndNewlines)) {
                         psSize = v
@@ -678,7 +717,11 @@ private final class WebDavMultistatusParser: NSObject, XMLParserDelegate {
                     if st.isEmpty || is2xxStatus(st) {
                         respHasGoodProps = true
                         if psIsDir { respIsDir = true }
-                        if let s = psSize { respSize = s }
+                        if !st.isEmpty && psHasResourceType { respHasVerifiedType = true }
+                        if let size = psSize {
+                            respSize = size
+                            respHasVerifiedSize = !st.isEmpty && size >= 0
+                        }
                         if let e = psEtag { respEtag = e }
                         if let parsed = ContentDigest.parseWebDavChecksums(psChecksums) {
                             respDigest = parsed
@@ -710,6 +753,8 @@ private final class WebDavMultistatusParser: NSObject, XMLParserDelegate {
                         id: id,
                         isDir: isDir,
                         size: respSize,
+                        hasVerifiedType: respHasVerifiedType,
+                        hasVerifiedSize: respHasVerifiedSize,
                         etag: respEtag,
                         contentHash: respDigest?.digest,
                         hashAlgorithm: respDigest?.algorithm

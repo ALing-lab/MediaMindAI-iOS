@@ -51,8 +51,8 @@ private final class MockCloudDrive: CloudDrive, @unchecked Sendable {
         callOrder.append("trash:\(fileId)")
         return fileId
     }
-    func upload(parentId: String, name: String, data: Data) async throws -> String {
-        DrivePaths.join(parent: parentId, name: name)
+    func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt {
+        .created(fileId: DrivePaths.join(parent: parentId, name: name))
     }
 }
 
