@@ -806,7 +806,13 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
         do {
             try await ReversibleTransaction(taskId: "mismatch", drive: drive, wal: wal).undo(acceptedUnverifiedAssets: [row.id])
             XCTFail("已知摘要不一致不能以转存确认绕过")
-        } catch { XCTAssertTrue(error.localizedDescription.contains("素材内容已变化")) }
+        } catch let DriveError.invalidInput(message) {
+            XCTAssertEqual(message, "素材内容已变化，未撤销：poster.jpg")
+        } catch {
+            XCTFail("摘要不符应报告明确的素材冲突：\(error)")
+        }
+        XCTAssertEqual(wal.find(taskId: "mismatch", actionId: "bad")?.state, "conflict")
+        XCTAssertEqual(drive.moveCallsForTest, 0)
         XCTAssertEqual(drive.node(id: bad)?.parentId, "0")
         XCTAssertTrue(drive.trashedIds.isEmpty)
     }

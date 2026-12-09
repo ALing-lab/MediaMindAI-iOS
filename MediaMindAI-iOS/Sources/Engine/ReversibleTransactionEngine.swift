@@ -476,8 +476,13 @@ public final class ReversibleTransaction: @unchecked Sendable {
     }
 
     @discardableResult
-    private func verify(_ expected: RemoteSnapshot) async throws -> RemoteSnapshot {
+    private func verify(_ expected: RemoteSnapshot, contentMismatchMessage: String? = nil) async throws -> RemoteSnapshot {
         let current = try await snapshot(id: expected.id, parent: expected.parent)
+        if let contentMismatchMessage, !expected.directory, !current.directory,
+           let expectedDigest = expected.contentMD5, let currentDigest = current.contentMD5,
+           expectedDigest != currentDigest {
+            throw DriveError.invalidInput(contentMismatchMessage)
+        }
         guard matchesSnapshotContents(expected, current) else {
             throw DriveError.invalidInput("对象已被修改，请核实后再处理")
         }
@@ -1083,13 +1088,14 @@ public final class ReversibleTransaction: @unchecked Sendable {
             }
 
             do {
-                _ = try await verify(after)
+                let changedAsset = "素材内容已变化，未撤销：\(after.name)"
+                _ = try await verify(after, contentMismatchMessage: row.operation == "upload" ? changedAsset : nil)
                 var preserveCurrentAsset = false
                 if row.operation == "upload" {
                     if !isStrongEtag(after.etag) {
                         if let expected = after.contentMD5,
                            let actual = try await drive.assetMD5(fileId: after.id, parentId: after.parent, expectedSize: after.size) {
-                            guard actual == expected else { throw DriveError.invalidInput("素材内容已变化，未撤销：\(after.name)") }
+                            guard actual == expected else { throw DriveError.invalidInput(changedAsset) }
                         } else if acceptedUnverifiedAssets.contains(row.id) {
                             preserveCurrentAsset = true
                         } else {
