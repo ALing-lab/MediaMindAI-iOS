@@ -98,6 +98,7 @@ public actor GuangyaDrive: CloudDrive {
     public nonisolated let rootId: String = ""
     public nonisolated let isLanEndpoint: Bool = false
     public nonisolated let trashSupport: TrashSupport = .none
+    public nonisolated let capabilities = DriveCapabilities(supportsUploadedEntryLookup: true)
     public nonisolated var writeIntervalMs: UInt64 { pathIntervalMs }
 
     public static let tag = "光鸭"
@@ -846,6 +847,47 @@ public actor GuangyaDrive: CloudDrive {
         (try? await list(folderId: rootId)) != nil
     }
 
+    private func fileInfo(fileId: String) async throws -> [String: Any]? {
+        let response = try await api("/v1/file/get_info_by_file_id", body: ["fileId": fileId], idempotent: true)
+        guard let data = response["data"] as? [String: Any] else { return nil }
+        return (data["fileInfo"] as? [String: Any]) ?? data
+    }
+
+    public func uploadedEntry(fileId: String, parentId: String, name: String) async throws -> CloudEntry? {
+        let info: [String: Any]?
+        do {
+            info = try await fileInfo(fileId: fileId)
+        } catch is NotFoundError {
+            throw DriveError.api(code: 404, message: "光鸭上传后暂未查到对应文件，需核实")
+        } catch let DriveError.api(code, _) where code == 405 || code == 501 {
+            return nil
+        }
+        guard let info else { return nil }
+        let returnedId = Self.jsonStr(info, "fileId")
+        let returnedParent = Self.jsonStr(info, "parentId")
+        let returnedName = info["fileName"] as? String
+        let type = Self.jsonStr(info, "resType").flatMap { Int64($0) }
+        if let returnedId, !returnedId.isEmpty, returnedId != fileId {
+            throw DriveError.invalidInput("光鸭上传文件 ID 与回执不一致，需核实")
+        }
+        if let returnedParent, returnedParent != parentId {
+            throw DriveError.invalidInput("光鸭上传文件不在预期目录，需核实")
+        }
+        if let returnedName, !returnedName.isEmpty, returnedName != name {
+            throw DriveError.invalidInput("光鸭上传文件名与计划不一致，需核实")
+        }
+        guard type != 2 else { throw DriveError.invalidInput("光鸭上传回执指向目录，需核实") }
+        guard returnedId == fileId, returnedParent == parentId, returnedName == name,
+              let type, type >= 0,
+              let size = Self.jsonStr(info, "fileSize").flatMap({ Int64($0) }), size >= 0,
+              let md5 = ContentDigest.parseMd5OrNull(Self.jsonStr(info, "md5")) else {
+            // Some responses omit metadata that the directory listing may provide.
+            return nil
+        }
+        return CloudEntry(fileId: fileId, fileName: name, isDir: false, size: size,
+                          parentFileId: parentId, etag: md5.digest, contentHash: md5.digest, hashAlgorithm: md5.algorithm)
+    }
+
     public func assetMD5(fileId: String, parentId: String, expectedSize: Int64) async throws -> String? {
         guard expectedSize >= 0 else { return nil }
         let matches = try await list(folderId: parentId).filter { $0.fileId == fileId }
@@ -854,10 +896,8 @@ public actor GuangyaDrive: CloudDrive {
             return digest.digest
         }
         // 复用已使用的文件详情接口，列表尚未提供摘要时再补查。
-        let response = try await api("/v1/file/get_info_by_file_id", body: ["fileId": fileId], idempotent: true)
-        guard let data = response["data"] as? [String: Any] else { return nil }
-        let info = (data["fileInfo"] as? [String: Any]) ?? data
-        guard Self.jsonStr(info, "fileId") == fileId,
+        guard let info = try await fileInfo(fileId: fileId),
+              Self.jsonStr(info, "fileId") == fileId,
               Self.jsonStr(info, "parentId") == parentId,
               Self.jsonInt64(info, "fileSize") == expectedSize,
               Self.jsonInt64(info, "resType") != 2 else { return nil }
@@ -866,10 +906,7 @@ public actor GuangyaDrive: CloudDrive {
 
     public func parentIdOf(fileId: String) async throws -> String? {
         guard !fileId.isEmpty else { return nil }
-        let o = try await api("/v1/file/get_info_by_file_id", body: ["fileId": fileId], idempotent: true)
-        guard let d = o["data"] as? [String: Any] else { return nil }
-        let info = (d["fileInfo"] as? [String: Any]) ?? d
-        return Self.jsonStr(info, "parentId")
+        return Self.jsonStr(try await fileInfo(fileId: fileId), "parentId")
     }
 
     // MARK: - 4. 写操作（改名、建目录竞态回退、100项分片移动与任务轮询、秒传+OSS分片上传、回收站）
@@ -979,12 +1016,17 @@ public actor GuangyaDrive: CloudDrive {
 
     public func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt {
         let md5 = Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        let o = try await api("/v2/get_res_center_token", body: [
-            "capacity": 2,
-            "name": name,
-            "parentId": parentId,
-            "res": ["fileSize": data.count, "md5": md5],
-        ], allowCodes: [Self.codeUploadDone])
+        let o: [String: Any]
+        do {
+            o = try await api("/v2/get_res_center_token", body: [
+                "capacity": 2,
+                "name": name,
+                "parentId": parentId,
+                "res": ["fileSize": data.count, "md5": md5],
+            ], allowCodes: [Self.codeUploadDone])
+        } catch let DriveError.api(code, _) where code == 160 {
+            return .alreadyExists
+        }
 
         guard let d = o["data"] as? [String: Any] else {
             throw GuangyaPendingOperationError(DriveError.api(code: -1, message: "光鸭上传凭证为空"), operation: "upload")
@@ -1030,7 +1072,7 @@ public actor GuangyaDrive: CloudDrive {
             }
             do {
                 let o = try await api("/v1/file/get_info_by_task_id", body: ["taskId": taskId], idempotent: true)
-                if let fid = (o["data"] as? [String: Any])?["fileId"] as? String, !fid.isEmpty {
+                if let fid = Self.jsonStr(o["data"] as? [String: Any], "fileId"), !fid.isEmpty {
                     return fid
                 }
             } catch let DriveError.api(code, _) where Self.uploadProcessingCodes.contains(code) {

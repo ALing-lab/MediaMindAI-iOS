@@ -522,6 +522,7 @@ public final class ReversibleTransaction: @unchecked Sendable {
         _ row: ReversibleWalRecord,
         skipIfOccupied: Bool = false,
         operation: () async throws -> Receipt,
+        stableFileId: (Receipt) -> String? = { _ in nil },
         readBack: (Receipt) async throws -> RemoteSnapshot?
     ) async throws -> String? {
         if cancellationCheck() {
@@ -529,10 +530,14 @@ public final class ReversibleTransaction: @unchecked Sendable {
             throw DriveError.invalidInput("任务已取消，未发送写请求")
         }
         var blockReturned = false
+        var receiptSnapshot: RemoteSnapshot?
         do {
             let receipt = try await operation()
             blockReturned = true
             guard let intended = row.after else { throw DriveError.invalidInput("日志缺少预期状态") }
+            if !drive.kind.idsArePaths, let id = stableFileId(receipt), !id.isEmpty {
+                receiptSnapshot = intended.with(id: id)
+            }
             guard let observed = try await readBack(receipt) else {
                 let note = skipIfOccupied ? "已存在，未覆盖" : "上传位置已被占用，未覆盖"
                 try wal.change(row, state: skipIfOccupied ? "skipped" : "not_applied", error: note)
@@ -552,7 +557,8 @@ public final class ReversibleTransaction: @unchecked Sendable {
             try wal.change(row, state: "applied", after: after)
             return after.id
         } catch is CancellationError {
-            try? wal.change(row, state: "uncertain", error: "请求中断，需核实远端状态", mayStillComplete: blockReturned ? true : nil)
+            try? wal.change(row, state: "uncertain", after: receiptSnapshot,
+                error: "请求中断，需核实远端状态", mayStillComplete: blockReturned ? true : nil)
             throw CancellationError()
         } catch {
             // 只有光鸭单次改名 API 的明确 127 拒绝可直接确认未生效；写后查询限流仍需核实。
@@ -561,7 +567,7 @@ public final class ReversibleTransaction: @unchecked Sendable {
                case DriveError.rateLimited(code: 127, message: _) = error {
                 explicitlyRefused = true
             } else { explicitlyRefused = false }
-            try? wal.change(row, state: explicitlyRefused ? "not_applied" : "uncertain", error: error.localizedDescription,
+            try? wal.change(row, state: explicitlyRefused ? "not_applied" : "uncertain", after: receiptSnapshot, error: error.localizedDescription,
                 mayStillComplete: (blockReturned || error is GuangyaPendingOperationError) ? true : nil,
                 backgroundTaskId: (error as? GuangyaPendingOperationError)?.taskId,
                 backgroundOperation: (error as? GuangyaPendingOperationError)?.operation)
@@ -851,6 +857,9 @@ public final class ReversibleTransaction: @unchecked Sendable {
         )
         let created = try await writeVerified(row, skipIfOccupied: !replaceExisting, operation: {
             try await self.drive.upload(parentId: parent, name: name, data: content)
+        }, stableFileId: { receipt in
+            guard case let .created(id, _) = receipt else { return nil }
+            return id
         }, readBack: { receipt in
             guard case let .created(fileId, _) = receipt else { return nil }
             var observed: CloudEntry?

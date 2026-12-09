@@ -463,12 +463,28 @@ public enum JournalReconciler {
             var confirmed: RemoteSnapshot?
             if let entry = target.first, source.isEmpty {
                 var proven = false
+                var verifiedEntry = entry
                 if row.operation == "upload", row.before == nil, !after.directory, let expected = after.contentMD5 {
                     // 上传意图尚未获得稳定 ID 时，也必须以本地上传字节摘要证明内容。
                     let identityMatches = targetId.isEmpty || entry.fileId == targetId
                     let etagMatches = after.etag?.isEmpty != false || entry.etag == after.etag
-                    if identityMatches && entry.fileName == after.name && !entry.isDir && entry.size == after.size && etagMatches,
-                       let actual = await md5(entry, parent: after.parent), actual == expected { proven = true }
+                    if identityMatches && entry.fileName == after.name && !entry.isDir && entry.size == after.size && etagMatches {
+                        if !targetId.isEmpty && drive.capabilities.supportsUploadedEntryLookup {
+                            do {
+                                if let detail = try await drive.uploadedEntry(fileId: targetId, parentId: after.parent, name: after.name) {
+                                    verifiedEntry = detail
+                                }
+                            } catch {
+                                unresolved(row, "无法确认回执指向的上传文件，保留待核实状态")
+                                continue
+                            }
+                        }
+                        if verifiedEntry.fileId == entry.fileId && verifiedEntry.fileName == after.name
+                            && !verifiedEntry.isDir && verifiedEntry.size == after.size,
+                           let actual = await md5(verifiedEntry, parent: after.parent), actual == expected {
+                            proven = true
+                        }
+                    }
                 } else if row.before == nil, row.operation == "mkdir", after.directory,
                           after.name.hasPrefix(".PanScraper.New-"),
                           UUID(uuidString: String(after.name.dropFirst(".PanScraper.New-".count))) != nil {
@@ -486,7 +502,7 @@ public enum JournalReconciler {
                 }
                 if proven {
                     outcome = "applied"
-                    confirmed = RemoteSnapshot.from(entry, parent: after.parent, workLabel: after.workLabel)
+                    confirmed = RemoteSnapshot.from(verifiedEntry, parent: after.parent, workLabel: after.workLabel)
                         .with(contentMD5: after.contentMD5)
                 }
             } else if target.isEmpty {
