@@ -234,25 +234,37 @@ public struct DefaultPolicyScreen: View {
                             .foregroundStyle(.tertiary)
                     }
                 }
+                if target?.isInDuplicateRetentionZone == true {
+                    Label("重复保留区不能用于归档，请重新选择目标目录。", systemImage: "exclamationmark.triangle")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
                 if target != nil {
                     Button("清除此账号的目标目录", role: .destructive) {
                         settings.setArchiveTarget(nil, for: account.id)
                     }
                 }
             }
-            Toggle("确定重复项自动移入保留区", isOn: policiesBinding.autoMoveConfirmedDuplicates)
         } header: {
-            Text("目标库归档与重复处理")
+            Text("目标媒体库归档（按账号）")
         } footer: {
             if AccountStore.shared.accounts.isEmpty {
                 Text("登录网盘账号后即可设置目标目录。")
             } else {
-                Text("每个账号仅向自己的目标目录归档。在网盘目录页勾选一个文件夹后，也可从「目录操作」设置。")
+                Text("每个账号仅向自己的目标目录归档。也可在云盘根目录的归档卡片中设置，或左滑、长按文件夹设置。")
                 if currentPolicies.adaptiveDirectory && !currentPolicies.adaptiveTargetDirId.isEmpty
                     && AccountStore.shared.accounts.contains(where: { settings.archiveTargets[$0.id] == nil }) {
                     Text("旧版保存的全局目标目录需要按账号重新选择。")
                 }
             }
+        }
+
+        Section {
+            Toggle("确定重复项自动移入保留区", isOn: policiesBinding.autoMoveConfirmedDuplicates)
+        } header: {
+            Text("重复文件处理（全局）")
+        } footer: {
+            Text("适用于所有账号的新计划。检测到大小和内容校验一致的重复副本后，若确认执行移入，App 会按需在该账号根目录创建「重复保留区」。开启开关或扫描时，云端目录保持原样。")
         }
     }
 
@@ -514,14 +526,29 @@ struct FilmPolicyScreen: View {
     var body: some View {
         Form {
             Section {
-                Toggle("刮削素材", isOn: policies.scrapeEnabled)
+                Toggle("仅重命名", isOn: Binding(
+                    get: { overrides.renameOnly },
+                    set: { enabled in
+                        var edited = overrides
+                        edited.renameOnly = enabled
+                        apply(edited)
+                    }
+                ))
             } header: {
                 if !title.isEmpty { Text(title) }
             } footer: {
-                Text("关闭后停止写入 NFO 和下载图片，仍可按计划整理和归档。")
+                Text("只执行勾选的文件和目录改名。移动、建目录、素材写入和清理会停用。")
             }
 
-            if effective.scrapeEnabled {
+            if !overrides.renameOnly {
+                Section {
+                    Toggle("刮削素材", isOn: policies.scrapeEnabled)
+                } footer: {
+                    Text("关闭后停止写入 NFO 和下载图片，仍可按计划整理和归档。")
+                }
+            }
+
+            if !overrides.renameOnly && effective.scrapeEnabled {
                 Section {
                     Picker("素材写入", selection: policies.fullScrape) {
                         Text("只补缺失").tag(false)
@@ -599,6 +626,7 @@ struct FilmPolicyScreen: View {
 extension PlanGroup {
     var filmPolicyBadge: String? {
         let override = FilmOverride(policyOverride)
+        if override.renameOnly { return "仅重命名" }
         if override.legacyOverride != nil { return "含旧版自定义" }
         return override.policy == nil ? nil : "已自定义"
     }
@@ -707,6 +735,10 @@ public struct LibraryDestinationSheet: View {
         return "/" + crumbs.dropFirst().map(\.name).joined(separator: "/")
     }
 
+    private var currentTarget: ArchiveTargetDirectory {
+        .init(folderId: currentFolderId, displayPath: currentDisplayPath)
+    }
+
     public var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
@@ -756,19 +788,35 @@ public struct LibraryDestinationSheet: View {
                     ContentUnavailableView("当前目录下没有子文件夹", systemImage: "folder")
                 } else {
                     List(folders, id: \.fileId) { folder in
-                        Button {
-                            crumbs.append((folder.fileId, folder.fileName))
-                            Task { await loadCurrent() }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "folder.fill")
-                                    .foregroundStyle(MMTheme.accent)
-                                Text(folder.fileName)
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption)
-                                    .foregroundStyle(.tertiary)
+                        let prefix = currentDisplayPath == "/" ? "" : currentDisplayPath
+                        let target = ArchiveTargetDirectory(folderId: folder.fileId, displayPath: "\(prefix)/\(folder.fileName)")
+                        if target.isInDuplicateRetentionZone {
+                            Label {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(folder.fileName)
+                                    Text("不可设为归档目标")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            } icon: {
+                                Image(systemName: "lock")
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            Button {
+                                crumbs.append((folder.fileId, folder.fileName))
+                                Task { await loadCurrent() }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "folder.fill")
+                                        .foregroundStyle(MMTheme.accent)
+                                    Text(folder.fileName)
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption)
+                                        .foregroundStyle(.tertiary)
+                                }
                             }
                         }
                     }
@@ -783,11 +831,12 @@ public struct LibraryDestinationSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("选择") {
+                        guard !currentTarget.isInDuplicateRetentionZone else { return }
                         onChoose(currentFolderId, currentDisplayPath)
                         dismiss()
                     }
                     .fontWeight(.semibold)
-                    .disabled(loading || errorMsg != nil || drive == nil)
+                    .disabled(loading || errorMsg != nil || drive == nil || currentTarget.isInDuplicateRetentionZone)
                 }
             }
             .task { await initializeDriveAndLoad() }

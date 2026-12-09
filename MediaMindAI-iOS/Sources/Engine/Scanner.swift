@@ -527,6 +527,7 @@ public enum Scanner {
         planAdaptiveArchive: Bool = true
     ) async throws -> ScrapePlan {
         let plan = plan.withPolicySnapshot(.capture(accountId: plan.accountId)).consolidatingLegacyTaskPolicy()
+            .restoringRenameOnlySelections()
         let global = plan.policySnapshot?.defaults ?? AppSettings.shared.policies
         let oldGroup = plan.groups.first(where: { $0.id == groupId })
         let filmOv = policyOverride ?? oldGroup?.policyOverride
@@ -550,7 +551,7 @@ public enum Scanner {
                 ? await restoringArchive(in: updated, original: plan, replacedGroup: oldGroup, policies: global, drive: drive)
                 : updated
             let merged = SeriesMerger.mergeIfEnabled(organized, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv)
-            return applyingReplanSwitches(to: merged, original: plan, global: global)
+            return applyingReplanSwitches(to: merged, original: plan, global: global).applyingRenameOnly()
         }
     }
 
@@ -562,6 +563,7 @@ public enum Scanner {
         tmdbProvider: (any ScannerTmdbProvider)? = nil
     ) async throws -> ScrapePlan {
         let plan = plan.withPolicySnapshot(.capture(accountId: plan.accountId)).consolidatingLegacyTaskPolicy()
+            .restoringRenameOnlySelections()
         let global = plan.policySnapshot?.defaults ?? AppSettings.shared.policies
         let effMovie = PolicyResolver.resolve(isTv: false, global: global, task: plan.taskPolicy).naming
         let effTv = PolicyResolver.resolve(isTv: true, global: global, task: plan.taskPolicy).naming
@@ -578,7 +580,7 @@ public enum Scanner {
             )
             let organized = await restoringArchive(in: updated, original: plan, policies: global, drive: drive)
             let merged = SeriesMerger.mergeIfEnabled(organized, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv)
-            return applyingReplanSwitches(to: merged, original: plan, global: global)
+            return applyingReplanSwitches(to: merged, original: plan, global: global).applyingRenameOnly()
         }
     }
 
@@ -591,6 +593,7 @@ public enum Scanner {
         planAdaptiveArchive: Bool = true
     ) async throws -> ScrapePlan {
         let plan = plan.withPolicySnapshot(.capture(accountId: plan.accountId)).consolidatingLegacyTaskPolicy()
+            .restoringRenameOnlySelections()
         let global = plan.policySnapshot?.defaults ?? AppSettings.shared.policies
         let effMovie = PolicyResolver.resolve(isTv: false, global: global, task: plan.taskPolicy).naming
         let effTv = PolicyResolver.resolve(isTv: true, global: global, task: plan.taskPolicy).naming
@@ -609,7 +612,7 @@ public enum Scanner {
                 ? await restoringArchive(in: updated, original: plan, policies: global, drive: drive)
                 : updated
             let merged = SeriesMerger.mergeIfEnabled(organized, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv)
-            return applyingReplanSwitches(to: merged, original: plan, global: global)
+            return applyingReplanSwitches(to: merged, original: plan, global: global).applyingRenameOnly()
         }
     }
 }
@@ -777,8 +780,9 @@ public enum ScanPlanUpdater {
         let choices = affected.map { plan in
             var snapshot = (plan.policySnapshot ?? currentDefaults).applying(plan.taskPolicy)
             let previous = snapshot.defaults
-            if previous.adaptiveDirectory, !previous.adaptiveTargetDirId.isEmpty, previous.adaptiveTargetAccountId != drive.accountId {
-                let defaults = currentDefaults.defaults
+            let defaults = currentDefaults.defaults
+            if previous.adaptiveDirectory,
+               !defaults.adaptiveDirectory || previous.adaptiveTargetAccountId != drive.accountId {
                 let verifiedTarget = defaults.adaptiveDirectory
                     ? ArchiveTargetDirectory(folderId: defaults.adaptiveTargetDirId, displayPath: defaults.adaptiveTargetDirPath)
                     : nil
@@ -918,7 +922,12 @@ public enum ScanPlanUpdater {
                         strategy: EpisodeStrategy.fromId(oldGroup.episodeStrategy), episodeGroupId: oldGroup.episodeGroupId,
                         episodeGroupName: oldGroup.episodeGroupName, policyOverride: oldGroup.policyOverride, tmdbProvider: tmdbProvider, planAdaptiveArchive: false)
                 }
-                let oldActions = matches.flatMap { old, group in old.actions.filter { $0.groupId == group.id && ExecutionEngine.execOps.contains($0.op) && !$0.done } }
+                plan = plan.restoringRenameOnlySelections()
+                let oldActions = matches.flatMap { old, group in
+                    old.restoringRenameOnlySelections().actions.filter {
+                        $0.groupId == group.id && ExecutionEngine.execOps.contains($0.op) && !$0.done
+                    }
+                }
                 var numberedFiles = Set<String>()
                 let numbering = plan.actions.compactMap { action -> GroupMatchOverride? in
                     guard let file = action.fileId, ids.contains(file), action.kind == "file", ["rename", "skip"].contains(action.op),
@@ -933,11 +942,13 @@ public enum ScanPlanUpdater {
                         tmdbProvider: tmdbProvider, planAdaptiveArchive: false)
                     if plan.flags.contains(where: { $0.contains("批量识别未完成") }) { throw DriveError.invalidInput("原手动编号无法完整继承，旧任务未覆盖，请在原预览中核实") }
                 }
+                plan = plan.restoringRenameOnlySelections()
                 // Artwork has no fileId. Match its target inside this verified work, including the parent mkdir.
                 let skippedAssets = Set(matches.flatMap { old, group in
                     old.actions.filter {
                         $0.groupId == group.id && $0.op == "artwork" && !$0.done
-                            && (($0.enabled && !$0.selected) || $0.artworkScanState?.selectionBeforeSkipping == false)
+                            && ((old.selectionBeforeRenameOnly(for: $0).enabled && !old.selectionBeforeRenameOnly(for: $0).selected)
+                                || $0.artworkScanState?.selectionBeforeSkipping == false)
                             && !(old.submittedActionIds ?? []).contains($0.id)
                     }.map { operationKey($0, oldSource: true, context: old) }
                 })
@@ -1061,6 +1072,7 @@ public enum ScanPlanUpdater {
         guard Set(committed.actions.map(\.id)).count == committed.actions.count else {
             throw DriveError.invalidInput("合并后存在重复操作身份，请先处理原计划的目录冲突；旧卡片未覆盖")
         }
+        committed = committed.applyingRenameOnly()
         try store.commitScan(committed, replacing: Set(affected.map(\.id)))
         if injectedStore == nil { _ = try? PlanStore.shared.save(committed) }
         return committed

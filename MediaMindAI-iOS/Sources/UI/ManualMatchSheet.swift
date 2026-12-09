@@ -464,7 +464,7 @@ public struct ManualMatchSheet: View {
                         .font(.headline)
                         .foregroundStyle(.primary)
                         .multilineTextAlignment(.leading)
-                    Text("\(info.year.isEmpty ? "年份未知" : info.year) · TMDB \(info.id)")
+                    Text("\(info.year.isEmpty ? "年份未知" : info.year) · TMDB \(String(info.id))")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     if !info.overview.isEmpty {

@@ -362,3 +362,327 @@ public enum PreviewGrouping {
         }
     }
 }
+
+enum PreviewVersions {
+    struct File: Identifiable {
+        let id: String
+        let fileId: String
+        let groupId: String
+        let sourceName: String
+        let targetName: String
+        let releaseDirectory: String
+        let sourceFolder: String?
+        let sourcePath: String
+        let isBdmvDirectory: Bool
+
+        init(action: PlanAction, releaseDirectory: String, sourcePath: String = "") {
+            id = action.id
+            fileId = action.fileId ?? action.id
+            groupId = action.groupId
+            sourceName = action.oldName.isEmpty ? action.newName : action.oldName
+            targetName = action.newName.isEmpty ? sourceName : action.newName
+            self.releaseDirectory = releaseDirectory
+            sourceFolder = action.parentId ?? action.folderPath
+            self.sourcePath = sourcePath
+            isBdmvDirectory = false
+        }
+
+        init(disc group: PlanGroup) {
+            id = "bdmv:\(group.id)"
+            fileId = group.folderId ?? id
+            groupId = group.id
+            sourceName = group.folderName
+            targetName = group.folderNewName ?? group.folderName
+            releaseDirectory = ""
+            sourceFolder = group.folderId
+            sourcePath = group.folderPath ?? group.folderName
+            isBdmvDirectory = true
+        }
+
+        var stem: String {
+            isBdmvDirectory ? sourceName : MediaParser.stripKnownMediaExt(sourceName)
+        }
+    }
+
+    struct Version: Identifiable {
+        struct ID: Hashable {
+            let specification: [String]
+            let sourceFolder: String?
+            let copy: Int
+        }
+
+        let id: ID
+        let label: String
+        let compactLabel: String
+        let items: [File]
+    }
+
+    struct MoviePreview {
+        let files: [File]
+        let versions: [Version]
+    }
+
+    private enum Feature: Int, CaseIterable {
+        case resolution, dynamicRange, container, source, framing, frameRate, audio, edition
+
+        var unmarkedLabel: String {
+            switch self {
+            case .resolution: "分辨率未标注"
+            case .dynamicRange: "动态范围未标注"
+            case .container: "格式未标注"
+            case .source: "片源未标注"
+            case .framing: "画幅未标注"
+            case .frameRate: "帧率未标注"
+            case .audio: "音轨未标注"
+            case .edition: "版本未标注"
+            }
+        }
+    }
+
+    private struct Specification: Hashable {
+        let values: [String]
+
+        subscript(_ feature: Feature) -> String { values[feature.rawValue] }
+        var label: String { values.filter { !$0.isEmpty }.joined(separator: " · ") }
+        var isEmpty: Bool { values.allSatisfy(\.isEmpty) }
+    }
+
+    private struct Entry {
+        let file: File
+        let part: String
+    }
+
+    private struct Candidate {
+        let specification: Specification
+        let sourceFolder: String?
+        let copy: Int
+        let files: [File]
+    }
+
+    private static let sourceRules = rules([
+        ("非蓝光", #"NON[ ._-]*BLU[ ._-]*RAY|非蓝光"#),
+        ("WEB-DL", #"WEB[ ._-]*DL"#),
+        ("WEBRip", #"WEB[ ._-]*RIP"#),
+        ("BluRay", #"BLU[ ._-]*RAY|BD[ ._-]*(?:RIP|REMUX)|BRRIP|蓝光"#),
+        ("HDTV", #"HDTV"#),
+        ("DVD", #"DVD(?:[ ._-]*RIP)?"#),
+    ])
+    private static let framingRules = rules([
+        ("非 IMAX", #"NON[ ._-]*IMAX|非[ ._-]*IMAX"#),
+        ("IMAX Enhanced", #"IMAX[ ._-]+Enhanced"#),
+        ("IMAX", #"IMAX"#),
+        ("Open Matte", #"OPEN[ ._-]+MATTE|满屏版"#),
+        ("宽银幕", #"WIDESCREEN|宽银幕"#),
+    ])
+    private static let languageRules = rules([
+        ("国语", #"国语|国配|普通话|国粤(?:双语)?|MANDARIN"#),
+        ("粤语", #"粤语|粤配|国粤(?:双语)?|CANTONESE"#),
+        ("英语", #"英语|英配|ENGLISH[ ._-]*AUDIO"#),
+        ("日语", #"日语|日配|JAPANESE[ ._-]*AUDIO"#),
+        ("韩语", #"韩语|韩配|KOREAN[ ._-]*AUDIO"#),
+        ("原声", #"原声(?:音轨)?"#),
+    ])
+    private static let audioCountRules = rules([
+        ("多音轨", #"多音轨|MULTI[ ._-]*AUDIO"#),
+        ("双音轨", #"双音轨|双语|DUAL[ ._-]*AUDIO"#),
+    ])
+    private static let remuxRules = rules([("REMUX", #"REMUX|BDREMUX|重封装"#)])
+    private static let otherResolution = try? NSRegularExpression(pattern: #"(?i)(?<![A-Za-z0-9])\d{3,4}[pi](?![A-Za-z0-9])"#)
+    private static let aspectRatio = try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9])[1-3]\.\d{1,2}:1(?![0-9])"#)
+
+    private static func rules(_ pairs: [(String, String)]) -> [(String, NSRegularExpression)] {
+        pairs.compactMap { label, pattern in
+            let regex = try? NSRegularExpression(pattern: #"(?i)(?<![A-Za-z0-9])(?:\#(pattern))(?![A-Za-z0-9])"#)
+            return regex.map { (label, $0) }
+        }
+    }
+
+    private static func match(_ regex: NSRegularExpression?, in text: String) -> String? {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let result = regex?.firstMatch(in: text, range: range),
+              let matched = Range(result.range, in: text) else { return nil }
+        return String(text[matched])
+    }
+
+    static func episodeVersions(
+        for items: [PlanAction],
+        releaseDirName: String,
+        episodeKey: (PlanAction) -> String
+    ) -> [Version] {
+        let entries = items.map {
+            Entry(file: File(action: $0, releaseDirectory: releaseDirName), part: episodeKey($0))
+        }
+        guard Set(entries.map(\.part)).count < entries.count else { return [] }
+        return labeledVersions(Dictionary(grouping: entries, by: { specification(for: $0.file) }).flatMap { spec, entries in
+            // 同规格的分集保留各来源自己的分集覆盖范围。
+            let splitByFolder = Dictionary(grouping: entries, by: \.part).values.contains {
+                Set($0.compactMap { $0.file.sourceFolder }).count > 1
+            }
+            return Dictionary(grouping: entries, by: { splitByFolder ? $0.file.sourceFolder : nil }).flatMap { folder, files in
+                partition(files, spec: spec, source: folder)
+            }
+        })
+    }
+
+    static func moviePreviews(plan: ScrapePlan, actionsByGroup: [String: [PlanAction]]) -> [String: MoviePreview] {
+        let movies = plan.groups.filter { $0.kind == "movie" && ($0.tmdbId ?? 0) > 0 }
+        var result: [String: MoviePreview] = [:]
+        for peers in Dictionary(grouping: movies, by: \.tmdbId).values {
+            var seen = Set<String>()
+            let filesByGroup = peers.map { group in
+                let actions = actionsByGroup[group.id] ?? []
+                let children = group.folderId.flatMap { plan.scanListings?[$0] } ?? []
+                let isBdmv = StandardNaming.isBdmvRoot(directChildDirNames: children.filter(\.isDir).map(\.fileName))
+                    || group.note?.hasPrefix("BDMV 原盘") == true
+                    || actions.contains { $0.note?.hasPrefix("BDMV 原盘") == true }
+                let files = videoActions(actions).map {
+                    File(action: $0, releaseDirectory: group.folderName, sourcePath: group.folderPath ?? group.folderName)
+                } + (isBdmv ? [File(disc: group)] : [])
+                return (group.id, files)
+            }
+            let files = filesByGroup.flatMap(\.1).filter { seen.insert($0.fileId).inserted }
+            let versions = files.count > 1 ? movieVersions(files) : []
+            for (groupId, files) in filesByGroup {
+                result[groupId] = MoviePreview(files: files, versions: files.isEmpty ? [] : versions)
+            }
+        }
+        return result
+    }
+
+    static func videoActions(_ actions: [PlanAction]) -> [PlanAction] {
+        var preferred: [String: PlanAction] = [:]
+        var order: [String] = []
+        for action in actions where action.kind == "file" || action.op == "unmatched" {
+            let id = action.fileId ?? action.id
+            if let current = preferred[id] {
+                if current.op != "rename" && action.op == "rename" { preferred[id] = action }
+            } else {
+                preferred[id] = action
+                order.append(id)
+            }
+        }
+        return order.compactMap { preferred[$0] }
+    }
+
+    private static func movieVersions(_ files: [File]) -> [Version] {
+        let candidates = Dictionary(grouping: files, by: \.groupId).flatMap { groupId, files in
+            let parts = files.map { file in (file, EditionParser.parseStackPart(file.stem)) }
+            return Dictionary(grouping: parts, by: { $0.1?.type ?? "" }).flatMap { type, parts -> [Candidate] in
+                let entries = parts.map { file, part in Entry(file: file, part: String(part?.index ?? 0)) }
+                let source = "\(groupId)|\(type)"
+                if !type.isEmpty, Set(entries.map(\.part)).count == entries.count {
+                    let specs = entries.map { specification(for: $0.file) }
+                    let commonValues = Feature.allCases.map { feature in
+                        let known = Set(specs.map { $0[feature] }.filter { !$0.isEmpty })
+                        return known.count == 1 ? known.first ?? "" : ""
+                    }
+                    let ordered = entries.sorted { (Int($0.part) ?? 0) < (Int($1.part) ?? 0) }
+                    return [Candidate(specification: Specification(values: commonValues), sourceFolder: source,
+                                      copy: 0, files: ordered.map(\.file))]
+                }
+                return Dictionary(grouping: entries, by: { specification(for: $0.file) }).flatMap { spec, entries in
+                    partition(entries, spec: spec, source: source)
+                }
+            }
+        }
+        return candidates.count > 1 ? labeledVersions(candidates) : []
+    }
+
+    private static func specification(for file: File) -> Specification {
+        let stem = file.stem
+        let directory = file.releaseDirectory
+        let fileInfo = StandardNaming.parseVersion(fileStem: stem)
+        let info = directory.isEmpty ? fileInfo : StandardNaming.parseVersion(fileStem: stem, releaseDirName: directory)
+        func firstMatch(_ rules: [(String, NSRegularExpression)], in text: String) -> String? {
+            rules.first { match($0.1, in: text) != nil }?.0
+        }
+        func labels(_ rules: [(String, NSRegularExpression)], in text: String) -> String {
+            rules.compactMap { match($0.1, in: text) == nil ? nil : $0.0 }.joined(separator: "/")
+        }
+        func resolution(_ info: StandardNaming.VersionInfo, in text: String) -> String? {
+            if info.confirmReason == "分辨率标注互相矛盾" { return "" }
+            return info.resolution.isEmpty ? match(otherResolution, in: text)?.lowercased() : info.resolution
+        }
+        let size = resolution(fileInfo, in: stem)
+            ?? resolution(StandardNaming.parseVersion(fileStem: directory), in: directory) ?? ""
+        let source = firstMatch(sourceRules, in: stem) ?? firstMatch(sourceRules, in: directory) ?? ""
+        let framing = firstMatch(framingRules, in: stem) ?? match(aspectRatio, in: stem)
+            ?? firstMatch(framingRules, in: directory) ?? match(aspectRatio, in: directory) ?? ""
+        let ext = (file.sourceName as NSString).pathExtension.lowercased()
+        let hasFormat = MediaParser.videoExts.contains(ext)
+        let taggedBdmv = !hasFormat && (stem.range(of: #"(?i)(?<![a-z0-9])BDMV(?![a-z0-9])"#, options: .regularExpression) != nil)
+        let container = file.isBdmvDirectory || taggedBdmv ? "BDMV" : (hasFormat ? ext.uppercased() : "")
+        let fileLanguage = labels(languageRules, in: stem)
+        let language = fileLanguage.isEmpty ? labels(languageRules, in: directory) : fileLanguage
+        let trackCount = firstMatch(audioCountRules, in: stem) ?? firstMatch(audioCountRules, in: directory) ?? ""
+        let fileTracks = StandardNaming.previewAudioTracks(in: stem)
+        let tracks = fileTracks.isEmpty ? StandardNaming.previewAudioTracks(in: directory) : fileTracks
+        let audio = [language, tracks, trackCount].filter { !$0.isEmpty }.joined(separator: " ")
+        let fileEdition = EditionParser.parseEditions(stem)
+        let edition = fileEdition.displayLabel.isEmpty ? EditionParser.parseEditions(directory) : fileEdition
+        let editionLabels = edition.editions.filter { !$0.hasPrefix("IMAX") && $0 != "Open Matte" }
+            + (edition.threeD.map { [$0] } ?? [])
+        let remux = firstMatch(remuxRules, in: stem) ?? firstMatch(remuxRules, in: directory) ?? ""
+        let release = (editionLabels + [remux, info.uhd]).filter {
+            !$0.isEmpty && !($0 == "UHD" && size == "2160p")
+        }.joined(separator: " ")
+        return Specification(values: [size, info.hdr, container, source, framing, info.fps, audio, release])
+    }
+
+    private static func partition(_ entries: [Entry], spec: Specification, source: String?) -> [Candidate] {
+        var copyByFile: [String: Int] = [:]
+        for samePart in Dictionary(grouping: entries, by: \.part).values {
+            let sorted = samePart.sorted {
+                if $0.file.sourceName != $1.file.sourceName { return $0.file.sourceName < $1.file.sourceName }
+                return $0.file.fileId < $1.file.fileId
+            }
+            for (copy, entry) in sorted.enumerated() { copyByFile[entry.file.id] = copy }
+        }
+        return Dictionary(grouping: entries, by: { copyByFile[$0.file.id] ?? 0 }).map { copy, entries in
+            Candidate(specification: spec, sourceFolder: source, copy: copy, files: entries.map(\.file))
+        }
+    }
+
+    private static func labeledVersions(_ candidates: [Candidate]) -> [Version] {
+        let grouped = Dictionary(grouping: candidates, by: \.specification)
+        var compactLabels: [Specification: String] = [:]
+        func distinguish(_ specs: [Specification], features: [Feature], prefix: [String]) {
+            guard specs.count > 1 else {
+                if let spec = specs.first { compactLabels[spec] = prefix.joined(separator: " · ") }
+                return
+            }
+            let varying = features.filter { feature in Set(specs.map { $0[feature] }).count > 1 }
+            // Use a known difference before inferring anything from an absent tag.
+            let feature = varying.first { feature in Set(specs.map { $0[feature] }.filter { !$0.isEmpty }).count > 1 }
+                ?? varying.first
+            guard let feature else { return }
+            let remaining = features.filter { $0 != feature }
+            for (value, matching) in Dictionary(grouping: specs, by: { $0[feature] }) {
+                distinguish(matching, features: remaining, prefix: prefix + [value.isEmpty ? feature.unmarkedLabel : value])
+            }
+        }
+        distinguish(Array(grouped.keys), features: Feature.allCases, prefix: [])
+        return grouped.flatMap { spec, copies in
+            let ordered = copies.sorted {
+                if $0.sourceFolder != $1.sourceFolder { return ($0.sourceFolder ?? "") < ($1.sourceFolder ?? "") }
+                return $0.copy < $1.copy
+            }
+            return ordered.enumerated().map { index, candidate in
+                let full = spec.isEmpty ? "规格未识别" : spec.label
+                let extra = ordered.count > 1 ? "副本 \(index + 1)" : ""
+                let compact = compactLabels[spec] ?? ""
+                let short = [compact, extra].filter { !$0.isEmpty }.joined(separator: " · ")
+                return Version(
+                    id: Version.ID(specification: spec.values, sourceFolder: candidate.sourceFolder, copy: candidate.copy),
+                    label: extra.isEmpty ? full : "\(full) · \(extra)",
+                    compactLabel: short.isEmpty ? full : short,
+                    items: candidate.files
+                )
+            }
+        }.sorted { lhs, rhs in
+            if lhs.items.count != rhs.items.count { return lhs.items.count > rhs.items.count }
+            if lhs.label != rhs.label { return lhs.label < rhs.label }
+            return (lhs.items.first?.id ?? "") < (rhs.items.first?.id ?? "")
+        }
+    }
+}

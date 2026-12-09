@@ -207,3 +207,199 @@ public enum PlanSelection {
         return parts.map { "\($0.0) \($0.1)" }.joined(separator: " · ")
     }
 }
+
+extension ScrapePlan {
+    var renameOnlyGroupIds: Set<String> {
+        Set(groups.filter { $0.policyOverride?.renameOnly == true }.map(\.id))
+    }
+
+    func restoringRenameOnlySelections() -> Self {
+        guard let saved = renameOnlySelections else { return self }
+        let reserved = Set(submittedActionIds ?? [])
+        var copy = self
+        for index in copy.actions.indices {
+            let action = copy.actions[index]
+            guard !action.done, !reserved.contains(action.id), let selection = saved[action.id] else { continue }
+            copy.actions[index].enabled = selection.enabled
+            copy.actions[index].selected = selection.selected
+        }
+        copy.renameOnlySelections = nil
+        return copy
+    }
+
+    /// Keep the inactive inventory locally so leaving the mode can restore the original choices.
+    func applyingRenameOnly() -> Self {
+        var copy = restoringRenameOnlySelections()
+        let groups = copy.renameOnlyGroupIds
+        guard !groups.isEmpty else { return copy }
+        let reserved = Set(submittedActionIds ?? [])
+        let restricted = copy.actions.filter {
+            groups.contains($0.groupId) && !$0.done && !reserved.contains($0.id)
+                && ExecutionEngine.execOps.contains($0.op) && $0.op != "rename"
+        }
+        let disabled = Set(restricted.map(\.id))
+        let affectedCategories = Set(restricted.compactMap(\.destRef))
+        let remaining = copy.actions.filter {
+            !$0.done && $0.enabled && $0.blocked == nil && !disabled.contains($0.id)
+        }
+        let remainingRefs = Set(remaining.compactMap(\.destRef))
+        let selectedRefs = Set(remaining.filter(\.selected).compactMap(\.destRef))
+
+        var saved: [String: UnsubmittedActionSelection] = [:]
+        for index in copy.actions.indices {
+            let action = copy.actions[index]
+            let isCategory = action.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir
+                && affectedCategories.contains(action.id) && !action.done && !reserved.contains(action.id)
+            guard isCategory || disabled.contains(action.id) else { continue }
+            saved[action.id] = .init(enabled: action.enabled, selected: action.selected)
+            if disabled.contains(action.id) || !remainingRefs.contains(action.id) {
+                copy.actions[index].enabled = false
+                copy.actions[index].selected = false
+            } else {
+                copy.actions[index].selected = action.enabled && selectedRefs.contains(action.id)
+            }
+        }
+        copy.renameOnlySelections = saved.isEmpty ? nil : saved
+        return copy
+    }
+
+    func selectionBeforeRenameOnly(for action: PlanAction) -> UnsubmittedActionSelection {
+        renameOnlySelections?[action.id] ?? .init(enabled: action.enabled, selected: action.selected)
+    }
+}
+
+/// A folder rename also changes every path below it. Require a complete inventory
+/// from the scan and explicit coverage by the actual submitted rename actions.
+enum RenameOnlyScope {
+    struct Folder: Sendable {
+        let label: String
+        let listings: [String: [CloudEntry]]
+
+        func verify(drive: any CloudDrive, resolveId: @Sendable (String) -> String) async throws {
+            for (id, scanned) in listings.sorted(by: { $0.key < $1.key }) {
+                try Task.checkCancellation()
+                let current = try await drive.list(folderId: resolveId(id))
+                let expected = Set(scanned.map { Entry(id: resolveId($0.fileId), isDirectory: $0.isDir) })
+                let observed = Set(current.map { Entry(id: $0.fileId, isDirectory: $0.isDir) })
+                guard current.count == expected.count, observed == expected else {
+                    throw DriveError.invalidInput("目录「\(label)」的内容已变化。请重新扫描，或取消该目录改名。")
+                }
+            }
+        }
+
+        private struct Entry: Hashable {
+            let id: String
+            let isDirectory: Bool
+        }
+    }
+
+    static func validate(plan: ScrapePlan, actions: [PlanAction], groupIds: Set<String>? = nil,
+                         alreadyApprovedRenames: [PlanAction] = []) throws -> [String: Folder] {
+        let restricted = groupIds ?? plan.renameOnlyGroupIds
+        guard !restricted.isEmpty else { return [:] }
+        if let invalid = actions.first(where: {
+            restricted.contains($0.groupId) && ($0.op != "rename" || $0.destRef != nil)
+        }) {
+            throw DriveError.invalidInput("「仅重命名」仍依赖非改名操作「\(invalid.newName)」。请取消相关操作后重新确认。")
+        }
+
+        let inventory = plan.scanListings ?? [:]
+        let folderRenames = actions.filter { action in
+            action.op == "rename" && (action.kind == "folder" || action.kind == "disc_folder"
+                || action.fileId.map { inventory[$0] != nil } == true)
+        }
+        let otherWrites = actions.filter {
+            !restricted.contains($0.groupId) && $0.op != "rename" && ExecutionEngine.execOps.contains($0.op)
+        }
+        guard !folderRenames.isEmpty || !otherWrites.isEmpty else { return [:] }
+
+        var parents = plan.scanParents ?? [:]
+        for (parent, entries) in inventory {
+            for entry in entries where parents[entry.fileId] == nil { parents[entry.fileId] = parent }
+        }
+        for root in plan.roots where parents[root.folderId] == nil {
+            parents[root.folderId] = root.parentId
+        }
+        var locations: [String: Set<String>] = [:]
+        for group in plan.groups {
+            if let folderId = group.folderId { locations[group.id, default: []].insert(folderId) }
+        }
+        for action in plan.actions where !action.groupId.isEmpty {
+            if let fileId = action.fileId, let parentId = action.parentId, parents[fileId] == nil {
+                parents[fileId] = parentId
+            }
+            locations[action.groupId, default: []].formUnion([action.fileId, action.parentId, action.destParentId].compactMap { $0 })
+        }
+        let paths = ProviderKind.ofOrNull(plan.provider)?.idsArePaths == true
+        let titles = Dictionary(plan.groups.map { ($0.id, $0.title.isEmpty ? $0.folderName : $0.title) },
+                                uniquingKeysWith: { first, _ in first })
+        let protectedFolders = Set(plan.groups.filter { restricted.contains($0.id) }.compactMap(\.folderId))
+        let protectedFiles = Set(plan.actions.filter { restricted.contains($0.groupId) }.compactMap(\.fileId))
+        func isInProtectedWork(_ id: String) -> Bool {
+            protectedFiles.contains(id) || protectedFolders.contains {
+                ScanPlanUpdater.contains(id, root: $0, parents: parents, paths: paths)
+            }
+        }
+        for action in otherWrites {
+            let touchesProtectedSource = action.fileId.map { fileId in
+                isInProtectedWork(fileId) || protectedFolders.contains {
+                    ScanPlanUpdater.contains($0, root: fileId, parents: parents, paths: paths)
+                } || protectedFiles.contains {
+                    ScanPlanUpdater.contains($0, root: fileId, parents: parents, paths: paths)
+                }
+            } ?? false
+            let touchesProtectedDestination = [action.destParentId, action.parentId].compactMap { $0 }.contains(where: isInProtectedWork)
+            if touchesProtectedSource || touchesProtectedDestination {
+                let name = action.newName.isEmpty ? action.oldName : action.newName
+                throw DriveError.invalidInput("「\(name)」会改动设为「仅重命名」的作品目录。请取消该操作或对应作品后重新确认。")
+            }
+        }
+        let covered = Dictionary(grouping: (actions + alreadyApprovedRenames).filter { $0.op == "rename" && $0.destRef == nil },
+                                 by: \.groupId).mapValues { Set($0.compactMap(\.fileId)) }
+
+        var proofs: [String: Folder] = [:]
+        for action in folderRenames {
+            let label = action.oldName.isEmpty ? action.newName : action.oldName
+            let unknown = DriveError.invalidInput("无法核实目录「\(label)」的完整范围。请重新扫描，或取消该目录改名。")
+            guard let folder = action.fileId else { throw unknown }
+            let affected = Set(locations.compactMap { group, ids in
+                ids.contains { ScanPlanUpdater.contains($0, root: folder, parents: parents, paths: paths) } ? group : nil
+            })
+            guard restricted.contains(action.groupId) || !affected.isDisjoint(with: restricted) else {
+                // An opaque ID without a scanned subtree cannot rule out an overlap.
+                if !paths && inventory[folder] == nil { throw unknown }
+                continue
+            }
+            let others = affected.subtracting([action.groupId])
+            if !others.isEmpty {
+                let names = others.compactMap { titles[$0] }.sorted().prefix(3).joined(separator: "、")
+                let works = names.isEmpty ? "其他作品" : names
+                throw DriveError.invalidInput("改名目录「\(label)」会同时影响「\(works)」。请取消该目录改名，再确认剩余操作。")
+            }
+
+            var pending = [folder]
+            var visited: Set<String> = [folder]
+            var scoped: [String: [CloudEntry]] = [:]
+            while let id = pending.popLast() {
+                guard let entries = inventory[id] else { throw unknown }
+                scoped[id] = entries
+                var uncovered: [String] = []
+                for entry in entries {
+                    guard visited.insert(entry.fileId).inserted,
+                          parents[entry.fileId] == nil || parents[entry.fileId] == id else { throw unknown }
+                    if entry.isDir {
+                        pending.append(entry.fileId)
+                    } else if covered[action.groupId]?.contains(entry.fileId) != true {
+                        uncovered.append(entry.fileName)
+                    }
+                }
+                if !uncovered.isEmpty {
+                    let names = uncovered.sorted().prefix(3).joined(separator: "、")
+                    throw DriveError.invalidInput("改名目录「\(label)」会影响未纳入执行的文件「\(names)」。请勾选对应改名项，或取消该目录改名。")
+                }
+            }
+            proofs[action.id] = Folder(label: label, listings: scoped)
+        }
+        return proofs
+    }
+}

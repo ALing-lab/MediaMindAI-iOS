@@ -574,7 +574,8 @@ public enum ScannerReplan {
             note: nil,
             warn: nil,
             actionIds: [actionId],
-            policyOverride: sameWork ? origGroup?.policyOverride : nil,
+            policyOverride: sameWork ? origGroup?.policyOverride
+                : (origGroup?.policyOverride?.renameOnly == true ? PolicyOverride(renameOnly: true) : nil),
             sourceRootId: origGroup?.sourceRootId
         ))
 

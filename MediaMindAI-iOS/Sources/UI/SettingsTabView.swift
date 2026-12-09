@@ -126,13 +126,70 @@ public struct SettingsTabView: View {
 
 private struct RetentionZoneView: View {
     @State private var store = RetentionZoneStore.shared
+    @State private var accounts = AccountStore.shared
     @State private var statusHint: String?
     @State private var busyId: String?
     @State private var missingBackupItem: RetentionItem?
     @State private var engineRecords: [RetentionZoneEngine.Record] = []
     @State private var cleanupSummary: String?
+    @State private var confirmClearManualRecords = false
+
+    private enum AccountScope: Hashable {
+        case account(String)
+        case unknown(String)
+
+        init(accountId: String, provider: String) {
+            self = accountId.isEmpty ? .unknown(provider) : .account(accountId)
+        }
+    }
+
+    private struct AccountGroup: Identifiable {
+        let id: AccountScope
+        let title: String
+        let account: DriveAccount?
+        let automatic: [RetentionZoneEngine.Record]
+        let manual: [RetentionItem]
+    }
+
+    private var accountGroups: [AccountGroup] {
+        let automatic = Dictionary(grouping: engineRecords) {
+            AccountScope(accountId: $0.accountId, provider: $0.provider)
+        }
+        let manual = Dictionary(grouping: store.items) {
+            AccountScope(accountId: $0.accountId, provider: $0.provider)
+        }
+        return Set(automatic.keys).union(manual.keys).map { scope in
+            let automaticItems = automatic[scope] ?? []
+            let manualItems = manual[scope] ?? []
+            let provider = automaticItems.first?.provider ?? manualItems.first?.provider ?? ""
+            let label = providerName(provider)
+            let title: String
+            let account: DriveAccount?
+            switch scope {
+            case .account(let id):
+                account = resolveAccount(for: id)
+                if let account {
+                    let type = providerName(account.provider.rawValue)
+                    title = account.label == type || account.label.hasPrefix(type + " · ")
+                        ? account.label : "\(type) · \(account.label)"
+                } else {
+                    title = "已移除账号（\(label)）· \(id.suffix(4))"
+                }
+            case .unknown:
+                account = nil
+                title = "归属不明（\(label)）"
+            }
+            return AccountGroup(id: scope, title: title, account: account, automatic: automaticItems, manual: manualItems)
+        }.sorted { first, second in
+            if (first.account != nil) != (second.account != nil) { return first.account != nil }
+            let order = first.title.localizedStandardCompare(second.title)
+            if order != .orderedSame { return order == .orderedAscending }
+            return (first.account?.id ?? "") < (second.account?.id ?? "")
+        }
+    }
 
     var body: some View {
+        let groups = accountGroups
         List {
             if let statusHint {
                 Section {
@@ -151,68 +208,28 @@ private struct RetentionZoneView: View {
                     Text(cleanupSummary).font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if !engineRecords.isEmpty {
-                Section("云端分级保留区（\(engineRecords.count)）") {
-                    ForEach(engineRecords) { rec in
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(rec.originalName).font(.subheadline.bold())
-                            Text("\(rec.workTitle) · \(rec.retentionPath)")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                            HStack(spacing: 10) {
-                                Button("安全还原") {
-                                    Task { await restoreEngineRecord(rec) }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(busyId != nil)
-                                Button("核验并清理", role: .destructive) {
-                                    Task { await cleanupEngineRecords([rec]) }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(busyId != nil)
-                            }
-                        }
-                        .padding(.vertical, 4)
-                    }
-                }
+            if groups.isEmpty {
+                ContentUnavailableView("保留区为空", systemImage: "tray",
+                                       description: Text("自动归集的重复文件和在预览页手动暂存的文件会显示在这里。"))
             }
-            if store.items.isEmpty && engineRecords.isEmpty {
-                ContentUnavailableView("保留区为空", systemImage: "tray", description: Text("在预览页将不确定的待确认文件移入保留区后，可在此还原或彻底清理。"))
-            } else {
-                ForEach(store.items) { item in
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text(item.fileName).font(.subheadline.bold())
-                            Spacer()
-                            if busyId == item.id {
-                                ProgressView().controlSize(.small)
-                            }
-                        }
-                        Text("\(item.provider) · \(item.reason)").font(.caption).foregroundStyle(.secondary)
-                        HStack(spacing: 12) {
-                            Button("还原至原目录") {
-                                Task { await restore(item: item, fallbackParentId: nil) }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(busyId != nil)
-
-                            Button("彻底清理云端", role: .destructive) {
-                                Task { await deleteCloud(item: item) }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(busyId != nil)
-                        }
+            ForEach(groups) { group in
+                Section {
+                    ForEach(group.automatic) { record in
+                        automaticRow(record, accountAvailable: group.account != nil)
                     }
-                    .padding(.vertical, 4)
-                }
-                .onDelete { idxs in
-                    let ids = idxs.compactMap { store.items.indices.contains($0) ? store.items[$0].id : nil }
-                    for id in ids { store.remove(id: id) }
+                    ForEach(group.manual) { item in
+                        manualRow(item, accountAvailable: group.account != nil)
+                            .deleteDisabled(busyId != nil)
+                    }
+                    .onDelete { indices in
+                        for index in indices { store.remove(id: group.manual[index].id) }
+                    }
+                } header: {
+                    Text(group.title)
+                } footer: {
+                    if group.account == nil {
+                        Text("原网盘账号不可用，此处暂不能还原或清理文件。")
+                    }
                 }
             }
         }
@@ -223,19 +240,26 @@ private struct RetentionZoneView: View {
         .toolbar {
             if !store.items.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("清空记录", role: .destructive) { store.clear() }
+                    Button("清空手动暂存记录", role: .destructive) { confirmClearManualRecords = true }
+                        .disabled(busyId != nil)
                 }
             }
+        }
+        .alert("清空所有账号的手动暂存记录？", isPresented: $confirmClearManualRecords) {
+            Button("清空记录", role: .destructive) { store.clear() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("云端文件仍会保留，清空后无法在这里查看或还原这些文件。")
         }
         .sheet(item: $missingBackupItem) { item in
             MissingBackupChoiceSheet(
                 item: item,
                 onRestoreToRoot: {
-                    let acct: DriveAccount? = !item.accountId.isEmpty
-                        ? AccountStore.shared.get(id: item.accountId)
-                        : AccountStore.shared.activeAccount
-                    let rootId = acct.flatMap { try? AccountStore.shared.buildDrive(for: $0).rootId } ?? "0"
-                    Task { await restore(item: item, fallbackParentId: rootId) }
+                    guard let account = resolveAccount(for: item.accountId) else {
+                        statusHint = "该保留项所属云盘账号已删除或不可用"
+                        return
+                    }
+                    Task { await restore(item: item, fallbackParentId: account.provider.rootId) }
                 },
                 onRestoreToCustom: { customId in
                     Task { await restore(item: item, fallbackParentId: customId) }
@@ -244,11 +268,88 @@ private struct RetentionZoneView: View {
         }
     }
 
-    private func resolveAccount(for accountId: String) -> DriveAccount? {
-        if !accountId.isEmpty {
-            return AccountStore.shared.get(id: accountId)
+    private func providerName(_ provider: String) -> String {
+        switch provider.lowercased() {
+        case "123", "p123": return "123"
+        case "guangya": return "光鸭"
+        case "webdav": return "WebDAV"
+        default: return provider.isEmpty ? "未知网盘" : provider
         }
-        return AccountStore.shared.activeAccount
+    }
+
+    private func resolveAccount(for accountId: String) -> DriveAccount? {
+        guard !accountId.isEmpty else { return nil }
+        return accounts.get(id: accountId)
+    }
+
+    private func sourceBadge(_ title: String, automatic: Bool) -> some View {
+        let tint = automatic ? MMTheme.accent : Color.secondary
+        return Text(title)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(tint.opacity(0.13), in: Capsule())
+    }
+
+    private func automaticRow(_ record: RetentionZoneEngine.Record, accountAvailable: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                sourceBadge("自动重复", automatic: true)
+                Spacer()
+                if busyId == record.recordId { ProgressView().controlSize(.small) }
+            }
+            Text(record.originalName).font(.subheadline.bold())
+            Text(record.workTitle).font(.caption).foregroundStyle(.secondary)
+            Text(record.retentionPath)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .truncationMode(.middle)
+            HStack(spacing: 10) {
+                Button("安全还原") {
+                    Task { await restoreEngineRecord(record) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Button("核验并清理", role: .destructive) {
+                    Task { await cleanupEngineRecords([record]) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .disabled(busyId != nil || !accountAvailable)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func manualRow(_ item: RetentionItem, accountAvailable: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                sourceBadge("手动暂存", automatic: false)
+                Spacer()
+                if busyId == item.id { ProgressView().controlSize(.small) }
+            }
+            Text(item.fileName).font(.subheadline.bold())
+            Text("/\(CloudRetentionZone.defaultFolderName) · \(item.reason)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            HStack(spacing: 10) {
+                Button("还原至原目录") {
+                    Task { await restore(item: item, fallbackParentId: nil) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Button("彻底清理云端", role: .destructive) {
+                    Task { await deleteCloud(item: item) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .disabled(busyId != nil || !accountAvailable)
+        }
+        .padding(.vertical, 4)
     }
 
     private func restore(item: RetentionItem, fallbackParentId: String?) async {
@@ -455,7 +556,7 @@ private struct DistilledRulesLibraryView: View {
                                         .background(MMTheme.accent.opacity(0.15), in: Capsule())
                                         .foregroundStyle(MMTheme.accent)
                                     if let tid = r.tmdbId {
-                                        Text("TMDB \(tid)")
+                                        Text("TMDB \(String(tid))")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }

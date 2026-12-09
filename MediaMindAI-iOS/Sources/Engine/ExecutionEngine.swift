@@ -228,7 +228,9 @@ public final class ExecutionEngine {
     }
 
     /// 仅补齐所选动作的 mkdir 前置步骤；未生效的历史目录可重建，历史影片操作不扩大。
-    nonisolated static func preparedExecution(plan: ScrapePlan, actionIds: [String], appliedDirectoryIds: Set<String>) throws -> (plan: ScrapePlan, actionIds: [String], scopeIds: Set<String>) {
+    nonisolated static func preparedExecution(plan: ScrapePlan, actionIds: [String], appliedDirectoryIds: Set<String>,
+                                              renameOnlyGroupIds: Set<String>? = nil, alreadyApprovedRenames: [PlanAction] = []) throws
+        -> (plan: ScrapePlan, actionIds: [String], scopeIds: Set<String>, renameFolders: [String: RenameOnlyScope.Folder]) {
         var byId = Dictionary(plan.actions.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
         var visiting = Set<String>(), visited = Set<String>(), ordered: [String] = []
         func visit(_ id: String) throws {
@@ -258,7 +260,9 @@ public final class ExecutionEngine {
         for id in actionIds { try visit(id) }
         var prepared = plan
         prepared.actions = plan.actions.map { byId[$0.id] ?? $0 }
-        return (prepared, ordered, visited)
+        let renameFolders = try RenameOnlyScope.validate(plan: prepared, actions: ordered.compactMap { byId[$0] },
+            groupIds: renameOnlyGroupIds, alreadyApprovedRenames: alreadyApprovedRenames)
+        return (prepared, ordered, visited, renameFolders)
     }
 
     private struct ApprovedScope: Encodable {
@@ -355,6 +359,8 @@ public final class ExecutionEngine {
         let requestedIds: [String]
         let scopeIds: Set<String>
         let priorRecords: [ReversibleWalRecord]
+        let renameFolders: [String: RenameOnlyScope.Folder]
+        let renameOnlyGroupIds: Set<String>
 
         func approval(driveBinding: String) throws -> QueuedExecutionApproval {
             let digest = try ExecutionEngine.queueScopeDigest(plan: plan, requestedIds: originalIds,
@@ -407,7 +413,16 @@ public final class ExecutionEngine {
                 throw DriveError.invalidInput("找不到原执行记录，请重新扫描确认")
             }
         }
-        let prepared = try Self.preparedExecution(plan: source, actionIds: needed, appliedDirectoryIds: applied)
+        let priorSnapshot = parentAttempt?.executionSnapshot
+        let renameOnlyGroups = priorSnapshot?.renameOnlyGroupIds ?? source.renameOnlyGroupIds
+        let appliedRenameIds = Set(rows.filter { $0.operation == "rename" && $0.state == "applied" }.map(\.actionId))
+        let approvedRenames = priorSnapshot?.actions.filter { appliedRenameIds.contains($0.id) } ?? []
+        let prepared = try Self.preparedExecution(plan: source, actionIds: needed, appliedDirectoryIds: applied,
+            renameOnlyGroupIds: renameOnlyGroups, alreadyApprovedRenames: approvedRenames)
+        if retryOfRunId == nil,
+           source.usesClearedArchiveTarget(AppSettings.shared.archiveTargets[source.accountId], scope: prepared.scopeIds) {
+            throw DriveError.invalidInput("此账号的归档目标已清除，请重新扫描后执行归档相关操作")
+        }
         guard !prepared.actionIds.isEmpty else { throw DriveError.invalidInput("所选操作已完成，没有新的可执行操作") }
         var frozen = prepared.plan
         if let parent = parentAttempt, var captured = parent.executionSnapshot {
@@ -418,7 +433,8 @@ public final class ExecutionEngine {
             frozen = frozen.freezingArtwork(actionIds: prepared.actionIds)
         }
         return Submission(plan: frozen, originalIds: initialIds, requestedIds: prepared.actionIds,
-            scopeIds: prepared.scopeIds, priorRecords: rows)
+            scopeIds: prepared.scopeIds, priorRecords: rows, renameFolders: prepared.renameFolders,
+            renameOnlyGroupIds: renameOnlyGroups)
     }
 
     @discardableResult
@@ -727,7 +743,14 @@ public final class ExecutionEngine {
             finishedAt: nil,
             errors: []
         )
-        run.executionSnapshot = preparedPlan.executionSnapshot(actionIds: requestedIds)
+        var executionSnapshot = preparedPlan.executionSnapshot(actionIds: requestedIds)
+        for index in executionSnapshot.groups.indices {
+            let group = executionSnapshot.groups[index]
+            var policy = group.policyOverride ?? PolicyOverride()
+            policy.renameOnly = prepared.renameOnlyGroupIds.contains(group.id) ? true : nil
+            executionSnapshot.groups[index].policyOverride = policy == PolicyOverride() ? nil : policy
+        }
+        run.executionSnapshot = executionSnapshot
         let reusedIds = prepared.scopeIds.subtracting(requestedIds)
         run.reusedDirectoryActions = preparedPlan.actions.filter { reusedIds.contains($0.id) }
         if let parent = PlanAndTaskStore.shared.tasks.first(where: {
@@ -901,6 +924,9 @@ public final class ExecutionEngine {
                     }
                     guard let safeParent = resolvedParent else {
                         throw DriveError.invalidInput("缺少原父目录，无法记录可撤销重命名操作")
+                    }
+                    if let folder = prepared.renameFolders[act.id] {
+                        try await folder.verify(drive: drive) { idRemap.resolveOrSelf($0) }
                     }
                     let newId = try await tx.rename(action: act.id, id: fid, parent: safeParent, name: act.newName)
                     idRemap.record(old: fid, new: newId)
@@ -1397,14 +1423,16 @@ public final class ExecutionEngine {
                 }
 
                 // 同阶段无冲突波次：首项探针串行 + 其余按 gate.currentLimit 并发执行
-                if Self.canRunConcurrently(action), let waveOp = action?.op {
+                if let action, prepared.renameFolders[action.id] == nil, Self.canRunConcurrently(action) {
+                    let waveOp = action.op
                     var waveIds: [String] = []
                     var seenFileIds = Set<String>()
                     var look = cursor
                     while look < ordered.count {
                         let wid = ordered[look]
                         if batchConsumed.contains(wid) { look += 1; continue }
-                        guard let wa = planActions[wid], wa.op == waveOp, Self.canRunConcurrently(wa) else { break }
+                        guard let wa = planActions[wid], wa.op == waveOp, prepared.renameFolders[wid] == nil,
+                              Self.canRunConcurrently(wa) else { break }
                         // 稳定 ID 云盘上若遇到连续 2+ 同目标 move，交回外层 moveBatch 打包
                         if waveOp == "move" && !drive.kind.idsArePaths && !waveIds.isEmpty,
                            let d0 = Self.resolveDest(action: wa, refs: mkdirRefs).map({ idRemap.resolveOrSelf($0) }),

@@ -11,6 +11,15 @@ public enum LibraryDestination {
         var id: String { path }
     }
 
+    static func verifiedPreviewDestinations(for group: PlanGroup, actions: [PlanAction],
+                                            accountId: String?, showManagedArchive: Bool = true) -> [PreviewDestination] {
+        let verified = actions.filter {
+            !AdaptiveDirectoryPlanner.isManagedArchiveAction($0)
+                || (showManagedArchive && $0.archiveTargetAccountId != nil && $0.archiveTargetAccountId == accountId)
+        }
+        return previewDestinations(for: group, actions: verified)
+    }
+
     static func previewDestinations(for group: PlanGroup, actions: [PlanAction]) -> [PreviewDestination] {
         let pending = actions.filter { $0.groupId == group.id && PlanSelection.executable($0) }
         let folderRename = pending.first {

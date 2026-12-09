@@ -270,6 +270,17 @@ public struct ArchiveTargetDirectory: Codable, Hashable, Sendable {
     public let folderId: String
     public let displayPath: String
 
+    static let duplicateRetentionRestriction = "「重复保留区」及其子目录不能设为归档目标。"
+
+    var isInDuplicateRetentionZone: Bool {
+        Self.isDuplicateRetentionPath(displayPath)
+            || (folderId.hasPrefix("/") && Self.isDuplicateRetentionPath(folderId))
+    }
+
+    private static func isDuplicateRetentionPath(_ path: String) -> Bool {
+        path.split(separator: "/", maxSplits: 1).first.map(String.init) == RetentionZoneEngine.rootDir
+    }
+
     public init(folderId: String, displayPath: String) {
         self.folderId = folderId
         self.displayPath = displayPath
@@ -287,8 +298,9 @@ public extension DefaultPolicies {
     }
 
     func hasArchiveTarget(for accountId: String) -> Bool {
-        organizeEnabled && adaptiveDirectory && !accountId.isEmpty && adaptiveTargetAccountId == accountId
-            && (!adaptiveTargetDirId.isEmpty || adaptiveTargetDirPath == "/")
+        let target = ArchiveTargetDirectory(folderId: adaptiveTargetDirId, displayPath: adaptiveTargetDirPath)
+        return organizeEnabled && adaptiveDirectory && !accountId.isEmpty && adaptiveTargetAccountId == accountId
+            && (!adaptiveTargetDirId.isEmpty || adaptiveTargetDirPath == "/") && !target.isInDuplicateRetentionZone
     }
 
     /// 设置首页「整理与命名策略」右侧状态摘要：重命名与整理 / 只重命名 / 只整理 / 已关闭。
@@ -371,6 +383,7 @@ public extension DefaultPolicies {
 
 /// 作品覆盖与旧任务覆盖使用的存储结构。nil 字段继承基准规则。
 public struct PolicyOverride: Codable, Hashable, Sendable {
+    public var renameOnly: Bool?
     public var organizeEnabled: Bool?
     public var scrapeEnabled: Bool?
     public var renameFiles: Bool?
@@ -424,8 +437,10 @@ public struct PolicyOverride: Codable, Hashable, Sendable {
         adaptiveTargetDirPath: String? = nil,
         autoMoveConfirmedDuplicates: Bool? = nil,
         movieAssets: MediaPolicyOverride? = nil,
-        tvAssets: MediaPolicyOverride? = nil
+        tvAssets: MediaPolicyOverride? = nil,
+        renameOnly: Bool? = nil
     ) {
+        self.renameOnly = renameOnly
         self.organizeEnabled = organizeEnabled
         self.scrapeEnabled = scrapeEnabled
         self.renameFiles = renameFiles
@@ -459,10 +474,13 @@ public struct PolicyOverride: Codable, Hashable, Sendable {
 /// still encodes a flat PolicyOverride so existing saved execution approvals remain valid.
 struct FilmOverride: Equatable, Sendable {
     private var assets: PolicyOverride
+    var renameOnly: Bool
     let legacyOverride: PolicyOverride?
 
     init(_ stored: PolicyOverride? = nil) {
         var legacy = stored ?? PolicyOverride()
+        renameOnly = legacy.renameOnly == true
+        legacy.renameOnly = nil
         assets = PolicyOverride(scrapeEnabled: legacy.scrapeEnabled, fullScrape: legacy.fullScrape, seasonPoster: legacy.seasonPoster,
             episodeNfo: legacy.episodeNfo, downloadEpisodeThumb: legacy.downloadEpisodeThumb,
             movieAssets: legacy.movieAssets, tvAssets: legacy.tvAssets)
@@ -478,6 +496,7 @@ struct FilmOverride: Equatable, Sendable {
 
     var policy: PolicyOverride? {
         var combined = legacyOverride ?? PolicyOverride()
+        combined.renameOnly = renameOnly ? true : nil
         combined.scrapeEnabled = assets.scrapeEnabled
         combined.fullScrape = assets.fullScrape
         combined.seasonPoster = assets.seasonPoster

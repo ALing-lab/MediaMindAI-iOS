@@ -928,6 +928,194 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertEqual(afterClear.archiveTargets["account-a"], targetA)
     }
 
+    @MainActor
+    func testArchiveTargetRejectsDuplicateRetentionDirectoryAndDescendants() throws {
+        let suite = "archive-retention-\(UUID().uuidString)"
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { preferences.removePersistentDomain(forName: suite) }
+
+        let settings = AppSettings(defaults: preferences)
+        let valid = ArchiveTargetDirectory(folderId: "library", displayPath: "/重复保留区备份")
+        settings.setArchiveTarget(valid, for: "archive-account")
+
+        let reserved = "/" + RetentionZoneEngine.rootDir
+        let blocked = [
+            ArchiveTargetDirectory(folderId: "retention", displayPath: reserved),
+            ArchiveTargetDirectory(folderId: "child", displayPath: reserved + "/确定重复"),
+            ArchiveTargetDirectory(folderId: reserved + "/确定重复", displayPath: "/其他目录")
+        ]
+        for target in blocked {
+            settings.setArchiveTarget(target, for: "archive-account")
+            XCTAssertEqual(settings.archiveTargets["archive-account"], valid)
+            XCTAssertFalse(DefaultPolicies().withArchiveTarget(target, accountId: "archive-account")
+                .hasArchiveTarget(for: "archive-account"))
+        }
+        XCTAssertEqual(AppSettings(defaults: preferences).archiveTargets["archive-account"], valid)
+        XCTAssertTrue(settings.policies(for: "archive-account").hasArchiveTarget(for: "archive-account"))
+
+        // Keep the old setting visible so it can be cleared, but exclude it from new archive plans.
+        preferences.set(try JSONEncoder().encode(["archive-account": blocked[0]]), forKey: "account_archive_targets_v1")
+        let legacy = AppSettings(defaults: preferences)
+        XCTAssertEqual(legacy.archiveTargets["archive-account"], blocked[0])
+        XCTAssertFalse(legacy.policies(for: "archive-account").hasArchiveTarget(for: "archive-account"))
+        legacy.setArchiveTarget(nil, for: "archive-account")
+        XCTAssertNil(AppSettings(defaults: preferences).archiveTargets["archive-account"])
+    }
+
+    func testRenameOnlyRoundTripRestoresChoicesAndKeepsSubmittedActions() throws {
+        var plan = makeSamplePlan()
+        let selectedMove = renameScopeAction("move", op: "move", group: "g1", file: "vid1", parent: "f1", name: "video.mkv")
+        let oldWrite = renameScopeAction("submitted", op: "artwork", group: "g1", file: nil, parent: "f1", name: "fanart.jpg")
+        plan.actions += [selectedMove, oldWrite]
+        plan.actions[1].selected = false
+        plan.submittedActionIds = [oldWrite.id]
+        let baseline = PlanPolicySnapshot(defaults: DefaultPolicies(), nfoFields: NfoFieldSelection())
+
+        let edit = BatchScrapeEdit(plan: plan, mode: .renameOnly, fallback: baseline)
+        XCTAssertEqual(edit.conflicts.count, 1)
+        XCTAssertNil(edit.applying(includingConflicts: false))
+        let restricted = try XCTUnwrap(edit.applying(includingConflicts: true))
+        XCTAssertEqual(ExecutionEngine.executableActionIds(plan: restricted), ["a1"])
+        XCTAssertEqual(restricted.actions.first { $0.id == oldWrite.id }, oldWrite)
+        let saved = try JSONDecoder().decode(ScrapePlan.self, from: JSONEncoder().encode(restricted))
+        let restored = saved.editingFilmPolicy(groupId: "g1", override: nil, fallback: baseline)
+        XCTAssertEqual(restored.actions.first { $0.id == "a2" }?.selected, false)
+        XCTAssertEqual(restored.actions.first { $0.id == selectedMove.id }, selectedMove)
+        XCTAssertEqual(restored.actions.first { $0.id == oldWrite.id }, oldWrite)
+        XCTAssertNil(restored.renameOnlySelections)
+    }
+
+    func testRenameOnlyScopeRejectsUncheckedSubtitlesAndAllowsSiblingWork() throws {
+        var plan = renameScopePlan()
+        plan.actions[2].selected = false
+        let selected = ExecutionEngine.executableActionIds(plan: plan)
+        XCTAssertThrowsError(try ExecutionEngine.preparedExecution(plan: plan, actionIds: selected, appliedDirectoryIds: [])) {
+            XCTAssertTrue($0.localizedDescription.contains("episode.srt"))
+        }
+        let narrowed = PlanSelection.set(plan: plan, ids: ["show"], on: false)
+        XCTAssertNoThrow(try ExecutionEngine.preparedExecution(plan: narrowed,
+            actionIds: ExecutionEngine.executableActionIds(plan: narrowed), appliedDirectoryIds: []))
+
+        plan.actions[2].selected = true
+        let prepared = try ExecutionEngine.preparedExecution(plan: plan, actionIds: ExecutionEngine.executableActionIds(plan: plan),
+            appliedDirectoryIds: [])
+        XCTAssertEqual(Set(prepared.renameFolders.keys), ["show"])
+        XCTAssertEqual(Set(prepared.actionIds), ["show", "video", "subtitle", "sibling"])
+        plan.scanListings = nil
+        XCTAssertThrowsError(try ExecutionEngine.preparedExecution(plan: plan,
+            actionIds: ExecutionEngine.executableActionIds(plan: plan), appliedDirectoryIds: [])) {
+            XCTAssertTrue($0.localizedDescription.contains("完整范围"))
+        }
+    }
+
+    func testRenameOnlyScopeRejectsSharedFolderInBothDirections() throws {
+        var plan = renameScopePlan()
+        plan.groups[1] = PlanGroup(id: "g2", kind: "movie", tmdbId: 2, title: "另一部影片",
+            year: "", posterPath: nil, folderId: "show", folderName: "剧集", folderNewName: nil,
+            rating: nil, confidence: "high", note: nil, warn: nil, actionIds: [])
+        XCTAssertThrowsError(try ExecutionEngine.preparedExecution(plan: plan, actionIds: ["show", "video", "subtitle"], appliedDirectoryIds: [])) {
+            XCTAssertTrue($0.localizedDescription.contains("另一部影片"))
+        }
+        plan = renameScopePlan()
+        plan.actions.append(renameScopeAction("ancestor", group: "g2", file: "parent", parent: "0", name: "媒体", kind: "folder"))
+        XCTAssertThrowsError(try ExecutionEngine.preparedExecution(plan: plan, actionIds: ["ancestor"], appliedDirectoryIds: [])) {
+            XCTAssertTrue($0.localizedDescription.contains("会同时影响") && $0.localizedDescription.contains("电视剧"))
+        }
+    }
+
+    func testRenameOnlyScopeRejectsDirectoryDependencyAndLiveSubtreeChanges() async throws {
+        var plan = renameScopePlan()
+        let prepared = try ExecutionEngine.preparedExecution(plan: plan, actionIds: ["show", "video", "subtitle"], appliedDirectoryIds: [])
+        let proof = try XCTUnwrap(prepared.renameFolders["show"])
+        let unchanged = try XCTUnwrap(plan.scanListings)
+        try await proof.verify(drive: MockScrapeDrive(tree: unchanged), resolveId: { $0 })
+        var changed = unchanged
+        changed["show", default: []].append(.init(fileId: "new", fileName: "extra.srt", isDir: false))
+        do {
+            try await proof.verify(drive: MockScrapeDrive(tree: changed), resolveId: { $0 })
+            XCTFail("Should reject files added after scanning")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("内容已变化"))
+        }
+        plan.actions[1].destRef = "mkdir"
+        plan.actions.append(renameScopeAction("mkdir", op: "mkdir", group: "g2", file: nil, parent: "0", name: "新目录", kind: "folder"))
+        XCTAssertThrowsError(try ExecutionEngine.preparedExecution(plan: plan, actionIds: ["video"], appliedDirectoryIds: [])) {
+            XCTAssertTrue($0.localizedDescription.contains("非改名"))
+        }
+    }
+
+    func testRenameOnlyCannotBeMovedByAnotherWorksAction() throws {
+        var plan = renameScopePlan()
+        plan.actions.append(renameScopeAction("move-show", op: "move", group: "g2", file: "show", parent: "parent", name: "剧集", kind: "folder"))
+        plan.actions.append(renameScopeAction("move-sibling", op: "move", group: "g2", file: "movie", parent: "parent", name: "电影", kind: "folder"))
+        XCTAssertThrowsError(try ExecutionEngine.preparedExecution(plan: plan, actionIds: ["move-show"], appliedDirectoryIds: [])) {
+            XCTAssertTrue($0.localizedDescription.contains("仅重命名"))
+        }
+        XCTAssertNoThrow(try ExecutionEngine.preparedExecution(plan: plan, actionIds: ["move-sibling"], appliedDirectoryIds: []))
+    }
+
+    @MainActor
+    func testRenameOnlyPersistsThroughManualMatchAndRescan() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = PlanAndTaskStore(storageURL: directory)
+        let root = PlanRoot(folderId: "root", name: "影视", parentId: "0")
+        let folder = CloudEntry(fileId: "show", fileName: "Show", isDir: true, parentFileId: "root")
+        let file = CloudEntry(fileId: "episode", fileName: "Show.S01E01.mkv", isDir: false, size: 100,
+                              parentFileId: "show", etag: "unchanged")
+        let drive = MockScrapeDrive(tree: ["root": [folder], "show": [file]], accountId: "rename-only-\(UUID().uuidString)")
+        let provider = MockScannerTmdb(movies: [:], shows: ["show": MatchInfo(kind: "tv", id: 777, title: "Show")], seasonCounts: [:])
+        let scanned = try await ScanPlanUpdater.scan(roots: [root], drive: drive, store: store, tmdbProvider: provider, preflightTmdb: false)
+        let original = try XCTUnwrap(store.pendingPlans.first)
+        let groupId = try XCTUnwrap(original.groups.first { $0.kind == "tv" }?.id)
+        let policy = try XCTUnwrap(scanned.policySnapshot)
+        try store.saveEditedPlan(original.editingFilmPolicy(groupId: groupId, override: .init(renameOnly: true), fallback: policy), original: original)
+        let configured = try XCTUnwrap(store.pendingPlans.first)
+        let rematched = try await Scanner.replanGroup(plan: configured, groupId: groupId,
+            info: MatchInfo(kind: "tv", id: 888, title: "Manual Show"), drive: drive, tmdbProvider: provider)
+        try store.saveEditedPlan(rematched, original: configured)
+
+        let rescanned = try await ScanPlanUpdater.scan(roots: [root], drive: drive, store: store, tmdbProvider: provider, preflightTmdb: false)
+        let work = try XCTUnwrap(rescanned.groups.first { $0.tmdbId == 888 })
+        XCTAssertEqual(work.policyOverride?.renameOnly, true)
+        XCTAssertEqual(work.confidence, "手动")
+        let actions = rescanned.actions.filter { $0.groupId == work.id && PlanSelection.executable($0) }
+        XCTAssertFalse(actions.isEmpty)
+        XCTAssertTrue(actions.allSatisfy { $0.op == "rename" })
+    }
+
+    private func renameScopePlan() -> ScrapePlan {
+        var plan = makeSamplePlan()
+        plan.groups = [
+            PlanGroup(id: "g1", kind: "tv", tmdbId: 1, title: "电视剧", year: "", posterPath: nil,
+                folderId: "show", folderName: "剧集", folderNewName: nil, rating: nil, confidence: "high",
+                note: nil, warn: nil, actionIds: ["show", "video", "subtitle"], policyOverride: .init(renameOnly: true)),
+            PlanGroup(id: "g2", kind: "movie", tmdbId: 2, title: "电影作品", year: "", posterPath: nil,
+                folderId: "movie", folderName: "电影", folderNewName: nil, rating: nil, confidence: "high",
+                note: nil, warn: nil, actionIds: ["sibling"])
+        ]
+        plan.actions = [
+            renameScopeAction("show", group: "g1", file: "show", parent: "parent", name: "剧集", kind: "folder"),
+            renameScopeAction("video", group: "g1", file: "video", parent: "show", name: "episode.mkv"),
+            renameScopeAction("subtitle", group: "g1", file: "subtitle", parent: "show", name: "episode.srt", kind: "subtitle"),
+            renameScopeAction("sibling", group: "g2", file: "movie-video", parent: "movie", name: "movie.mkv")
+        ]
+        plan.scanListings = [
+            "parent": [.init(fileId: "show", fileName: "剧集", isDir: true), .init(fileId: "movie", fileName: "电影", isDir: true)],
+            "show": [.init(fileId: "video", fileName: "episode.mkv", isDir: false),
+                     .init(fileId: "subtitle", fileName: "episode.srt", isDir: false)],
+            "movie": [.init(fileId: "movie-video", fileName: "movie.mkv", isDir: false)]
+        ]
+        return plan
+    }
+
+    private func renameScopeAction(_ id: String, op: String = "rename", group: String, file: String?,
+                                   parent: String, name: String, kind: String = "file") -> PlanAction {
+        PlanAction(id: id, op: op, groupId: group, fileId: file, parentId: parent, oldName: name,
+            newName: "new-" + name, destParentId: nil, destRef: nil, kind: kind, mediaKind: nil, tmdbId: nil,
+            season: nil, episode: nil, artworkUrl: nil, selected: true, done: false, error: nil, note: nil)
+    }
+
     func testAlreadyNamedFolderArchiveUsesScannedParentAndShowsLegacyPath() async throws {
         var defaults = DefaultPolicies()
         defaults.adaptiveDirectory = true
@@ -950,6 +1138,13 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertEqual(path.first?.path, "/目标库/电影/Inception.2010")
         move.destLabel = nil
         XCTAssertEqual(LibraryDestination.previewDestinations(for: archive.groups[0], actions: [move]), path)
+        XCTAssertEqual(LibraryDestination.verifiedPreviewDestinations(for: archive.groups[0], actions: [move],
+            accountId: plan.accountId), path)
+        XCTAssertTrue(LibraryDestination.verifiedPreviewDestinations(for: archive.groups[0], actions: [move],
+            accountId: "unrelated-account").isEmpty)
+        move.archiveTargetAccountId = nil
+        XCTAssertTrue(LibraryDestination.verifiedPreviewDestinations(for: archive.groups[0], actions: [move],
+            accountId: plan.accountId).isEmpty)
     }
 
     @MainActor
@@ -1319,6 +1514,53 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertTrue(ExecutionEngine.reusableDirectoryIds(plan: rescanned, runIds: ["other-plan-run"], wal: wal).isEmpty)
         try wal.reverted(record, undoResult: nil)
         XCTAssertTrue(ExecutionEngine.reusableDirectoryIds(plan: plan, runIds: ["other-plan-run"], wal: wal).isEmpty)
+    }
+
+    @MainActor
+    func testClearedArchiveTargetStopsShowingAndUsingPendingDestinationAndRescanDropsIt() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PlanAndTaskStore(storageURL: dir)
+        let savedPolicies = AppSettings.shared.policies
+        AppSettings.shared.policies = DefaultPolicies()
+        let filmFolder = CloudEntry(fileId: "movie", fileName: "Inception", isDir: true, parentFileId: "source")
+        let film = CloudEntry(fileId: "video", fileName: "Inception.2010.mkv", isDir: false,
+                              size: 100, parentFileId: "movie", etag: "unchanged")
+        let drive = MockScrapeDrive(tree: ["source": [filmFolder], "movie": [film]])
+        let savedTarget = AppSettings.shared.archiveTargets[drive.accountId]
+        defer {
+            AppSettings.shared.setArchiveTarget(savedTarget, for: drive.accountId)
+            AppSettings.shared.policies = savedPolicies
+        }
+        let target = ArchiveTargetDirectory(folderId: "library", displayPath: "/A1")
+        AppSettings.shared.setArchiveTarget(target, for: drive.accountId)
+        let provider = MockScannerTmdb(movies: [
+            "inception": MatchInfo(kind: "movie", id: 27205, title: "盗梦空间", year: "2010"),
+        ], shows: [:], seasonCounts: [:])
+        let roots = [PlanRoot(folderId: "source", name: "电影", parentId: "0")]
+        let scanned = try await ScanPlanUpdater.scan(roots: roots, drive: drive, store: store,
+                                                     tmdbProvider: provider, preflightTmdb: false)
+        let group = try XCTUnwrap(scanned.groups.first)
+        let archiveMove = try XCTUnwrap(scanned.actions.first { $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove })
+        let scope = try ExecutionEngine.preparedExecution(plan: scanned, actionIds: [archiveMove.id],
+                                                          appliedDirectoryIds: []).scopeIds
+        XCTAssertFalse(scanned.usesClearedArchiveTarget(target, scope: scope))
+        XCTAssertTrue(LibraryDestination.verifiedPreviewDestinations(for: group, actions: scanned.actions,
+                                                                      accountId: scanned.accountId).first?.path.hasPrefix("/A1/") == true)
+
+        AppSettings.shared.setArchiveTarget(nil, for: drive.accountId)
+        let liveTarget = AppSettings.shared.archiveTargets[drive.accountId]
+        XCTAssertTrue(scanned.usesClearedArchiveTarget(liveTarget, scope: scope))
+        XCTAssertFalse(scanned.usesClearedArchiveTarget(liveTarget, scope: Set(scanned.actions.filter { $0.op == "rename" }.map(\.id))))
+        XCTAssertTrue(LibraryDestination.verifiedPreviewDestinations(for: group, actions: scanned.actions,
+            accountId: scanned.accountId, showManagedArchive: !scanned.archiveTargetWasCleared(liveTarget)).isEmpty)
+
+        let rescanned = try await ScanPlanUpdater.scan(roots: roots, drive: drive, store: store,
+                                                       tmdbProvider: provider, preflightTmdb: false)
+        XCTAssertEqual(scanned.id, rescanned.id)
+        XCTAssertFalse(rescanned.hasConfiguredArchiveTarget)
+        XCTAssertFalse(rescanned.actions.contains(where: AdaptiveDirectoryPlanner.isManagedArchiveAction))
+        XCTAssertTrue(rescanned.actions.contains { $0.fileId == film.fileId && $0.op == "rename" })
     }
 
     @MainActor

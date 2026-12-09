@@ -112,7 +112,7 @@ public final class AppSettings: @unchecked Sendable {
     }
 
     public func setArchiveTarget(_ target: ArchiveTargetDirectory?, for accountId: String) {
-        guard !accountId.isEmpty else { return }
+        guard !accountId.isEmpty, target?.isInDuplicateRetentionZone != true else { return }
         update(\.archiveTargets) {
             stored_archiveTargets[accountId] = target
             if let data = try? JSONEncoder().encode(stored_archiveTargets) {

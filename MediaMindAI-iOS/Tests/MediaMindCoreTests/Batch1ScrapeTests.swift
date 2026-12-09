@@ -114,6 +114,100 @@ final class Batch1ScrapeTests: XCTestCase {
         XCTAssertEqual(sections.map(\.title), ["电影", "待手动确认"])
     }
 
+    func testEpisodeVersionPreviewKeepsSparseVariantsAndUsesOriginalSpecs() {
+        let web1 = makeAction(id: "web1", op: "rename", groupId: "g1", oldName: "Show.S01E01.1080p.WEB-DL.mkv",
+                              newName: "Show - S01E01.mkv", season: 1, episode: 1)
+        let web2 = makeAction(id: "web2", op: "rename", groupId: "g1", oldName: "Show.S01E02.1080p.WEB-DL.mkv",
+                              newName: "Show - S01E02.mkv", season: 1, episode: 2)
+        let blu1 = makeAction(id: "blu1", op: "rename", groupId: "g1", oldName: "Show.S01E01.1080p.BluRay.mkv",
+                              newName: "Show - S01E01.mkv", season: 1, episode: 1, selected: false)
+        let versions = PreviewVersions.episodeVersions(for: [web1, blu1, web2], releaseDirName: "Show") {
+            String($0.episode ?? 0)
+        }
+
+        XCTAssertEqual(versions.count, 2)
+        XCTAssertEqual(versions.first?.compactLabel, "WEB-DL")
+        XCTAssertEqual(versions.first?.items.map(\.id), [web1.id, web2.id])
+        XCTAssertEqual(versions.first { $0.compactLabel == "BluRay" }?.items.map(\.id), [blu1.id])
+        XCTAssertTrue(PreviewVersions.episodeVersions(for: [web2, blu1], releaseDirName: "Show") {
+            String($0.episode ?? 0)
+        }.isEmpty)
+    }
+
+    func testEpisodeVersionPreviewRetainsUnidentifiedCopiesAndSourceCohorts() {
+        let first = makeAction(id: "a1", op: "rename", groupId: "g1", fileId: "file-a1", parentId: "A",
+                               oldName: "Show.S01E01.mkv", season: 1, episode: 1)
+        let second = makeAction(id: "b1", op: "rename", groupId: "g1", fileId: "file-b1", parentId: "B",
+                                oldName: "Show.S01E01.mkv", season: 1, episode: 1)
+        let duplicate = makeAction(id: "a2", op: "rename", groupId: "g1", fileId: "file-a2", parentId: "A",
+                                   oldName: "Show.S01E01.mkv", season: 1, episode: 1)
+        let sparse = makeAction(id: "b3", op: "rename", groupId: "g1", fileId: "file-b3", parentId: "B",
+                                oldName: "Show.S01E03.mkv", season: 1, episode: 3)
+        let files = [first, second, duplicate, sparse]
+        let versions = PreviewVersions.episodeVersions(for: files, releaseDirName: "Show") {
+            String($0.episode ?? 0)
+        }
+        let reversed = PreviewVersions.episodeVersions(for: Array(files.reversed()), releaseDirName: "Show") {
+            String($0.episode ?? 0)
+        }
+
+        XCTAssertEqual(versions.count, 3)
+        XCTAssertEqual(Set(versions.map(\.compactLabel)), ["副本 1", "副本 2", "副本 3"])
+        XCTAssertEqual(versions.flatMap(\.items).map(\.id).sorted(), files.map(\.id).sorted())
+        XCTAssertEqual(versions.first { $0.items.contains { $0.id == second.id } }?.items.map(\.id), [second.id, sparse.id])
+        XCTAssertEqual(versions.map(\.id), reversed.map(\.id))
+    }
+
+    func testPreviewVersionButtonsShowOnlyTheAttributesNeededToTellVersionsApart() {
+        func compactLabels(_ names: [String], directory: String = "Show") -> Set<String> {
+            let files = names.enumerated().map { index, tag in
+                makeAction(id: "v\(index)", op: "rename", oldName: "Show.S01E01.\(tag).mkv", episode: 1)
+            }
+            return Set(PreviewVersions.episodeVersions(for: files, releaseDirName: directory) { _ in "1" }.map(\.compactLabel))
+        }
+
+        XCTAssertEqual(compactLabels(["1080p.HDR", "2140P.HDR"]), ["1080p", "2140p"])
+        XCTAssertEqual(compactLabels(["2160p.HDR", "2160p.DV", "2160p.SDR"]), ["HDR", "DV", "SDR"])
+        XCTAssertEqual(compactLabels(["2160p.DV", "2160p.HDR", "1080p.SDR"]), ["2160p · DV", "2160p · HDR", "1080p"])
+        XCTAssertEqual(compactLabels(["1080p.TrueHD.7.1", "1080p.DDP.5.1"]), ["TrueHD 7.1", "DDP5.1"])
+        XCTAssertEqual(compactLabels(["1080p.TrueHD.AAC", "1080p.TrueHD.FLAC"]), ["AAC / TrueHD", "FLAC / TrueHD"])
+        XCTAssertEqual(compactLabels(["1080p.国语.AAC", "1080p.粤语.AAC"]), ["国语 AAC", "粤语 AAC"])
+        XCTAssertEqual(compactLabels(["1080p.BluRay", "1080p.WEB-DL"], directory: "Show.BluRay"), ["BluRay", "WEB-DL"])
+        XCTAssertEqual(compactLabels(["2160p.IMAX", "2160p.Non-IMAX"]), ["IMAX", "非 IMAX"])
+        XCTAssertEqual(compactLabels(["2160p.1.90:1", "2160p.2.39:1"]), ["1.90:1", "2.39:1"])
+        XCTAssertEqual(compactLabels(["1080p.23.976fps", "1080p.60fps"]), ["23.976fps", "60fps"])
+        XCTAssertEqual(compactLabels(["2160p.60fps", "24fps"]), ["60fps", "24fps"])
+        XCTAssertEqual(compactLabels(["2160p.HDR", "2160p"]), ["HDR", "动态范围未标注"])
+    }
+
+    func testMoviePreviewDistinguishesDiscAndFileFormatsWithoutMergingOtherWorksOrSplittingParts() {
+        func movie(_ id: String, tmdbId: Int) -> PlanGroup {
+            PlanGroup(id: id, kind: "movie", tmdbId: tmdbId, title: "Film", year: "2025", posterPath: nil,
+                      folderId: id, folderName: "Film.2160p.BluRay", folderNewName: nil,
+                      rating: nil, confidence: nil, note: nil, warn: nil, actionIds: [])
+        }
+        let disc = movie("disc", tmdbId: 100)
+        let iso = movie("iso", tmdbId: 100)
+        let mkv = movie("mkv", tmdbId: 100)
+        let split = movie("split", tmdbId: 101)
+        let actions = [
+            makeAction(id: "image", op: "rename", groupId: iso.id, oldName: "Film.2160p.BluRay.ISO"),
+            makeAction(id: "remux", op: "rename", groupId: mkv.id, oldName: "Film.2160p.BluRay.REMUX.mkv"),
+            makeAction(id: "part1", op: "rename", groupId: split.id, oldName: "Film.2160p.Disc1.mkv"),
+            makeAction(id: "part2", op: "rename", groupId: split.id, oldName: "Film.2160p.Disc2.mkv"),
+        ]
+        var plan = ScrapePlan(id: "movies", accountId: "a", provider: "webdav", createdAt: Date(), roots: [],
+                             groups: [disc, iso, mkv, split], actions: actions, flags: [])
+        plan.scanListings = [disc.id: [CloudEntry(fileId: "disc/BDMV", fileName: "BDMV", isDir: true)]]
+        let previews = PreviewVersions.moviePreviews(plan: plan, actionsByGroup: Dictionary(grouping: actions, by: \.groupId))
+
+        XCTAssertEqual(Set(previews[disc.id]?.versions.map(\.compactLabel) ?? []), ["BDMV", "ISO", "MKV"])
+        XCTAssertEqual(Set(previews[mkv.id]?.versions.flatMap(\.items).map(\.groupId) ?? []), [disc.id, iso.id, mkv.id])
+        XCTAssertEqual(previews[disc.id]?.files.first?.isBdmvDirectory, true)
+        XCTAssertEqual(previews[split.id]?.files.map(\.id), ["part1", "part2"])
+        XCTAssertTrue(previews[split.id]?.versions.isEmpty == true)
+    }
+
     func testLibraryDestinationTargetsAndEpisodeAssets() throws {
         XCTAssertTrue(LibraryTargets.overlap([
             LibraryTarget(accountId: "a", folderId: "/Movies", path: "/Movies"),

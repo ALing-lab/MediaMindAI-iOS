@@ -177,7 +177,7 @@ public struct FilmLibraryView: View {
                 HStack(spacing: 6) {
                     if !g.year.isEmpty { Text(g.year) }
                     if let r = g.rating, r > 0 { Text(String(format: "★ %.1f", r)) }
-                    if let tid = g.tmdbId { Text("TMDB \(tid)") }
+                    if let tid = g.tmdbId { Text("TMDB \(String(tid))") }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)

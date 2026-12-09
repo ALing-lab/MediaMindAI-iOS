@@ -169,9 +169,9 @@ public enum StandardNaming {
         return (rx, norm)
     }
 
-    // A dot after a codec number is a release-name delimiter, including before decimal frame rates.
-    private static let codecBeforeFps = try? NSRegularExpression(
-        pattern: #"(?i)(?<![A-Za-z0-9])(?:[hx][. _-]?)?26[45]\.(?=\d{2,3}(?:\.\d{1,3})?\s?(?:fps|帧))"#
+    // Dots after codec, year and episode tokens delimit fields even before decimal frame rates.
+    private static let nameTokenBeforeFps = try? NSRegularExpression(
+        pattern: #"(?i)(?<![A-Za-z0-9])(?:(?:[hx][. _-]?)?26[45]|(?:19|20)\d{2}|(?:S\d{1,3})?E(?:P)?\d{1,4}(?:-?E\d{1,4}|-\d{1,4})*)\.(?=\d{2,3}(?:\.\d{1,3})?\s?(?:fps|帧))"#
     )
     private static let fpsRegex = try? NSRegularExpression(pattern: #"(?i)(?<![0-9])(?<![0-9]\.)(\d{2,3}(?:\.\d{1,3})?)\s?(?:fps|帧)"#)
     private static let uhdRegex = try? NSRegularExpression(pattern: #"(?i)\#(b)UHD\#(e)"#)
@@ -327,7 +327,7 @@ public enum StandardNaming {
 
     private static func extractFps(_ text: String) -> String {
         let normalized = stripTmdbMark(text)
-        let clean = codecBeforeFps?.stringByReplacingMatches(in: normalized,
+        let clean = nameTokenBeforeFps?.stringByReplacingMatches(in: normalized,
             range: NSRange(normalized.startIndex..<normalized.endIndex, in: normalized), withTemplate: " ") ?? normalized
         guard let rx = fpsRegex,
               let m = rx.firstMatch(in: clean, range: NSRange(clean.startIndex..<clean.endIndex, in: clean)),
@@ -363,13 +363,28 @@ public enum StandardNaming {
         return (tokens.joined(separator: " "), false)
     }
 
-    private static func extractAudio(_ text: String) -> String {
+    static func previewAudioTracks(in text: String) -> String {
+        extractAudio(text, allTracks: true)
+    }
+
+    private static func extractAudio(_ text: String, allTracks: Bool = false) -> String {
         let clean = stripTmdbMark(text)
         let hasAtmos = matches(atmosRegex, in: clean)
-        guard let rx = audioRegex,
-              let m = rx.firstMatch(in: clean, range: NSRange(clean.startIndex..<clean.endIndex, in: clean)) else {
-            return hasAtmos ? "Atmos" : ""
+        let range = NSRange(clean.startIndex..<clean.endIndex, in: clean)
+        let base: String
+        if allTracks, let rx = audioRegex {
+            let tracks = rx.matches(in: clean, range: range).map { audioLabel(for: $0, in: clean) }
+            base = Set(tracks.filter { !$0.isEmpty }).sorted().joined(separator: " / ")
+        } else if let match = audioRegex?.firstMatch(in: clean, range: range) {
+            base = audioLabel(for: match, in: clean)
+        } else {
+            base = ""
         }
+        if base.isEmpty { return hasAtmos ? "Atmos" : "" }
+        return hasAtmos ? "\(base) Atmos" : base
+    }
+
+    private static func audioLabel(for m: NSTextCheckingResult, in clean: String) -> String {
         func hasGroup(_ idx: Int) -> Bool {
             idx < m.numberOfRanges && m.range(at: idx).location != NSNotFound
         }
@@ -380,23 +395,19 @@ public enum StandardNaming {
             ch = ""
         }
 
-        let base: String
-        if hasGroup(1) { base = ch.isEmpty ? "TrueHD" : "TrueHD \(ch)" }
-        else if hasGroup(2) { base = ch.isEmpty ? "DTS-HD MA" : "DTS-HD MA \(ch)" }
-        else if hasGroup(3) { base = ch.isEmpty ? "DTS-X" : "DTS-X \(ch)" }
-        else if hasGroup(4) { base = ch.isEmpty ? "DTS-HD" : "DTS-HD \(ch)" }
-        else if hasGroup(5) { base = ch.isEmpty ? "DTS" : "DTS \(ch)" }
-        else if hasGroup(6) { base = "DDP\(ch)" }
-        else if hasGroup(7) { base = "DD\(ch)" }
-        else if hasGroup(8) { base = ch.isEmpty ? "AC3" : "DD\(ch)" }
-        else if hasGroup(9) { base = "AAC\(ch)" }
-        else if hasGroup(10) { base = ch.isEmpty ? "FLAC" : "FLAC \(ch)" }
-        else if hasGroup(11) { base = ch.isEmpty ? "LPCM" : "LPCM \(ch)" }
-        else if hasGroup(12) { base = ch.isEmpty ? "OPUS" : "OPUS \(ch)" }
-        else { base = "" }
-
-        if base.isEmpty { return hasAtmos ? "Atmos" : "" }
-        return (hasAtmos && !base.localizedCaseInsensitiveContains("Atmos")) ? "\(base) Atmos" : base
+        if hasGroup(1) { return ch.isEmpty ? "TrueHD" : "TrueHD \(ch)" }
+        if hasGroup(2) { return ch.isEmpty ? "DTS-HD MA" : "DTS-HD MA \(ch)" }
+        if hasGroup(3) { return ch.isEmpty ? "DTS-X" : "DTS-X \(ch)" }
+        if hasGroup(4) { return ch.isEmpty ? "DTS-HD" : "DTS-HD \(ch)" }
+        if hasGroup(5) { return ch.isEmpty ? "DTS" : "DTS \(ch)" }
+        if hasGroup(6) { return "DDP\(ch)" }
+        if hasGroup(7) { return "DD\(ch)" }
+        if hasGroup(8) { return ch.isEmpty ? "AC3" : "DD\(ch)" }
+        if hasGroup(9) { return "AAC\(ch)" }
+        if hasGroup(10) { return ch.isEmpty ? "FLAC" : "FLAC \(ch)" }
+        if hasGroup(11) { return ch.isEmpty ? "LPCM" : "LPCM \(ch)" }
+        if hasGroup(12) { return ch.isEmpty ? "OPUS" : "OPUS \(ch)" }
+        return ""
     }
 
     /// 解析版本标签：当前文件名优先；仅在当前文件缺少对应维度时从所属发布目录继承。

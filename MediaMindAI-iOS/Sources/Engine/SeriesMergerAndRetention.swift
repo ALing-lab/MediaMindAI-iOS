@@ -284,6 +284,7 @@ public enum SeriesMerger {
 
     private static func sharesOverrides(_ groups: [PlanGroup], with primary: PlanGroup) -> Bool {
         let policy = FilmOverride(primary.policyOverride).policy
+        guard policy?.renameOnly != true else { return false }
         return groups.dropFirst().allSatisfy { group in
             FilmOverride(group.policyOverride).policy == policy
                 && (group.kind != "tv" || (group.episodeStrategy == primary.episodeStrategy && group.episodeGroupId == primary.episodeGroupId))

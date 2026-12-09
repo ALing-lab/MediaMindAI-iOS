@@ -147,7 +147,7 @@ public struct MediaDetailView: View {
                 HStack(spacing: 8) {
                     if !g.year.isEmpty { Text(g.year) }
                     if let r = g.rating, r > 0 { Text(String(format: "★ %.1f", r)) }
-                    if let tid = g.tmdbId { Text("TMDB \(tid)") }
+                    if let tid = g.tmdbId { Text("TMDB \(String(tid))") }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -262,7 +262,8 @@ public struct MediaDetailView: View {
                 }
 
                 PlannedArchivePathsView(group: g, actions: actions,
-                    hasArchiveTarget: plan?.hasConfiguredArchiveTarget ?? false, accountId: plan?.accountId)
+                    hasArchiveTarget: plan?.hasConfiguredArchiveTarget ?? false, accountId: plan?.accountId,
+                    showManagedArchive: plan.map { !$0.archiveTargetWasCleared(settings.archiveTargets[$0.accountId]) } ?? false)
 
                 // 真实海报 / 背景图 / Logo 横向展示
                 if !showImages.isEmpty {

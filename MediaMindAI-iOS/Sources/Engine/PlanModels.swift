@@ -352,6 +352,11 @@ public struct ArtworkRenderConfig: Codable, Hashable, Sendable {
     }
 }
 
+struct UnsubmittedActionSelection: Codable, Hashable, Sendable {
+    let enabled: Bool
+    let selected: Bool
+}
+
 public struct ScrapePlan: Identifiable, Codable, Sendable {
     public let id: String
     public let accountId: String
@@ -372,10 +377,23 @@ public struct ScrapePlan: Identifiable, Codable, Sendable {
     public var submittedActionIds: [String]? = nil
     public var executionRunIds: [String]? = nil
     public var scanPriorRunIds: [String]? = nil
+    var renameOnlySelections: [String: UnsubmittedActionSelection]? = nil
 
     var hasConfiguredArchiveTarget: Bool {
         guard let defaults = policySnapshot?.defaults.applying(taskPolicy) else { return false }
         return defaults.hasArchiveTarget(for: accountId)
+    }
+
+    func archiveTargetWasCleared(_ currentTarget: ArchiveTargetDirectory?) -> Bool {
+        currentTarget == nil && (hasConfiguredArchiveTarget || actions.contains {
+            !$0.done && $0.archiveTargetAccountId == accountId
+        })
+    }
+
+    func usesClearedArchiveTarget(_ currentTarget: ArchiveTargetDirectory?, scope: Set<String>) -> Bool {
+        archiveTargetWasCleared(currentTarget) && actions.contains {
+            scope.contains($0.id) && AdaptiveDirectoryPlanner.isManagedArchiveAction($0)
+        }
     }
 
     var hasUnverifiedArchiveActions: Bool {
@@ -436,7 +454,8 @@ public struct ScrapePlan: Identifiable, Codable, Sendable {
     }
 
     fileprivate func editingFilmPolicies(_ overrides: [String: PolicyOverride?], fallback: PlanPolicySnapshot) -> Self {
-        var edited = withPolicySnapshot(fallback).consolidatingLegacyTaskPolicy()
+        let original = restoringRenameOnlySelections()
+        var edited = original.withPolicySnapshot(fallback).consolidatingLegacyTaskPolicy()
         guard let snapshot = edited.policySnapshot else { return self }
         var editedGroups = Set<String>()
         var organizationGroups = Set<String>()
@@ -461,8 +480,8 @@ public struct ScrapePlan: Identifiable, Codable, Sendable {
         guard !editedGroups.isEmpty else { return self }
 
         let reserved = Set(submittedActionIds ?? [])
-        let originals = Dictionary(actions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let previouslySelected = Set(selectedFilmActions.map(\.groupId))
+        let originals = Dictionary(original.actions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let previouslySelected = Set(original.selectedFilmActions.map(\.groupId))
         let awaitingConfirmation = Set(groups.filter(\.confirmRequired).map(\.id))
         let artworkGroups = editedGroups.subtracting(organizationGroups)
         if !organizationGroups.isEmpty {
@@ -501,7 +520,7 @@ public struct ScrapePlan: Identifiable, Codable, Sendable {
                 edited.actions[i].selected = reconciled.actions[i].selected
             }
         }
-        return edited
+        return edited.applyingRenameOnly()
     }
 
     fileprivate var selectedFilmActions: [PlanAction] {
@@ -547,6 +566,7 @@ public struct ScrapePlan: Identifiable, Codable, Sendable {
     public func executionSnapshot(actionIds: [String]) -> ScrapePlan {
         let ids = Set(actionIds)
         var copy = self
+        copy.renameOnlySelections = nil
         copy.actions = actions.filter { ids.contains($0.id) }.map {
             var action = $0
             action.selected = true
@@ -586,12 +606,13 @@ public struct ScrapePlan: Identifiable, Codable, Sendable {
 
 struct BatchScrapeEdit: Identifiable {
     enum Mode: CaseIterable, Hashable {
-        case disabled, missingOnly
+        case disabled, missingOnly, renameOnly
 
         var title: String {
             switch self {
             case .disabled: return "关闭刮削"
             case .missingOnly: return "只补缺失素材"
+            case .renameOnly: return "仅重命名"
             }
         }
     }
@@ -621,12 +642,23 @@ struct BatchScrapeEdit: Identifiable {
         let baseline = (plan.policySnapshot ?? fallback).defaults.applying(plan.taskPolicy)
         let selectedByGroup = Dictionary(grouping: plan.selectedFilmActions, by: \.groupId)
         let enableScraping = mode == .missingOnly
+        let selectedWrites = Dictionary(grouping: plan.actions.filter {
+            $0.selected && PlanSelection.executable($0) && !(plan.submittedActionIds ?? []).contains($0.id)
+        }, by: \.groupId)
         changes = plan.groups.compactMap { group in
             guard Self.supports(group), let selected = selectedByGroup[group.id] else { return nil }
             let prior = group.policyOverride ?? PolicyOverride()
             let current = baseline.applying(prior)
             var patch = prior
             var conflicts: [String] = []
+            if mode == .renameOnly {
+                guard prior.renameOnly != true else { return nil }
+                patch.renameOnly = true
+                let count = selectedWrites[group.id, default: []].filter { $0.op != "rename" }.count
+                if count > 0 { conflicts.append("停用 \(count) 项已勾选的非重命名操作") }
+                return Change(group: group, override: patch, conflicts: conflicts)
+            }
+            guard prior.renameOnly != true else { return nil }
             if current.scrapeEnabled != enableScraping {
                 patch.scrapeEnabled = baseline.scrapeEnabled == enableScraping ? nil : enableScraping
                 if prior.scrapeEnabled != nil { conflicts.append("覆盖此作品的刮削开关") }
@@ -909,7 +941,7 @@ public final class PlanAndTaskStore {
             if next.taskPolicy == nil { next.taskPolicy = current.taskPolicy }
         }
         next.scanListings = current.scanListings; next.scanParents = current.scanParents; next.scanBinding = current.scanBinding
-        return next
+        return next.applyingRenameOnly()
     }
 
     public var pendingPlans: [ScrapePlan] {
