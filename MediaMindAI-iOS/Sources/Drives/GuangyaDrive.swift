@@ -113,6 +113,7 @@ public actor GuangyaDrive: CloudDrive {
 
     private var creds: GyCreds
     private let session: URLSession
+    private let apiRequest: @Sendable (URLRequest) async throws -> (Data, URLResponse)
     private let onCredsUpdated: (@Sendable (GyCreds) -> Void)?
     private let configuredApiBase: String
     private let configuredAccountBase: String
@@ -138,11 +139,13 @@ public actor GuangyaDrive: CloudDrive {
         ossUrlOverride: String? = nil,
         maxPages: Int = 300,
         retryDelaysMs: [UInt64] = [2_000, 5_000],
+        apiRequest: (@Sendable (URLRequest) async throws -> (Data, URLResponse))? = nil,
         onCredsUpdated: (@Sendable (GyCreds) -> Void)? = nil
     ) {
         self.accountId = accountId
         self.creds = initialCreds
         self.session = session
+        self.apiRequest = apiRequest ?? { try await session.data(for: $0) }
         self.configuredApiBase = apiBase
         self.configuredAccountBase = accountBase
         self.pathIntervalMs = pathIntervalMs
@@ -716,7 +719,7 @@ public actor GuangyaDrive: CloudDrive {
             let data: Data
             let resp: URLResponse
             do {
-                (data, resp) = try await session.data(for: req)
+                (data, resp) = try await apiRequest(req)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {

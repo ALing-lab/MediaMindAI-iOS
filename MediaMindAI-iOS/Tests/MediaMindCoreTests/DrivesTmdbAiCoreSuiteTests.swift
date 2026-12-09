@@ -187,38 +187,39 @@ private final class WebDAVUploadWireProtocol: URLProtocol, @unchecked Sendable {
     }
 }
 
-private final class GuangyaUploadWireProtocol: URLProtocol, @unchecked Sendable {
+private final class GuangyaUploadFixture: @unchecked Sendable {
     static let digest = "900150983cd24fb0d6963f7d28e17f72"
-    private static let lock = NSLock()
-    private static var trace: [String: [String]] = [:]
+    private let scenario: String
+    private let lock = NSLock()
+    private var trace: [String] = []
 
-    override class func canInit(with request: URLRequest) -> Bool {
-        request.url?.host?.hasSuffix(".gy-upload.test") == true
+    init(scenario: String) {
+        self.scenario = scenario
     }
 
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    var requests: [String] { lock.withLock { trace } }
 
-    static func requests(host: String) -> [String] { lock.withLock { trace[host] ?? [] } }
-    static func clear(host: String) { _ = lock.withLock { trace.removeValue(forKey: host) } }
-
-    override func startLoading() {
-        guard let url = request.url, let host = url.host else { return }
+    // Inspect the constructed POST before URLSession can turn its body into a stream.
+    func respond(to request: URLRequest) throws -> (Data, URLResponse) {
+        let url = try XCTUnwrap(request.url, scenario)
         let action = url.lastPathComponent
-        let uploaded = Self.lock.withLock {
-            let hadUpload = Self.trace[host, default: []].contains("get_res_center_token")
-            Self.trace[host, default: []].append(action)
+        XCTAssertEqual(request.httpMethod, "POST", action)
+        let requestData = try XCTUnwrap(request.httpBody, action)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: requestData) as? [String: Any], action)
+        let uploaded = lock.withLock {
+            let hadUpload = trace.contains("get_res_center_token")
+            trace.append(action)
             return hadUpload
         }
-        let scenario = host.split(separator: ".").first
-        let body = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+
         var status = 200
         var result: [String: Any] = ["code": 0]
         switch action {
         case "get_file_list":
-            let page = body?["page"] as? Int ?? -1
-            guard body?["parentId"] as? String == "season", page == 0 || page == 1 else {
-                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
-                return
+            let page = try XCTUnwrap(body["page"] as? Int, action)
+            guard body["parentId"] as? String == "season", page == 0 || page == 1 else {
+                XCTFail("Unexpected folder or page in \(scenario): \(body)")
+                throw URLError(.badServerResponse)
             }
             let start = page * 100
             var entries: [[String: Any]] = (start..<min(150, start + 100)).map {
@@ -231,14 +232,17 @@ private final class GuangyaUploadWireProtocol: URLProtocol, @unchecked Sendable 
             }
             result["data"] = ["list": entries, "total": uploaded ? 151 : 150]
         case "get_res_center_token":
+            XCTAssertEqual(body["parentId"] as? String, "season", scenario)
+            XCTAssertEqual(body["name"] as? String, "episode.nfo", scenario)
             result["code"] = scenario == "collision" ? 160 : 156
             if scenario != "collision" { result["data"] = ["taskId": "task-1"] }
         case "get_info_by_task_id":
+            XCTAssertEqual(body["taskId"] as? String, "task-1", scenario)
             result["data"] = ["fileId": 123456]
         case "get_info_by_file_id":
-            guard body?["fileId"] as? String == "123456" else {
-                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
-                return
+            guard body["fileId"] as? String == "123456" else {
+                XCTFail("Unexpected file ID in \(scenario): \(body)")
+                throw URLError(.badServerResponse)
             }
             var file = Self.fileInfo
             switch scenario {
@@ -255,19 +259,12 @@ private final class GuangyaUploadWireProtocol: URLProtocol, @unchecked Sendable 
             }
             result["data"] = scenario == "flat" ? file : ["fileInfo": file]
         default:
-            status = 400
+            XCTFail("Unexpected Guangya request in \(scenario): \(action)")
+            throw URLError(.unsupportedURL)
         }
-        guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil),
-              let data = try? JSONSerialization.data(withJSONObject: result) else {
-            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
-            return
-        }
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: data)
-        client?.urlProtocolDidFinishLoading(self)
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil))
+        return (try JSONSerialization.data(withJSONObject: result), response)
     }
-
-    override func stopLoading() {}
 
     private static var fileInfo: [String: Any] {
         ["fileId": 123456, "fileName": "episode.nfo", "fileSize": 3, "parentId": "season", "resType": 1, "md5": digest]
@@ -402,18 +399,15 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
     private func exerciseGuangyaUpload(_ scenario: String, paced: Bool = false, reconcile: Bool = false) async throws -> (
         created: Bool?, row: ReversibleWalRecord, requests: [String], metrics: String, reconciliation: [Int]
     ) {
-        let host = "\(scenario).\(UUID().uuidString.lowercased()).gy-upload.test"
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [GuangyaUploadWireProtocol.self]
-        let session = URLSession(configuration: config)
-        let walURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer {
-            GuangyaUploadWireProtocol.clear(host: host)
-            session.invalidateAndCancel()
-            try? FileManager.default.removeItem(at: walURL)
-        }
-        let raw = GuangyaDrive(accountId: host, initialCreds: GyCreds(accessToken: "test"), session: session,
-            apiBase: "https://\(host)", pathIntervalMs: 0, pollIntervalMs: 0, maxPolls: 1, retryDelaysMs: [])
+        let fixture = GuangyaUploadFixture(scenario: scenario)
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("gy-upload-\(UUID().uuidString)", isDirectory: true)
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+        let walURL = directory.appendingPathComponent("wal.json")
+        let raw = GuangyaDrive(accountId: "gy-wire-\(scenario)", initialCreds: GyCreds(accessToken: "test"),
+            apiBase: "https://gy-upload.test", pathIntervalMs: 0, pollIntervalMs: 0, maxPolls: 1, retryDelaysMs: [],
+            apiRequest: { try fixture.respond(to: $0) })
         let drive: any CloudDrive = paced ? PacedDrive(delegate: raw) : raw
         let wal = ReversibleWalStore(storageURL: walURL)
         let tx = ReversibleTransaction(taskId: "gy-wire", drive: drive, wal: wal)
@@ -424,19 +418,24 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
                 try await tx.upload(action: "asset", parent: "season", name: "episode.nfo") { Data("abc".utf8) }
             }
         } catch {
-            if ["success", "flat", "incomplete", "unsupported", "collision"].contains(scenario) { throw error }
+            let expectsConflict = ["foreign", "wrongparent", "wrongname", "wrongsize", "wrongmd5", "missing", "limited"].contains(scenario)
+            guard expectsConflict, fixture.requests.last == "get_info_by_file_id",
+                  wal.lastStorageError == nil,
+                  wal.find(taskId: "gy-wire", actionId: "asset")?.state == "uncertain" else {
+                throw error
+            }
             created = nil
         }
-        let requests = GuangyaUploadWireProtocol.requests(host: host)
+        let requests = fixture.requests
+        let reloaded = ReversibleWalStore(storageURL: walURL)
+        let row = try XCTUnwrap(reloaded.find(taskId: "gy-wire", actionId: "asset"), scenario)
         var reconciliation: [Int] = []
         if reconcile {
-            let reloaded = ReversibleWalStore(storageURL: walURL)
             let auto = await JournalReconciler.reconcileForwardAutomatically(taskId: "gy-wire", drive: raw, wal: reloaded)
             let manual = await JournalReconciler.reconcileReversibleWal(taskId: "gy-wire", drive: raw, wal: reloaded)
             reconciliation = [auto.confirmedApplied, auto.stillUncertain, manual.confirmedApplied, manual.stillUncertain]
-            XCTAssertEqual(reloaded.find(taskId: "gy-wire", actionId: "asset")?.state, "uncertain")
+            XCTAssertEqual(reloaded.find(taskId: "gy-wire", actionId: "asset")?.state, "uncertain", scenario)
         }
-        let row = try XCTUnwrap(wal.find(taskId: "gy-wire", actionId: "asset"))
         return (created, row, requests, metrics.summary(), reconciliation)
     }
 
@@ -446,7 +445,7 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
             XCTAssertEqual(result.created, true, scenario)
             XCTAssertEqual(result.row.state, "applied", scenario)
             XCTAssertEqual(result.row.after?.id, "123456", scenario)
-            XCTAssertEqual(result.row.after?.contentMD5, GuangyaUploadWireProtocol.digest, scenario)
+            XCTAssertEqual(result.row.after?.contentMD5, GuangyaUploadFixture.digest, scenario)
             XCTAssertEqual(result.requests, Array(repeating: "get_file_list", count: 4)
                 + ["get_res_center_token", "get_info_by_task_id", "get_info_by_file_id"], scenario)
             XCTAssertTrue(result.metrics.contains("目录查询 2 次"), scenario)
