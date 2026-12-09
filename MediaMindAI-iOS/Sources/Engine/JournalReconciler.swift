@@ -45,9 +45,9 @@ public enum JournalReconciler {
     }
 
     @MainActor
-    public static func uncertainRows(runId: String, journal: OperationJournal = .shared) -> [JournalRow] {
+    public static func uncertainRows(runId: String, journal: OperationJournal? = nil) -> [JournalRow] {
         guard !runId.isEmpty else { return [] }
-        return journal.rows(forRunId: runId).filter {
+        return (journal ?? .shared).rows(forRunId: runId).filter {
             $0.status == .uncertain || $0.status == .prepared || $0.status == .undoPrepared
         }
     }
@@ -55,7 +55,8 @@ public enum JournalReconciler {
     public static func reconcile(
         runId: String,
         drive: any CloudDrive,
-        journal: OperationJournal? = nil
+        journal: OperationJournal? = nil,
+        wal: ReversibleWalStore = .shared
     ) async -> ReconcileReport {
         let store = await MainActor.run { journal ?? OperationJournal.shared }
         let pending = await MainActor.run { uncertainRows(runId: runId, journal: store) }
@@ -83,7 +84,36 @@ public enum JournalReconciler {
         var reverted = 0
         var stillUncertain = 0
 
+        let transactionRows = Dictionary(wal.rows(taskId: runId).filter { $0.operation == "upload" }.map { ($0.actionId, $0) },
+                                         uniquingKeysWith: { first, _ in first })
         for row in pending {
+            if (row.op == "artwork" || row.op == "upload"), row.status != .undoPrepared,
+               let transaction = transactionRows[row.actionId] {
+                let state = transaction.accountId == drive.accountId ? transaction.state : ""
+                let report: (outcome: String, detail: String)
+                switch state {
+                case "applied":
+                    // Upload undo remains backed solely by the WAL, never by the legacy journal.
+                    await MainActor.run { store.markApplied(rowId: row.id) }
+                    applied += 1
+                    report = ("applied", "可逆日志已确认生效")
+                case "skipped", "not_applied":
+                    let note = transaction.error ?? (state == "skipped" ? "已存在，未覆盖" : "核实确认远端未写入")
+                    await MainActor.run { store.markSkipped(rowId: row.id, error: note) }
+                    if state == "not_applied" { notApplied += 1 }
+                    report = (state, note)
+                case "reverted", "preserved", "substituted":
+                    await MainActor.run { store.markStatus(rowId: row.id, status: .undone, error: nil) }
+                    reverted += 1
+                    report = ("reverted", "可逆日志已确认撤销收口")
+                default:
+                    stillUncertain += 1
+                    report = ("uncertain", transaction.error ?? "可逆日志结果尚未确认")
+                }
+                entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.op,
+                    outcome: report.outcome, detail: report.detail))
+                continue
+            }
             guard let afterParent = row.destParentId ?? row.parentId else {
                 stillUncertain += 1
                 entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.op, outcome: "uncertain", detail: "日志缺少预期目标目录快照，需手动核实"))
@@ -171,6 +201,65 @@ public enum JournalReconciler {
         )
     }
 
+    /// Availability requires the frozen plan to have approved only missing artwork.
+    static func keepExistingUpload(
+        _ record: ReversibleWalRecord, drive: any CloudDrive,
+        journal: OperationJournal? = nil, wal: ReversibleWalStore = .shared
+    ) async throws {
+        guard drive.kind == .p123, record.accountId == drive.accountId,
+              record.operation == "upload", record.state == "uncertain", record.before == nil,
+              record.mayStillComplete == true, record.backgroundTaskId == nil,
+              let expected = record.after, !expected.directory,
+              !(await manualCheckBlocked(taskId: record.taskId)) else {
+            throw DriveError.invalidInput("此上传仍不具备保留现有文件的条件")
+        }
+        guard let file = try await drive.uniqueEntry(parentId: expected.parent, name: expected.name),
+              file.fileName == expected.name, !file.isDir, file.size == expected.size else {
+            throw DriveError.invalidInput("目标目录中没有唯一且大小一致的现有文件，保留待核实")
+        }
+        if let expectedMD5 = expected.contentMD5,
+           let digest = ContentDigest.normalize(algorithm: file.hashAlgorithm, hash: file.contentHash),
+           digest.algorithm == "MD5", digest.digest != expectedMD5 {
+            throw DriveError.invalidInput("目标文件摘要不一致，保留待核实")
+        }
+        guard !(await manualCheckBlocked(taskId: record.taskId)) else {
+            throw DriveError.invalidInput("任务状态已变化，请重新核实")
+        }
+        try wal.skipVerifiedExistingUpload(record)
+        _ = await reconcile(runId: record.taskId, drive: drive, journal: journal, wal: wal)
+    }
+
+    /// 核实可逆操作后，再同步对应的展示日志。每个待核实动作只计一次。
+    public static func reconcileTask(
+        taskId: String, drive: any CloudDrive,
+        journal: OperationJournal? = nil, wal: ReversibleWalStore = .shared
+    ) async -> ReconcileReport {
+        let pendingUploads = Dictionary(uniqueKeysWithValues: wal.uncertainRecords().filter {
+            $0.taskId == taskId && $0.accountId == drive.accountId && $0.operation == "upload" && $0.state != "undo_prepared"
+        }.map { ($0.id, $0) })
+        let transaction = await reconcileReversibleWal(taskId: taskId, drive: drive, wal: wal)
+        if !(await manualCheckBlocked(taskId: taskId)) {
+            for result in transaction.entries where result.outcome == "uncertain" {
+                guard let row = pendingUploads[result.id] else { continue }
+                try? wal.notePendingUploadCheck(row, reason: result.detail)
+            }
+        }
+        let display = await reconcile(runId: taskId, drive: drive, journal: journal, wal: wal)
+        let reportedActions = Set(transaction.entries.map(\.actionId))
+        let transactionPending = Set(transaction.entries.filter { $0.outcome == "uncertain" }.map(\.actionId))
+        let displayPending = display.entries.filter { $0.outcome == "uncertain" && !transactionPending.contains($0.actionId) }
+        let stillPending = Set(displayPending.map(\.actionId))
+        let entries = transaction.entries.filter { !stillPending.contains($0.actionId) }
+            + displayPending + display.entries.filter { $0.outcome != "uncertain" && !reportedActions.contains($0.actionId) }
+        return ReconcileReport(
+            confirmedApplied: entries.filter { $0.outcome == "applied" }.count,
+            confirmedNotApplied: entries.filter { $0.outcome == "not_applied" }.count,
+            confirmedReverted: entries.filter { $0.outcome == "reverted" }.count,
+            stillUncertain: entries.filter { $0.outcome == "uncertain" }.count,
+            entries: entries
+        )
+    }
+
     /// 同步核实 `ReversibleWalStore` 中处于 `prepared` / `uncertain` / `undo_prepared` 的可逆事务行。
     // A path and matching bytes do not identify the writer after an interrupted upload.
     private static func lacksUploadCreationProof(operation: String, drive: any CloudDrive) -> Bool {
@@ -197,6 +286,8 @@ public enum JournalReconciler {
         guard !pending.isEmpty else { return preliminary }
         var applied = preliminary.confirmedApplied, notApplied = preliminary.confirmedNotApplied, reverted = 0, still = 0
         var entries = preliminary.entries.filter { $0.outcome != "uncertain" }
+        let forwardDetails = Dictionary(preliminary.entries.filter { $0.outcome == "uncertain" }.map { ($0.id, $0) },
+                                        uniquingKeysWith: { first, _ in first })
         for row in pending {
             guard row.accountId == drive.accountId else {
                 still += 1
@@ -205,8 +296,12 @@ public enum JournalReconciler {
             }
             if row.mayStillComplete == true && (row.state == "prepared" || row.state == "uncertain") {
                 still += 1
-                entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation, outcome: "uncertain",
-                    detail: "已受理操作的身份或结果尚未确认，保留待核实状态"))
+                if let pendingResult = forwardDetails[row.id] {
+                    entries.append(pendingResult)
+                } else {
+                    entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation,
+                        outcome: "uncertain", detail: "操作结果尚未确认，保留待核实状态"))
+                }
                 continue
             }
             let beforeList = row.before != nil ? (try? await drive.list(folderId: row.before!.parent)) : nil
@@ -527,7 +622,27 @@ public enum JournalReconciler {
             if outcome == "not_applied", row.mayStillComplete == true && !backgroundFailed { outcome = nil }
             guard !Task.isCancelled else { unresolved(row, "自动核实已取消，未改写日志"); continue }
             guard let outcome else {
-                unresolved(row, "身份、内容或位置证据不足／存在冲突，保留待核实状态"); continue
+                if row.operation == "upload" {
+                    if target.isEmpty {
+                        unresolved(row, "上传尚未核实，目标目录暂未看到该文件")
+                    } else if !targetId.isEmpty && target.first?.fileId != targetId {
+                        unresolved(row, "目标目录的同名文件 ID 与上传回执不同")
+                    } else if let entry = target.first, entry.fileName != after.name || entry.isDir {
+                        unresolved(row, "云盘目标的文件名或类型与预期不符")
+                    } else if let entry = target.first, entry.size != after.size {
+                        unresolved(row, "云盘文件大小为 \(entry.size) 字节，预期 \(after.size) 字节")
+                    } else if let entry = target.first, let expected = after.contentMD5,
+                              let actual = await md5(entry, parent: after.parent), actual != expected {
+                        unresolved(row, "云盘文件 MD5 与上传内容不一致")
+                    } else if targetId.isEmpty {
+                        unresolved(row, "日志缺少可核对的上传回执 ID，现有文件的归属仍待确认")
+                    } else {
+                        unresolved(row, "文件 ID 已匹配，仍缺少可核验的内容摘要或版本信息")
+                    }
+                } else {
+                    unresolved(row, "身份、内容或位置证据不足／存在冲突，保留待核实状态")
+                }
+                continue
             }
             do {
                 // 读取期间若其他收口已更改该行，绝不覆盖其终态。

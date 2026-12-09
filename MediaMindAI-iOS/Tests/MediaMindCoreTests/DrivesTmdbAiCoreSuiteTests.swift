@@ -52,6 +52,42 @@ private final class GuangyaRefusalProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
+private final class Pan123UploadRefusalProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host?.hasSuffix(".pan123-upload.test") == true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, let host = url.host else { return }
+        let response: (Int, String)
+        switch url.path {
+        case "/file/list/new":
+            response = (200, #"{"code":0,"data":{"InfoList":[]}}"#)
+        case "/file/upload_request" where host == "initial.pan123-upload.test":
+            response = (429, "")
+        case "/file/upload_request":
+            response = (200, #"{"code":0,"data":{"Bucket":"fake","Key":"file","StorageNode":"node","UploadId":"session","FileId":123,"SliceSize":3}}"#)
+        case "/file/s3_upload_object/auth":
+            response = (200, #"{"code":0,"data":{"presignedUrls":{"1":"https://complete.pan123-upload.test/storage"}}}"#)
+        case "/storage" where request.httpMethod == "PUT":
+            response = (200, "")
+        case "/file/upload_complete/v2":
+            response = (429, "")
+        default:
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        guard let http = HTTPURLResponse(url: url, statusCode: response.0, httpVersion: "HTTP/1.1", headerFields: nil) else { return }
+        client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(response.1.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 private final class WebDAVUploadWireProtocol: URLProtocol, @unchecked Sendable {
     static let filePath = "/dav/Season%2001/%E7%AC%AC%201%20%E9%9B%86%20100%25.nfo"
     private static let lock = NSLock()
@@ -211,6 +247,28 @@ private final class GuangyaUploadWireProtocol: URLProtocol, @unchecked Sendable 
 }
 
 final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
+    func testPan123OnlyInitialUploadRefusalCanBeMarkedNotApplied() async throws {
+        for (scenario, state) in [("initial", "not_applied"), ("complete", "uncertain")] {
+            let host = "\(scenario).pan123-upload.test"
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [Pan123UploadRefusalProtocol.self]
+            let session = URLSession(configuration: config)
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { session.invalidateAndCancel(); try? FileManager.default.removeItem(at: url) }
+            let drive = Pan123Drive(accountId: host, token: "test", session: session,
+                                    apiBase: "https://\(host)/", pageSleepMs: 0)
+            let wal = ReversibleWalStore(storageURL: url)
+            let tx = ReversibleTransaction(taskId: "limited", drive: drive, wal: wal)
+            do {
+                _ = try await tx.upload(action: "poster", parent: "0", name: "poster.jpg") { Data("abc".utf8) }
+                XCTFail("限流响应必须交给执行引擎处理")
+            } catch DriveError.rateLimited(let code, _) {
+                XCTAssertEqual(code, 429)
+            } catch { XCTFail("应保留驱动限流语义：\(error)") }
+            XCTAssertEqual(wal.find(taskId: "limited", actionId: "poster")?.state, state)
+        }
+    }
+
 
     private func exerciseWebDAVUpload(_ scenario: String) async throws -> (
         created: Bool?, row: ReversibleWalRecord, requests: [String], metrics: String

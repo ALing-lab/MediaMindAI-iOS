@@ -686,6 +686,60 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
         XCTAssertTrue(wal.hasUncertain(taskId: "interrupted"))
     }
 
+    @MainActor
+    func testPendingPosterCanBeKeptWithoutClaimingItForUndo() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let journalURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: journalURL)
+        }
+        let wal = ReversibleWalStore(storageURL: url)
+        let journal = OperationJournal(storageURL: journalURL)
+        let drive = InMemoryCloudDrive()
+        let data = Data("abc".utf8)
+        let digest = "900150983cd24fb0d6963f7d28e17f72"
+        let fileId = drive.seedFile(id: "foreign", parentId: "0", name: "poster.jpg", size: 3,
+                                  contentHash: digest, hashAlgorithm: "MD5", data: data)
+        let row = try wal.prepare(taskId: "poster-resume", accountId: drive.accountId, actionId: "poster", operation: "upload",
+            before: nil, after: RemoteSnapshot(id: "receipt", parent: "0", name: "poster.jpg", directory: false,
+                                               size: 3, contentMD5: digest))
+        try wal.change(row, state: "uncertain", mayStillComplete: true)
+        let display = journal.prepare(runId: row.taskId, actionId: row.actionId, op: "artwork", fileId: nil,
+                                     parentId: "0", destParentId: "0", oldName: "", newName: "poster.jpg")
+        journal.markUncertain(rowId: display.id, error: "上传结果待核实")
+
+        let report = await JournalReconciler.reconcileTask(taskId: row.taskId, drive: drive, journal: journal, wal: wal)
+        XCTAssertEqual(report.confirmedApplied, 0)
+        XCTAssertEqual(report.stillUncertain, 1)
+        XCTAssertTrue(report.entries.first?.detail.contains("ID 与上传回执不同") == true)
+        XCTAssertEqual(journal.rows(forRunId: row.taskId).first?.status, .uncertain)
+        let reloadedRecord = ReversibleWalStore(storageURL: url).find(taskId: row.taskId, actionId: row.actionId)
+        XCTAssertEqual(reloadedRecord?.error, report.entries.first?.detail)
+        XCTAssertEqual(reloadedRecord?.after?.id, "receipt")
+        XCTAssertEqual(reloadedRecord?.state, "uncertain")
+
+        let pending = try XCTUnwrap(wal.find(taskId: row.taskId, actionId: row.actionId))
+        drive.mutateNodeForTest(id: fileId) { $0.contentHash = String(repeating: "f", count: 32) }
+        do {
+            try await JournalReconciler.keepExistingUpload(pending, drive: drive, journal: journal, wal: wal)
+            XCTFail("有明确摘要冲突时不能跳过")
+        } catch let DriveError.invalidInput(message) {
+            XCTAssertTrue(message.contains("摘要不一致"))
+        } catch { XCTFail("应明确表达摘要冲突：\(error)") }
+        XCTAssertTrue(wal.hasUncertain(taskId: row.taskId))
+        drive.mutateNodeForTest(id: fileId) { $0.contentHash = digest }
+
+        try await JournalReconciler.keepExistingUpload(pending, drive: drive, journal: journal, wal: wal)
+        XCTAssertFalse(wal.hasUncertain(taskId: row.taskId))
+        XCTAssertEqual(wal.find(taskId: row.taskId, actionId: row.actionId)?.state, "skipped")
+        XCTAssertEqual(journal.rows(forRunId: row.taskId).first?.status, .skipped)
+        try await ReversibleTransaction(taskId: row.taskId, drive: drive, wal: wal).undo()
+        XCTAssertEqual(drive.node(id: fileId)?.data, data)
+        XCTAssertEqual(drive.moveCallsForTest, 0)
+        XCTAssertTrue(drive.trashedIds.isEmpty)
+    }
+
     func testTruncatedUploadRemainsUncertain() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("upload-wal-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: url) }

@@ -1,6 +1,11 @@
 import Foundation
 import CryptoKit
 
+/// An explicit rejection of the first upload request, before a file or session was accepted.
+struct Pan123UploadRequestRefused: Error, Sendable {
+    let cause: DriveError
+}
+
 /// 123 云盘驱动（1:1 逐行复刻自 Android `Pan123Client.kt` + `Pan123Drive.kt` + `Models.kt`）。
 /// - 根目录 ID 为 `"0"`，ID 为十进制整型字符串且稳定（改名/移动不变）。
 /// - 统一请求头 `platform: open_platform`、`app-version: 3`、桌面端 UA。
@@ -397,19 +402,29 @@ public final class Pan123Drive: CloudDrive, @unchecked Sendable {
     public func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt {
         let pid = try requireId(parentId, fallback: "0")
         let md5 = Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        let reqRes = try await request(
-            path: "file/upload_request",
-            method: "POST",
-            body: [
-                "driveId": 0,
-                "duplicate": 0,
-                "etag": md5,
-                "fileName": name,
-                "parentFileId": pid,
-                "size": data.count,
-                "type": 0,
-            ]
-        )
+        let reqRes: ApiResult
+        do {
+            reqRes = try await request(
+                path: "file/upload_request",
+                method: "POST",
+                body: [
+                    "driveId": 0,
+                    "duplicate": 0,
+                    "etag": md5,
+                    "fileName": name,
+                    "parentFileId": pid,
+                    "size": data.count,
+                    "type": 0,
+                ]
+            )
+        } catch let error as DriveError {
+            switch error {
+            case .rateLimited, .unauthorized:
+                throw Pan123UploadRequestRefused(cause: error)
+            default:
+                throw error
+            }
+        }
         guard let ud = reqRes.data as? [String: Any] else {
             throw DriveError.api(code: -1, message: "123 上传初始化返回为空")
         }

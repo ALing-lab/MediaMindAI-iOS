@@ -78,6 +78,11 @@ public struct CompletedTaskDetailScreen: View {
         ReversibleWalStore.shared.rows(taskId: run.id)
     }
 
+    private var pendingUploads: [ReversibleWalRecord] {
+        guard run.status != "running" else { return [] }
+        return walRows.filter { $0.operation == "upload" && ["prepared", "uncertain"].contains($0.state) }
+    }
+
     private var hasRollbackable: Bool {
         OperationJournal.shared.hasRollbackableRows(runId: run.id)
             || walRows.contains(where: { $0.state == "applied" })
@@ -151,6 +156,24 @@ public struct CompletedTaskDetailScreen: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         fallbackSummaryCard
+                    }
+
+                    if !pendingUploads.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label("上传待核实", systemImage: "exclamationmark.triangle")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(MMTheme.accent)
+                            ForEach(pendingUploads) { upload in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(upload.after?.name ?? "素材文件").font(.footnote.weight(.medium))
+                                    Text(upload.error ?? "尚无核实详情，请在任务中心核实云端状态。")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
                     }
 
                     // 错误摘要（若有）

@@ -21,6 +21,8 @@ public struct TasksTabView: View {
     @State private var journal = OperationJournal.shared
     @State private var reconcileHint: String?
     @State private var reconciling = false
+    @State private var pendingReconcileReasons: [String: String] = [:]
+    @State private var keepUploadChoice: ReversibleWalRecord?
     @State private var showStopConfirm = false
     @State private var stoppingRun: TaskRun? = nil
     @State private var pendingDeleteRun: TaskRun? = nil
@@ -239,6 +241,12 @@ public struct TasksTabView: View {
                 let rows = ReversibleWalStore.shared.rows(taskId: control.taskId)
                 let names = control.unverifiedAssetIds.map { id in rows.first(where: { $0.id == id })?.after?.name ?? id }
                 Text("以下旧素材缺少内容摘要，可能包含后续修改。确认后只将当前素材移动到可恢复的撤销保留区，不删除：\n" + names.joined(separator: "\n"))
+            }
+            .alert("保留云盘上的素材？", isPresented: Binding(get: { keepUploadChoice != nil }, set: { if !$0 { keepUploadChoice = nil } }), presenting: keepUploadChoice) { row in
+                Button("保留并跳过") { Task { await keepUpload(row) } }
+                Button("取消", role: .cancel) { keepUploadChoice = nil }
+            } message: { row in
+                Text("将再次检查 \(row.after?.name ?? "此文件")。确认后，该上传项记为跳过。云盘文件留在原位，本次撤销也会保留它。")
             }
             .alert("停止当前任务？", isPresented: $showStopConfirm) {
                 Button("停止并保留已完成项") {
@@ -560,6 +568,8 @@ public struct TasksTabView: View {
     }
 
     private func continuePaused(_ run: TaskRun, plan: ScrapePlan, drive: any CloudDrive) {
+        let run = settleKeptUploads(run)
+        guard run.status == "paused" else { return }
         guard let captured = run.executionSnapshot else {
             reconcileHint = "旧任务缺少执行范围，不能自动扩大续跑；请重新扫描确认"
             return
@@ -572,11 +582,83 @@ public struct TasksTabView: View {
         // 父尝试仅在引擎实际启动重试时收口；排队或启动失败不提前改写暂停状态。
     }
 
+    private func taskNeedsReconciliation(_ runId: String) -> Bool {
+        ReversibleWalStore.shared.hasUncertain(taskId: runId)
+            || journal.uncertainRows().contains { $0.runId == runId }
+    }
+
+    private func settleKeptUploads(_ run: TaskRun) -> TaskRun {
+        guard var snapshot = run.executionSnapshot else { return run }
+        let kept = Set(ReversibleWalStore.shared.rows(taskId: run.id).filter {
+            $0.accountId == run.accountId && $0.operation == "upload" && $0.state == "skipped"
+                && $0.before == nil && $0.error == "已存在，未覆盖"
+        }.map(\.actionId))
+        var updated = run
+        for index in snapshot.actions.indices where !snapshot.actions[index].done && kept.contains(snapshot.actions[index].id) {
+            if let previousError = snapshot.actions[index].error {
+                if let errorIndex = updated.errors.firstIndex(of: previousError) {
+                    updated.errors.remove(at: errorIndex)
+                }
+                updated.failed = max(0, updated.failed - 1)
+            } else {
+                updated.completed = min(updated.completed + 1, updated.total)
+            }
+            updated.succeeded += 1
+            snapshot.actions[index].done = true
+            snapshot.actions[index].error = nil
+            snapshot.actions[index].note = "已存在，未覆盖"
+        }
+        guard updated.succeeded != run.succeeded else { return run }
+        updated.executionSnapshot = snapshot
+        if updated.completed == updated.total && updated.failed == 0 && !taskNeedsReconciliation(run.id) {
+            updated.status = "done"
+            updated.finishedAt = Date()
+            updated.message = "已完成，保留现有素材"
+        }
+        store.saveTask(updated)
+        return updated
+    }
+
+    private func visibleUploadCandidate(_ run: TaskRun) -> ReversibleWalRecord? {
+        guard ProviderKind(rawValue: run.provider) == .p123, let snapshot = run.executionSnapshot else { return nil }
+        let onlyMissing = Set(snapshot.actions.filter { $0.op == "artwork" && !$0.replaceExisting }.map(\.id))
+        let rows = ReversibleWalStore.shared.rows(taskId: run.id)
+        return rows.first { row in
+            row.operation == "upload" && row.state == "uncertain" && row.mayStillComplete == true
+                && row.backgroundTaskId == nil && row.before == nil && row.after != nil && onlyMissing.contains(row.actionId)
+                && !rows.contains { $0.actionId == row.actionId + ":backup" }
+        }
+    }
+
+    private func keepUpload(_ row: ReversibleWalRecord) async {
+        guard !reconciling, !engine.isRollingBack, !engine.isRunning,
+              let run = store.tasks.first(where: { $0.id == row.taskId && $0.status == "paused" }),
+              visibleUploadCandidate(run)?.id == row.id,
+              let account = AccountStore.shared.get(id: row.accountId),
+              let drive = try? AccountStore.shared.buildDrive(for: account) else {
+            reconcileHint = "任务或账号状态已变化，请重新核实"
+            return
+        }
+        reconciling = true
+        defer { reconciling = false }
+        do {
+            try await JournalReconciler.keepExistingUpload(row, drive: drive)
+            if let current = store.tasks.first(where: { $0.id == run.id && $0.status == "paused" }) {
+                _ = settleKeptUploads(current)
+            }
+            pendingReconcileReasons.removeValue(forKey: row.taskId)
+            reconcileHint = "已保留 \(row.after?.name ?? "现有素材")，此项记为跳过"
+        } catch {
+            reconcileHint = error.localizedDescription
+        }
+    }
+
     private func pausedTaskCard(_ run: TaskRun) -> some View {
         let linkedPlan = store.plans.first(where: { $0.id == run.planId })
         let fileCount = uniqueVideoCount(in: run.executionSnapshot) ?? 0
         let folderCount = run.executionSnapshot?.groups.count ?? 0
         let hasScrape = run.executionSnapshot?.actions.contains(where: { $0.op == "artwork" && $0.selected }) ?? false
+        let needsReconcile = taskNeedsReconciliation(run.id)
 
         return VStack(alignment: .leading, spacing: 10) {
             NavigationLink {
@@ -617,6 +699,17 @@ public struct TasksTabView: View {
             }
             .buttonStyle(.plain)
 
+            if needsReconcile, let reason = pendingReconcileReasons[run.id] ?? run.errors.last {
+                Text(reason).font(.footnote).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let upload = visibleUploadCandidate(run) {
+                Button("保留现有素材并跳过") { keepUploadChoice = upload }
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(MMTheme.accent)
+                    .disabled(reconciling || engine.isRunning || engine.isRollingBack)
+            }
+
             HStack {
                 Button {
                     var stopped = run
@@ -643,9 +736,18 @@ public struct TasksTabView: View {
                         reconcileHint = "找不到原计划或云盘账号，无法继续任务"
                         return
                     }
-                    continuePaused(run, plan: pausedPlan, drive: drive)
+                    if needsReconcile {
+                        Task {
+                            await runReconcile(taskId: run.id)
+                            guard !taskNeedsReconciliation(run.id),
+                                  let current = store.tasks.first(where: { $0.id == run.id && $0.status == "paused" }) else { return }
+                            continuePaused(current, plan: pausedPlan, drive: drive)
+                        }
+                    } else {
+                        continuePaused(run, plan: pausedPlan, drive: drive)
+                    }
                 } label: {
-                    Text("继续任务")
+                    Text(needsReconcile ? "核实后继续" : "继续任务")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 18)
@@ -653,6 +755,7 @@ public struct TasksTabView: View {
                         .background(MMTheme.accent, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .disabled(reconciling)
             }
 
             cardFooterRow(fileCount: fileCount, folderCount: folderCount, extraCount: nil, date: run.startedAt)
@@ -951,7 +1054,8 @@ public struct TasksTabView: View {
         return f
     }()
 
-    private func runReconcile() async {
+    private func runReconcile(taskId: String? = nil) async {
+        guard !reconciling else { return }
         reconciling = true
         defer { reconciling = false }
         var driveCache: [String: any CloudDrive] = [:]
@@ -968,35 +1072,31 @@ public struct TasksTabView: View {
 
         let taskAccountById = Dictionary(store.tasks.map { ($0.id, $0.accountId) }, uniquingKeysWith: { _, last in last })
         let uncertainJournal = journal.uncertainRows()
-        let runIds = Array(Set(uncertainJournal.map { $0.runId }))
+        let uncertainWal = ReversibleWalStore.shared.uncertainRecords()
+        let runIds = Set(uncertainJournal.map(\.runId)).union(uncertainWal.map(\.taskId))
+            .filter { taskId == nil || taskId == $0 }.sorted()
         var applied = 0, notApplied = 0, reverted = 0, still = 0, missingAcct = 0
         for rid in runIds {
-            let acctId = taskAccountById[rid] ?? ""
-            guard let drive = resolveDrive(accountId: acctId) else {
-                missingAcct += uncertainJournal.filter { $0.runId == rid }.count
+            let transactions = uncertainWal.filter { $0.taskId == rid }
+            let display = uncertainJournal.filter { $0.runId == rid }
+            let accountId = transactions.first(where: { !$0.accountId.isEmpty })?.accountId ?? taskAccountById[rid] ?? ""
+            guard let drive = resolveDrive(accountId: accountId) else {
+                missingAcct += Set(transactions.map(\.actionId)).union(display.map(\.actionId)).count
+                pendingReconcileReasons[rid] = "所属网盘账号不可用，请检查账号"
                 continue
             }
-            let rep = await JournalReconciler.reconcile(runId: rid, drive: drive)
-            applied += rep.confirmedApplied
-            notApplied += rep.confirmedNotApplied
-            reverted += rep.confirmedReverted
-            still += rep.stillUncertain
-        }
-
-        let uncertainWal = ReversibleWalStore.shared.uncertainRecords()
-        let walTaskIds = Array(Set(uncertainWal.map(\.taskId)))
-        for tid in walTaskIds {
-            let acctId = uncertainWal.first(where: { $0.taskId == tid && !$0.accountId.isEmpty })?.accountId
-                ?? taskAccountById[tid] ?? ""
-            guard let drive = resolveDrive(accountId: acctId) else {
-                missingAcct += uncertainWal.filter { $0.taskId == tid }.count
-                continue
+            let report = await JournalReconciler.reconcileTask(taskId: rid, drive: drive)
+            applied += report.confirmedApplied
+            notApplied += report.confirmedNotApplied
+            reverted += report.confirmedReverted
+            still += report.stillUncertain
+            if let pending = report.entries.first(where: { $0.outcome == "uncertain" }) {
+                let name = transactions.first(where: { $0.actionId == pending.actionId })?.after?.name
+                    ?? display.first(where: { $0.actionId == pending.actionId })?.newName
+                pendingReconcileReasons[rid] = [name, pending.detail].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+            } else {
+                pendingReconcileReasons.removeValue(forKey: rid)
             }
-            let rep = await JournalReconciler.reconcileReversibleWal(taskId: tid, drive: drive)
-            applied += rep.confirmedApplied
-            notApplied += rep.confirmedNotApplied
-            reverted += rep.confirmedReverted
-            still += rep.stillUncertain
         }
         still += missingAcct
         let missingNote = missingAcct > 0 ? "（其中 \(missingAcct) 条所属账号不可用）" : ""

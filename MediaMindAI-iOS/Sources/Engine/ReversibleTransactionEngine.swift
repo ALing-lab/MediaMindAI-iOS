@@ -385,6 +385,31 @@ public final class ReversibleWalStore: @unchecked Sendable {
         return true
     }
 
+    /// Preserve the last manual check reason without changing any upload evidence or state.
+    func notePendingUploadCheck(_ observed: ReversibleWalRecord, reason: String) throws {
+        lock.lock(); defer { lock.unlock() }
+        guard let current = records.first(where: { $0.id == observed.id }), current == observed,
+              current.operation == "upload", ["prepared", "uncertain"].contains(current.state),
+              current.error != reason else { return }
+        try update(current) { $0.error = reason }
+    }
+
+    /// A user can leave an existing file in place without claiming it as an applied upload.
+    func skipVerifiedExistingUpload(_ observed: ReversibleWalRecord) throws {
+        lock.lock(); defer { lock.unlock() }
+        guard let current = records.first(where: { $0.id == observed.id }), current == observed,
+              current.operation == "upload", current.state == "uncertain", current.before == nil,
+              current.mayStillComplete == true, current.backgroundTaskId == nil,
+              !records.contains(where: { $0.taskId == current.taskId && $0.actionId == current.actionId + ":backup" }) else {
+            throw DriveError.invalidInput("上传记录已变化，请重新核实")
+        }
+        try update(current) {
+            $0.state = "skipped"
+            $0.error = "已存在，未覆盖"
+            $0.mayStillComplete = false
+        }
+    }
+
     public func prepareUndo(_ rec: ReversibleWalRecord, destination: RemoteSnapshot, preserving: Bool) throws {
         try update(rec) {
             $0.state = "undo_prepared"
@@ -556,6 +581,9 @@ public final class ReversibleTransaction: @unchecked Sendable {
             }
             try wal.change(row, state: "applied", after: after)
             return after.id
+        } catch let refusal as Pan123UploadRequestRefused where !blockReturned && row.operation == "upload" && drive.kind == .p123 {
+            try wal.change(row, state: "not_applied", error: refusal.cause.localizedDescription)
+            throw refusal.cause
         } catch is CancellationError {
             try? wal.change(row, state: "uncertain", after: receiptSnapshot,
                 error: "请求中断，需核实远端状态", mayStillComplete: blockReturned ? true : nil)
@@ -869,9 +897,14 @@ public final class ReversibleTransaction: @unchecked Sendable {
             if observed == nil {
                 observed = try await drive.uniqueEntry(parentId: parent, name: name)
             }
-            guard let entry = observed, entry.fileName == name, !entry.isDir,
-                  fileId == nil || entry.fileId == fileId else {
-                throw DriveError.invalidInput("上传结果待核实")
+            guard let entry = observed else {
+                throw DriveError.invalidInput("上传已返回，但目标目录暂未找到该文件，保留待核实")
+            }
+            guard entry.fileName == name, !entry.isDir else {
+                throw DriveError.invalidInput("上传后的文件名称或类型与计划不符，保留待核实")
+            }
+            guard fileId == nil || entry.fileId == fileId else {
+                throw DriveError.invalidInput("目标目录的同名文件 ID 与上传回执不同，保留待核实")
             }
             return RemoteSnapshot.from(entry, parent: parent)
         })
