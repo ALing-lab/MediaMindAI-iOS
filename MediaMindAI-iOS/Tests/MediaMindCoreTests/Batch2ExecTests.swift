@@ -180,6 +180,7 @@ final class Batch2ExecTests: XCTestCase {
 
         let reloaded = PlanAndTaskStore(storageURL: dir)
         XCTAssertEqual(reloaded.tasks.first?.queuedItemId, "queued")
+        XCTAssertEqual(reloaded.tasks.first?.status, "paused", "重启后遗留的 running 必须可核实、可续跑")
         XCTAssertEqual(reloaded.tasks.first?.executionSnapshot?.id, plan.id)
         XCTAssertEqual(reloaded.tasks.first?.executionSnapshot?.actions.first?.artworkRenderConfig, config)
         XCTAssertEqual(reloaded.plans.first?.submittedActionIds, ["artwork-a"])
@@ -673,6 +674,12 @@ final class Batch2ExecTests: XCTestCase {
             let runId = try XCTUnwrap(engine.currentRun?.id)
             let entered = await waitForRecoveryState { await readGate.isEntered }
             XCTAssertTrue(entered, "the verification response must be held before requesting stop")
+            await engine.waitForAttemptToFinish("unrelated-paused-attempt")
+            var waiterFinished = false
+            let waiter = Task { @MainActor in
+                await engine.waitForAttemptToFinish(runId)
+                waiterFinished = true
+            }
             let readsBeforeManualCheck = drive.verificationReads
             let pendingWal = ReversibleWalStore.shared.uncertainRecords().filter { $0.taskId == runId }
             let manualWal = await JournalReconciler.reconcileReversibleWal(taskId: runId, drive: drive)
@@ -684,12 +691,15 @@ final class Batch2ExecTests: XCTestCase {
             XCTAssertEqual(manualJournal.confirmedApplied, 0)
             XCTAssertEqual(manualJournal.confirmedNotApplied, 0)
             XCTAssertEqual(drive.verificationReads, readsBeforeManualCheck, "manual verification cannot inspect an active run's in-flight requests")
+            XCTAssertFalse(waiterFinished)
             for row in pendingWal {
                 XCTAssertEqual(ReversibleWalStore.shared.find(taskId: runId, actionId: row.actionId)?.state, row.state)
             }
             engine.stop()
             await readGate.release()
             let run = try await finishRecoveryRun(runId)
+            await waiter.value
+            XCTAssertTrue(waiterFinished)
             XCTAssertEqual(run.status, "stopped")
             XCTAssertEqual(run.completed, 1); XCTAssertEqual(run.succeeded, 1); XCTAssertEqual(run.failed, 0)
             if batch {

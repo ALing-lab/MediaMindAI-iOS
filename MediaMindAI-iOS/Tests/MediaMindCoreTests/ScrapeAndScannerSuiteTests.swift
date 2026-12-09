@@ -748,15 +748,15 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         defer { AppSettings.shared.policies = previous }
         var defaults = DefaultPolicies()
         defaults.renameFiles = false
-        defaults.adaptiveDirectory = true
-        defaults.adaptiveTargetDirId = "library"
-        defaults.adaptiveTargetDirPath = "/测试目标库"
         AppSettings.shared.policies = defaults
 
         let root = PlanRoot(folderId: "root", name: "影视", parentId: "0")
         let folder = CloudEntry(fileId: "show", fileName: "Show", isDir: true, parentFileId: "root")
         let file = CloudEntry(fileId: "manual-video", fileName: "Show.S01E01.mkv", isDir: false, size: 100, parentFileId: "show", etag: "unchanged")
         let drive = MockScrapeDrive(tree: ["root": [folder], "show": [file]])
+        let previousTarget = AppSettings.shared.archiveTargets[drive.accountId]
+        AppSettings.shared.setArchiveTarget(.init(folderId: "library", displayPath: "/测试目标库"), for: drive.accountId)
+        defer { AppSettings.shared.setArchiveTarget(previousTarget, for: drive.accountId) }
         let provider = MockScannerTmdb(movies: [:], shows: ["show": MatchInfo(kind: "tv", id: 777, title: "Show")], seasonCounts: [:])
         _ = try await ScanPlanUpdater.scan(roots: [root], drive: drive, store: store, tmdbProvider: provider, preflightTmdb: false)
         let original = try XCTUnwrap(store.pendingPlans.first)
@@ -812,6 +812,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         defaults.adaptiveDirectory = true
         defaults.adaptiveTargetDirId = "library"
         defaults.adaptiveTargetDirPath = "/目标库"
+        defaults.adaptiveTargetAccountId = "acct_1"
         let movie = MatchInfo(kind: "movie", id: 27205, title: "盗梦空间", year: "2010")
         let replacement = MatchInfo(kind: "movie", id: 100, title: "另一部电影", year: "2011")
         let provider = MockScannerTmdb(movies: ["inception": movie], shows: [:], seasonCounts: [:])
@@ -846,6 +847,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         defaults.adaptiveDirectory = true
         defaults.adaptiveTargetDirId = "library"
         defaults.adaptiveTargetDirPath = "/目标库"
+        defaults.adaptiveTargetAccountId = "acct_1"
         var plan = makeSamplePlan(fileOperation: "unmatched")
         plan.policySnapshot = .capture(defaults: defaults)
         plan.actions.removeLast()
@@ -874,17 +876,70 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertEqual(prepared.actionIds, [category.id, workFolder.id, move.id])
     }
 
+    @MainActor
+    func testArchiveDirectoriesPersistPerAccountAndRejectForeignOrLegacyActions() async throws {
+        let suite = "archive-accounts-\(UUID().uuidString)"
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(defaults: prefs)
+        var legacy = DefaultPolicies()
+        legacy.adaptiveDirectory = true
+        legacy.adaptiveTargetDirId = "library"
+        legacy.adaptiveTargetDirPath = "/旧目标库"
+        settings.policies = legacy
+        let targetA = ArchiveTargetDirectory(folderId: "library", displayPath: "/A 的媒体库")
+        let targetB = ArchiveTargetDirectory(folderId: "library", displayPath: "/B 的媒体库")
+        settings.setArchiveTarget(targetA, for: "account-a")
+        XCTAssertFalse(AppSettings(defaults: prefs).policies(for: "acct_1").adaptiveDirectory)
+        settings.setArchiveTarget(targetB, for: "acct_1")
+        let reloaded = AppSettings(defaults: prefs)
+        XCTAssertEqual(reloaded.archiveTargets["account-a"], targetA)
+        XCTAssertEqual(reloaded.archiveTargets["acct_1"], targetB)
+        let policiesA = reloaded.policies(for: "account-a")
+        let policiesB = reloaded.policies(for: "acct_1")
+        let legacyOverride = PolicyOverride(adaptiveTargetDirId: "library", adaptiveTargetDirPath: "/A 的媒体库")
+        XCTAssertFalse(policiesB.applying(legacyOverride).hasArchiveTarget(for: "acct_1"))
+
+        var plan = makeSamplePlan()
+        plan.scanParents = ["f1": "inbox"]
+        let category = CloudEntry(fileId: "movies", fileName: "电影", isDir: true, parentFileId: "library")
+        let driveB = MockScrapeDrive(tree: ["library": [category]], accountId: plan.accountId)
+        let rejected = await AdaptiveDirectoryPlanner.apply(plan: plan, policies: policiesA, drive: driveB)
+        XCTAssertFalse(rejected.actions.contains(where: AdaptiveDirectoryPlanner.isManagedArchiveAction))
+        let rejectedLegacy = await AdaptiveDirectoryPlanner.apply(plan: plan, policies: legacy, drive: driveB)
+        XCTAssertFalse(rejectedLegacy.actions.contains(where: AdaptiveDirectoryPlanner.isManagedArchiveAction))
+
+        let archived = await AdaptiveDirectoryPlanner.apply(plan: plan, policies: policiesB, drive: driveB)
+        let move = try XCTUnwrap(archived.actions.first { $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove })
+        XCTAssertEqual(move.archiveTargetAccountId, driveB.accountId)
+        XCTAssertTrue(move.destLabel?.hasPrefix("B 的媒体库/") == true)
+        XCTAssertNoThrow(try ExecutionEngine.preparedExecution(plan: archived, actionIds: [move.id], appliedDirectoryIds: []))
+
+        var unsafe = archived
+        let index = try XCTUnwrap(unsafe.actions.firstIndex { $0.id == move.id })
+        for owner in [nil, "account-a"] as [String?] {
+            unsafe.actions[index].archiveTargetAccountId = owner
+            XCTAssertTrue(unsafe.hasUnverifiedArchiveActions)
+            XCTAssertThrowsError(try ExecutionEngine.preparedExecution(plan: unsafe, actionIds: [move.id], appliedDirectoryIds: []))
+        }
+        reloaded.setArchiveTarget(nil, for: "acct_1")
+        let afterClear = AppSettings(defaults: prefs)
+        XCTAssertFalse(afterClear.policies(for: "acct_1").adaptiveDirectory)
+        XCTAssertEqual(afterClear.archiveTargets["account-a"], targetA)
+    }
+
     func testAlreadyNamedFolderArchiveUsesScannedParentAndShowsLegacyPath() async throws {
         var defaults = DefaultPolicies()
         defaults.adaptiveDirectory = true
         defaults.adaptiveTargetDirId = "library"
         defaults.adaptiveTargetDirPath = "/目标库"
+        defaults.adaptiveTargetAccountId = "acct_1"
         var plan = makeSamplePlan()
         plan.actions = []
         plan.groups[0].folderNewName = nil
         plan.scanParents = ["f1": "inbox"]
         let category = CloudEntry(fileId: "category", fileName: "电影", isDir: true, parentFileId: "library")
-        let drive = MockScrapeDrive(tree: ["library": [category]])
+        let drive = MockScrapeDrive(tree: ["library": [category]], accountId: plan.accountId)
         let archive = await AdaptiveDirectoryPlanner.apply(plan: plan, policies: defaults, drive: drive)
         var move = try XCTUnwrap(archive.actions.first { $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove })
         XCTAssertEqual(move.parentId, "inbox")
@@ -1273,10 +1328,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let store = PlanAndTaskStore(storageURL: dir)
         let savedPolicies = AppSettings.shared.policies
         defer { AppSettings.shared.policies = savedPolicies }
-        var policies = DefaultPolicies()
-        policies.adaptiveDirectory = true
-        policies.adaptiveTargetDirId = "library-A"; policies.adaptiveTargetDirPath = "/A"
-        AppSettings.shared.policies = policies
+        AppSettings.shared.policies = DefaultPolicies()
         let folder = CloudEntry(fileId: "movie", fileName: "Inception", isDir: true, parentFileId: "source")
         let file = CloudEntry(fileId: "video", fileName: "Inception.2010.mkv", isDir: false, size: 100, parentFileId: "movie", etag: "unchanged")
         let otherFolder = CloudEntry(fileId: "other-movie", fileName: "Interstellar", isDir: true, parentFileId: "other-source")
@@ -1285,6 +1337,9 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let drive = MockScrapeDrive(tree: [
             "source": [folder], "movie": [file], "other-source": [otherFolder], "other-movie": [otherFile],
         ])
+        let previousTarget = AppSettings.shared.archiveTargets[drive.accountId]
+        AppSettings.shared.setArchiveTarget(.init(folderId: "library-A", displayPath: "/A"), for: drive.accountId)
+        defer { AppSettings.shared.setArchiveTarget(previousTarget, for: drive.accountId) }
         let provider = MockScannerTmdb(movies: [
             "inception": MatchInfo(kind: "movie", id: 27205, title: "盗梦空间", year: "2010"),
             "interstellar": MatchInfo(kind: "movie", id: 157336, title: "星际穿越", year: "2014"),
@@ -1316,8 +1371,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let dependent = try XCTUnwrap(missingAgain.actions.first { $0.destRef == rebuiltDirectory.id })
         let prepared = try ExecutionEngine.preparedExecution(plan: missingAgain, actionIds: [dependent.id], appliedDirectoryIds: directoryIds)
         XCTAssertTrue(prepared.actionIds.contains(oldDirectory.id))
-        policies.adaptiveTargetDirId = "library-B"; policies.adaptiveTargetDirPath = "/B"
-        AppSettings.shared.policies = policies
+        AppSettings.shared.setArchiveTarget(.init(folderId: "library-B", displayPath: "/B"), for: drive.accountId)
         let other = try await ScanPlanUpdater.scan(roots: [otherRoot], drive: drive, store: store,
             tmdbProvider: provider, preflightTmdb: false)
         XCTAssertEqual(other.policySnapshot?.defaults.adaptiveTargetDirId, "library-B")

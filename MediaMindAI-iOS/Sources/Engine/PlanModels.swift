@@ -211,6 +211,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
     public let metadataEpisode: Int?
     public internal(set) var replaceExisting: Bool
     public var folderPath: String?
+    public var archiveTargetAccountId: String?
 
     public init(
         id: String,
@@ -241,7 +242,8 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         folderPath: String? = nil,
         artworkUrlQuality: ImageQualityOption? = nil,
         artworkRenderConfig: ArtworkRenderConfig? = nil,
-        artworkScanState: ArtworkScanState? = nil
+        artworkScanState: ArtworkScanState? = nil,
+        archiveTargetAccountId: String? = nil
     ) {
         self.id = id
         self.op = op
@@ -261,6 +263,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         self.artworkUrl = artworkUrl
         self.artworkUrlQuality = artworkUrlQuality
         self.artworkScanState = artworkScanState
+        self.archiveTargetAccountId = archiveTargetAccountId
         self.artworkRenderConfig = artworkRenderConfig
         self.selected = selected
         self.enabled = enabled
@@ -276,7 +279,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, op, groupId, fileId, parentId, oldName, newName, destParentId, destRef, destLabel
         case kind, mediaKind, tmdbId, season, episode, artworkUrl, selected, enabled, blocked, done, error, note
-        case metadataSeason, metadataEpisode, replaceExisting, folderPath, artworkUrlQuality, artworkRenderConfig, artworkScanState
+        case metadataSeason, metadataEpisode, replaceExisting, folderPath, artworkUrlQuality, artworkRenderConfig, artworkScanState, archiveTargetAccountId
     }
 
     public init(from decoder: Decoder) throws {
@@ -299,6 +302,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         self.artworkUrl = try c.decodeIfPresent(String.self, forKey: .artworkUrl)
         self.artworkUrlQuality = try c.decodeIfPresent(ImageQualityOption.self, forKey: .artworkUrlQuality)
         self.artworkScanState = try c.decodeIfPresent(ArtworkScanState.self, forKey: .artworkScanState)
+        self.archiveTargetAccountId = try c.decodeIfPresent(String.self, forKey: .archiveTargetAccountId)
         self.artworkRenderConfig = try c.decodeIfPresent(ArtworkRenderConfig.self, forKey: .artworkRenderConfig)
         self.selected = try c.decodeIfPresent(Bool.self, forKey: .selected) ?? true
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
@@ -327,9 +331,10 @@ public struct PlanPolicySnapshot: Codable, Hashable, Sendable {
         self.fullFileSeparator = fullFileSeparator
     }
 
-    public static func capture(defaults: DefaultPolicies? = nil) -> Self {
+    public static func capture(defaults: DefaultPolicies? = nil, accountId: String? = nil) -> Self {
         let settings = AppSettings.shared
-        return Self(defaults: defaults ?? settings.policies, nfoFields: settings.nfoFields)
+        return Self(defaults: defaults ?? accountId.map { settings.policies(for: $0) } ?? settings.policies,
+                    nfoFields: settings.nfoFields)
     }
 
     func applying(_ legacyTaskPolicy: PolicyOverride?) -> Self {
@@ -370,7 +375,11 @@ public struct ScrapePlan: Identifiable, Codable, Sendable {
 
     var hasConfiguredArchiveTarget: Bool {
         guard let defaults = policySnapshot?.defaults.applying(taskPolicy) else { return false }
-        return defaults.organizeEnabled && defaults.adaptiveDirectory && !defaults.adaptiveTargetDirId.isEmpty
+        return defaults.hasArchiveTarget(for: accountId)
+    }
+
+    var hasUnverifiedArchiveActions: Bool {
+        actions.contains { !$0.done && AdaptiveDirectoryPlanner.isManagedArchiveAction($0) && $0.archiveTargetAccountId != accountId }
     }
 
     /// 历史范围仍保留在计划中供依赖与日志使用，不能作为新的手动识别目标。
@@ -679,6 +688,17 @@ public struct TaskRun: Identifiable, Codable, Sendable {
         (status == "done" || status == "no_changes") && failed == 0 && succeeded == 0
     }
 
+    func matchingArtworkRetention(relatedTaskIds: Set<String>) -> JournalReconciler.MatchingArtworkRetention? {
+        guard let snapshot = executionSnapshot, snapshot.id == planId, snapshot.accountId == accountId else { return nil }
+        let artwork = snapshot.actions.filter {
+            $0.op == "artwork" && $0.selected && $0.enabled && !$0.done && $0.blocked == nil && !$0.replaceExisting
+        }
+        guard !artwork.isEmpty else { return nil }
+        return .init(taskId: id,
+                     artworkNames: Dictionary(artwork.map { ($0.id, $0.newName) }, uniquingKeysWith: { first, _ in first }),
+                     relatedTaskIds: relatedTaskIds)
+    }
+
     public init(id: String, planId: String, accountId: String, provider: String, sourceLabel: String, status: String, total: Int, completed: Int, succeeded: Int, failed: Int, message: String, startedAt: Date, finishedAt: Date?, errors: [String]) {
         self.id = id
         self.planId = planId
@@ -749,6 +769,11 @@ public final class PlanAndTaskStore {
         self.baseDir = storageURL ?? appSupport.appendingPathComponent("MediaMindAI", isDirectory: true)
         try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
         load()
+        // A saved running attempt has no live worker when the store opens after a restart or upgrade.
+        for index in tasks.indices where tasks[index].status == "running" {
+            tasks[index].status = "paused"
+            tasks[index].message = "上次执行中断，核实后可继续"
+        }
     }
 
     private var plansFile: URL { baseDir.appendingPathComponent("plans.json") }
@@ -1097,6 +1122,7 @@ public extension PlanAction {
             mediaKind: mediaKind, tmdbId: tmdbId, season: season, episode: episode, artworkUrl: artworkUrl,
             selected: selected, enabled: enabled, blocked: blocked, done: done, error: error, note: note,
             metadataSeason: metadataSeason, metadataEpisode: metadataEpisode, replaceExisting: replaceExisting,
-            folderPath: folderPath, artworkUrlQuality: artworkUrlQuality, artworkRenderConfig: artworkRenderConfig, artworkScanState: artworkScanState)
+            folderPath: folderPath, artworkUrlQuality: artworkUrlQuality, artworkRenderConfig: artworkRenderConfig,
+            artworkScanState: artworkScanState, archiveTargetAccountId: archiveTargetAccountId)
     }
 }

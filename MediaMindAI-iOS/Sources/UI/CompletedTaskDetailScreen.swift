@@ -7,6 +7,100 @@ private struct TaskLogRequest: Identifiable {
     let title: String
 }
 
+@MainActor
+enum TaskUploadRecovery {
+    static func needsReconciliation(_ runId: String) -> Bool {
+        ReversibleWalStore.shared.hasUncertain(taskId: runId)
+            || OperationJournal.shared.uncertainRows().contains { $0.runId == runId }
+    }
+
+    static func settle(_ run: TaskRun) -> TaskRun {
+        guard var snapshot = run.executionSnapshot else { return run }
+        let verified = Dictionary(ReversibleWalStore.shared.rows(taskId: run.id).filter {
+            $0.accountId == run.accountId && $0.operation == "upload" && $0.after != nil
+                && ($0.state == "applied" || $0.state == "skipped")
+        }.map { ($0.actionId, $0) }, uniquingKeysWith: { newest, _ in newest })
+        var updated = run
+        for index in snapshot.actions.indices where !snapshot.actions[index].done {
+            guard snapshot.actions[index].op == "artwork",
+                  let result = verified[snapshot.actions[index].id], result.after?.name == snapshot.actions[index].newName else { continue }
+            if let previousError = snapshot.actions[index].error {
+                if let errorIndex = updated.errors.firstIndex(of: previousError) {
+                    updated.errors.remove(at: errorIndex)
+                }
+                updated.failed = max(0, updated.failed - 1)
+            } else {
+                updated.completed = min(updated.completed + 1, updated.total)
+            }
+            updated.succeeded += 1
+            snapshot.actions[index].done = true
+            snapshot.actions[index].error = nil
+            snapshot.actions[index].note = result.state == "skipped" ? "已存在，未覆盖" : nil
+        }
+        guard updated.succeeded != run.succeeded else { return run }
+        updated.executionSnapshot = snapshot
+        if updated.completed == updated.total && updated.failed == 0 && !needsReconciliation(run.id) {
+            updated.status = "done"
+            updated.finishedAt = Date()
+            updated.message = "已完成，上传核实已结束"
+        }
+        PlanAndTaskStore.shared.saveTask(updated)
+        return updated
+    }
+
+    private static func relatedUploadTaskIds(_ run: TaskRun) -> Set<String> {
+        let plan = PlanAndTaskStore.shared.plans.first { $0.id == run.planId && $0.accountId == run.accountId }
+        return Set(PlanAndTaskStore.shared.tasks.filter { $0.planId == run.planId && $0.accountId == run.accountId }.map(\.id))
+            .union(plan?.executionRunIds ?? [])
+    }
+
+    static func matchingArtwork(_ run: TaskRun, drive: any CloudDrive) -> JournalReconciler.MatchingArtworkRetention? {
+        guard run.accountId == drive.accountId, drive.kind == .p123,
+              !OperationJournal.shared.uncertainRows().contains(where: { $0.runId == run.id && $0.status == .undoPrepared }) else { return nil }
+        if let binding = run.executionSnapshot?.scanBinding, !binding.isEmpty, binding != drive.approvalBinding { return nil }
+        return run.matchingArtworkRetention(relatedTaskIds: relatedUploadTaskIds(run))
+    }
+
+    static func candidate(_ run: TaskRun) -> ReversibleWalRecord? {
+        guard run.status == "paused", ["123", "p123"].contains(run.provider.lowercased()),
+              let snapshot = run.executionSnapshot, snapshot.id == run.planId, snapshot.accountId == run.accountId else { return nil }
+        let artworkNames = Dictionary(snapshot.actions.filter { $0.op == "artwork" && !$0.done }.map { ($0.id, $0.newName) },
+                                      uniquingKeysWith: { first, _ in first })
+        return ReversibleWalStore.shared.existingUploadCandidate(taskId: run.id, accountId: run.accountId,
+                                                                 artworkNames: artworkNames, relatedTaskIds: relatedUploadTaskIds(run))
+    }
+
+    static func confirmationMessage(_ row: ReversibleWalRecord) -> String {
+        let name = row.after?.name ?? "此文件"
+        return "将再次核对目标目录中的“\(name)”。确认后保留现有文件，跳过这项上传，然后继续原任务的剩余操作。"
+    }
+
+    static func drive(for run: TaskRun) throws -> any CloudDrive {
+        guard let account = AccountStore.shared.get(id: run.accountId) else {
+            throw DriveError.invalidInput("找不到原网盘账号")
+        }
+        let drive = try AccountStore.shared.buildDrive(for: account)
+        if let binding = run.executionSnapshot?.scanBinding, !binding.isEmpty, binding != drive.approvalBinding {
+            throw DriveError.invalidInput("账号凭据或端点已变化，请先确认原网盘账号")
+        }
+        return drive
+    }
+
+    static func keep(_ row: ReversibleWalRecord) async throws {
+        let engine = ExecutionEngine.shared
+        let store = PlanAndTaskStore.shared
+        guard !engine.isRollingBack, !engine.isRunning,
+              let run = store.tasks.first(where: { $0.id == row.taskId }),
+              candidate(run)?.id == row.id else {
+            throw DriveError.invalidInput("任务状态已变化，请重新核实")
+        }
+        try await JournalReconciler.keepExistingUpload(row, drive: try drive(for: run), relatedTaskIds: relatedUploadTaskIds(run))
+        if let current = store.tasks.first(where: { $0.id == run.id && $0.status == "paused" }) {
+            _ = settle(current)
+        }
+    }
+}
+
 /// 任务执行结果详情页（参考图 3/4/5：顶部暖色结果头 + 每部作品海报与「已整理 / 已刮削」状态条 + 整理日志 / 刮削日志底部抽屉 + 重试与一键撤销回滚）。
 public struct CompletedTaskDetailScreen: View {
     private let initialRun: TaskRun
@@ -20,6 +114,7 @@ public struct CompletedTaskDetailScreen: View {
     @State private var showRollbackConfirm = false
     @State private var showRetryConfirm = false
     @State private var selectedAttemptId: String?
+    @State private var recoveringUpload = false
 
     public init(run: TaskRun) {
         self.initialRun = run
@@ -170,6 +265,19 @@ public struct CompletedTaskDetailScreen: View {
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                             }
+                            Button {
+                                Task { await reconcilePendingUploads() }
+                            } label: {
+                                Text(recoveringUpload ? "核实中…" : "重新核实")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(MMTheme.accent)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 8)
+                                    .background(Color.secondary.opacity(0.14), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(recoveringUpload || ExecutionEngine.shared.isRollingBack
+                                || (ExecutionEngine.shared.isRunning && ExecutionEngine.shared.currentRun?.id == run.id))
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(14)
@@ -237,11 +345,11 @@ public struct CompletedTaskDetailScreen: View {
             .presentationDetents([.large, .medium])
             .presentationDragIndicator(.visible)
         }
-        .alert("重试失败／未完成项？", isPresented: $showRetryConfirm) {
+        .alert(run.status == "paused" ? "继续剩余操作？" : "重试失败／未完成项？", isPresented: $showRetryConfirm) {
             Button(ExecutionEngine.shared.isRunning ? "加入重试队列" : "确认重试") { retryFailedActions() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("仅提交本次任务的失败或未完成项，并补齐必要的目录依赖。确认后会生成新的执行记录，旧记录保留。")
+            Text("仅处理原任务中尚未完成的操作，并补齐必要的目录依赖。确认后会生成新的执行记录，旧记录保留。")
         }
         .alert("撤销本次任务？", isPresented: $showRollbackConfirm) {
             Button("确认逆序撤销", role: .destructive) {
@@ -503,14 +611,15 @@ public struct CompletedTaskDetailScreen: View {
                 .buttonStyle(.plain)
             }
 
-            if !isAllSucceeded, matchingPlan != nil {
+            if !isAllSucceeded, matchingPlan != nil, pendingUploads.isEmpty {
                 Divider().padding(.leading, 44)
                 Button {
                     showRetryConfirm = true
                 } label: {
-                    actionRowLabel(icon: "arrow.clockwise.circle.fill", title: "仅重试失败 / 未完成项", tint: MMTheme.accent)
+                    actionRowLabel(icon: "arrow.clockwise.circle.fill", title: run.status == "paused" ? "继续剩余操作" : "仅重试失败 / 未完成项", tint: MMTheme.accent)
                 }
                 .buttonStyle(.plain)
+                .disabled(recoveringUpload)
             }
 
             if hasRollbackable {
@@ -562,8 +671,30 @@ public struct CompletedTaskDetailScreen: View {
 
     // MARK: - 动作逻辑
 
+    private func reconcilePendingUploads() async {
+        guard !recoveringUpload else { return }
+        let attempt = run
+        recoveringUpload = true
+        defer { recoveringUpload = false }
+        do {
+            let drive = try TaskUploadRecovery.drive(for: attempt)
+            let report = await JournalReconciler.reconcileTask(taskId: attempt.id, drive: drive,
+                                                               matchingArtwork: TaskUploadRecovery.matchingArtwork(attempt, drive: drive))
+            if let current = PlanAndTaskStore.shared.tasks.first(where: { $0.id == attempt.id && $0.status == "paused" }) {
+                _ = TaskUploadRecovery.settle(current)
+            }
+            retryHint = report.entries.first(where: { $0.outcome == "uncertain" })?.detail
+                ?? (report.confirmedRetained > 0 ? "核实完成，已保留 \(report.confirmedRetained) 项现有素材" : "核实完成")
+        } catch {
+            retryHint = error.localizedDescription
+        }
+    }
+
     private func retryFailedActions() {
-        guard let plan = matchingPlan,
+        let attempt = run
+        let current = attempt.status == "paused" ? TaskUploadRecovery.settle(attempt) : attempt
+        if current.status == "done", attempt.status == "paused" { return }
+        guard let plan = current.executionSnapshot,
               let acct = AccountStore.shared.get(id: run.accountId),
               let drive = try? AccountStore.shared.buildDrive(for: acct) else {
             retryHint = "找不到原始计划或有效云盘账号，无法重试"
@@ -574,7 +705,7 @@ public struct CompletedTaskDetailScreen: View {
                 && !($0.error ?? "").isEmpty
         }.map(\.id)
         let targetIds: [String]
-        if !failedIds.isEmpty {
+        if !failedIds.isEmpty, current.status != "paused" {
             targetIds = FailedRetry.retryIds(selected: failedIds, plan: plan)
         } else {
             let pendingSelected = plan.actions.filter {
@@ -595,7 +726,7 @@ public struct CompletedTaskDetailScreen: View {
             retryHint = ExecutionEngine.shared.lastStartError
             return
         }
-        retryHint = "已将 \(targetIds.count) 项失败/未完成操作重新提交执行队列"
+        retryHint = "已提交 \(targetIds.count) 项未完成操作"
     }
 
     private func runRollback(accepting control: TaskControl? = nil) async {

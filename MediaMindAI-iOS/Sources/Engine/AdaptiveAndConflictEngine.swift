@@ -166,6 +166,13 @@ public enum AdaptiveDirectoryPlanner {
     private static let autoKinds: Set<String> = [kindCategoryMkdir, kindAdaptiveMove]
     static let legacyMoveNotePrefix = "自适应归档至 "
 
+    static let unverifiedTargetMessage = "旧计划的归档目录缺少有效的网盘账号归属，请为此账号设置目标目录后重新扫描"
+
+    static func isManagedArchiveAction(_ action: PlanAction) -> Bool {
+        action.archiveTargetAccountId != nil || autoKinds.contains(action.kind)
+            || (action.op == "mkdir" && action.kind == "folder" && action.note?.hasPrefix("自适应目录：") == true)
+    }
+
     public static func categoryDir(for group: PlanGroup) -> String {
         group.kind == "movie" ? "电影" : "剧集"
     }
@@ -188,7 +195,8 @@ public enum AdaptiveDirectoryPlanner {
         }
 
         let targetRootId = policies.adaptiveTargetDirId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard policies.adaptiveDirectory, policies.organizeEnabled, !targetRootId.isEmpty else {
+        guard plan.accountId == drive.accountId, policies.hasArchiveTarget(for: drive.accountId),
+              !targetRootId.isEmpty || drive.rootId.isEmpty else {
             return stripped
         }
 
@@ -210,6 +218,7 @@ public enum AdaptiveDirectoryPlanner {
         var createdCatMkdir: [String: String] = [:]
 
         for item in baseActions where item.kind == kindCategoryMkdir && item.parentId == targetRootId
+            && item.archiveTargetAccountId == drive.accountId
             && item.enabled && item.blocked == nil {
             createdCatMkdir[item.newName] = item.id
         }
@@ -293,7 +302,7 @@ public enum AdaptiveDirectoryPlanner {
                                 oldName: "", newName: catName, destParentId: targetRootId, destRef: nil,
                                 kind: kindCategoryMkdir, mediaKind: nil, tmdbId: nil, season: nil, episode: nil,
                                 artworkUrl: nil, selected: true, enabled: true, blocked: nil, done: false, error: nil,
-                                note: "自适应目录：创建分类子目录 \(catName)"
+                                note: "自适应目录：创建分类子目录 \(catName)", archiveTargetAccountId: drive.accountId
                             ))
                         }
                     }
@@ -313,7 +322,7 @@ public enum AdaptiveDirectoryPlanner {
                         metadataSeason: mk.metadataSeason, metadataEpisode: mk.metadataEpisode,
                         replaceExisting: mk.replaceExisting, folderPath: mk.folderPath,
                         artworkUrlQuality: mk.artworkUrlQuality, artworkRenderConfig: mk.artworkRenderConfig,
-                        artworkScanState: mk.artworkScanState
+                        artworkScanState: mk.artworkScanState, archiveTargetAccountId: drive.accountId
                     )
                     redirectedCount += 1
                 }
@@ -378,7 +387,7 @@ public enum AdaptiveDirectoryPlanner {
                         oldName: "", newName: catName, destParentId: targetRootId, destRef: nil,
                         kind: kindCategoryMkdir, mediaKind: nil, tmdbId: nil, season: nil, episode: nil,
                         artworkUrl: nil, selected: true, done: false, error: nil,
-                        note: "自适应目录：创建分类子目录 \(catName)"
+                        note: "自适应目录：创建分类子目录 \(catName)", archiveTargetAccountId: drive.accountId
                     ))
                 }
             }
@@ -388,7 +397,7 @@ public enum AdaptiveDirectoryPlanner {
                 oldName: folderFinalName, newName: folderFinalName, destParentId: existingCat?.fileId, destRef: catMkdirId,
                 destLabel: catPath, kind: kindAdaptiveMove, mediaKind: g.kind, tmdbId: g.tmdbId, season: nil, episode: nil,
                 artworkUrl: nil, selected: true, done: false, error: nil,
-                note: legacyMoveNotePrefix + catPath
+                note: legacyMoveNotePrefix + catPath, archiveTargetAccountId: drive.accountId
             ))
         }
 

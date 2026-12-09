@@ -129,7 +129,7 @@ public enum Scanner {
         let profile = DriveRateProfile.forDrive(drive)
         let prefetchWidth = max(2, min(8, profile.maxConcurrentReads))
         let settings = AppSettings.shared
-        let captured = policySnapshot ?? .capture(defaults: globalPolicies)
+        let captured = policySnapshot ?? .capture(defaults: globalPolicies, accountId: drive.accountId)
         let global = captured.defaults
         let effMoviePrefs = PolicyResolver.resolve(isTv: false, global: global, task: taskPolicy).naming
         let effTvPrefs = PolicyResolver.resolve(isTv: true, global: global, task: taskPolicy).naming
@@ -526,7 +526,7 @@ public enum Scanner {
         tmdbProvider: (any ScannerTmdbProvider)? = nil,
         planAdaptiveArchive: Bool = true
     ) async throws -> ScrapePlan {
-        let plan = plan.withPolicySnapshot(.capture()).consolidatingLegacyTaskPolicy()
+        let plan = plan.withPolicySnapshot(.capture(accountId: plan.accountId)).consolidatingLegacyTaskPolicy()
         let global = plan.policySnapshot?.defaults ?? AppSettings.shared.policies
         let oldGroup = plan.groups.first(where: { $0.id == groupId })
         let filmOv = policyOverride ?? oldGroup?.policyOverride
@@ -561,7 +561,7 @@ public enum Scanner {
         drive: any CloudDrive,
         tmdbProvider: (any ScannerTmdbProvider)? = nil
     ) async throws -> ScrapePlan {
-        let plan = plan.withPolicySnapshot(.capture()).consolidatingLegacyTaskPolicy()
+        let plan = plan.withPolicySnapshot(.capture(accountId: plan.accountId)).consolidatingLegacyTaskPolicy()
         let global = plan.policySnapshot?.defaults ?? AppSettings.shared.policies
         let effMovie = PolicyResolver.resolve(isTv: false, global: global, task: plan.taskPolicy).naming
         let effTv = PolicyResolver.resolve(isTv: true, global: global, task: plan.taskPolicy).naming
@@ -590,7 +590,7 @@ public enum Scanner {
         tmdbProvider: (any ScannerTmdbProvider)? = nil,
         planAdaptiveArchive: Bool = true
     ) async throws -> ScrapePlan {
-        let plan = plan.withPolicySnapshot(.capture()).consolidatingLegacyTaskPolicy()
+        let plan = plan.withPolicySnapshot(.capture(accountId: plan.accountId)).consolidatingLegacyTaskPolicy()
         let global = plan.policySnapshot?.defaults ?? AppSettings.shared.policies
         let effMovie = PolicyResolver.resolve(isTv: false, global: global, task: plan.taskPolicy).naming
         let effTv = PolicyResolver.resolve(isTv: true, global: global, task: plan.taskPolicy).naming
@@ -740,7 +740,7 @@ public enum ScanPlanUpdater {
                                       onProgress: Scanner.ProgressHandler? = nil, store injectedStore: PlanAndTaskStore? = nil,
                                       tmdbProvider: (any ScannerTmdbProvider)? = nil, preflightTmdb: Bool = true) async throws -> ScrapePlan {
         let store = injectedStore ?? PlanAndTaskStore.shared
-        let currentDefaults = PlanPolicySnapshot.capture()
+        let currentDefaults = PlanPolicySnapshot.capture(accountId: drive.accountId)
         let roots = roots.isEmpty ? [PlanRoot(folderId: drive.rootId, name: "根目录")] : roots
         let revision = try store.scanRevision(accountId: drive.accountId)
         let oldPlans = store.pendingPlans.filter { $0.accountId == drive.accountId }
@@ -775,8 +775,17 @@ public enum ScanPlanUpdater {
         // Older plans cannot reconstruct historical global values. Preserve their original
         // actions until this explicit rescan, and use the current defaults only for that rescan.
         let choices = affected.map { plan in
-            ScanPolicyOption(id: plan.id, title: "采用计划 \(plan.id) 的默认规则",
-                snapshot: (plan.policySnapshot ?? currentDefaults).applying(plan.taskPolicy))
+            var snapshot = (plan.policySnapshot ?? currentDefaults).applying(plan.taskPolicy)
+            let previous = snapshot.defaults
+            if previous.adaptiveDirectory, !previous.adaptiveTargetDirId.isEmpty, previous.adaptiveTargetAccountId != drive.accountId {
+                let defaults = currentDefaults.defaults
+                let verifiedTarget = defaults.adaptiveDirectory
+                    ? ArchiveTargetDirectory(folderId: defaults.adaptiveTargetDirId, displayPath: defaults.adaptiveTargetDirPath)
+                    : nil
+                snapshot = PlanPolicySnapshot(defaults: previous.withArchiveTarget(verifiedTarget, accountId: drive.accountId),
+                                              nfoFields: snapshot.nfoFields, fullFileSeparator: snapshot.fullFileSeparator)
+            }
+            return ScanPolicyOption(id: plan.id, title: "采用计划 \(plan.id) 的默认规则", snapshot: snapshot)
         }
         let currentChoice = ScanPolicyOption(id: "defaults", title: "采用当前全局默认策略",
             snapshot: currentDefaults)

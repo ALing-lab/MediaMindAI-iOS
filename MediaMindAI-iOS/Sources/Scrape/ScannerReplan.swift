@@ -407,7 +407,7 @@ public enum ScannerReplan {
                 metadataSeason: a.metadataSeason, metadataEpisode: a.metadataEpisode,
                 replaceExisting: a.replaceExisting, folderPath: a.folderPath,
                 artworkUrlQuality: a.artworkUrlQuality, artworkRenderConfig: a.artworkRenderConfig,
-                artworkScanState: a.artworkScanState
+                artworkScanState: a.artworkScanState, archiveTargetAccountId: a.archiveTargetAccountId
             )
         }
 
@@ -553,7 +553,7 @@ public enum ScannerReplan {
                     metadataSeason: a.metadataSeason, metadataEpisode: a.metadataEpisode,
                     replaceExisting: a.replaceExisting, folderPath: a.folderPath,
                     artworkUrlQuality: a.artworkUrlQuality, artworkRenderConfig: a.artworkRenderConfig,
-                    artworkScanState: a.artworkScanState
+                    artworkScanState: a.artworkScanState, archiveTargetAccountId: a.archiveTargetAccountId
                 )
             }
             if detachedIds.contains(a.id) { return nil }
@@ -914,7 +914,7 @@ public enum ScannerReplan {
                 metadataSeason: mkdir.metadataSeason, metadataEpisode: mkdir.metadataEpisode,
                 replaceExisting: mkdir.replaceExisting, folderPath: mkdir.folderPath,
                 artworkUrlQuality: mkdir.artworkUrlQuality, artworkRenderConfig: mkdir.artworkRenderConfig,
-                artworkScanState: mkdir.artworkScanState
+                artworkScanState: mkdir.artworkScanState, archiveTargetAccountId: mkdir.archiveTargetAccountId
             ))
             }
         }
@@ -1000,7 +1000,7 @@ public enum ScannerReplan {
                 metadataSeason: a.metadataSeason, metadataEpisode: a.metadataEpisode,
                 replaceExisting: a.replaceExisting, folderPath: a.folderPath,
                 artworkUrlQuality: a.artworkUrlQuality, artworkRenderConfig: a.artworkRenderConfig,
-                artworkScanState: a.artworkScanState
+                artworkScanState: a.artworkScanState, archiveTargetAccountId: a.archiveTargetAccountId
             )
         }
         let newGroups = plan.groups.filter { remap[$0.id] == nil }.map { g -> PlanGroup in

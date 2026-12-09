@@ -296,10 +296,11 @@ final class MediaMindCoreTests: XCTestCase {
         policies.adaptiveDirectory = true
         policies.adaptiveTargetDirId = "/Library"
         policies.adaptiveTargetDirPath = "/Library"
+        policies.adaptiveTargetAccountId = drive.accountId
 
         let g1 = PlanGroup(id: "g1", kind: "movie", tmdbId: 100, title: "NewMovie", year: "2024", posterPath: nil, folderId: "/Inbox/NewMovie", folderName: "NewMovie", folderNewName: "NewMovie (2024)", rating: nil, confidence: "高", note: nil, warn: nil, actionIds: [])
         let g2 = PlanGroup(id: "g2", kind: "movie", tmdbId: 101, title: "Existing", year: "2020", posterPath: nil, folderId: "/Inbox/Existing", folderName: "Existing", folderNewName: "Existing (2020)", rating: nil, confidence: "高", note: nil, warn: nil, actionIds: [])
-        let plan = ScrapePlan(id: "p1", accountId: "a", provider: "webdav", createdAt: Date(), roots: [], groups: [g1, g2], actions: [], flags: [])
+        let plan = ScrapePlan(id: "p1", accountId: drive.accountId, provider: "webdav", createdAt: Date(), roots: [], groups: [g1, g2], actions: [], flags: [])
 
         let out = await AdaptiveDirectoryPlanner.apply(plan: plan, policies: policies, drive: drive)
         XCTAssertEqual(out.actions.filter { $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove }.count, 1)

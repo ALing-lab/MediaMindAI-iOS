@@ -59,6 +59,10 @@ public struct PreviewTabView: View {
                                 Label("检测到 \(conflicts.count) 处命名冲突（如：\(conflict.targetName)），请检查勾选", systemImage: "exclamationmark.triangle.fill")
                                     .font(.caption).foregroundStyle(.orange).padding(.horizontal, 20)
                             }
+                            if !manualTab, plan.hasUnverifiedArchiveActions {
+                                Label(AdaptiveDirectoryPlanner.unverifiedTargetMessage, systemImage: "folder.badge.questionmark")
+                                    .font(.caption).foregroundStyle(.orange).padding(.horizontal, 20)
+                            }
                             if !manualTab, let archiveError = plan.flags.first(where: { $0.hasPrefix("自适应目录：无法读取") }) {
                                 Label(archiveError, systemImage: "folder.badge.questionmark")
                                     .font(.caption).foregroundStyle(.orange).padding(.horizontal, 20)
@@ -264,6 +268,7 @@ public struct PreviewTabView: View {
                                 group: group,
                                 actions: groupActions,
                                 hasArchiveTarget: plan.hasConfiguredArchiveTarget,
+                                accountId: plan.accountId,
                                 isManualMode: manualTab,
                                 isBatchSelected: batchSelectedManualIds.contains(group.id),
                                 onToggleBatchManual: {
@@ -386,7 +391,7 @@ public struct PreviewTabView: View {
 
     private func prepareBatchScraping(_ mode: BatchScrapeEdit.Mode) {
         guard let plan = activePlan else { return }
-        let fallback = plan.policySnapshot ?? PlanPolicySnapshot.capture()
+        let fallback = plan.policySnapshot ?? PlanPolicySnapshot.capture(accountId: plan.accountId)
         let edit = BatchScrapeEdit(plan: plan, mode: mode, fallback: fallback)
         guard !edit.changes.isEmpty else {
             batchScrapeNotice = "已勾选作品的刮削设置无需更改。"
@@ -455,7 +460,7 @@ public struct PreviewTabView: View {
 
     private func presentFilmPolicy(groupId: String) {
         guard let plan = activePlan, let group = plan.groups.first(where: { $0.id == groupId }) else { return }
-        let snapshot = plan.policySnapshot ?? PlanPolicySnapshot.capture()
+        let snapshot = plan.policySnapshot ?? PlanPolicySnapshot.capture(accountId: plan.accountId)
         let hasInventory = plan.actions.contains { $0.groupId == group.id && $0.artworkScanState != nil }
         filmPolicyRequest = FilmPolicyRequest(group: group, fallback: snapshot, baseline: snapshot.applying(plan.taskPolicy),
             hasArtworkInventory: hasInventory)
@@ -653,7 +658,7 @@ public struct PreviewTabView: View {
             }
             return
         }
-        if let activePlan, activePlan.withPolicySnapshot(.capture()).hasConfiguredArchiveTarget {
+        if let activePlan, activePlan.withPolicySnapshot(.capture(accountId: activePlan.accountId)).hasConfiguredArchiveTarget {
             rematchError = "无法连接云盘核对归档目录，请检查账号后重试。"
             return
         }
@@ -720,7 +725,7 @@ public struct PreviewTabView: View {
 
     private func applyManualMatchLocalFallback(groups: [PlanGroup], match: MatchInfo) {
         guard let activePlan else { return }
-        let snapshot = activePlan.policySnapshot ?? .capture()
+        let snapshot = activePlan.policySnapshot ?? .capture(accountId: activePlan.accountId)
         var plan = activePlan.withPolicySnapshot(snapshot)
         let global = snapshot.defaults
         let targetIds = Set(groups.map(\.id))
@@ -826,9 +831,11 @@ struct PlannedArchivePathsView: View {
     let group: PlanGroup
     let actions: [PlanAction]
     let hasArchiveTarget: Bool
+    let accountId: String?
 
     var body: some View {
-        let destinations = LibraryDestination.previewDestinations(for: group, actions: actions)
+        let verified = actions.filter { !AdaptiveDirectoryPlanner.isManagedArchiveAction($0) || ($0.archiveTargetAccountId != nil && $0.archiveTargetAccountId == accountId) }
+        let destinations = LibraryDestination.previewDestinations(for: group, actions: verified)
         if !destinations.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(destinations) { destination in
@@ -865,6 +872,7 @@ private struct MediaGroupCardRow<DetailDestination: View>: View {
     let group: PlanGroup
     let actions: [PlanAction]
     let hasArchiveTarget: Bool
+    let accountId: String
     let isManualMode: Bool
     let isBatchSelected: Bool
     let onToggleBatchManual: () -> Void
@@ -1266,7 +1274,7 @@ private struct MediaGroupCardRow<DetailDestination: View>: View {
                 .buttonStyle(.plain)
             }
 
-            PlannedArchivePathsView(group: group, actions: actions, hasArchiveTarget: hasArchiveTarget)
+            PlannedArchivePathsView(group: group, actions: actions, hasArchiveTarget: hasArchiveTarget, accountId: accountId)
 
             Divider().opacity(0.45)
 

@@ -397,6 +397,7 @@ public final class AccountStore {
 
     public func remove(id: String) {
         accounts.removeAll { $0.id == id }
+        AppSettings.shared.setArchiveTarget(nil, for: id)
         KeychainStore.deleteAccountSecret(accountId: id)
         if activeAccountId == id { activeAccountId = accounts.first?.id }
         persist()

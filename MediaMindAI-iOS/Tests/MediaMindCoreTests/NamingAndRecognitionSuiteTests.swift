@@ -166,13 +166,13 @@ final class NamingAndRecognitionSuiteTests: XCTestCase {
 
     func testAutomaticUploadRequiresLocalDigestAndRejectsUnavailableOrChangedContent() async throws {
         let expected = "900150983cd24fb0d6963f7d28e17f72"
-        for mode in ["typed", "read", "unknown", "read-error", "mismatch", "no-local"] {
+        for mode in ["typed", "read", "unknown", "read-error", "mismatch", "no-local", "no-receipt"] {
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("auto-upload-\(UUID().uuidString).json")
             defer { try? FileManager.default.removeItem(at: url) }
             let wal = ReversibleWalStore(storageURL: url)
             _ = try wal.prepare(taskId: "auto", accountId: "asset-test", actionId: "upload", operation: "upload", before: nil,
-                after: RemoteSnapshot(id: "", parent: "folder", name: "asset.nfo", directory: false, size: 3, contentMD5: mode == "no-local" ? nil : expected))
-            let typed = mode == "typed" || mode == "mismatch"
+                after: RemoteSnapshot(id: mode == "no-receipt" ? "" : "new", parent: "folder", name: "asset.nfo", directory: false, size: 3, contentMD5: mode == "no-local" ? nil : expected))
+            let typed = mode == "typed" || mode == "mismatch" || mode == "no-receipt"
             let entry = CloudEntry(fileId: "new", fileName: "asset.nfo", isDir: false, size: 3,
                 contentHash: typed ? (mode == "mismatch" ? String(repeating: "a", count: 32) : expected) : nil, hashAlgorithm: typed ? "MD5" : nil)
             let drive = AssetMetadataDrive(entries: [entry], assetDigest: mode == "read" ? expected : nil, digestReadFails: mode == "read-error")

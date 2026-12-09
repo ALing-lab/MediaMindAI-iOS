@@ -29,7 +29,8 @@ public struct DefaultPolicyScreen: View {
     @State private var category: PolicyCategory
     @State private var organizeIsTv: Bool = false
     @State private var scrapeIsTv: Bool = true
-    @State private var showDestinationPicker: Bool = false
+    @State private var archiveAccountId: String?
+    @State private var destinationAccount: DriveAccount?
     @State private var nfoSheetTitle: String? = nil
     @State private var nfoSheetIsEpisode: Bool = false
 
@@ -106,17 +107,9 @@ public struct DefaultPolicyScreen: View {
         .softTopScrollEdge()
         .navigationTitle(category.title)
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showDestinationPicker) {
-            if let acct = AccountStore.shared.activeAccount {
-                LibraryDestinationSheet(
-                    accountId: acct.id,
-                    sourceId: nil
-                ) { folderId, displayPath in
-                    var next = policiesBinding.wrappedValue
-                    next.adaptiveTargetDirId = folderId
-                    next.adaptiveTargetDirPath = displayPath
-                    policiesBinding.wrappedValue = next
-                }
+        .sheet(item: $destinationAccount) { account in
+            LibraryDestinationSheet(accountId: account.id) { folderId, displayPath in
+                settings.setArchiveTarget(.init(folderId: folderId, displayPath: displayPath), for: account.id)
             }
         }
         .sheet(isPresented: Binding(
@@ -218,15 +211,21 @@ public struct DefaultPolicyScreen: View {
         }
 
         Section {
-            Toggle("启用自定义归档目标库", isOn: policiesBinding.adaptiveDirectory)
-            if currentPolicies.adaptiveDirectory {
+            let accounts = AccountStore.shared.accounts
+            if let account = archiveAccountId.flatMap({ AccountStore.shared.get(id: $0) }) ?? AccountStore.shared.activeAccount {
+                Picker("网盘账号", selection: Binding(get: { account.id }, set: { archiveAccountId = $0 })) {
+                    ForEach(accounts) { item in
+                        Text("\(item.provider.label) · \(item.label)").tag(item.id)
+                    }
+                }
+                let target = settings.archiveTargets[account.id]
                 Button {
-                    showDestinationPicker = true
+                    destinationAccount = account
                 } label: {
                     HStack {
                         Text("目标媒体库目录").foregroundStyle(.primary)
                         Spacer()
-                        Text(currentPolicies.adaptiveTargetDirPath.isEmpty ? "点击选择" : currentPolicies.adaptiveTargetDirPath)
+                        Text(target?.displayPath ?? "未设置")
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -235,14 +234,9 @@ public struct DefaultPolicyScreen: View {
                             .foregroundStyle(.tertiary)
                     }
                 }
-                .disabled(AccountStore.shared.activeAccount == nil)
-
-                if !currentPolicies.adaptiveTargetDirId.isEmpty {
-                    Button("清除已选目标目录", role: .destructive) {
-                        var next = policiesBinding.wrappedValue
-                        next.adaptiveTargetDirId = ""
-                        next.adaptiveTargetDirPath = ""
-                        policiesBinding.wrappedValue = next
+                if target != nil {
+                    Button("清除此账号的目标目录", role: .destructive) {
+                        settings.setArchiveTarget(nil, for: account.id)
                     }
                 }
             }
@@ -250,9 +244,15 @@ public struct DefaultPolicyScreen: View {
         } header: {
             Text("目标库归档与重复处理")
         } footer: {
-            Text(AccountStore.shared.activeAccount == nil
-                 ? "请先在「网盘账号」中登录一个账号，再选择自定义归档目标目录。"
-                 : "开启目标库归档后，整理完成的作品将按标准分类目录归档至指定根目录；疑似重复仍默认原位保留。")
+            if AccountStore.shared.accounts.isEmpty {
+                Text("登录网盘账号后即可设置目标目录。")
+            } else {
+                Text("每个账号仅向自己的目标目录归档。在网盘目录页勾选一个文件夹后，也可从「目录操作」设置。")
+                if currentPolicies.adaptiveDirectory && !currentPolicies.adaptiveTargetDirId.isEmpty
+                    && AccountStore.shared.accounts.contains(where: { settings.archiveTargets[$0.id] == nil }) {
+                    Text("旧版保存的全局目标目录需要按账号重新选择。")
+                }
+            }
         }
     }
 
@@ -458,6 +458,7 @@ public struct DefaultPolicyScreen: View {
             settings.policies.adaptiveDirectory = false
             settings.policies.adaptiveTargetDirId = ""
             settings.policies.adaptiveTargetDirPath = ""
+            settings.policies.adaptiveTargetAccountId = nil
             settings.policies.autoMoveConfirmedDuplicates = false
         case .scrape:
             settings.policies.scrapeEnabled = initial.scrapeEnabled

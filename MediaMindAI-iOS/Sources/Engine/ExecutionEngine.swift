@@ -191,6 +191,12 @@ public final class ExecutionEngine {
         }
     }
 
+    /// Wait for a specific attempt to release its in-flight writes before manual verification.
+    func waitForAttemptToFinish(_ taskId: String) async {
+        guard currentRun?.id == taskId, let task = activeTask else { return }
+        await task.value
+    }
+
     /// 若当前已有任务运行，则自动加入 TaskQueue 排队等待；否则立即开始执行。
     public nonisolated static func executableActionIds(plan: ScrapePlan, requested: [String]? = nil) -> [String] {
         let byId = Dictionary(plan.actions.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
@@ -228,6 +234,9 @@ public final class ExecutionEngine {
         func visit(_ id: String) throws {
             guard !visited.contains(id) else { return }
             guard var action = byId[id] else { throw DriveError.invalidInput("目录依赖已变化，请重新扫描确认") }
+            if AdaptiveDirectoryPlanner.isManagedArchiveAction(action), action.archiveTargetAccountId != plan.accountId {
+                throw DriveError.invalidInput(AdaptiveDirectoryPlanner.unverifiedTargetMessage)
+            }
             if action.op == "mkdir" && appliedDirectoryIds.contains(id) { visited.insert(id); return }
             guard visiting.insert(id).inserted else { throw DriveError.invalidInput("目录依赖循环，请重新扫描确认") }
             guard action.enabled && action.blocked == nil else { throw DriveError.invalidInput("所选操作依赖的目录已禁用或待确认，请检查策略") }
@@ -371,7 +380,7 @@ public final class ExecutionEngine {
             }
         }
         var source = retryOfRunId == nil
-            ? plan.withPolicySnapshot(approved?.policySnapshot ?? .capture())
+            ? plan.withPolicySnapshot(approved?.policySnapshot ?? .capture(accountId: plan.accountId))
             : plan
         let priorRunIds = Set(history.filter { $0.planId == plan.id && $0.accountId == plan.accountId }.map(\.id))
             .union(plan.executionRunIds ?? [])
@@ -630,7 +639,8 @@ public final class ExecutionEngine {
             if journalRows.contains(where: { $0.status == .undoPrepared }) || walRows.contains(where: { $0.state == "undo_prepared" }) {
                 return "存在撤销中断的操作，请先在任务中心核实日志后再继续"
             }
-            return "存在 \(journalRows.count + walRows.count) 条待核实的云盘操作，已拦截写入"
+            let count = JournalReconciler.pendingActionCount(journal: journalRows, wal: walRows)
+            return "存在 \(count) 条待核实的云盘操作，已拦截写入"
         }
         return nil
     }
@@ -801,6 +811,10 @@ public final class ExecutionEngine {
             var newlyOkIds: [String] = []
             let priorBackups = Dictionary(priorApplied.filter { $0.operation == "backup" && $0.state == "applied" }
                 .map { ($0.actionId, $0) }, uniquingKeysWith: { _, newer in newer })
+            let relatedTaskIds = Set(PlanAndTaskStore.shared.tasks.filter {
+                $0.planId == plan.id && $0.accountId == plan.accountId
+            }.map(\.id)).union(plan.executionRunIds ?? [])
+            let matchingArtwork = run.matchingArtworkRetention(relatedTaskIds: relatedTaskIds)
             let tx = ReversibleTransaction(taskId: runId, drive: drive, priorBackups: priorBackups,
                                            cancellationCheck: { Task.isCancelled })
             var settled = !ordered.contains { planActions[$0]?.op != "artwork" }
@@ -1034,6 +1048,7 @@ public final class ExecutionEngine {
             @MainActor func confirmedOutcome(_ act: PlanAction) -> (resultId: String?, note: String?)? {
                 guard let row = ReversibleWalStore.shared.find(taskId: runId, actionId: act.id),
                       row.accountId == drive.accountId, ["applied", "skipped"].contains(row.state), var after = row.after else { return nil }
+                if act.op == "artwork", row.state == "skipped" { return (nil, "已存在") }
                 if act.op == "mkdir", row.state != "skipped" {
                     guard let finalized = ReversibleWalStore.shared.find(taskId: runId, actionId: act.id + ":finalize"),
                           finalized.state == "applied", let final = finalized.after else { return nil }
@@ -1090,7 +1105,7 @@ public final class ExecutionEngine {
                         if ReversibleWalStore.shared.hasUncertain(taskId: runId) {
                             _ = try await gate.withPermit(skipBackoff: skipDelaysForTest) {
                                 guard !self.stopRequested && !Task.isCancelled, await waitIfPaused() else { throw CancellationError() }
-                                return await JournalReconciler.reconcileForwardAutomatically(taskId: runId, drive: drive)
+                                return await JournalReconciler.reconcileForwardAutomatically(taskId: runId, drive: drive, matchingArtwork: matchingArtwork)
                             }
                             guard !stopRequested && !Task.isCancelled else { return .failure(CancellationError()) }
                             if ReversibleWalStore.shared.hasUncertain(taskId: runId) { continue }

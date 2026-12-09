@@ -52,7 +52,10 @@ private final class GuangyaRefusalProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
-private final class Pan123UploadRefusalProtocol: URLProtocol, @unchecked Sendable {
+private final class Pan123UploadWireProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var visibleHosts = Set<String>()
+
     override class func canInit(with request: URLRequest) -> Bool {
         request.url?.host?.hasSuffix(".pan123-upload.test") == true
     }
@@ -61,20 +64,45 @@ private final class Pan123UploadRefusalProtocol: URLProtocol, @unchecked Sendabl
 
     override func startLoading() {
         guard let url = request.url, let host = url.host else { return }
+        let scenario = host.split(separator: ".").first
         let response: (Int, String)
         switch url.path {
         case "/file/list/new":
-            response = (200, #"{"code":0,"data":{"InfoList":[]}}"#)
-        case "/file/upload_request" where host == "initial.pan123-upload.test":
+            let fileId = scenario == "legacy" ? 123 : (scenario == "mismatch" ? 902 : 901)
+            let items = Self.lock.withLock { Self.visibleHosts.contains(host) }
+                ? """
+                  {"FileId":\(fileId),"FileName":"poster.jpg","Size":3,"Type":0,"Etag":"900150983cd24fb0d6963f7d28e17f72"}
+                  """ : ""
+            response = (200, """
+                {"code":0,"data":{"InfoList":[\(items)]}}
+                """)
+        case "/file/upload_request" where scenario == "initial":
             response = (429, "")
+        case "/file/upload_request" where scenario == "reuse" || scenario == "no-identity":
+            _ = Self.lock.withLock { Self.visibleHosts.insert(host) }
+            response = (200, scenario == "reuse" ? #"{"code":0,"data":{"Reuse":true,"FileId":123,"Info":{"FileId":901}}}"#
+                : #"{"code":0,"data":{"Reuse":true,"FileId":0}}"#)
         case "/file/upload_request":
             response = (200, #"{"code":0,"data":{"Bucket":"fake","Key":"file","StorageNode":"node","UploadId":"session","FileId":123,"SliceSize":3}}"#)
         case "/file/s3_upload_object/auth":
-            response = (200, #"{"code":0,"data":{"presignedUrls":{"1":"https://complete.pan123-upload.test/storage"}}}"#)
+            response = (200, """
+                {"code":0,"data":{"presignedUrls":{"1":"https://\(host)/storage"}}}
+                """)
         case "/storage" where request.httpMethod == "PUT":
             response = (200, "")
-        case "/file/upload_complete/v2":
+        case "/file/upload_complete/v2" where scenario == "complete":
             response = (429, "")
+        case "/file/upload_complete/v2":
+            _ = Self.lock.withLock { Self.visibleHosts.insert(host) }
+            switch scenario {
+            case "legacy": response = (200, #"{"code":0,"data":{}}"#)
+            case "polled": response = (200, #"{"code":0,"data":{"file_info":null,"duration":0}}"#)
+            default: response = (200, #"{"code":0,"data":{"file_info":{"FileId":"901"}}}"#)
+            }
+        case "/file/upload_complete/result" where scenario == "polled":
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+            let original = query?.first(where: { $0.name == "fileId" })?.value
+            response = original == "123" ? (200, #"{"code":0,"data":{"file_info":{"FileId":901}}}"#) : (400, "")
         default:
             client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
             return
@@ -251,7 +279,7 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
         for (scenario, state) in [("initial", "not_applied"), ("complete", "uncertain")] {
             let host = "\(scenario).pan123-upload.test"
             let config = URLSessionConfiguration.ephemeral
-            config.protocolClasses = [Pan123UploadRefusalProtocol.self]
+            config.protocolClasses = [Pan123UploadWireProtocol.self]
             let session = URLSession(configuration: config)
             let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             defer { session.invalidateAndCancel(); try? FileManager.default.removeItem(at: url) }
@@ -266,6 +294,39 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
                 XCTAssertEqual(code, 429)
             } catch { XCTFail("应保留驱动限流语义：\(error)") }
             XCTAssertEqual(wal.find(taskId: "limited", actionId: "poster")?.state, state)
+            XCTAssertEqual(wal.find(taskId: "limited", actionId: "poster")?.mayStillComplete == true, scenario == "complete")
+        }
+    }
+
+    func testPan123WALUsesFinalUploadIdAndDoesNotAdoptAnUnidentifiedPoster() async throws {
+        for scenario in ["confirmed", "polled", "reuse", "legacy", "mismatch", "no-identity"] {
+            let host = "\(scenario).\(UUID().uuidString.lowercased()).pan123-upload.test"
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [Pan123UploadWireProtocol.self]
+            let session = URLSession(configuration: config)
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { session.invalidateAndCancel(); try? FileManager.default.removeItem(at: url) }
+            let drive = Pan123Drive(accountId: host, token: "test", session: session,
+                                    apiBase: "https://\(host)/", pageSleepMs: 0)
+            let wal = ReversibleWalStore(storageURL: url)
+            let tx = ReversibleTransaction(taskId: scenario, drive: drive, wal: wal)
+            let shouldPause = scenario == "mismatch" || scenario == "no-identity"
+            do {
+                let uploaded = try await tx.upload(action: "poster", parent: "0", name: "poster.jpg", replaceExisting: shouldPause) { Data("abc".utf8) }
+                XCTAssertTrue(uploaded, scenario)
+                XCTAssertFalse(shouldPause, scenario)
+            } catch {
+                XCTAssertTrue(shouldPause, "\(scenario): \(error)")
+            }
+            let saved = try XCTUnwrap(ReversibleWalStore(storageURL: url).find(taskId: scenario, actionId: "poster"))
+            let expectedId = scenario == "legacy" ? "123" : (scenario == "no-identity" ? "" : "901")
+            XCTAssertEqual(saved.after?.id, expectedId, scenario)
+            XCTAssertEqual(saved.state, shouldPause ? "uncertain" : "applied", scenario)
+            if shouldPause {
+                let report = await JournalReconciler.reconcileForwardAutomatically(taskId: scenario, drive: drive, wal: wal)
+                XCTAssertEqual(report.stillUncertain, 1, scenario)
+                XCTAssertEqual(report.confirmedApplied, 0, scenario)
+            }
         }
     }
 

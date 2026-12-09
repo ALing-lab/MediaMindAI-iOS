@@ -106,6 +106,26 @@ public final class AppSettings: @unchecked Sendable {
         }
     }
 
+    @ObservationIgnored private var stored_archiveTargets: [String: ArchiveTargetDirectory] = [:]
+    public var archiveTargets: [String: ArchiveTargetDirectory] {
+        read(\.archiveTargets) { stored_archiveTargets }
+    }
+
+    public func setArchiveTarget(_ target: ArchiveTargetDirectory?, for accountId: String) {
+        guard !accountId.isEmpty else { return }
+        update(\.archiveTargets) {
+            stored_archiveTargets[accountId] = target
+            if let data = try? JSONEncoder().encode(stored_archiveTargets) {
+                defaults.set(data, forKey: "account_archive_targets_v1")
+            }
+        }
+    }
+
+    func policies(for accountId: String) -> DefaultPolicies {
+        let global = policies
+        return global.withArchiveTarget(archiveTargets[accountId], accountId: accountId)
+    }
+
     // NFO 精细字段过滤
     @ObservationIgnored private var stored_nfoFields: NfoFieldSelection = NfoFieldSelection()
     public var nfoFields: NfoFieldSelection {
@@ -427,6 +447,10 @@ public final class AppSettings: @unchecked Sendable {
             self.stored_policies = p
         } else {
             self.stored_policies = DefaultPolicies()
+        }
+        if let data = defaults.data(forKey: "account_archive_targets_v1"),
+           let decoded = try? JSONDecoder().decode([String: ArchiveTargetDirectory].self, from: data) {
+            self.stored_archiveTargets = decoded
         }
         if let d = defaults.data(forKey: "policy_nfo_fields"),
            let f = try? JSONDecoder().decode(NfoFieldSelection.self, from: d) {

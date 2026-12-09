@@ -71,7 +71,7 @@ public struct SettingsTabView: View {
                 NavigationLink {
                     DefaultPolicyScreen(initialCategory: .organize)
                 } label: {
-                    LabeledContent("整理与命名策略", value: settings.policies.organizeSummaryLabel)
+                    LabeledContent("整理与命名策略", value: settings.policies(for: AccountStore.shared.activeAccount?.id ?? "").organizeSummaryLabel)
                 }
                 NavigationLink {
                     DefaultPolicyScreen(initialCategory: .scrape)

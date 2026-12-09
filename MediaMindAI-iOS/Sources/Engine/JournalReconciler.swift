@@ -5,6 +5,31 @@ import Foundation
 /// - 正向中断（prepared / uncertain）：目标态存在且原态消失 → `applied`；目标态不存在且原态仍在 → `skipped`（未生效）；双态并存或多同名 → 保持 `uncertain` 绝不猜测。
 /// - 撤销中断（undo_prepared，M-6）：逆向判定——原态恢复且目标态消失 → `undone`（已撤销）；目标态仍在且原态缺失 → 恢复为 `applied` 供继续撤销；双态不明 → 保持 `uncertain`。
 public enum JournalReconciler {
+    private struct ActionKey: Hashable {
+        let taskId: String
+        let actionId: String
+    }
+
+    struct PendingTask: Identifiable, Equatable {
+        let id: String
+        let actionCount: Int
+    }
+
+    private static func pendingActionKeys(journal: [JournalRow], wal: [ReversibleWalRecord]) -> Set<ActionKey> {
+        Set(journal.map { ActionKey(taskId: $0.runId, actionId: $0.actionId) })
+            .union(wal.map { ActionKey(taskId: $0.taskId, actionId: $0.actionId) })
+    }
+
+    static func pendingActionCount(journal: [JournalRow], wal: [ReversibleWalRecord]) -> Int {
+        pendingActionKeys(journal: journal, wal: wal).count
+    }
+
+    static func pendingTasks(journal: [JournalRow], wal: [ReversibleWalRecord]) -> [PendingTask] {
+        Dictionary(grouping: pendingActionKeys(journal: journal, wal: wal), by: \.taskId)
+            .map { PendingTask(id: $0.key, actionCount: $0.value.count) }
+            .sorted { $0.id < $1.id }
+    }
+
     private static func manualCheckBlocked(taskId: String) async -> Bool {
         await MainActor.run {
             ExecutionEngine.shared.isRollingBack
@@ -12,11 +37,28 @@ public enum JournalReconciler {
         }
     }
 
+    /// Authorization captured from the original task's missing-only artwork actions.
+    public struct MatchingArtworkRetention: Sendable {
+        let taskId: String
+        let artworkNames: [String: String]
+        let relatedTaskIds: Set<String>
+    }
+
+    private static func retainMatchingArtwork(
+        _ entry: CloudEntry, row: ReversibleWalRecord, drive: any CloudDrive,
+        approval: MatchingArtworkRetention?, wal: ReversibleWalStore
+    ) throws -> Bool {
+        guard drive.kind == .p123, !Task.isCancelled, let approval, approval.taskId == row.taskId,
+              let target = row.pendingUploadTarget, approval.artworkNames[row.actionId] == target.name,
+              entry.fileId != target.id, target.matchesArtworkContent(entry) else { return false }
+        return try wal.retainExistingUploadIfPending(row, relatedTaskIds: approval.relatedTaskIds)
+    }
+
     public struct ReconcileEntry: Identifiable, Hashable, Sendable {
         public let id: String
         public let actionId: String
         public let operation: String
-        public let outcome: String // "applied" | "not_applied" | "reverted" | "uncertain"
+        public let outcome: String // "applied" | "not_applied" | "reverted" | "skipped" | "uncertain"
         public let detail: String
 
         public init(id: String, actionId: String, operation: String, outcome: String, detail: String) {
@@ -34,6 +76,7 @@ public enum JournalReconciler {
         public let confirmedReverted: Int
         public let stillUncertain: Int
         public let entries: [ReconcileEntry]
+        public var confirmedRetained: Int { entries.filter { $0.outcome == "skipped" }.count }
 
         public init(confirmedApplied: Int, confirmedNotApplied: Int, confirmedReverted: Int, stillUncertain: Int, entries: [ReconcileEntry]) {
             self.confirmedApplied = confirmedApplied
@@ -201,43 +244,50 @@ public enum JournalReconciler {
         )
     }
 
-    /// Availability requires the frozen plan to have approved only missing artwork.
+    /// Explicitly skip the upload and leave the visible file untouched, regardless of its ownership.
     static func keepExistingUpload(
-        _ record: ReversibleWalRecord, drive: any CloudDrive,
+        _ record: ReversibleWalRecord, drive: any CloudDrive, relatedTaskIds: Set<String>,
         journal: OperationJournal? = nil, wal: ReversibleWalStore = .shared
     ) async throws {
         guard drive.kind == .p123, record.accountId == drive.accountId,
-              record.operation == "upload", record.state == "uncertain", record.before == nil,
-              record.mayStillComplete == true, record.backgroundTaskId == nil,
-              let expected = record.after, !expected.directory,
+              let expected = record.pendingUploadTarget,
               !(await manualCheckBlocked(taskId: record.taskId)) else {
             throw DriveError.invalidInput("此上传仍不具备保留现有文件的条件")
         }
         guard let file = try await drive.uniqueEntry(parentId: expected.parent, name: expected.name),
-              file.fileName == expected.name, !file.isDir, file.size == expected.size else {
-            throw DriveError.invalidInput("目标目录中没有唯一且大小一致的现有文件，保留待核实")
+              file.fileName.caseInsensitiveCompare(expected.name) == .orderedSame, !file.isDir else {
+            throw DriveError.invalidInput("目标目录中没有唯一的同名文件，保留待核实")
         }
-        if let expectedMD5 = expected.contentMD5,
-           let digest = ContentDigest.normalize(algorithm: file.hashAlgorithm, hash: file.contentHash),
-           digest.algorithm == "MD5", digest.digest != expectedMD5 {
-            throw DriveError.invalidInput("目标文件摘要不一致，保留待核实")
+        try await MainActor.run {
+            guard !Task.isCancelled, !ExecutionEngine.shared.isRunning, !ExecutionEngine.shared.isRollingBack else {
+                throw DriveError.invalidInput("任务状态已变化，请重新核实")
+            }
+            let store = journal ?? OperationJournal.shared
+            let displayRows = store.rows(forRunId: record.taskId).filter {
+                $0.actionId == record.actionId && ($0.op == "artwork" || $0.op == "upload")
+            }
+            guard !displayRows.contains(where: { $0.status == .undoPrepared || $0.status == .undone }) else {
+                throw DriveError.invalidInput("该素材有撤销记录，请先核实撤销状态")
+            }
+            guard try wal.retainExistingUploadIfPending(record, relatedTaskIds: relatedTaskIds) else {
+                throw DriveError.invalidInput("上传记录已变化，请重新核实")
+            }
+            for row in displayRows {
+                store.markSkipped(rowId: row.id, error: "已存在，未覆盖")
+            }
         }
-        guard !(await manualCheckBlocked(taskId: record.taskId)) else {
-            throw DriveError.invalidInput("任务状态已变化，请重新核实")
-        }
-        try wal.skipVerifiedExistingUpload(record)
-        _ = await reconcile(runId: record.taskId, drive: drive, journal: journal, wal: wal)
     }
 
     /// 核实可逆操作后，再同步对应的展示日志。每个待核实动作只计一次。
     public static func reconcileTask(
         taskId: String, drive: any CloudDrive,
-        journal: OperationJournal? = nil, wal: ReversibleWalStore = .shared
+        journal: OperationJournal? = nil, wal: ReversibleWalStore = .shared,
+        matchingArtwork: MatchingArtworkRetention? = nil
     ) async -> ReconcileReport {
         let pendingUploads = Dictionary(uniqueKeysWithValues: wal.uncertainRecords().filter {
             $0.taskId == taskId && $0.accountId == drive.accountId && $0.operation == "upload" && $0.state != "undo_prepared"
         }.map { ($0.id, $0) })
-        let transaction = await reconcileReversibleWal(taskId: taskId, drive: drive, wal: wal)
+        let transaction = await reconcileReversibleWal(taskId: taskId, drive: drive, wal: wal, matchingArtwork: matchingArtwork)
         if !(await manualCheckBlocked(taskId: taskId)) {
             for result in transaction.entries where result.outcome == "uncertain" {
                 guard let row = pendingUploads[result.id] else { continue }
@@ -269,7 +319,8 @@ public enum JournalReconciler {
     public static func reconcileReversibleWal(
         taskId: String,
         drive: any CloudDrive,
-        wal: ReversibleWalStore = .shared
+        wal: ReversibleWalStore = .shared,
+        matchingArtwork: MatchingArtworkRetention? = nil
     ) async -> ReconcileReport {
         if await manualCheckBlocked(taskId: taskId) {
             let pending = wal.uncertainRecords().filter { $0.taskId == taskId }
@@ -280,7 +331,7 @@ public enum JournalReconciler {
         }
         let preliminary: ReconcileReport
         if wal.uncertainRecords().contains(where: { $0.taskId == taskId && $0.mayStillComplete == true }) {
-            preliminary = await reconcileForwardAutomatically(taskId: taskId, drive: drive, wal: wal)
+            preliminary = await reconcileForwardAutomatically(taskId: taskId, drive: drive, wal: wal, matchingArtwork: matchingArtwork)
         } else { preliminary = ReconcileReport(confirmedApplied: 0, confirmedNotApplied: 0, confirmedReverted: 0, stillUncertain: 0, entries: []) }
         let pending = wal.uncertainRecords().filter { $0.taskId == taskId }
         guard !pending.isEmpty else { return preliminary }
@@ -319,6 +370,32 @@ public enum JournalReconciler {
                 entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation,
                     outcome: "uncertain", detail: "缺少本次上传的创建回执，保留待核实"))
                 continue
+            }
+            if row.operation == "upload", row.state != "undo_prepared", drive.kind == .p123,
+               let after = row.after, let afterList {
+                let named = afterList.filter { $0.fileName.caseInsensitiveCompare(after.name) == .orderedSame }
+                if named.count == 1, let target = named.first {
+                    do {
+                        if try retainMatchingArtwork(target, row: row, drive: drive, approval: matchingArtwork, wal: wal) {
+                            entries.append(retainedArtworkEntry(row))
+                            continue
+                        }
+                    } catch {
+                        still += 1
+                        entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation,
+                                                      outcome: "uncertain", detail: "核实结果写盘失败，未继续执行"))
+                        continue
+                    }
+                }
+                if let target = named.first,
+                   named.count != 1 || target.isDir || target.fileId.isEmpty || target.fileId != after.id {
+                    still += 1
+                    let detail = named.count > 1 ? "目标目录有多个同名对象，保留待核实"
+                        : "目标名称已被占用，日志无法确认是本次创建的文件"
+                    entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation,
+                                                  outcome: "uncertain", detail: detail))
+                    continue
+                }
             }
             // 上传后发现同名但大小不同的文件时，不得把它核实为成功或未写入。
             if row.operation == "upload", let after = row.after,
@@ -450,11 +527,18 @@ public enum JournalReconciler {
         }
         return ReconcileReport(confirmedApplied: applied, confirmedNotApplied: notApplied, confirmedReverted: reverted, stillUncertain: still, entries: entries)
     }
+
+    private static func retainedArtworkEntry(_ row: ReversibleWalRecord) -> ReconcileEntry {
+        ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation,
+                       outcome: "skipped", detail: "云盘已有内容一致的素材，已保留")
+    }
+
     /// 自动恢复仅核实本次正向事务；不猜测路径身份，不触碰撤销日志，也不执行云端写入。
     public static func reconcileForwardAutomatically(
         taskId: String,
         drive: any CloudDrive,
-        wal: ReversibleWalStore = .shared
+        wal: ReversibleWalStore = .shared,
+        matchingArtwork: MatchingArtworkRetention? = nil
     ) async -> ReconcileReport {
         let pending = wal.uncertainRecords().filter {
             $0.taskId == taskId && ($0.state == "prepared" || $0.state == "uncertain")
@@ -549,11 +633,26 @@ public enum JournalReconciler {
             guard target.count <= 1, source.count <= 1 else {
                 unresolved(row, "源或目标存在同名歧义，未自动判定"); continue
             }
+            if let entry = target.first, source.isEmpty {
+                do {
+                    if try retainMatchingArtwork(entry, row: row, drive: drive, approval: matchingArtwork, wal: wal) {
+                        entries.append(retainedArtworkEntry(row))
+                        continue
+                    }
+                } catch {
+                    unresolved(row, "核实结果写盘失败，未继续执行")
+                    continue
+                }
+            }
             if !target.isEmpty, lacksUploadCreationProof(operation: row.operation, drive: drive) {
                 unresolved(row, "缺少本次上传的创建回执，保留待核实")
                 continue
             }
             let targetId = drive.kind.idsArePaths ? DrivePaths.join(parent: after.parent, name: after.name) : after.id
+            if row.operation == "upload", drive.kind == .p123, targetId.isEmpty, !target.isEmpty {
+                unresolved(row, "123 上传缺少可核对的文件 ID，现有文件的归属仍待确认")
+                continue
+            }
             var outcome: String?
             var confirmed: RemoteSnapshot?
             if let entry = target.first, source.isEmpty {

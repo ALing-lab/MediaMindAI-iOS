@@ -548,6 +548,8 @@ private struct CloudDirectoryBrowserView: View {
     @State private var errorMsg: String?
     @State private var loadEpoch = 0
     @State private var favorites: [FavoriteCloudFolder] = CloudFavoritesStore.load()
+    @State private var settings = AppSettings.shared
+    @State private var proposedArchiveTarget: ArchiveTargetDirectory?
 
     private var defaultRootId: String {
         switch account.provider {
@@ -676,6 +678,9 @@ private struct CloudDirectoryBrowserView: View {
                                     Text(entry.fileName)
                                         .font(.subheadline)
                                         .lineLimit(2)
+                                    if entry.isDir, settings.archiveTargets[account.id]?.folderId == entry.fileId {
+                                        Text("归档目标").font(.caption2).foregroundStyle(MMTheme.accent)
+                                    }
                                     if !entry.isDir && entry.size > 0 {
                                         Text(AppDirs.formatSize(entry.size))
                                             .font(.caption2)
@@ -697,6 +702,7 @@ private struct CloudDirectoryBrowserView: View {
                                 selectedIds.removeAll()
                                 Task { await loadCurrent() }
                             }
+
                         }
                     }
                     .listStyle(.insetGrouped)
@@ -707,7 +713,32 @@ private struct CloudDirectoryBrowserView: View {
 
                 // 底部扫描操作条
                 HStack(spacing: 12) {
-                    if !selectedIds.isEmpty {
+                    if selectedIds.count == 1, let folder = entries.first(where: { $0.isDir && selectedIds.contains($0.fileId) }) {
+                        Menu {
+                            if settings.archiveTargets[account.id]?.folderId == folder.fileId {
+                                Button(role: .destructive) {
+                                    settings.setArchiveTarget(nil, for: account.id)
+                                } label: {
+                                    Label("清除此账号的归档目标", systemImage: "folder.badge.minus")
+                                }
+                            } else {
+                                Button {
+                                    let names = pathStack.dropFirst().map(\.name) + [folder.fileName]
+                                    proposedArchiveTarget = .init(folderId: folder.fileId, displayPath: "/" + names.joined(separator: "/"))
+                                } label: {
+                                    Label("设为归档目标", systemImage: "folder.badge.plus")
+                                }
+                            }
+                            Button("清空勾选") { selectedIds.removeAll() }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("目录操作").font(.subheadline)
+                                Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+                            }
+                            .foregroundStyle(MMTheme.accent)
+                        }
+                        .disabled(loading || errorMsg != nil)
+                    } else if !selectedIds.isEmpty {
                         Button("清空勾选") {
                             selectedIds.removeAll()
                         }
@@ -743,6 +774,12 @@ private struct CloudDirectoryBrowserView: View {
         .navigationTitle(currentFolder.name)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(pathStack.count > 1)
+        .alert("设置归档目标", isPresented: Binding(get: { proposedArchiveTarget != nil }, set: { if !$0 { proposedArchiveTarget = nil } }), presenting: proposedArchiveTarget) { target in
+            Button("设为归档目标") { settings.setArchiveTarget(target, for: account.id) }
+            Button("取消", role: .cancel) {}
+        } message: { target in
+            Text("此后 \(account.provider.label) · \(account.label) 的新计划将归档到 \(target.displayPath)。")
+        }
         .toolbar {
             if pathStack.count > 1 {
                 ToolbarItem(placement: .topBarLeading) {
@@ -771,6 +808,7 @@ private struct CloudDirectoryBrowserView: View {
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
+
             }
         }
         .task {

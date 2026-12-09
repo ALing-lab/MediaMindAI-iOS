@@ -111,7 +111,7 @@ public struct MediaDetailView: View {
                 }
                 .task(id: mainPosterKey) {
                     guard g.kind != "collection", let plan, let mainPoster else { return }
-                    let snapshot = plan.policySnapshot ?? .capture()
+                    let snapshot = plan.policySnapshot ?? .capture(accountId: plan.accountId)
                     let config = plan.artworkConfig(for: mainPoster, group: g, snapshot: snapshot)
                     guard let url = await ArtworkFetcher.shared.previewImageUrl(action: mainPoster, config: config),
                           !Task.isCancelled else { return }
@@ -262,7 +262,7 @@ public struct MediaDetailView: View {
                 }
 
                 PlannedArchivePathsView(group: g, actions: actions,
-                    hasArchiveTarget: plan?.hasConfiguredArchiveTarget ?? false)
+                    hasArchiveTarget: plan?.hasConfiguredArchiveTarget ?? false, accountId: plan?.accountId)
 
                 // 真实海报 / 背景图 / Logo 横向展示
                 if !showImages.isEmpty {

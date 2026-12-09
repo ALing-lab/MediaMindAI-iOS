@@ -20,7 +20,7 @@ public struct TasksTabView: View {
     @State private var queue = TaskQueue.shared
     @State private var journal = OperationJournal.shared
     @State private var reconcileHint: String?
-    @State private var reconciling = false
+    @State private var reconcilingTaskIds: Set<String> = []
     @State private var pendingReconcileReasons: [String: String] = [:]
     @State private var keepUploadChoice: ReversibleWalRecord?
     @State private var showStopConfirm = false
@@ -99,9 +99,8 @@ public struct TasksTabView: View {
                 .padding(.top, 8)
                 .padding(.bottom, 10)
 
-                let uncertain = journal.uncertainRows()
-                let walUncertain = ReversibleWalStore.shared.uncertainRecords()
-                let hasBanners = !missingBackupControls.isEmpty || !unverifiedAssetControls.isEmpty || !interruptedUndoControls.isEmpty || reconcileHint != nil || !uncertain.isEmpty || !walUncertain.isEmpty
+                let pendingChecks = JournalReconciler.pendingTasks(journal: journal.uncertainRows(), wal: ReversibleWalStore.shared.uncertainRecords())
+                let hasBanners = !missingBackupControls.isEmpty || !unverifiedAssetControls.isEmpty || !interruptedUndoControls.isEmpty || reconcileHint != nil || !pendingChecks.isEmpty
                 let isTabEmpty = (selectedTab == .active && activeCount == 0) || (selectedTab == .completed && completedRuns.isEmpty)
 
                 if isTabEmpty && !hasBanners {
@@ -151,30 +150,8 @@ public struct TasksTabView: View {
                                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
 
-                            if !uncertain.isEmpty || !walUncertain.isEmpty {
-                                VStack(alignment: .leading, spacing: 10) {
-                                    Label("检测到 \(uncertain.count + walUncertain.count) 条未收口操作日志（可能因断网或中断导致）", systemImage: "exclamationmark.triangle.fill")
-                                        .font(.footnote.weight(.medium))
-                                        .foregroundStyle(.orange)
-                                    Button {
-                                        Task { await runReconcile() }
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            if reconciling { ProgressView().controlSize(.small) }
-                                            Text(reconciling ? "核实中…" : "核实云端真实状态")
-                                                .font(.caption.weight(.semibold))
-                                        }
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 8)
-                                        .background(MMTheme.accent, in: Capsule())
-                                        .foregroundStyle(.white)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(reconciling)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(14)
-                                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            if !pendingChecks.isEmpty {
+                                reconciliationBanner(pendingChecks)
                             }
 
                             if selectedTab == .active {
@@ -189,6 +166,63 @@ public struct TasksTabView: View {
                 }
             }
         }
+    }
+
+    private func reconciliationBanner(_ pending: [JournalReconciler.PendingTask]) -> some View {
+        let activeId = activeRun?.id
+        let running = pending.first { $0.id == activeId }
+        let interrupted = pending.filter { $0.id != activeId }
+
+        return VStack(alignment: .leading, spacing: 10) {
+            if let running {
+                Label("任务 \(running.id) 有 \(running.actionCount) 项操作正在处理", systemImage: "arrow.clockwise")
+                    .font(.footnote.weight(.medium)).foregroundStyle(MMTheme.accent)
+                reconciliationButton(taskId: running.id, title: "核实当前任务", busyTitle: "等待本次执行结束…")
+            }
+            if !interrupted.isEmpty {
+                Label("有 \(interrupted.count) 个任务待核实", systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote.weight(.medium)).foregroundStyle(.orange)
+                if activeId == nil, interrupted.count == 1, let task = interrupted.first {
+                    reconciliationButton(taskId: task.id, title: "核实任务 \(task.id)", busyTitle: "核实中…")
+                } else {
+                    Menu {
+                        ForEach(interrupted) { task in
+                            Button("\(task.id) · \(task.actionCount) 项待核实") {
+                                Task { await runReconcile(taskId: task.id) }
+                            }
+                            .disabled(reconcilingTaskIds.contains(task.id))
+                        }
+                    } label: {
+                        Text("选择任务核实")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .foregroundStyle(MMTheme.accent)
+                            .background(Color.secondary.opacity(0.14), in: Capsule())
+                    }
+                    .disabled(engine.isRollingBack)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func reconciliationButton(taskId: String, title: String, busyTitle: String) -> some View {
+        let busy = reconcilingTaskIds.contains(taskId)
+        return Button {
+            Task { await runReconcile(taskId: taskId) }
+        } label: {
+            HStack(spacing: 6) {
+                if busy { ProgressView().controlSize(.small) }
+                Text(busy ? busyTitle : title).font(.caption.weight(.semibold))
+            }
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .foregroundStyle(.white)
+            .background(MMTheme.accent, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(busy || engine.isRollingBack)
     }
 
     public var body: some View {
@@ -243,10 +277,10 @@ public struct TasksTabView: View {
                 Text("以下旧素材缺少内容摘要，可能包含后续修改。确认后只将当前素材移动到可恢复的撤销保留区，不删除：\n" + names.joined(separator: "\n"))
             }
             .alert("保留云盘上的素材？", isPresented: Binding(get: { keepUploadChoice != nil }, set: { if !$0 { keepUploadChoice = nil } }), presenting: keepUploadChoice) { row in
-                Button("保留并跳过") { Task { await keepUpload(row) } }
+                Button("保留并继续") { Task { await keepUploadAndContinue(row) } }
                 Button("取消", role: .cancel) { keepUploadChoice = nil }
             } message: { row in
-                Text("将再次检查 \(row.after?.name ?? "此文件")。确认后，该上传项记为跳过。云盘文件留在原位，本次撤销也会保留它。")
+                Text(TaskUploadRecovery.confirmationMessage(row))
             }
             .alert("停止当前任务？", isPresented: $showStopConfirm) {
                 Button("停止并保留已完成项") {
@@ -568,7 +602,7 @@ public struct TasksTabView: View {
     }
 
     private func continuePaused(_ run: TaskRun, plan: ScrapePlan, drive: any CloudDrive) {
-        let run = settleKeptUploads(run)
+        let run = TaskUploadRecovery.settle(run)
         guard run.status == "paused" else { return }
         guard let captured = run.executionSnapshot else {
             reconcileHint = "旧任务缺少执行范围，不能自动扩大续跑；请重新扫描确认"
@@ -582,72 +616,20 @@ public struct TasksTabView: View {
         // 父尝试仅在引擎实际启动重试时收口；排队或启动失败不提前改写暂停状态。
     }
 
-    private func taskNeedsReconciliation(_ runId: String) -> Bool {
-        ReversibleWalStore.shared.hasUncertain(taskId: runId)
-            || journal.uncertainRows().contains { $0.runId == runId }
-    }
-
-    private func settleKeptUploads(_ run: TaskRun) -> TaskRun {
-        guard var snapshot = run.executionSnapshot else { return run }
-        let kept = Set(ReversibleWalStore.shared.rows(taskId: run.id).filter {
-            $0.accountId == run.accountId && $0.operation == "upload" && $0.state == "skipped"
-                && $0.before == nil && $0.error == "已存在，未覆盖"
-        }.map(\.actionId))
-        var updated = run
-        for index in snapshot.actions.indices where !snapshot.actions[index].done && kept.contains(snapshot.actions[index].id) {
-            if let previousError = snapshot.actions[index].error {
-                if let errorIndex = updated.errors.firstIndex(of: previousError) {
-                    updated.errors.remove(at: errorIndex)
-                }
-                updated.failed = max(0, updated.failed - 1)
-            } else {
-                updated.completed = min(updated.completed + 1, updated.total)
-            }
-            updated.succeeded += 1
-            snapshot.actions[index].done = true
-            snapshot.actions[index].error = nil
-            snapshot.actions[index].note = "已存在，未覆盖"
-        }
-        guard updated.succeeded != run.succeeded else { return run }
-        updated.executionSnapshot = snapshot
-        if updated.completed == updated.total && updated.failed == 0 && !taskNeedsReconciliation(run.id) {
-            updated.status = "done"
-            updated.finishedAt = Date()
-            updated.message = "已完成，保留现有素材"
-        }
-        store.saveTask(updated)
-        return updated
-    }
-
-    private func visibleUploadCandidate(_ run: TaskRun) -> ReversibleWalRecord? {
-        guard ProviderKind(rawValue: run.provider) == .p123, let snapshot = run.executionSnapshot else { return nil }
-        let onlyMissing = Set(snapshot.actions.filter { $0.op == "artwork" && !$0.replaceExisting }.map(\.id))
-        let rows = ReversibleWalStore.shared.rows(taskId: run.id)
-        return rows.first { row in
-            row.operation == "upload" && row.state == "uncertain" && row.mayStillComplete == true
-                && row.backgroundTaskId == nil && row.before == nil && row.after != nil && onlyMissing.contains(row.actionId)
-                && !rows.contains { $0.actionId == row.actionId + ":backup" }
-        }
-    }
-
-    private func keepUpload(_ row: ReversibleWalRecord) async {
-        guard !reconciling, !engine.isRollingBack, !engine.isRunning,
-              let run = store.tasks.first(where: { $0.id == row.taskId && $0.status == "paused" }),
-              visibleUploadCandidate(run)?.id == row.id,
-              let account = AccountStore.shared.get(id: row.accountId),
-              let drive = try? AccountStore.shared.buildDrive(for: account) else {
-            reconcileHint = "任务或账号状态已变化，请重新核实"
-            return
-        }
-        reconciling = true
-        defer { reconciling = false }
+    private func keepUploadAndContinue(_ row: ReversibleWalRecord) async {
+        guard reconcilingTaskIds.insert(row.taskId).inserted else { return }
+        defer { reconcilingTaskIds.remove(row.taskId) }
         do {
-            try await JournalReconciler.keepExistingUpload(row, drive: drive)
-            if let current = store.tasks.first(where: { $0.id == run.id && $0.status == "paused" }) {
-                _ = settleKeptUploads(current)
-            }
+            try await TaskUploadRecovery.keep(row)
             pendingReconcileReasons.removeValue(forKey: row.taskId)
             reconcileHint = "已保留 \(row.after?.name ?? "现有素材")，此项记为跳过"
+            guard !TaskUploadRecovery.needsReconciliation(row.taskId),
+                  let current = store.tasks.first(where: { $0.id == row.taskId && $0.status == "paused" }) else { return }
+            guard let plan = store.plans.first(where: { $0.id == current.planId && $0.accountId == current.accountId }) else {
+                reconcileHint = "已保留现有素材。找不到原计划，无法继续任务"
+                return
+            }
+            continuePaused(current, plan: plan, drive: try TaskUploadRecovery.drive(for: current))
         } catch {
             reconcileHint = error.localizedDescription
         }
@@ -658,7 +640,8 @@ public struct TasksTabView: View {
         let fileCount = uniqueVideoCount(in: run.executionSnapshot) ?? 0
         let folderCount = run.executionSnapshot?.groups.count ?? 0
         let hasScrape = run.executionSnapshot?.actions.contains(where: { $0.op == "artwork" && $0.selected }) ?? false
-        let needsReconcile = taskNeedsReconciliation(run.id)
+        let needsReconcile = TaskUploadRecovery.needsReconciliation(run.id)
+        let upload = TaskUploadRecovery.candidate(run)
 
         return VStack(alignment: .leading, spacing: 10) {
             NavigationLink {
@@ -703,13 +686,6 @@ public struct TasksTabView: View {
                 Text(reason).font(.footnote).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let upload = visibleUploadCandidate(run) {
-                Button("保留现有素材并跳过") { keepUploadChoice = upload }
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(MMTheme.accent)
-                    .disabled(reconciling || engine.isRunning || engine.isRollingBack)
-            }
-
             HStack {
                 Button {
                     var stopped = run
@@ -726,10 +702,15 @@ public struct TasksTabView: View {
                         .background(Color.secondary.opacity(0.14), in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .disabled(reconcilingTaskIds.contains(run.id))
 
                 Spacer()
 
                 Button {
+                    if let upload {
+                        keepUploadChoice = upload
+                        return
+                    }
                     guard let pausedPlan = linkedPlan,
                           let acct = AccountStore.shared.get(id: run.accountId),
                           let drive = try? AccountStore.shared.buildDrive(for: acct) else {
@@ -739,7 +720,7 @@ public struct TasksTabView: View {
                     if needsReconcile {
                         Task {
                             await runReconcile(taskId: run.id)
-                            guard !taskNeedsReconciliation(run.id),
+                            guard !TaskUploadRecovery.needsReconciliation(run.id),
                                   let current = store.tasks.first(where: { $0.id == run.id && $0.status == "paused" }) else { return }
                             continuePaused(current, plan: pausedPlan, drive: drive)
                         }
@@ -747,7 +728,7 @@ public struct TasksTabView: View {
                         continuePaused(run, plan: pausedPlan, drive: drive)
                     }
                 } label: {
-                    Text(needsReconcile ? "核实后继续" : "继续任务")
+                    Text(upload != nil ? "保留并继续" : (needsReconcile ? "核实后继续" : "继续任务"))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 18)
@@ -755,7 +736,7 @@ public struct TasksTabView: View {
                         .background(MMTheme.accent, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(reconciling)
+                .disabled(reconcilingTaskIds.contains(run.id) || (upload != nil && (engine.isRunning || engine.isRollingBack)))
             }
 
             cardFooterRow(fileCount: fileCount, folderCount: folderCount, extraCount: nil, date: run.startedAt)
@@ -1054,54 +1035,62 @@ public struct TasksTabView: View {
         return f
     }()
 
-    private func runReconcile(taskId: String? = nil) async {
-        guard !reconciling else { return }
-        reconciling = true
-        defer { reconciling = false }
-        var driveCache: [String: any CloudDrive] = [:]
-        func resolveDrive(accountId: String) -> (any CloudDrive)? {
-            let targetAcct: DriveAccount? = !accountId.isEmpty
-                ? AccountStore.shared.get(id: accountId)
-                : AccountStore.shared.activeAccount
-            guard let acct = targetAcct else { return nil }
-            if let cached = driveCache[acct.id] { return cached }
-            guard let built = try? AccountStore.shared.buildDrive(for: acct) else { return nil }
-            driveCache[acct.id] = built
-            return built
+    private func runReconcile(taskId: String) async {
+        guard reconcilingTaskIds.insert(taskId).inserted else { return }
+        defer { reconcilingTaskIds.remove(taskId) }
+
+        await engine.waitForAttemptToFinish(taskId)
+        guard !Task.isCancelled else { return }
+        let title = "任务 \(taskId)"
+        guard !engine.isRollingBack else {
+            reconcileHint = "\(title) · 撤销结束后可核实"
+            return
+        }
+        let transactions = ReversibleWalStore.shared.uncertainRecords().filter { $0.taskId == taskId }
+        let display = JournalReconciler.uncertainRows(runId: taskId, journal: journal)
+        guard !transactions.isEmpty || !display.isEmpty else {
+            pendingReconcileReasons.removeValue(forKey: taskId)
+            reconcileHint = "\(title) · 云盘操作已收口"
+            return
         }
 
-        let taskAccountById = Dictionary(store.tasks.map { ($0.id, $0.accountId) }, uniquingKeysWith: { _, last in last })
-        let uncertainJournal = journal.uncertainRows()
-        let uncertainWal = ReversibleWalStore.shared.uncertainRecords()
-        let runIds = Set(uncertainJournal.map(\.runId)).union(uncertainWal.map(\.taskId))
-            .filter { taskId == nil || taskId == $0 }.sorted()
-        var applied = 0, notApplied = 0, reverted = 0, still = 0, missingAcct = 0
-        for rid in runIds {
-            let transactions = uncertainWal.filter { $0.taskId == rid }
-            let display = uncertainJournal.filter { $0.runId == rid }
-            let accountId = transactions.first(where: { !$0.accountId.isEmpty })?.accountId ?? taskAccountById[rid] ?? ""
-            guard let drive = resolveDrive(accountId: accountId) else {
-                missingAcct += Set(transactions.map(\.actionId)).union(display.map(\.actionId)).count
-                pendingReconcileReasons[rid] = "所属网盘账号不可用，请检查账号"
-                continue
+        let run = store.tasks.first { $0.id == taskId }
+        var accountIds = Set(transactions.map(\.accountId).filter { !$0.isEmpty })
+        if let accountId = run?.accountId, !accountId.isEmpty { accountIds.insert(accountId) }
+        guard accountIds.count == 1, let accountId = accountIds.first,
+              let account = AccountStore.shared.get(id: accountId) else {
+            pendingReconcileReasons[taskId] = "无法确认此任务所属的网盘账号"
+            reconcileHint = "\(title) · 无法确认所属网盘账号"
+            return
+        }
+
+        do {
+            let drive: any CloudDrive
+            if let run, !run.accountId.isEmpty {
+                drive = try TaskUploadRecovery.drive(for: run)
+            } else {
+                drive = try AccountStore.shared.buildDrive(for: account)
             }
-            let report = await JournalReconciler.reconcileTask(taskId: rid, drive: drive)
-            applied += report.confirmedApplied
-            notApplied += report.confirmedNotApplied
-            reverted += report.confirmedReverted
-            still += report.stillUncertain
+            let approval = run.flatMap { TaskUploadRecovery.matchingArtwork($0, drive: drive) }
+            let report = await JournalReconciler.reconcileTask(taskId: taskId, drive: drive, matchingArtwork: approval)
             if let pending = report.entries.first(where: { $0.outcome == "uncertain" }) {
                 let name = transactions.first(where: { $0.actionId == pending.actionId })?.after?.name
                     ?? display.first(where: { $0.actionId == pending.actionId })?.newName
-                pendingReconcileReasons[rid] = [name, pending.detail].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+                pendingReconcileReasons[taskId] = [name, pending.detail].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
             } else {
-                pendingReconcileReasons.removeValue(forKey: rid)
+                pendingReconcileReasons.removeValue(forKey: taskId)
+                if let current = store.tasks.first(where: { $0.id == taskId && $0.status == "paused" }) {
+                    _ = TaskUploadRecovery.settle(current)
+                }
             }
+            let retained = report.confirmedRetained > 0 ? " / 保留现有 \(report.confirmedRetained)" : ""
+            reconcileHint = "\(title) · 已生效 \(report.confirmedApplied) / 未生效 \(report.confirmedNotApplied) / 已回滚 \(report.confirmedReverted)\(retained) / 待定 \(report.stillUncertain)"
+        } catch {
+            pendingReconcileReasons[taskId] = error.localizedDescription
+            reconcileHint = "\(title) · \(error.localizedDescription)"
         }
-        still += missingAcct
-        let missingNote = missingAcct > 0 ? "（其中 \(missingAcct) 条所属账号不可用）" : ""
-        reconcileHint = "核实完成：已生效 \(applied) / 未生效 \(notApplied) / 已回滚 \(reverted) / 待定 \(still)\(missingNote)"
     }
+
 }
 
 /// 兼容 iOS 17，动画生命周期随图标出现/消失，不创建计时器。

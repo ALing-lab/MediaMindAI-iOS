@@ -225,6 +225,7 @@ public struct DefaultPolicies: Codable, Hashable, Sendable {
     public var adaptiveDirectory: Bool = false
     public var adaptiveTargetDirId: String = ""
     public var adaptiveTargetDirPath: String = ""
+    public var adaptiveTargetAccountId: String?
     public var autoMoveConfirmedDuplicates: Bool = false
 
     public init() {}
@@ -234,7 +235,7 @@ public struct DefaultPolicies: Codable, Hashable, Sendable {
         case mergeSeries, mergeMovieSeries, mergeTvSeries, episodeStrategy, fullScrape, imageQuality
         case movieNaming, tvNaming, movie, tv
         case seasonPoster, episodeNfo, episodeThumb
-        case adaptiveDirectory, adaptiveTargetDirId, adaptiveTargetDirPath, autoMoveConfirmedDuplicates
+        case adaptiveDirectory, adaptiveTargetDirId, adaptiveTargetDirPath, adaptiveTargetAccountId, autoMoveConfirmedDuplicates
     }
 
     public init(from decoder: Decoder) throws {
@@ -260,11 +261,36 @@ public struct DefaultPolicies: Codable, Hashable, Sendable {
         self.adaptiveDirectory = try c.decodeIfPresent(Bool.self, forKey: .adaptiveDirectory) ?? false
         self.adaptiveTargetDirId = try c.decodeIfPresent(String.self, forKey: .adaptiveTargetDirId) ?? ""
         self.adaptiveTargetDirPath = try c.decodeIfPresent(String.self, forKey: .adaptiveTargetDirPath) ?? ""
+        self.adaptiveTargetAccountId = try c.decodeIfPresent(String.self, forKey: .adaptiveTargetAccountId)
         self.autoMoveConfirmedDuplicates = try c.decodeIfPresent(Bool.self, forKey: .autoMoveConfirmedDuplicates) ?? false
     }
 }
 
+public struct ArchiveTargetDirectory: Codable, Hashable, Sendable {
+    public let folderId: String
+    public let displayPath: String
+
+    public init(folderId: String, displayPath: String) {
+        self.folderId = folderId
+        self.displayPath = displayPath
+    }
+}
+
 public extension DefaultPolicies {
+    func withArchiveTarget(_ target: ArchiveTargetDirectory?, accountId: String) -> Self {
+        var copy = self
+        copy.adaptiveDirectory = target != nil
+        copy.adaptiveTargetDirId = target?.folderId ?? ""
+        copy.adaptiveTargetDirPath = target?.displayPath ?? ""
+        copy.adaptiveTargetAccountId = copy.adaptiveDirectory ? accountId : nil
+        return copy
+    }
+
+    func hasArchiveTarget(for accountId: String) -> Bool {
+        organizeEnabled && adaptiveDirectory && !accountId.isEmpty && adaptiveTargetAccountId == accountId
+            && (!adaptiveTargetDirId.isEmpty || adaptiveTargetDirPath == "/")
+    }
+
     /// 设置首页「整理与命名策略」右侧状态摘要：重命名与整理 / 只重命名 / 只整理 / 已关闭。
     var organizeSummaryLabel: String {
         guard organizeEnabled else { return "已关闭" }
@@ -307,6 +333,7 @@ public extension DefaultPolicies {
         if let v = ov.adaptiveDirectory { out.adaptiveDirectory = v }
         if let v = ov.adaptiveTargetDirId { out.adaptiveTargetDirId = v }
         if let v = ov.adaptiveTargetDirPath { out.adaptiveTargetDirPath = v }
+        if ov.adaptiveTargetDirId != nil || ov.adaptiveTargetDirPath != nil { out.adaptiveTargetAccountId = nil }
         if let v = ov.autoMoveConfirmedDuplicates { out.autoMoveConfirmedDuplicates = v }
         return out
     }

@@ -6,6 +6,10 @@ struct Pan123UploadRequestRefused: Error, Sendable {
     let cause: DriveError
 }
 
+struct Pan123UploadCompletionUnconfirmed: Error, Sendable {
+    let cause: any Error
+}
+
 /// 123 云盘驱动（1:1 逐行复刻自 Android `Pan123Client.kt` + `Pan123Drive.kt` + `Models.kt`）。
 /// - 根目录 ID 为 `"0"`，ID 为十进制整型字符串且稳定（改名/移动不变）。
 /// - 统一请求头 `platform: open_platform`、`app-version: 3`、桌面端 UA。
@@ -429,18 +433,20 @@ public final class Pan123Drive: CloudDrive, @unchecked Sendable {
             throw DriveError.api(code: -1, message: "123 上传初始化返回为空")
         }
         if (ud["Reuse"] as? Bool) == true {
-            return .created(fileId: Self.jsonInt64(ud, "FileId").map(String.init))
+            let info = ud["Info"] as? [String: Any]
+            return .created(fileId: Self.receiptId(info) ?? Self.receiptId(ud))
         }
         guard let bucket = Self.jsonStr(ud, "Bucket"), !bucket.isEmpty,
               let key = Self.jsonStr(ud, "Key"), !key.isEmpty,
               let node = Self.jsonStr(ud, "StorageNode"), !node.isEmpty,
               let uploadId = Self.jsonStr(ud, "UploadId"), !uploadId.isEmpty,
-              let fileId = Self.jsonInt64(ud, "FileId") else {
+              let fileId = Self.jsonInt64(ud, "FileId"), fileId > 0 else {
             throw DriveError.api(code: -1, message: "123 上传初始化缺少必要存储字段")
         }
 
         let sliceSize = max(1, Self.jsonInt64(ud, "SliceSize") ?? Int64(data.count))
-        if Int64(data.count) > sliceSize {
+        let multipart = Int64(data.count) > sliceSize
+        if multipart {
             // 多分片上传：逐片申请 s3_repare_upload_parts_batch 并 PUT 到存储节点
             let step = Int(min(sliceSize, Int64(Int.max)))
             var offset = 0
@@ -470,7 +476,6 @@ public final class Pan123Drive: CloudDrive, @unchecked Sendable {
                 offset = end
                 part += 1
             }
-            try await completeUpload(fileId: fileId, bucket: bucket, key: key, node: node, uploadId: uploadId, multipart: true)
         } else {
             let auth = try await request(
                 path: "file/s3_upload_object/auth",
@@ -489,9 +494,14 @@ public final class Pan123Drive: CloudDrive, @unchecked Sendable {
                 throw DriveError.api(code: -1, message: "123 返回的上传地址为空")
             }
             try await putToStorage(url: putUrlStr, data: data)
-            try await completeUpload(fileId: fileId, bucket: bucket, key: key, node: node, uploadId: uploadId, multipart: false)
         }
-        return .created(fileId: String(fileId))
+        do {
+            let createdId = try await completeUpload(fileId: fileId, bucket: bucket, key: key, node: node,
+                                                     uploadId: uploadId, size: data.count, multipart: multipart)
+            return .created(fileId: createdId)
+        } catch {
+            throw Pan123UploadCompletionUnconfirmed(cause: error)
+        }
     }
 
     private func putToStorage(url: String, data: Data) async throws {
@@ -512,25 +522,39 @@ public final class Pan123Drive: CloudDrive, @unchecked Sendable {
         }
     }
 
+    private static func receiptId(_ info: [String: Any]?) -> String? {
+        guard let id = jsonInt64(info, "FileId"), id > 0 else { return nil }
+        return String(id)
+    }
+
     private func completeUpload(
         fileId: Int64,
         bucket: String,
         key: String,
         node: String,
         uploadId: String,
+        size: Int,
         multipart: Bool
-    ) async throws {
-        _ = try await request(
-            path: "file/upload_complete/v2",
-            method: "POST",
-            body: [
-                "fileId": fileId,
-                "bucket": bucket,
-                "key": key,
-                "storageNode": node,
-                "uploadId": uploadId,
-                "isMultipart": multipart,
-            ]
-        )
+    ) async throws -> String? {
+        let query = ["fileId": String(fileId), "bucket": bucket, "key": key, "StorageNode": node,
+                     "uploadId": uploadId, "fileSize": String(size), "isMultipart": String(multipart)]
+        var body: [String: Any] = query
+        body["fileId"] = fileId
+        body["fileSize"] = size
+        body["isMultipart"] = multipart
+        let response = try await request(path: "file/upload_complete/v2", method: "POST", body: body)
+        var result = response.data as? [String: Any]
+        if let info = result?["file_info"] as? [String: Any] { return Self.receiptId(info) }
+        // Older responses acknowledge completion without a result payload. Keep their ID for directory verification.
+        guard result?["duration"] != nil || result?["file_info"] != nil else { return String(fileId) }
+        for _ in 0..<2 {
+            let delay = Self.jsonStr(result, "duration").flatMap(Double.init) ?? 1
+            let seconds = delay.isFinite ? min(max(delay, 0), 3) : 1
+            try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            let poll = try await request(path: "file/upload_complete/result", query: query)
+            result = poll.data as? [String: Any]
+            if let info = result?["file_info"] as? [String: Any] { return Self.receiptId(info) }
+        }
+        return nil
     }
 }

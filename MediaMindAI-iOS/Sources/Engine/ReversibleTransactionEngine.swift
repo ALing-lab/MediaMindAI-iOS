@@ -50,6 +50,15 @@ public struct RemoteSnapshot: Codable, Hashable, Sendable {
         )
     }
 
+    /// Matching bytes satisfy a missing-only upload without proving that this task created the file.
+    func matchesArtworkContent(_ entry: CloudEntry) -> Bool {
+        guard !directory, !entry.isDir, !entry.fileId.isEmpty, entry.fileName == name, entry.size == size,
+              entry.parentFileId == nil || entry.parentFileId == parent,
+              let expected = contentMD5,
+              let actual = ContentDigest.normalize(algorithm: entry.hashAlgorithm, hash: entry.contentHash) else { return false }
+        return actual.algorithm == "MD5" && actual.digest == expected
+    }
+
     public func with(
         id: String? = nil,
         parent: String? = nil,
@@ -159,6 +168,13 @@ public struct ReversibleWalRecord: Identifiable, Codable, Hashable, Sendable {
     public var backgroundTaskId: String? = nil
     public var backgroundOperation: String? = nil
     public var error: String?
+
+    var pendingUploadTarget: RemoteSnapshot? {
+        guard operation == "upload", state == "prepared" || state == "uncertain", before == nil,
+              backgroundTaskId == nil, let after, !after.directory,
+              !after.parent.isEmpty, !after.name.isEmpty else { return nil }
+        return after
+    }
 
     public init(
         id: String = UUID().uuidString,
@@ -394,20 +410,34 @@ public final class ReversibleWalStore: @unchecked Sendable {
         try update(current) { $0.error = reason }
     }
 
-    /// A user can leave an existing file in place without claiming it as an applied upload.
-    func skipVerifiedExistingUpload(_ observed: ReversibleWalRecord) throws {
+    func existingUploadCandidate(taskId: String, accountId: String, artworkNames: [String: String],
+                                 relatedTaskIds: Set<String>) -> ReversibleWalRecord? {
+        lock.lock(); defer { lock.unlock() }
+        return records.reversed().first { row in
+            guard row.taskId == taskId, row.accountId == accountId, let target = row.pendingUploadTarget,
+                  artworkNames[row.actionId] == target.name else { return false }
+            return !hasUploadBackup(row, relatedTaskIds: relatedTaskIds)
+        }
+    }
+
+    private func hasUploadBackup(_ row: ReversibleWalRecord, relatedTaskIds: Set<String>) -> Bool {
+        records.contains { backup in
+            backup.actionId == row.actionId + ":backup"
+                && (backup.taskId == row.taskId || relatedTaskIds.contains(backup.taskId))
+        }
+    }
+
+    /// Record that the existing file stays in place without acquiring undo ownership.
+    func retainExistingUploadIfPending(_ observed: ReversibleWalRecord, relatedTaskIds: Set<String>) throws -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard let current = records.first(where: { $0.id == observed.id }), current == observed,
-              current.operation == "upload", current.state == "uncertain", current.before == nil,
-              current.mayStillComplete == true, current.backgroundTaskId == nil,
-              !records.contains(where: { $0.taskId == current.taskId && $0.actionId == current.actionId + ":backup" }) else {
-            throw DriveError.invalidInput("上传记录已变化，请重新核实")
-        }
+              current.pendingUploadTarget != nil, !hasUploadBackup(current, relatedTaskIds: relatedTaskIds) else { return false }
         try update(current) {
             $0.state = "skipped"
             $0.error = "已存在，未覆盖"
             $0.mayStillComplete = false
         }
+        return true
     }
 
     public func prepareUndo(_ rec: ReversibleWalRecord, destination: RemoteSnapshot, preserving: Bool) throws {
@@ -584,6 +614,9 @@ public final class ReversibleTransaction: @unchecked Sendable {
         } catch let refusal as Pan123UploadRequestRefused where !blockReturned && row.operation == "upload" && drive.kind == .p123 {
             try wal.change(row, state: "not_applied", error: refusal.cause.localizedDescription)
             throw refusal.cause
+        } catch let pending as Pan123UploadCompletionUnconfirmed where row.operation == "upload" && drive.kind == .p123 {
+            try wal.change(row, state: "uncertain", error: pending.cause.localizedDescription, mayStillComplete: true)
+            throw pending.cause
         } catch is CancellationError {
             try? wal.change(row, state: "uncertain", after: receiptSnapshot,
                 error: "请求中断，需核实远端状态", mayStillComplete: blockReturned ? true : nil)
@@ -902,6 +935,14 @@ public final class ReversibleTransaction: @unchecked Sendable {
             }
             guard entry.fileName == name, !entry.isDir else {
                 throw DriveError.invalidInput("上传后的文件名称或类型与计划不符，保留待核实")
+            }
+            if drive.kind == .p123, fileId?.isEmpty != false || entry.fileId != fileId {
+                if !replaceExisting, priorBackup == nil, row.after?.matchesArtworkContent(entry) == true {
+                    return nil
+                }
+                if fileId?.isEmpty != false {
+                    throw DriveError.invalidInput("123 尚未返回可核对的文件 ID，保留待核实")
+                }
             }
             guard fileId == nil || entry.fileId == fileId else {
                 throw DriveError.invalidInput("目标目录的同名文件 ID 与上传回执不同，保留待核实")
