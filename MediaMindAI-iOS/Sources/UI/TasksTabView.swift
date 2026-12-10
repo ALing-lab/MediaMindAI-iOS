@@ -14,6 +14,17 @@ public struct TasksTabView: View {
         case completed = 1
     }
 
+    private enum ScrollAnchor: Hashable { case top }
+
+    private struct PageMeasurement: Equatable {
+        let tab: TaskFilterTab
+        let height: CGFloat
+    }
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var viewportHeight: CGFloat = 0
+    @State private var pickerHeight: CGFloat = 0
+    @State private var measuredPage: PageMeasurement?
     @State private var selectedTab: TaskFilterTab = .active
     @State private var engine = ExecutionEngine.shared
     @State private var store = PlanAndTaskStore.shared
@@ -83,88 +94,127 @@ public struct TasksTabView: View {
         return representativeRuns.filter { $0.id != activeId && ["done", "failed", "stopped", "no_changes"].contains($0.status) }
     }
 
+    private var taskStatusPicker: some View {
+        Picker("任务状态", selection: $selectedTab) {
+            Text(activeCount > 0 ? "进行中 (\(activeCount))" : "进行中").tag(TaskFilterTab.active)
+            Text("已完成").tag(TaskFilterTab.completed)
+        }
+        .pickerStyle(.segmented)
+        .background(.regularMaterial, in: Capsule())
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
+    }
+
+    private var pageFits: Bool {
+        guard let page = measuredPage, page.tab == selectedTab,
+              viewportHeight > 0, page.height > 0 else { return false }
+        return page.height <= viewportHeight + 0.5
+    }
+
     private var taskPageContent: some View {
-        ZStack(alignment: .top) {
-            Color(.systemGroupedBackground).ignoresSafeArea()
-            TopAmbientGlow()
-
-            VStack(spacing: 0) {
-                // 顶部双标签：进行中 (N) | 已完成
-                Picker("任务状态", selection: $selectedTab) {
-                    Text(activeCount > 0 ? "进行中 (\(activeCount))" : "进行中").tag(TaskFilterTab.active)
-                    Text("已完成").tag(TaskFilterTab.completed)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 10)
-
-                let pendingChecks = JournalReconciler.pendingTasks(journal: journal.uncertainRows(), wal: ReversibleWalStore.shared.uncertainRecords())
-                let hasBanners = !missingBackupControls.isEmpty || !unverifiedAssetControls.isEmpty || !interruptedUndoControls.isEmpty || reconcileHint != nil || !pendingChecks.isEmpty
-                let isTabEmpty = (selectedTab == .active && activeCount == 0) || (selectedTab == .completed && completedRuns.isEmpty)
-
-                if isTabEmpty && !hasBanners {
-                    ContentUnavailableView(
-                        selectedTab == .active ? "暂无进行中的任务" : "暂无已完成任务",
-                        systemImage: selectedTab == .active ? "bolt.circle" : "checkmark.circle",
-                        description: Text(selectedTab == .active
-                                          ? "在「云盘」扫描完成后，待执行任务会显示在这里。"
-                                          : "执行完成或已取消的任务记录会归档在这里，可随时查看日志与一键回滚。")
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 12) {
-                            ForEach(interruptedUndoControls) { control in
-                                Button("撤销中断，继续处理（\(control.taskId)）") {
-                                    continueUndoPreservingAssets(control, resumeExisting: true)
-                                }
-                                .font(.footnote).padding(12)
-                                .disabled(applyingAssetChoice || engine.isRollingBack)
-                            }
-                            ForEach(unverifiedAssetControls) { control in
-                                Button("撤销暂停：\(control.unverifiedAssetIds.count) 项旧素材需确认转存") {
-                                    assetChoice = control
-                                }
-                                .font(.footnote).padding(12).disabled(applyingAssetChoice)
-                            }
-                            ForEach(missingBackupControls) { control in
-                                Button("撤销暂停：\(control.missingBackupIds.count) 项备份缺失，选择处理方式") {
-                                    backupChoice = control
-                                }
-                                .font(.footnote)
-                                .padding(12)
-                            }
-
-
-                            if let reconcileHint {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "info.circle.fill").foregroundStyle(MMTheme.accent)
-                                    Text(reconcileHint).font(.footnote)
-                                    Spacer()
-                                    Button("关闭") { self.reconcileHint = nil }
-                                        .font(.caption)
-                                        .foregroundStyle(MMTheme.accent)
-                                }
-                                .padding(12)
-                                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            }
-
-                            if !pendingChecks.isEmpty {
-                                reconciliationBanner(pendingChecks)
-                            }
-
-                            if selectedTab == .active {
-                                activeTabContent
-                            } else {
-                                completedTabContent
-                            }
+        let tab = selectedTab
+        return ScrollViewReader { scroll in
+            ScrollView {
+                VStack(spacing: 0) {
+                    // A pinned header moves on screen. Use a separate stationary content anchor.
+                    Color.clear.frame(height: 0).id(ScrollAnchor.top)
+                    LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
+                        Section {
+                            taskPageRows
+                        } header: {
+                            taskStatusPicker
+                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pickerHeight = $0 }
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 24)
                     }
                 }
+                .onGeometryChange(for: PageMeasurement.self) {
+                    PageMeasurement(tab: tab, height: $0.size.height)
+                } action: { measuredPage = $0 }
             }
+            .scrollBounceBehavior(.always, axes: .vertical)
+            .scrollTargetBehavior(TaskPageScrollTarget(fits: pageFits))
+            .onGeometryChange(for: CGFloat.self) { geometry in
+                max(0, geometry.size.height - geometry.safeAreaInsets.top - geometry.safeAreaInsets.bottom)
+            } action: { viewportHeight = $0 }
+            .onChange(of: measuredPage) { previous, current in
+                guard let previous, let current, previous.tab != current.tab, pageFits else { return }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) {
+                    scroll.scrollTo(ScrollAnchor.top, anchor: .top)
+                }
+            }
+        }
+        .background {
+            ZStack(alignment: .top) {
+                Color(.systemGroupedBackground).ignoresSafeArea()
+                TopAmbientGlow()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var taskPageRows: some View {
+        let pendingChecks = JournalReconciler.pendingTasks(journal: journal.uncertainRows(), wal: ReversibleWalStore.shared.uncertainRecords())
+        let hasBanners = !missingBackupControls.isEmpty || !unverifiedAssetControls.isEmpty || !interruptedUndoControls.isEmpty || reconcileHint != nil || !pendingChecks.isEmpty
+        let isTabEmpty = (selectedTab == .active && activeCount == 0) || (selectedTab == .completed && completedRuns.isEmpty)
+        if isTabEmpty && !hasBanners {
+            ContentUnavailableView(
+                selectedTab == .active ? "暂无进行中的任务" : "暂无已完成任务",
+                systemImage: selectedTab == .active ? "bolt.circle" : "checkmark.circle",
+                description: Text(selectedTab == .active
+                                  ? "在「云盘」扫描完成后，待执行任务会显示在这里。"
+                                  : "执行完成或已取消的任务记录会归档在这里，可随时查看日志与一键回滚。")
+            )
+            .frame(maxWidth: .infinity, minHeight: max(0, viewportHeight - pickerHeight))
+        } else {
+            LazyVStack(spacing: 12) {
+                ForEach(interruptedUndoControls) { control in
+                    Button("撤销中断，继续处理（\(control.taskId)）") {
+                        continueUndoPreservingAssets(control, resumeExisting: true)
+                    }
+                    .font(.footnote).padding(12)
+                    .disabled(applyingAssetChoice || engine.isRollingBack)
+                }
+                ForEach(unverifiedAssetControls) { control in
+                    Button("撤销暂停：\(control.unverifiedAssetIds.count) 项旧素材需确认转存") {
+                        assetChoice = control
+                    }
+                    .font(.footnote).padding(12).disabled(applyingAssetChoice)
+                }
+                ForEach(missingBackupControls) { control in
+                    Button("撤销暂停：\(control.missingBackupIds.count) 项备份缺失，选择处理方式") {
+                        backupChoice = control
+                    }
+                    .font(.footnote)
+                    .padding(12)
+                }
+
+
+                if let reconcileHint {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle.fill").foregroundStyle(MMTheme.accent)
+                        Text(reconcileHint).font(.footnote)
+                        Spacer()
+                        Button("关闭") { self.reconcileHint = nil }
+                            .font(.caption)
+                            .foregroundStyle(MMTheme.accent)
+                    }
+                    .padding(12)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                if !pendingChecks.isEmpty {
+                    reconciliationBanner(pendingChecks)
+                }
+
+                if selectedTab == .active {
+                    activeTabContent
+                } else {
+                    completedTabContent
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 24)
         }
     }
 
@@ -1107,5 +1157,18 @@ private struct TaskStepIcon: View {
             .onChange(of: rotating) { _, value in spinning = value && !reduceMotion }
             .onChange(of: reduceMotion) { _, value in spinning = rotating && !value }
             .onDisappear { spinning = false }
+    }
+}
+
+
+/// A short page may follow the finger, but its resting offset is the top.
+private struct TaskPageScrollTarget: ScrollTargetBehavior {
+    let fits: Bool
+
+    func updateTarget(_ target: inout ScrollTarget, context: TargetContext) {
+        if fits && context.axes.contains(.vertical) {
+            target.rect.origin.y = 0
+            target.anchor = .top
+        }
     }
 }
