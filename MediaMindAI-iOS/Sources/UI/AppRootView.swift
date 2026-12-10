@@ -56,11 +56,16 @@ public struct AppRootView: View {
             }
     }
 
+    private func selectMainTab(_ tab: MainTab) {
+        AppHaptics.play(.strong)
+        selectedTab = tab
+    }
+
     @ViewBuilder
     private var mainContent: some View {
         if sizeClass == .regular {
             NavigationSplitView {
-                List(selection: Binding<MainTab?>(get: { selectedTab }, set: { if let value = $0 { selectedTab = value } })) {
+                List(selection: Binding<MainTab?>(get: { selectedTab }, set: { if let value = $0 { selectMainTab(value) } })) {
                     ForEach(MainTab.allCases) { tab in
                         Label(tab.label, systemImage: tab.icon).tag(tab)
                     }
@@ -81,7 +86,7 @@ public struct AppRootView: View {
                 }
             } detail: { tabContent(selectedTab) }
         } else {
-            TabView(selection: $selectedTab) {
+            TabView(selection: Binding(get: { selectedTab }, set: selectMainTab)) {
                 ForEach(MainTab.allCases) { tab in
                     tabContent(tab).tabItem { Label(tab.label, systemImage: tab.icon) }.tag(tab)
                 }
@@ -139,6 +144,7 @@ public struct AppRootView: View {
                     .lineLimit(2)
                 Spacer(minLength: 6)
                 Button("查看任务") {
+                    AppHaptics.play()
                     scanManager.dismissBanner()
                     selectedTab = .tasks
                 }

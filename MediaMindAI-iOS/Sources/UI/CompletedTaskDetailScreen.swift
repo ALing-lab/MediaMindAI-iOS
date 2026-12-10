@@ -309,11 +309,15 @@ public struct CompletedTaskDetailScreen: View {
                             .padding(.horizontal, 4)
                     }
                     if let control = cancellation.controls[run.id], control.state == "needs_asset_choice" {
-                        Button("撤销暂停：\(control.unverifiedAssetIds.count) 项旧素材需确认转存") { assetChoice = control }
+                        Button("撤销暂停：\(control.unverifiedAssetIds.count) 项旧素材需确认转存") {
+                            assetChoice = control
+                        }
                             .font(.footnote).disabled(rollingBack)
                     } else if let control = cancellation.controls[run.id], control.mode == "undo",
                               ["requested", "undoing"].contains(control.state), !ExecutionEngine.shared.isRollingBack {
-                        Button("撤销中断，继续处理") { Task { await runRollback(accepting: control) } }
+                        Button("撤销中断，继续处理") {
+                            Task { await runRollback(accepting: control) }
+                        }
                             .font(.footnote).disabled(rollingBack)
                     }
                     if let rollbackHint {
@@ -346,7 +350,9 @@ public struct CompletedTaskDetailScreen: View {
             .presentationDragIndicator(.visible)
         }
         .alert(run.status == "paused" ? "继续剩余操作？" : "重试失败／未完成项？", isPresented: $showRetryConfirm) {
-            Button(ExecutionEngine.shared.isRunning ? "加入重试队列" : "确认重试") { retryFailedActions() }
+            Button(ExecutionEngine.shared.isRunning ? "加入重试队列" : "确认重试") {
+                retryFailedActions()
+            }
             Button("取消", role: .cancel) {}
         } message: {
             Text("仅处理原任务中尚未完成的操作，并补齐必要的目录依赖。确认后会生成新的执行记录，旧记录保留。")
@@ -536,6 +542,7 @@ public struct CompletedTaskDetailScreen: View {
                     Spacer(minLength: 4)
 
                     Button("查看日志") {
+                        AppHaptics.play()
                         logRequest = TaskLogRequest(groupId: g.id, title: g.title.isEmpty ? g.folderName : g.title)
                     }
                     .font(.caption.weight(.medium))
@@ -608,6 +615,7 @@ public struct CompletedTaskDetailScreen: View {
                 } label: {
                     actionRowLabel(icon: "checklist", title: "查看逐条计划操作明细", tint: .primary)
                 }
+                .navigationTapFeedback()
                 .buttonStyle(.plain)
             }
 
@@ -726,6 +734,7 @@ public struct CompletedTaskDetailScreen: View {
             retryHint = ExecutionEngine.shared.lastStartError
             return
         }
+        AppHaptics.play(.strong)
         retryHint = "已提交 \(targetIds.count) 项未完成操作"
     }
 
@@ -752,6 +761,7 @@ public struct CompletedTaskDetailScreen: View {
                 request = try cancellation.request(taskId: taskId, accountId: accountId, undo: true,
                     acceptedUnverifiedAssetIds: control?.unverifiedAssetIds ?? [])
             }
+            AppHaptics.play(.strong)
             let result = await cancellation.apply(control: request, drive: drive)
             let summary = ExecutionEngine.rollbackSummary(runId: taskId)
             let legacy = ReversibleWalStore.shared.rows(taskId: taskId).isEmpty
@@ -895,6 +905,8 @@ private struct TaskExecutionLogSheet: View {
                     ForEach(TaskLogTab.allCases, id: \.self) { tab in
                         let isOn = selectedTab == tab
                         Button {
+                            guard !isOn else { return }
+                            AppHaptics.play(.selection)
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 selectedTab = tab
                             }

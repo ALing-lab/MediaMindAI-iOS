@@ -1,6 +1,5 @@
 import Foundation
 
-/// 1:1 逐行复刻自 Android `ManualConfirmation.kt`（67 行）：
 /// 统一收口「待手动确认」安全门禁：
 /// - 识别失败（unmatched）
 /// - 原名称中的年份 / TMDB ID 与匹配结果矛盾
@@ -8,6 +7,13 @@ import Foundation
 /// 待手动确认的作品自动取消执行勾选，禁止未经确认写入云盘。
 public enum ManualConfirmation {
     private static let yearRegex = try? NSRegularExpression(pattern: #"(?<!\d)(19\d{2}|20\d{2})(?!\d)"#)
+
+    // A four-digit database ID is not a release year.
+    fileprivate static func removingIDTags(from name: String) -> String {
+        name.replacingOccurrences(
+            of: #"(?i)(?:(?:tv|movie)[. _-]+)?(?:tmdb|tvdb|douban|bangumi|bgm)(?:id)?[-_:=\s]*(?:(?:tv|movie|collection)[-_:=\s]+)?[0-9]+"#,
+            with: "", options: .regularExpression)
+    }
 
     public static func evaluateGroup(
         _ group: PlanGroup,
@@ -26,10 +32,11 @@ public enum ManualConfirmation {
         }
 
         if let rx = yearRegex, let matchedYear = Int(group.year) {
-            let matches = rx.matches(in: sourceHint, range: NSRange(sourceHint.startIndex..<sourceHint.endIndex, in: sourceHint))
+            let title = removingIDTags(from: sourceHint)
+            let matches = rx.matches(in: title, range: NSRange(title.startIndex..<title.endIndex, in: title))
             let sourceYears = Array(Set(matches.compactMap { m -> Int? in
-                guard let r = Range(m.range(at: 1), in: sourceHint) else { return nil }
-                return Int(sourceHint[r])
+                guard let r = Range(m.range(at: 1), in: title) else { return nil }
+                return Int(title[r])
             })).sorted()
             if !sourceYears.isEmpty && !sourceYears.contains(where: { abs($0 - matchedYear) <= 1 }) {
                 let yText = sourceYears.map(String.init).joined(separator: "/")
@@ -53,9 +60,7 @@ public enum ManualConfirmation {
     }
 
     public static func isPendingConfirmation(_ group: PlanGroup, actions: [PlanAction]) -> Bool {
-        group.kind == "unmatched"
-            || group.confirmRequired
-            || actions.contains(where: { !$0.done && $0.op == "unmatched" })
+        group.needsManualMatchReview || actions.contains(where: { !$0.done && $0.op == "unmatched" })
     }
 
     /// 为计划写入确认标记并自动取消待确认分组的执行勾选，阻止未经确认写入云盘。
@@ -69,7 +74,7 @@ public enum ManualConfirmation {
             let detected = evaluateGroup(g, actions: acts, standardSpec: standardSpec)
             var seen: Set<String> = []
             let allReasons = (g.confirmReasons + detected).filter { seen.insert($0).inserted }
-            let needConfirm = g.kind == "unmatched" || g.confirmRequired || !allReasons.isEmpty
+            let needConfirm = g.needsManualMatchReview || !allReasons.isEmpty
             if needConfirm { blockedGroups.insert(g.id) }
             var copy = g
             copy.confirmRequired = needConfirm && g.kind != "unmatched"
@@ -88,5 +93,132 @@ public enum ManualConfirmation {
             return c
         }
         return out
+    }
+}
+
+extension PlanGroup {
+    var needsManualMatchReview: Bool { kind == "unmatched" || confirmRequired }
+
+    var manualReviewReasons: [String] {
+        var seen = Set<String>()
+        return (confirmReasons + [warn].compactMap { $0 })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    var reviewCandidate: MatchInfo? {
+        guard kind == "movie" || kind == "tv", let tmdbId, tmdbId > 0 else { return nil }
+        return MatchInfo(kind: kind, id: tmdbId, title: title, year: year)
+    }
+}
+
+extension ScrapePlan {
+    func manualMatchSource(for group: PlanGroup, restrictedTo ids: Set<String>? = nil) -> ManualMatchSource {
+        let eligible = manualMatchActions(groupId: group.id).filter { ids?.contains($0.id) ?? true }
+        var sampleAction: PlanAction?
+        var sampleName: String?
+        for action in eligible {
+            let name: String?
+            if action.op == "move" {
+                // A move may already carry the planned rename. Only the scan records its source name.
+                name = action.parentId.flatMap { parent in
+                    scanListings?[parent]?.first { !$0.isDir && $0.fileId == action.fileId }?.fileName
+                }
+            } else {
+                name = action.oldName
+            }
+            if let name, !name.isEmpty {
+                sampleAction = action
+                sampleName = name
+                break
+            }
+        }
+        if group.folderId == nil {
+            // Loose media groups can use the proposed destination as their group folder name.
+            let action = sampleAction ?? eligible.first
+            var path = roots.first { $0.folderId == action?.parentId }?.name ?? ""
+            if let parentPath = action?.folderPath, !parentPath.isEmpty, parentPath != group.folderPath {
+                path = parentPath
+            }
+            let folderName = path.split(separator: "/").last.map(String.init) ?? ""
+            return ManualMatchSource(id: group.id, folderName: folderName, folderPath: path, sampleName: sampleName)
+        }
+        return ManualMatchSource(id: group.id, folderName: group.folderName,
+                                 folderPath: group.folderPath ?? group.folderName, sampleName: sampleName)
+    }
+}
+
+/// 原名称中的线索仅用于人工核对，不参与候选排序或执行门禁。
+public struct ManualMatchSource: Identifiable {
+    public let id: String
+    let folderPath: String
+    let sampleName: String?
+    let folder: NameClues
+    let file: NameClues?
+
+    init(id: String, folderName: String, folderPath: String, sampleName: String?) {
+        self.id = id
+        self.folderPath = folderPath.isEmpty ? folderName : folderPath
+        self.sampleName = sampleName
+        self.folder = NameClues(folderName)
+        self.file = sampleName.map(NameClues.init)
+    }
+
+    struct Comparison {
+        let text: String
+        let differs: Bool
+    }
+
+    struct NameClues {
+        let parsed: ParsedMedia
+        let episodeLabel: String?
+        let tmdb: (kind: String?, id: Int)?
+
+        init(_ name: String) {
+            tmdb = MediaParser.tmdbHint(name)
+            let title = ManualConfirmation.removingIDTags(from: name)
+            let media = MediaParser.parse(title)
+            parsed = media
+            if let range = EpisodeRangeParser.parse(title), range.airDate == nil, !range.episodes.isEmpty {
+                episodeLabel = EpisodeNumberPreview.code(season: range.season, episodes: range.episodes)
+            } else {
+                episodeLabel = media.episode.map { EpisodeNumberPreview.code(season: media.season, episodes: [$0]) }
+            }
+        }
+
+        func compared(with candidate: MatchInfo?) -> [Comparison] {
+            guard let candidate else {
+                var clues: [String] = []
+                if let year = parsed.year { clues.append("来源年份 · \(year)") }
+                if let kind = tmdb?.kind { clues.append("来源类型 · " + (kind == "tv" ? "剧集" : "电影")) }
+                if let id = tmdb?.id { clues.append("来源 TMDB · \(id)") }
+                if let episodeLabel { clues.append("来源集号 · \(episodeLabel)") }
+                return clues.map { Comparison(text: $0, differs: false) }
+            }
+            var rows: [Comparison] = []
+            let candidateType = candidate.kind == "tv" ? "剧集" : "电影"
+            if let year = parsed.year {
+                if let candidateYear = Int(candidate.year) {
+                    let differs = candidateYear != year
+                    rows.append(.init(text: differs ? "来源年份 \(year)，候选 \(candidateYear)" : "年份一致 · \(year)", differs: differs))
+                } else {
+                    rows.append(.init(text: "来源年份 \(year)，候选年份未知", differs: false))
+                }
+            }
+            if let tmdb {
+                if let kind = tmdb.kind {
+                    let sourceType = kind == "tv" ? "剧集" : "电影"
+                    let differs = kind != candidate.kind
+                    rows.append(.init(text: differs ? "来源类型为\(sourceType)，候选为\(candidateType)" : "类型一致 · \(sourceType)", differs: differs))
+                }
+                let differs = tmdb.id != candidate.id
+                rows.append(.init(text: differs ? "来源 TMDB \(tmdb.id)，候选 \(candidate.id)" : "TMDB 编号一致 · \(tmdb.id)", differs: differs))
+            }
+            if let number = episodeLabel {
+                let differs = candidate.kind == "movie"
+                rows.append(.init(text: differs ? "来源含集号 \(number)，候选为电影" : "来源集号 · \(number)", differs: differs))
+            }
+            return rows
+        }
     }
 }

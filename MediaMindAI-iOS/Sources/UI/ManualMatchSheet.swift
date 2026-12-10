@@ -70,6 +70,7 @@ public struct ManualMatchSheet: View {
     public let initialSeason: Int?
     public let initialEpisode: Int?
     public let targetGroups: [MatchTargetGroup]
+    private let sources: [ManualMatchSource]
     public let onEpisode: (Int?, Int?) -> Void
     public let onApply: (MatchInfo) -> Void
     public let onApplyGroups: ((MatchInfo, [GroupMatchOverride]) -> Void)?
@@ -102,6 +103,7 @@ public struct ManualMatchSheet: View {
         initialSeason: Int? = nil,
         initialEpisode: Int? = nil,
         targetGroups: [MatchTargetGroup] = [],
+        sources: [ManualMatchSource] = [],
         onEpisode: @escaping (Int?, Int?) -> Void = { _, _ in },
         onApply: @escaping (MatchInfo) -> Void = { _ in },
         onApplyGroups: ((MatchInfo, [GroupMatchOverride]) -> Void)? = nil
@@ -115,6 +117,7 @@ public struct ManualMatchSheet: View {
         self.initialSeason = initialSeason
         self.initialEpisode = initialEpisode
         self.targetGroups = targetGroups
+        self.sources = sources
         self.onEpisode = onEpisode
         self.onApply = onApply
         self.onApplyGroups = onApplyGroups
@@ -174,7 +177,7 @@ public struct ManualMatchSheet: View {
             VStack(spacing: 0) {
                 // 顶部类型切换 + 搜索栏
                 VStack(spacing: 10) {
-                    Picker("类型", selection: $kind) {
+                    Picker("类型", selection: $kind.withHapticFeedback()) {
                         Text("剧集 / 综艺").tag("tv")
                         Text("电影").tag("movie")
                     }
@@ -202,6 +205,7 @@ public struct ManualMatchSheet: View {
                         .disabled(busy || applying)
 
                         Button {
+                            AppHaptics.play()
                             Task { await runSearch() }
                         } label: {
                             HStack(spacing: 4) {
@@ -272,6 +276,12 @@ public struct ManualMatchSheet: View {
                         } else {
                             ForEach(results, id: \.id) { info in
                                 resultRow(info)
+                                if selected?.id == info.id, selected?.kind == info.kind {
+                                    ForEach(sources) { source in
+                                        ManualMatchSourceView(source: source, candidate: info)
+                                            .padding(.horizontal, 10)
+                                    }
+                                }
                             }
                         }
                     }
@@ -386,6 +396,7 @@ public struct ManualMatchSheet: View {
             if kind == "movie" && !grp.files.isEmpty {
                 let isExpanded = expandedMovieGroups.contains(grp.key)
                 Button {
+                    AppHaptics.play()
                     withAnimation(.easeInOut(duration: 0.2)) {
                         if isExpanded {
                             expandedMovieGroups.remove(grp.key)
@@ -464,7 +475,7 @@ public struct ManualMatchSheet: View {
                         .font(.headline)
                         .foregroundStyle(.primary)
                         .multilineTextAlignment(.leading)
-                    Text("\(info.year.isEmpty ? "年份未知" : info.year) · TMDB \(String(info.id))")
+                    Text("\(info.kind == "tv" ? "剧集" : "电影") · \(info.year.isEmpty ? "年份未知" : info.year) · TMDB \(String(info.id))")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     if !info.overview.isEmpty {
@@ -580,6 +591,37 @@ public struct ManualMatchSheet: View {
         } else {
             onEpisode(kind == "tv" ? Int(legacySeason) : nil, kind == "tv" ? Int(legacyEpisode) : nil)
             onApply(chosen)
+        }
+    }
+}
+
+struct ManualMatchSourceView: View {
+    let source: ManualMatchSource
+    let candidate: MatchInfo?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if !source.folderPath.isEmpty {
+                Label("来源目录 · \(source.folderPath)", systemImage: "folder")
+                comparisonLines(source.folder)
+            }
+            if let name = source.sampleName, !name.isEmpty, let clues = source.file {
+                Label("样本文件 · \(name)", systemImage: "doc")
+                comparisonLines(clues)
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func comparisonLines(_ clues: ManualMatchSource.NameClues) -> some View {
+        ForEach(clues.compared(with: candidate), id: \.text) { row in
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                if row.differs { Image(systemName: "exclamationmark.triangle") }
+                Text(verbatim: row.text)
+            }
+            .foregroundStyle(row.differs ? Color.orange : Color.secondary)
         }
     }
 }

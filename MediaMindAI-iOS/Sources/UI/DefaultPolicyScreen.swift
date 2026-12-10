@@ -26,10 +26,12 @@ public enum PolicyCategory: String, CaseIterable, Identifiable, Sendable {
 /// - 「恢复本页默认值」仅重置当前策略分类，不动其他分类
 public struct DefaultPolicyScreen: View {
     @State private var settings = AppSettings.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var category: PolicyCategory
     @State private var organizeIsTv: Bool = false
     @State private var scrapeIsTv: Bool = true
     @State private var archiveAccountId: String?
+    @Environment(\.openCloudDirectory) private var openCloudDirectory
     @State private var destinationAccount: DriveAccount?
     @State private var nfoSheetTitle: String? = nil
     @State private var nfoSheetIsEpisode: Bool = false
@@ -74,40 +76,47 @@ public struct DefaultPolicyScreen: View {
     }
 
     public var body: some View {
-        Form {
-            Section {
-                Picker("策略分类", selection: $category) {
-                    ForEach(PolicyCategory.allCases) { cat in
-                        Text(cat.title).tag(cat)
+        VStack(spacing: 0) {
+            Picker("策略分类", selection: $category.withHapticFeedback().animation(reduceMotion ? nil : .smooth(duration: 0.28))) {
+                ForEach(PolicyCategory.allCases) { cat in Text(cat.title).tag(cat) }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 8)
+
+            TabView(selection: $category.withHapticFeedback()) {
+                ForEach(PolicyCategory.allCases) { page in
+                    Form {
+                        Section {
+                            Text("新扫描使用当前默认规则。已有预览的整理和刮削选项沿用原计划规则。")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .listRowBackground(Color.clear)
+                                .listRowInsets(EdgeInsets())
+                        }
+                        switch page {
+                        case .organize: organizeSections
+                        case .scrape: scrapeSections
+                        case .episode: episodeSections
+                        }
+                        Section {
+                            Button("恢复本页默认值", role: .destructive) {
+                                AppHaptics.play()
+                                resetCategory(page)
+                            }
+                                .frame(maxWidth: .infinity, alignment: .center)
+                        }
                     }
+                    .tag(page)
                 }
-                .pickerStyle(.segmented)
-                .listRowBackground(Color.clear)
-                .listRowInsets(EdgeInsets())
-            } footer: {
-                Text("新扫描使用当前默认规则。已有预览的整理和刮削选项沿用原计划规则。")
             }
-
-            switch category {
-            case .organize:
-                organizeSections
-            case .scrape:
-                scrapeSections
-            case .episode:
-                episodeSections
-            }
-
-            Section {
-                Button("恢复本页默认值", role: .destructive) {
-                    resetCurrentCategory()
-                }
-                .frame(maxWidth: .infinity, alignment: .center)
-            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
         }
+        .background(Color(uiColor: .systemGroupedBackground))
         .softTopScrollEdge()
         .navigationTitle(category.title)
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(item: $destinationAccount) { account in
+        .fullScreenCover(item: $destinationAccount) { account in
             LibraryDestinationSheet(accountId: account.id) { folderId, displayPath in
                 settings.setArchiveTarget(.init(folderId: folderId, displayPath: displayPath), for: account.id)
             }
@@ -128,10 +137,10 @@ public struct DefaultPolicyScreen: View {
     @ViewBuilder
     private var organizeSections: some View {
         Section {
-            Toggle("启用文件与目录整理", isOn: policiesBinding.organizeEnabled)
-            Toggle("文件重命名", isOn: policiesBinding.renameFiles)
-            Toggle("文件夹重命名", isOn: policiesBinding.renameFolders)
-            Toggle("整理季目录", isOn: policiesBinding.seasonFolders)
+            Toggle("启用文件与目录整理", isOn: policiesBinding.organizeEnabled.withHapticFeedback())
+            Toggle("文件重命名", isOn: policiesBinding.renameFiles.withHapticFeedback())
+            Toggle("文件夹重命名", isOn: policiesBinding.renameFolders.withHapticFeedback())
+            Toggle("整理季目录", isOn: policiesBinding.seasonFolders.withHapticFeedback())
         } header: {
             Text("整理开关")
         } footer: {
@@ -139,68 +148,70 @@ public struct DefaultPolicyScreen: View {
         }
 
         Section("实时命名预览") {
-            Picker("预览类型", selection: $organizeIsTv) {
+            Picker("预览类型", selection: $organizeIsTv.withHapticFeedback().animation(reduceMotion ? nil : .smooth(duration: 0.28))) {
                 Text("电影").tag(false)
                 Text("剧集").tag(true)
             }
             .pickerStyle(.segmented)
 
-            let prefs = organizeIsTv ? currentPolicies.tvNaming : currentPolicies.movieNaming
-            VStack(spacing: 12) {
-                NamingPreviewShowcaseCard(
-                    categoryLabel: (organizeIsTv ? "剧集" : "电影") + "文件夹命名示例",
-                    posterLetter: organizeIsTv ? "爱" : "流",
-                    posterPath: organizeIsTv ? "/65VjxRnfqguutyL7LdOEQ3UcCUF.jpg" : "/tXuQCgx69DxVgeTsU0TkruR3i9O.jpg",
-                    before: prefs.previewFolder(isTv: organizeIsTv, renameFolders: false),
-                    after: prefs.previewFolder(isTv: organizeIsTv, renameFolders: currentPolicies.renameFolders),
-                    isFolder: true
-                )
-                NamingPreviewShowcaseCard(
-                    categoryLabel: (organizeIsTv ? "剧集" : "电影") + "文件命名示例",
-                    posterLetter: organizeIsTv ? "爱" : "流",
-                    posterPath: organizeIsTv ? "/65VjxRnfqguutyL7LdOEQ3UcCUF.jpg" : "/tXuQCgx69DxVgeTsU0TkruR3i9O.jpg",
-                    before: prefs.previewFile(isTv: organizeIsTv, renameFiles: false),
-                    after: prefs.previewFile(isTv: organizeIsTv, renameFiles: currentPolicies.renameFiles, fullFileSeparator: true),
-                    isFolder: false
-                )
+            InlineSegmentedPager(pages: [false, true], selection: $organizeIsTv, initialHeight: 220) { isTv in
+                let prefs = isTv ? currentPolicies.tvNaming : currentPolicies.movieNaming
+                VStack(spacing: 12) {
+                    NamingPreviewShowcaseCard(
+                        categoryLabel: (isTv ? "剧集" : "电影") + "文件夹命名示例",
+                        posterLetter: isTv ? "爱" : "流",
+                        posterPath: isTv ? "/65VjxRnfqguutyL7LdOEQ3UcCUF.jpg" : "/tXuQCgx69DxVgeTsU0TkruR3i9O.jpg",
+                        before: prefs.previewFolder(isTv: isTv, renameFolders: false),
+                        after: prefs.previewFolder(isTv: isTv, renameFolders: currentPolicies.renameFolders),
+                        isFolder: true
+                    )
+                    NamingPreviewShowcaseCard(
+                        categoryLabel: (isTv ? "剧集" : "电影") + "文件命名示例",
+                        posterLetter: isTv ? "爱" : "流",
+                        posterPath: isTv ? "/65VjxRnfqguutyL7LdOEQ3UcCUF.jpg" : "/tXuQCgx69DxVgeTsU0TkruR3i9O.jpg",
+                        before: prefs.previewFile(isTv: isTv, renameFiles: false),
+                        after: prefs.previewFile(isTv: isTv, renameFiles: currentPolicies.renameFiles, fullFileSeparator: true),
+                        isFolder: false
+                    )
+                }
             }
             .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
         }
 
         if currentPolicies.renameFiles {
             Section(organizeIsTv ? "剧集文件名偏好" : "电影文件名偏好") {
-                Toggle("TMDB 标签", isOn: activeNamingBinding.fileTmdbEnabled)
+                Toggle("TMDB 标签", isOn: activeNamingBinding.fileTmdbEnabled.withHapticFeedback())
                 if activeNamingBinding.wrappedValue.fileTmdbEnabled {
                     OptionSheetPickerRow("TMDB 标签样式", selection: activeNamingBinding.fileTmdbStyle, options: tmdbStyles)
                 }
                 OptionSheetPickerRow("文件名分隔符", selection: activeNamingBinding.fileSeparator, options: separators)
-                Toggle("文件名年份", isOn: activeNamingBinding.fileYearEnabled)
+                Toggle("文件名年份", isOn: activeNamingBinding.fileYearEnabled.withHapticFeedback())
                 if activeNamingBinding.wrappedValue.fileYearEnabled {
                     OptionSheetPickerRow("年份样式", selection: activeNamingBinding.fileYearStyle, options: yearStyles)
                 }
                 OptionSheetPickerRow("文件名语言偏好", selection: activeNamingBinding.fileLanguage, options: langOptions)
-                Toggle("保留附加信息", isOn: activeNamingBinding.keepExtraInfo)
+                Toggle("保留附加信息", isOn: activeNamingBinding.keepExtraInfo.withHapticFeedback())
                 if activeNamingBinding.wrappedValue.keepExtraInfo {
-                    Toggle("分辨率（如 2160p、1080p）", isOn: activeNamingBinding.keepResolution)
-                    Toggle("帧率（如 60fps、120fps）", isOn: activeNamingBinding.keepFps)
-                    Toggle("动态范围（HDR / DV / SDR）", isOn: activeNamingBinding.keepQuality)
+                    Toggle("分辨率（如 2160p、1080p）", isOn: activeNamingBinding.keepResolution.withHapticFeedback())
+                    Toggle("帧率（如 60fps、120fps）", isOn: activeNamingBinding.keepFps.withHapticFeedback())
+                    Toggle("动态范围（HDR / DV / SDR）", isOn: activeNamingBinding.keepQuality.withHapticFeedback())
                     if activeNamingBinding.wrappedValue.keepQuality {
-                        Toggle("缺失动态范围时默认补 SDR", isOn: activeNamingBinding.defaultSdrWhenMissing)
+                        Toggle("缺失动态范围时默认补 SDR", isOn: activeNamingBinding.defaultSdrWhenMissing.withHapticFeedback())
                     }
-                    Toggle("音轨（如 TrueHD 7.1、Atmos）", isOn: activeNamingBinding.keepAudio)
+                    Toggle("音轨（如 TrueHD 7.1、Atmos）", isOn: activeNamingBinding.keepAudio.withHapticFeedback())
                 }
             }
         }
 
         if currentPolicies.renameFolders {
             Section(organizeIsTv ? "剧集文件夹命名偏好" : "电影文件夹命名偏好") {
-                Toggle("与文件名保持一致", isOn: activeNamingBinding.folderMatchFileName)
-                Toggle("TMDB 标签", isOn: activeNamingBinding.folderTmdbEnabled)
+                Toggle("与文件名保持一致", isOn: activeNamingBinding.folderMatchFileName.withHapticFeedback())
+                Toggle("TMDB 标签", isOn: activeNamingBinding.folderTmdbEnabled.withHapticFeedback())
                 if activeNamingBinding.wrappedValue.folderTmdbEnabled {
                     OptionSheetPickerRow("TMDB 标签样式", selection: activeNamingBinding.folderTmdbStyle, options: tmdbStyles)
                 }
                 OptionSheetPickerRow("文件夹分隔符", selection: activeNamingBinding.folderSeparator, options: separators)
-                Toggle("文件夹年份", isOn: activeNamingBinding.folderYearEnabled)
+                Toggle("文件夹年份", isOn: activeNamingBinding.folderYearEnabled.withHapticFeedback())
                 if activeNamingBinding.wrappedValue.folderYearEnabled {
                     OptionSheetPickerRow("年份样式", selection: activeNamingBinding.folderYearStyle, options: yearStyles)
                 }
@@ -213,14 +224,22 @@ public struct DefaultPolicyScreen: View {
         Section {
             let accounts = AccountStore.shared.accounts
             if let account = archiveAccountId.flatMap({ AccountStore.shared.get(id: $0) }) ?? AccountStore.shared.activeAccount {
-                Picker("网盘账号", selection: Binding(get: { account.id }, set: { archiveAccountId = $0 })) {
-                    ForEach(accounts) { item in
-                        Text("\(item.provider.label) · \(item.label)").tag(item.id)
-                    }
-                }
+                OptionSheetPickerRow(
+                    "网盘账号",
+                    selection: Binding(get: { account.id }, set: { archiveAccountId = $0 }),
+                    options: accounts.map { ($0.id, "\($0.provider.label) · \($0.label)") }
+                )
                 let target = settings.archiveTargets[account.id]
                 Button {
-                    destinationAccount = account
+                    AppHaptics.play()
+                    if let openCloudDirectory {
+                        let picker = ArchiveDirectorySelection(sourceId: nil) { target in
+                            settings.setArchiveTarget(target, for: account.id)
+                        }
+                        openCloudDirectory(.init(account: account, favorite: nil, archiveSelection: picker, onFavoritesChanged: {}))
+                    } else {
+                        destinationAccount = account
+                    }
                 } label: {
                     HStack {
                         Text("归档目录").foregroundStyle(.primary)
@@ -241,6 +260,7 @@ public struct DefaultPolicyScreen: View {
                 }
                 if target != nil {
                     Button("清除归档目录设置", role: .destructive) {
+                        AppHaptics.play()
                         settings.setArchiveTarget(nil, for: account.id)
                     }
                 }
@@ -251,7 +271,7 @@ public struct DefaultPolicyScreen: View {
             if AccountStore.shared.accounts.isEmpty {
                 Text("登录网盘账号后即可设置归档目录。")
             } else {
-                Text("每个账号使用自己的归档目录。可在云盘根目录的归档入口设置，也可长按文件夹设置。")
+                Text("每个账号使用自己的归档目录。可在云盘页勾选文件夹，再点顶部的「归档目录」设置。")
                 if currentPolicies.adaptiveDirectory && !currentPolicies.adaptiveTargetDirId.isEmpty
                     && AccountStore.shared.accounts.contains(where: { settings.archiveTargets[$0.id] == nil }) {
                     Text("旧版保存的全局归档目录需要按账号重新选择。")
@@ -260,7 +280,7 @@ public struct DefaultPolicyScreen: View {
         }
 
         Section {
-            Toggle("确定重复项自动移入保留区", isOn: policiesBinding.autoMoveConfirmedDuplicates)
+            Toggle("确定重复项自动移入保留区", isOn: policiesBinding.autoMoveConfirmedDuplicates.withHapticFeedback())
         } header: {
             Text("重复文件处理（全局）")
         } footer: {
@@ -273,9 +293,9 @@ public struct DefaultPolicyScreen: View {
     @ViewBuilder
     private var scrapeSections: some View {
         Section {
-            Toggle("启用海报与 NFO 刮削", isOn: policiesBinding.scrapeEnabled)
+            Toggle("启用海报与 NFO 刮削", isOn: policiesBinding.scrapeEnabled.withHapticFeedback())
             if currentPolicies.scrapeEnabled {
-                Picker("刮削模式", selection: policiesBinding.fullScrape) {
+                Picker("刮削模式", selection: policiesBinding.fullScrape.withHapticFeedback()) {
                     Text("只刮削缺失文件").tag(false)
                     Text("完整刮削").tag(true)
                 }
@@ -307,15 +327,16 @@ public struct DefaultPolicyScreen: View {
             }
 
             Section {
-                Picker("素材类型", selection: $scrapeIsTv) {
+                Picker("素材类型", selection: $scrapeIsTv.withHapticFeedback()) {
                     Text("剧集").tag(true)
                     Text("电影").tag(false)
                 }
                 .pickerStyle(.segmented)
 
-                Toggle(scrapeIsTv ? "剧 NFO" : "电影 NFO", isOn: activeMediaDefaultsBinding.nfo)
+                Toggle(scrapeIsTv ? "剧 NFO" : "电影 NFO", isOn: activeMediaDefaultsBinding.nfo.withHapticFeedback())
                 if activeMediaDefaultsBinding.wrappedValue.nfo {
                     Button {
+                        AppHaptics.play()
                         nfoSheetTitle = scrapeIsTv ? "剧 NFO 基础信息设置" : "电影 NFO 基础信息设置"
                         nfoSheetIsEpisode = false
                     } label: {
@@ -334,9 +355,9 @@ public struct DefaultPolicyScreen: View {
                         }
                     }
                 }
-                Toggle("海报 · poster.jpg", isOn: activeMediaDefaultsBinding.poster)
-                Toggle("背景图 · fanart.jpg", isOn: activeMediaDefaultsBinding.fanart)
-                Toggle("Logo 图片 · clearlogo.png", isOn: activeMediaDefaultsBinding.logo)
+                Toggle("海报 · poster.jpg", isOn: activeMediaDefaultsBinding.poster.withHapticFeedback())
+                Toggle("背景图 · fanart.jpg", isOn: activeMediaDefaultsBinding.fanart.withHapticFeedback())
+                Toggle("Logo 图片 · clearlogo.png", isOn: activeMediaDefaultsBinding.logo.withHapticFeedback())
             } header: {
                 Text(scrapeIsTv ? "剧素材设置" : "电影素材设置")
             } footer: {
@@ -345,12 +366,13 @@ public struct DefaultPolicyScreen: View {
 
             if scrapeIsTv {
                 Section("季素材设置") {
-                    Toggle("季海报", isOn: policiesBinding.seasonPoster)
+                    Toggle("季海报", isOn: policiesBinding.seasonPoster.withHapticFeedback())
                 }
                 Section("集素材设置") {
-                    Toggle("集 NFO", isOn: policiesBinding.episodeNfo)
+                    Toggle("集 NFO", isOn: policiesBinding.episodeNfo.withHapticFeedback())
                     if currentPolicies.episodeNfo {
                         Button {
+                            AppHaptics.play()
                             nfoSheetTitle = "集 NFO 基础信息设置"
                             nfoSheetIsEpisode = true
                         } label: {
@@ -369,7 +391,7 @@ public struct DefaultPolicyScreen: View {
                             }
                         }
                     }
-                    Toggle("集缩略图", isOn: policiesBinding.episodeThumb)
+                    Toggle("集缩略图", isOn: policiesBinding.episodeThumb.withHapticFeedback())
                 }
             }
         }
@@ -405,10 +427,10 @@ public struct DefaultPolicyScreen: View {
         }
 
         Section {
-            Toggle("合并同系列", isOn: policiesBinding.mergeSeries)
+            Toggle("合并同系列", isOn: policiesBinding.mergeSeries.withHapticFeedback())
             if currentPolicies.mergeSeries {
-                Toggle("归并电影合集", isOn: policiesBinding.mergeMovieSeries)
-                Toggle("归并同剧多季", isOn: policiesBinding.mergeTvSeries)
+                Toggle("归并电影合集", isOn: policiesBinding.mergeMovieSeries.withHapticFeedback())
+                Toggle("归并同剧多季", isOn: policiesBinding.mergeTvSeries.withHapticFeedback())
             }
         } header: {
             Text("同系列归并")
@@ -452,7 +474,7 @@ public struct DefaultPolicyScreen: View {
         return names.isEmpty ? "未勾选字段" : names.joined(separator: " / ")
     }
 
-    private func resetCurrentCategory() {
+    private func resetCategory(_ category: PolicyCategory) {
         let initial = DefaultPolicies()
         switch category {
         case .episode:
@@ -533,7 +555,7 @@ struct FilmPolicyScreen: View {
                         edited.renameOnly = enabled
                         apply(edited)
                     }
-                ))
+                ).withHapticFeedback())
             } header: {
                 if !title.isEmpty { Text(title) }
             } footer: {
@@ -542,7 +564,7 @@ struct FilmPolicyScreen: View {
 
             if !overrides.renameOnly {
                 Section {
-                    Toggle("刮削素材", isOn: policies.scrapeEnabled)
+                    Toggle("刮削素材", isOn: policies.scrapeEnabled.withHapticFeedback())
                 } footer: {
                     Text("关闭后停止写入 NFO 和下载图片，仍可按计划整理和归档。")
                 }
@@ -550,16 +572,16 @@ struct FilmPolicyScreen: View {
 
             if !overrides.renameOnly && effective.scrapeEnabled {
                 Section {
-                    Picker("素材写入", selection: policies.fullScrape) {
+                    Picker("素材写入", selection: policies.fullScrape.withHapticFeedback()) {
                         Text("只补缺失").tag(false)
                         Text("完整刮削").tag(true)
                     }
                     .pickerStyle(.segmented)
                     .accessibilityLabel("作品素材写入模式")
-                    Toggle("NFO", isOn: media.nfo)
-                    Toggle("海报", isOn: media.poster)
-                    Toggle("背景图", isOn: media.fanart)
-                    Toggle("透明 Logo", isOn: media.logo)
+                    Toggle("NFO", isOn: media.nfo.withHapticFeedback())
+                    Toggle("海报", isOn: media.poster.withHapticFeedback())
+                    Toggle("背景图", isOn: media.fanart.withHapticFeedback())
+                    Toggle("透明 Logo", isOn: media.logo.withHapticFeedback())
                 } header: {
                     Text("作品素材")
                 } footer: {
@@ -570,9 +592,9 @@ struct FilmPolicyScreen: View {
                 }
                 if isTv {
                     Section("季与分集素材") {
-                        Toggle("季海报", isOn: policies.seasonPoster)
-                        Toggle("单集 NFO", isOn: policies.episodeNfo)
-                        Toggle("单集缩略图", isOn: policies.episodeThumb)
+                        Toggle("季海报", isOn: policies.seasonPoster.withHapticFeedback())
+                        Toggle("单集 NFO", isOn: policies.episodeNfo.withHapticFeedback())
+                        Toggle("单集缩略图", isOn: policies.episodeThumb.withHapticFeedback())
                     }
                 }
             }
@@ -598,7 +620,10 @@ struct FilmPolicyScreen: View {
             }
         }
         .confirmationDialog("恢复本计划默认", isPresented: $showRestoreConfirmation, titleVisibility: .visible) {
-            Button("恢复默认", role: .destructive) { apply(FilmOverride()) }
+            Button("恢复默认", role: .destructive) {
+                AppHaptics.play()
+                apply(FilmOverride())
+            }
         } message: {
             Text("此作品将使用计划保存的命名和刮削规则。已确认的识别与剧集组会保留。")
         }
@@ -706,19 +731,12 @@ private struct NamingPreviewShowcaseCard: View {
     }
 }
 
-/// 1:1 复刻自 Android `LibraryDestinationSheet.kt`：云盘归档目标目录选择器（面包屑返回上一级 + 过滤源目录 + 即选即用）。
+/// Standalone entry point for callers presenting the shared cloud directory picker.
 public struct LibraryDestinationSheet: View {
     public let accountId: String
     public let sourceId: String?
     public let onChoose: (String, String) -> Void
-
     @Environment(\.dismiss) private var dismiss
-    @State private var crumbs: [(id: String, name: String)] = []
-    @State private var folders: [CloudEntry] = []
-    @State private var loading: Bool = true
-    @State private var errorMsg: String?
-    @State private var drive: (any CloudDrive)?
-    @State private var loadEpoch = 0
 
     public init(accountId: String, sourceId: String? = nil, onChoose: @escaping (String, String) -> Void) {
         self.accountId = accountId
@@ -726,162 +744,19 @@ public struct LibraryDestinationSheet: View {
         self.onChoose = onChoose
     }
 
-    private var currentFolderId: String {
-        crumbs.last?.id ?? (drive?.rootId ?? "")
-    }
-
-    private var currentDisplayPath: String {
-        if crumbs.count <= 1 { return "/" }
-        return "/" + crumbs.dropFirst().map(\.name).joined(separator: "/")
-    }
-
-    private var currentTarget: ArchiveTargetDirectory {
-        .init(folderId: currentFolderId, displayPath: currentDisplayPath)
-    }
-
     public var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    if crumbs.count > 1 {
-                        Button {
-                            crumbs.removeLast()
-                            Task { await loadCurrent() }
-                        } label: {
-                            Label("上一级", systemImage: "chevron.left")
-                                .font(.footnote.weight(.medium))
-                        }
-                    }
-                    Text(currentDisplayPath)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.head)
-                    Spacer()
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-
-                Divider()
-
-                if let err = errorMsg {
-                    VStack(spacing: 10) {
-                        Text(err).font(.footnote).foregroundStyle(.red).multilineTextAlignment(.center)
-                        Button("重试") {
-                            Task {
-                                if drive == nil {
-                                    await initializeDriveAndLoad()
-                                } else {
-                                    await loadCurrent()
-                                }
-                            }
-                        }
-                            .buttonStyle(.bordered)
-                    }
-                    .padding(24)
-                    Spacer()
-                } else if loading {
-                    ProgressView("正在读取云盘目录…")
-                        .padding(32)
-                    Spacer()
-                } else if folders.isEmpty {
-                    ContentUnavailableView("当前目录下没有子文件夹", systemImage: "folder")
-                } else {
-                    List(folders, id: \.fileId) { folder in
-                        let prefix = currentDisplayPath == "/" ? "" : currentDisplayPath
-                        let target = ArchiveTargetDirectory(folderId: folder.fileId, displayPath: "\(prefix)/\(folder.fileName)")
-                        if target.isInDuplicateRetentionZone {
-                            Label {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(folder.fileName)
-                                    Text("不可设为归档目录")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            } icon: {
-                                Image(systemName: "lock")
-                                    .foregroundStyle(.secondary)
-                            }
-                        } else {
-                            Button {
-                                crumbs.append((folder.fileId, folder.fileName))
-                                Task { await loadCurrent() }
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "folder.fill")
-                                        .foregroundStyle(MMTheme.accent)
-                                    Text(folder.fileName)
-                                        .foregroundStyle(.primary)
-                                    Spacer()
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption)
-                                        .foregroundStyle(.tertiary)
-                                }
-                            }
-                        }
-                    }
-                }
+        if let account = AccountStore.shared.get(id: accountId) {
+            let picker = ArchiveDirectorySelection(sourceId: sourceId) { onChoose($0.folderId, $0.displayPath) }
+            CloudFolderNavigation(request: .init(account: account, favorite: nil, archiveSelection: picker,
+                                                  onFavoritesChanged: {})) { dismiss() }
+        } else {
+            ContentUnavailableView {
+                Label("找不到对应的云盘账号", systemImage: "folder")
+            } description: {
+                Text("请返回整理策略，重新选择网盘账号。")
+            } actions: {
+                Button("关闭") { dismiss() }
             }
-            .softTopScrollEdge()
-            .navigationTitle("选择归档目录")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("选择") {
-                        guard !currentTarget.isInDuplicateRetentionZone else { return }
-                        onChoose(currentFolderId, currentDisplayPath)
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                    .disabled(loading || errorMsg != nil || drive == nil || currentTarget.isInDuplicateRetentionZone)
-                }
-            }
-            .task { await initializeDriveAndLoad() }
-        }
-    }
-
-    private func initializeDriveAndLoad() async {
-        guard let acct = AccountStore.shared.get(id: accountId) else {
-            errorMsg = "找不到对应的云盘账号"
-            loading = false
-            return
-        }
-        do {
-            let built = try AccountStore.shared.buildDrive(for: acct)
-            drive = built
-            crumbs = [(built.rootId, "根目录")]
-            await loadCurrent()
-        } catch {
-            errorMsg = error.localizedDescription
-            loading = false
-        }
-    }
-
-    private func loadCurrent() async {
-        guard let drive else { return }
-        loadEpoch += 1
-        let epoch = loadEpoch
-        loading = true
-        errorMsg = nil
-        do {
-            let list = try await drive.list(folderId: currentFolderId)
-            guard epoch == loadEpoch else { return }
-            folders = list.filter { $0.isDir && $0.fileId != sourceId }
-            loading = false
-        } catch is CancellationError {
-            if epoch == loadEpoch { loading = false }
-            return
-        } catch let urlErr as URLError where urlErr.code == .cancelled {
-            if epoch == loadEpoch { loading = false }
-            return
-        } catch {
-            guard epoch == loadEpoch else { return }
-            errorMsg = error.localizedDescription
-            folders = []
-            loading = false
         }
     }
 }

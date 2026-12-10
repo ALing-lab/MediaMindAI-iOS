@@ -205,7 +205,10 @@ public struct MediaDetailView: View {
     }
 
     private func quickActionRow(icon: String, title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button {
+            AppHaptics.play()
+            action()
+        } label: {
             HStack(spacing: 12) {
                 Image(systemName: icon)
                     .foregroundStyle(MMTheme.accent)
@@ -341,6 +344,7 @@ public struct MediaDetailView: View {
                         ForEach(Array(pageList.enumerated()), id: \.element.id) { idx, item in
                             Button {
                                 guard idx != safeIndex else { return }
+                                AppHaptics.play(.selection)
                                 pageSlideForward = idx > safeIndex
                                 withAnimation(.easeInOut(duration: 0.28)) {
                                     currentPageIndex = idx
@@ -430,11 +434,13 @@ public struct MediaDetailView: View {
                         let dy = value.translation.height
                         guard abs(dx) > abs(dy) * 1.4, abs(dx) > 44 else { return }
                         if dx < 0, safeIndex + 1 < pageList.count {
+                            AppHaptics.play(.selection)
                             pageSlideForward = true
                             withAnimation(.easeInOut(duration: 0.28)) {
                                 currentPageIndex = safeIndex + 1
                             }
                         } else if dx > 0, safeIndex > 0 {
+                            AppHaptics.play(.selection)
                             pageSlideForward = false
                             withAnimation(.easeInOut(duration: 0.28)) {
                                 currentPageIndex = safeIndex - 1

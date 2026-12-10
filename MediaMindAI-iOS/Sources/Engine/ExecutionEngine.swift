@@ -200,10 +200,11 @@ public final class ExecutionEngine {
     /// 若当前已有任务运行，则自动加入 TaskQueue 排队等待；否则立即开始执行。
     public nonisolated static func executableActionIds(plan: ScrapePlan, requested: [String]? = nil) -> [String] {
         let byId = Dictionary(plan.actions.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        let awaitingReview = Set(plan.groups.filter(\.needsManualMatchReview).map(\.id))
         var seen = Set<String>()
         return (requested ?? plan.actions.filter { $0.selected && !(plan.submittedActionIds ?? []).contains($0.id) }.map(\.id)).filter { id in
             guard seen.insert(id).inserted, let action = byId[id] else { return false }
-            return PlanSelection.executable(action) && execOps.contains(action.op)
+            return !awaitingReview.contains(action.groupId) && PlanSelection.executable(action) && execOps.contains(action.op)
         }
     }
 

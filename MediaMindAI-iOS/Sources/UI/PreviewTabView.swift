@@ -59,8 +59,8 @@ public struct PreviewTabView: View {
     private var previewPageContent: some View {
         Group {
             if let plan = activePlan {
-                let ready = plan.groups.filter { $0.kind != "unmatched" }
-                let manual = plan.groups.filter { $0.kind == "unmatched" }
+                let ready = plan.groups.filter { !$0.needsManualMatchReview }
+                let manual = plan.groups.filter(\.needsManualMatchReview)
                 let grouped = PreviewSectionGrouping.sections(plan: plan, groups: manualTab ? manual : ready, bySource: false)
                 let categories = manualTab ? [] : grouped.map(\.title)
                 let sections = visibleSections(grouped)
@@ -322,6 +322,7 @@ public struct PreviewTabView: View {
 
     private func taskIdentifier(_ plan: ScrapePlan) -> some View {
         Button {
+            AppHaptics.play()
             UIPasteboard.general.string = plan.id
             copiedTaskIdentifier = true
         } label: {
@@ -335,7 +336,7 @@ public struct PreviewTabView: View {
         .buttonStyle(.plain)
         .padding(.horizontal, 20)
         .accessibilityHint(copiedTaskIdentifier ? "已复制任务 ID" : "复制任务 ID")
-        .sensoryFeedback(.success, trigger: copiedTaskIdentifier)
+
     }
 
     private var searchButton: some View {
@@ -531,36 +532,30 @@ public struct PreviewTabView: View {
                         for: group, actions: groupActions, plan: plan, showManagedArchive: showManagedArchive,
                         currentArchiveConfigured: currentArchiveConfigured
                     )
-                    VStack(alignment: .leading, spacing: 8) {
-                        if group.confirmRequired {
-                            Label("需人工确认：\(group.confirmReasons.joined(separator: "、"))", systemImage: "exclamationmark.shield.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                        }
-                        MediaGroupCardRow(
-                            group: group,
-                            actions: groupActions,
-                            archivePreview: archivePreview,
-                            moviePreview: moviePreviews[group.id],
-                            isManualMode: manualTab,
-                            isBatchSelected: batchSelectedManualIds.contains(group.id),
-                            onToggleBatchManual: {
-                                if batchSelectedManualIds.contains(group.id) {
-                                    batchSelectedManualIds.remove(group.id)
-                                } else {
-                                    batchSelectedManualIds.insert(group.id)
-                                }
-                            },
-                            onToggleGroup: { on in toggleGroup(groupId: group.id, selected: on) },
-                            onRematch: { season in
-                                presentRematch(groups: [group], season: season)
-                            },
-                            onParkRetention: {
-                                parkToRetention(plan: plan, group: group, actions: groupActions)
-                            },
-                            onOpenDetail: { openPreviewDetail(group) }
-                        )
-                    }
+                    MediaGroupCardRow(
+                        group: group,
+                        actions: groupActions,
+                        archivePreview: archivePreview,
+                        moviePreview: moviePreviews[group.id],
+                        isManualMode: manualTab,
+                        reviewSource: { plan.manualMatchSource(for: group) },
+                        isBatchSelected: batchSelectedManualIds.contains(group.id),
+                        onToggleBatchManual: {
+                            if batchSelectedManualIds.contains(group.id) {
+                                batchSelectedManualIds.remove(group.id)
+                            } else {
+                                batchSelectedManualIds.insert(group.id)
+                            }
+                        },
+                        onToggleGroup: { on in toggleGroup(groupId: group.id, selected: on) },
+                        onRematch: { season in
+                            presentRematch(groups: [group], season: season)
+                        },
+                        onParkRetention: {
+                            parkToRetention(plan: plan, group: group, actions: groupActions)
+                        },
+                        onOpenDetail: { openPreviewDetail(group) }
+                    )
                     .padding(.horizontal, 12)
                     .padding(.top, 12)
                     .background(Color(.secondarySystemGroupedBackground))
@@ -585,6 +580,7 @@ public struct PreviewTabView: View {
                 Text("已选 \(batchSelectedManualIds.count) 组待确认项").font(.subheadline).foregroundStyle(.secondary)
                 Spacer()
                 Button {
+                    AppHaptics.play()
                     presentRematch(groups: manual.filter { batchSelectedManualIds.contains($0.id) })
                 } label: {
                     Text("批量匹配 (\(batchSelectedManualIds.count))")
@@ -771,10 +767,12 @@ public struct PreviewTabView: View {
                     }
                     if unaffectedCount > 0, !conflicts.isEmpty {
                         Button("保留这些作品，仅修改其余 \(unaffectedCount) 部") {
+                            AppHaptics.play()
                             applyBatchScraping(edit, includingConflicts: false)
                         }
                     }
                     Button("应用到全部 \(edit.changes.count) 部") {
+                        AppHaptics.play()
                         applyBatchScraping(edit, includingConflicts: true)
                     }
                     if let batchScrapeNotice {
@@ -836,6 +834,7 @@ public struct PreviewTabView: View {
         do {
             let drive = try AccountStore.shared.buildDrive(for: acct)
             if ExecutionEngine.shared.enqueueOrStart(plan: plan, drive: drive) {
+                AppHaptics.play(.strong)
                 onStartExecution()
                 dismiss()
             } else {
@@ -901,7 +900,7 @@ public struct PreviewTabView: View {
             let hasSubmittedActions = plan.actions.contains { action in
                 submitted.contains(action.id) && groupIds.contains(action.groupId)
             }
-            let useTargetMode = primary.kind == "unmatched" || request.season != nil || hasSubmittedActions
+            let useTargetMode = request.groups.contains { $0.kind == "unmatched" } || request.season != nil || hasSubmittedActions
             let targets = useTargetMode
                 ? buildMatchTargetGroups(for: request.groups, plan: plan, seasonFilter: request.season)
                 : []
@@ -917,6 +916,13 @@ public struct PreviewTabView: View {
                     applying: $rematchApplying,
                     applyError: $rematchError,
                     targetGroups: targets,
+                    sources: request.groups.compactMap { group in
+                        let target = targets.first { item in
+                            item.key == (request.season.map { "\(group.id)-s\($0)" } ?? group.id)
+                        }
+                        if useTargetMode && target == nil { return nil }
+                        return plan.manualMatchSource(for: group, restrictedTo: target.map { Set($0.actionIds) })
+                    },
                     onApply: { match in applyManualMatch(groups: request.groups, match: match) },
                     onApplyGroups: useTargetMode ? { match, overrides in
                         applyManualMatch(groups: request.groups, match: match, overrides: overrides)
@@ -971,6 +977,7 @@ public struct PreviewTabView: View {
            let acct = AccountStore.shared.accounts.first(where: { $0.id == plan.accountId }),
            let drive = try? AccountStore.shared.buildDrive(for: acct) {
             rematchApplying = true
+            AppHaptics.play(.strong)
             rematchError = nil
             Task {
                 do {
@@ -1008,6 +1015,10 @@ public struct PreviewTabView: View {
         }
         if let activePlan, activePlan.withPolicySnapshot(.capture(accountId: activePlan.accountId)).hasConfiguredArchiveTarget {
             rematchError = "无法连接云盘核对归档目录，请检查账号后重试。"
+            return
+        }
+        if groups.contains(where: \.confirmRequired) {
+            rematchError = "需要连接此计划的云盘账号才能重新核对文件并更新整理操作。"
             return
         }
         applyManualMatchLocalFallback(groups: groups, match: match)
@@ -1073,6 +1084,7 @@ public struct PreviewTabView: View {
 
     private func applyManualMatchLocalFallback(groups: [PlanGroup], match: MatchInfo) {
         guard let activePlan else { return }
+        AppHaptics.play(.strong)
         let snapshot = activePlan.policySnapshot ?? .capture(accountId: activePlan.accountId)
         var plan = activePlan.withPolicySnapshot(snapshot)
         let global = snapshot.defaults
@@ -1092,6 +1104,7 @@ public struct PreviewTabView: View {
             plan.groups[i].posterPath = match.posterPath
             plan.groups[i].folderNewName = targetFolder == rawFolder ? nil : targetFolder
             plan.groups[i].confidence = "手动"
+            plan.groups[i].confirmReasons = []
             plan.groups[i].warn = nil
 
             let gid = plan.groups[i].id
@@ -1258,6 +1271,7 @@ private struct PreviewStatusCapsule: View {
     private func tabButton(manual: Bool, title: String, shortTitle: String, count: Int) -> some View {
         let selected = manualSelected == manual
         return Button {
+            if !selected { AppHaptics.play(.selection) }
             onSelect(manual)
         } label: {
             ViewThatFits(in: .horizontal) {
@@ -1371,6 +1385,7 @@ private struct MediaGroupCardRow: View {
     let archivePreview: LibraryDestination.CardPreview
     let moviePreview: PreviewVersions.MoviePreview?
     let isManualMode: Bool
+    let reviewSource: () -> ManualMatchSource
     let isBatchSelected: Bool
     let onToggleBatchManual: () -> Void
     let onToggleGroup: (Bool) -> Void
@@ -1541,6 +1556,7 @@ private struct MediaGroupCardRow: View {
               let dstIdx = buckets.firstIndex(where: { $0.season == target }) else {
             return
         }
+        AppHaptics.play(.selection)
         slideForward = dstIdx > curIdx
         withAnimation(.easeInOut(duration: 0.28)) {
             selectedSeason = target
@@ -1554,17 +1570,17 @@ private struct MediaGroupCardRow: View {
         }
         let nextIdx = curIdx + delta
         guard buckets.indices.contains(nextIdx) else { return }
-        slideForward = delta > 0
-        withAnimation(.easeInOut(duration: 0.28)) {
-            selectedSeason = buckets[nextIdx].season
-        }
+        selectSeason(buckets[nextIdx].season, in: buckets)
     }
 
     var body: some View {
         let archivePaths = archivePreview.paths
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .top, spacing: 12) {
-                Button(action: onOpenDetail) {
+                Button {
+                    AppHaptics.play()
+                    onOpenDetail()
+                } label: {
                     HStack(alignment: .top, spacing: 12) {
                         ZStack {
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -1603,15 +1619,11 @@ private struct MediaGroupCardRow: View {
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.88)
-                            } else if group.kind == "unmatched" {
-                                Text("同目录待手动识别")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
                             } else if moviePreview?.files.contains(where: \.isBdmvDirectory) == true {
                                 Text("BDMV 原盘")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
-                            } else if previewFileCount == 0 {
+                            } else if previewFileCount == 0, group.kind != "unmatched" {
                                 Text("目录或素材操作")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -1655,7 +1667,12 @@ private struct MediaGroupCardRow: View {
                                 Text(badge).font(.caption2).foregroundStyle(MMTheme.accent)
                             }
 
-                            if let warn = group.warn {
+                            if isManualMode {
+                                Text(group.manualReviewReasons.first ?? (group.kind == "unmatched" ? "未能自动识别影视信息" : "匹配结果待确认"))
+                                    .lineLimit(expanded ? nil : 2)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else if let warn = group.warn {
                                 Text(warn).font(.caption2).foregroundStyle(.orange)
                             }
                         }
@@ -1676,10 +1693,15 @@ private struct MediaGroupCardRow: View {
                         }
                         .buttonStyle(.plain)
 
-                        Button("保留区") { onParkRetention() }
+                        if group.kind == "unmatched" {
+                            Button("保留区") {
+                                AppHaptics.play()
+                                onParkRetention()
+                            }
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .buttonStyle(.borderless)
+                        }
                     } else {
                         let execs = actions.filter { PlanSelection.executable($0) }
                         if !execs.isEmpty {
@@ -1703,7 +1725,10 @@ private struct MediaGroupCardRow: View {
                 VStack(alignment: .leading, spacing: 2) {
                     if !fp.srcName.isEmpty {
                         let source = fp.srcParent.isEmpty ? fp.srcName : "\(fp.srcParent)/\(fp.srcName)"
-                        Button(action: onOpenDetail) {
+                        Button {
+                            AppHaptics.play()
+                            onOpenDetail()
+                        } label: {
                             VStack(alignment: .leading, spacing: 2) {
                                 folderPathLine(source, tint: .secondary)
                                 if group.kind != "unmatched", archivePaths.isEmpty {
@@ -1724,6 +1749,7 @@ private struct MediaGroupCardRow: View {
                     }
                     if let path = LibraryDestination.cardSummaryPath(archivePaths) {
                         Button {
+                            AppHaptics.play()
                             showArchivePaths = true
                         } label: {
                             HStack(spacing: 6) {
@@ -1743,14 +1769,13 @@ private struct MediaGroupCardRow: View {
 
             VStack(alignment: .leading, spacing: 0) {
                 Button {
+                    AppHaptics.play()
                     withAnimation(.snappy(duration: 0.26)) {
                         expanded.toggle()
                     }
                 } label: {
                     HStack {
-                        Text(group.kind == "tv"
-                             ? (expanded ? "收起剧集详情" : "查看剧集详情")
-                             : (expanded ? "收起整理详情" : "查看整理详情"))
+                        Text(detailToggleTitle)
                             .font(.caption.weight(.medium))
                             .foregroundStyle(MMTheme.accent)
                         Spacer()
@@ -1822,10 +1847,24 @@ private struct MediaGroupCardRow: View {
         .contentShape(Rectangle())
     }
 
+    private var detailToggleTitle: String {
+        if isManualMode { return expanded ? "收起识别依据" : "查看识别依据" }
+        if group.kind == "tv" { return expanded ? "收起剧集详情" : "查看剧集详情" }
+        return expanded ? "收起整理详情" : "查看整理详情"
+    }
+
     @ViewBuilder
     private var expandedDetailContent: some View {
         let buckets = seasonBuckets
         VStack(alignment: .leading, spacing: 10) {
+            if isManualMode {
+                ForEach(group.manualReviewReasons.dropFirst(), id: \.self) { reason in
+                    Label(reason, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                ManualMatchSourceView(source: reviewSource(), candidate: group.reviewCandidate)
+            }
             if let currentSeason = buckets.first(where: { $0.season == activeSeasonNumber }) {
                 let versions = PreviewVersions.episodeVersions(
                     for: currentSeason.items, releaseDirName: group.folderName, episodeKey: episodeGroupKey(for:)
@@ -1895,6 +1934,7 @@ private struct MediaGroupCardRow: View {
                 return "手动识别"
             }()
             Button {
+                AppHaptics.play()
                 onRematch(rematchSeason)
             } label: {
                 Label(rematchTitle, systemImage: "magnifyingglass")
@@ -1997,7 +2037,7 @@ private struct MediaGroupCardRow: View {
         .accessibilityLabel("预览版本")
         .accessibilityValue(title)
         .accessibilityHint("切换仅影响预览，执行按已勾选操作")
-        .sensoryFeedback(.selection, trigger: current.id)
+
     }
 
     @ViewBuilder

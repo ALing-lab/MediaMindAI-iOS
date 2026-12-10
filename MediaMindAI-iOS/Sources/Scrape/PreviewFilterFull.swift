@@ -388,7 +388,7 @@ struct EpisodeNumberPreview: Equatable {
         return source == target ? target : source + " → " + target
     }
 
-    private static func code(season: Int?, episodes: [Int]) -> String {
+    static func code(season: Int?, episodes: [Int]) -> String {
         let prefix = season.map { String(format: "S%02d", $0) } ?? ""
         let numbers = episodes.map { String(format: "E%02d", $0) }
         if let first = episodes.first, let last = episodes.last,

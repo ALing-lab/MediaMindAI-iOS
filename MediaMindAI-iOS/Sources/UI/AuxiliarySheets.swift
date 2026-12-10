@@ -74,6 +74,7 @@ public struct LicensesView: View {
                         .navigationTitle(f.name)
                         .navigationBarTitleDisplayMode(.inline)
                     }
+                    .navigationTapFeedback()
                 }
             }
         }

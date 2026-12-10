@@ -97,7 +97,7 @@ public struct FilmLibraryView: View {
     public var body: some View {
         VStack(spacing: 0) {
             if !completedRecords.isEmpty {
-                Picker("分类筛选", selection: $kindFilter) {
+                Picker("分类筛选", selection: $kindFilter.withHapticFeedback()) {
                     ForEach(LibraryKindFilter.allCases, id: \.self) { f in
                         Text(f.rawValue).tag(f)
                     }

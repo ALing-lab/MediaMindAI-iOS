@@ -2282,7 +2282,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
     func testScannerEndToEndScanAndReplanWithMockDrive() async throws {
         let drive = MockScrapeDrive(tree: [
             "root_movies": [
-                CloudEntry(fileId: "m_dir", fileName: "Inception.2010.1080p", isDir: true, parentFileId: "root_movies"),
+                CloudEntry(fileId: "m_dir", fileName: "Inception.1998.1080p", isDir: true, parentFileId: "root_movies"),
                 CloudEntry(fileId: "t_dir", fileName: "Breaking.Bad.S01", isDir: true, parentFileId: "root_movies"),
             ],
             "m_dir": [
@@ -2315,17 +2315,21 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertTrue(plan.groups.contains(where: { $0.tmdbId == 27205 }))
         XCTAssertTrue(plan.groups.contains(where: { $0.tmdbId == 1396 }))
 
-        if let movieGroup = plan.groups.first(where: { $0.tmdbId == 27205 }) {
-            let newMatch = MatchInfo(kind: "movie", id: 157336, title: "星际穿越", year: "2014", posterPath: "/inter.jpg", originalTitle: "Interstellar")
-            let replanned = try await Scanner.replanGroup(
-                plan: plan,
-                groupId: movieGroup.id,
-                info: newMatch,
-                drive: drive,
-                tmdbProvider: tmdb
-            )
-            XCTAssertTrue(replanned.groups.contains(where: { $0.tmdbId == 157336 && $0.title == "星际穿越" }))
-        }
+        let movieGroup = try XCTUnwrap(plan.groups.first { $0.tmdbId == 27205 })
+        XCTAssertTrue(movieGroup.needsManualMatchReview)
+        let review = plan.manualMatchSource(for: movieGroup)
+        XCTAssertTrue(review.folder.compared(with: movieGroup.reviewCandidate).contains { $0.differs && $0.text.contains("1998") })
+        XCTAssertFalse(review.file?.compared(with: movieGroup.reviewCandidate).contains(where: \.differs) ?? true)
+        let movieActions = Set(plan.actions.filter { $0.groupId == movieGroup.id }.map(\.id))
+        XCTAssertTrue(movieActions.isDisjoint(with: ExecutionEngine.executableActionIds(plan: plan)))
+
+        let newMatch = MatchInfo(kind: "movie", id: 157336, title: "星际穿越", year: "2014", posterPath: "/inter.jpg", originalTitle: "Interstellar")
+        let replanned = try await Scanner.replanGroup(
+            plan: plan, groupId: movieGroup.id, info: newMatch, drive: drive, tmdbProvider: tmdb
+        )
+        let corrected = try XCTUnwrap(replanned.groups.first { $0.tmdbId == 157336 && $0.title == "星际穿越" })
+        XCTAssertFalse(corrected.needsManualMatchReview)
+        XCTAssertTrue(corrected.manualReviewReasons.isEmpty)
     }
 
     // MARK: - Helpers

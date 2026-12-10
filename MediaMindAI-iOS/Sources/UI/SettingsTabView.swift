@@ -19,6 +19,7 @@ public struct SettingsTabView: View {
             .navigationTitle("设置")
             .confirmationDialog("清除全部本地计划、TMDB 与图片缓存？", isPresented: $showClearConfirm, titleVisibility: .visible) {
                 Button("确认清除", role: .destructive) {
+                    AppHaptics.play()
                     PlanAndTaskStore.shared.clearAllCache()
                     PlanStore.shared.reset()
                     TaskQueue.shared.clear()
@@ -38,7 +39,7 @@ public struct SettingsTabView: View {
     private var settingsList: some View {
         List {
             Section("外观主题") {
-                Picker("外观主题", selection: $settings.themeMode) {
+                Picker("外观主题", selection: $settings.themeMode.withHapticFeedback()) {
                     ForEach(AppThemeMode.allCases, id: \.self) { mode in
                         Text(mode.label).tag(mode)
                     }
@@ -48,41 +49,51 @@ public struct SettingsTabView: View {
                 .listRowInsets(EdgeInsets())
             }
 
+            Section("交互") {
+                Toggle("触感回馈", isOn: $settings.hapticsEnabled.withHapticFeedback())
+            }
+
             Section("识别与网络") {
                 NavigationLink {
                     TmdbSettingsView()
                 } label: {
                     LabeledContent("TMDB 网络与密钥", value: KeychainStore.tmdbApiKey.isEmpty ? "未配置" : "已配置")
                 }
+                .navigationTapFeedback()
                 NavigationLink {
                     AiSettingsView()
                 } label: {
                     LabeledContent("AI 智能识别", value: settings.aiEnabled ? AiProviderPreset.of(settings.aiProviderId).label : "关闭")
                 }
+                .navigationTapFeedback()
                 NavigationLink {
                     AiDiagnosticsAndRulesView()
                 } label: {
                     Text("AI 蒸馏规则与识别诊断")
                 }
+                .navigationTapFeedback()
             }
 
             Section("扫描与全局策略") {
-                Toggle("自动防风控限速（AIMD）", isOn: $settings.scanAutomatic)
+                Toggle("自动防风控限速（AIMD）", isOn: $settings.scanAutomatic.withHapticFeedback())
                 NavigationLink {
                     DefaultPolicyScreen(initialCategory: .organize)
                 } label: {
                     LabeledContent("整理与命名策略", value: settings.policies(for: AccountStore.shared.activeAccount?.id ?? "").organizeSummaryLabel)
                 }
+                .navigationTapFeedback()
                 NavigationLink {
                     DefaultPolicyScreen(initialCategory: .scrape)
                 } label: {
                     LabeledContent("刮削与素材策略", value: settings.policies.fullScrape ? "完整刮削" : "只补缺失")
                 }
+                .navigationTapFeedback()
                 NavigationLink {
                     DefaultPolicyScreen(initialCategory: .episode)
                 } label: {
                     LabeledContent("剧集与归并策略", value: settings.policies.mergeSeries ? "自动归并" : "不归并")
                 }
+                .navigationTapFeedback()
             }
 
             Section("安全与数据") {
@@ -91,25 +102,31 @@ public struct SettingsTabView: View {
                 } label: {
                     LabeledContent("历史记忆", value: settings.rememberHistory ? "已开启" : "已关闭")
                 }
+                .navigationTapFeedback()
                 NavigationLink {
                     RetentionZoneView()
                 } label: {
                     LabeledContent("保留区（暂存待处理文件）", value: "\(retention.items.count + engineRetainedCount) 项")
                 }
+                .navigationTapFeedback()
                 NavigationLink {
                     StorageCacheView()
                 } label: {
                     LabeledContent("存储与缓存", value: AppDirs.formatSize(AppDirs.sizeBytes()))
                 }
+                .navigationTapFeedback()
                 NavigationLink("影视库总览") {
                     FilmLibraryView()
                 }
+                .navigationTapFeedback()
                 NavigationLink("诊断日志（已脱敏）") {
                     DiagnosticLogView()
                 }
+                .navigationTapFeedback()
                 NavigationLink("崩溃日志") {
                     CrashReportView()
                 }
+                .navigationTapFeedback()
                 Button("清除本地计划与缓存", role: .destructive) {
                     showClearConfirm = true
                 }
@@ -117,6 +134,7 @@ public struct SettingsTabView: View {
 
             Section {
                 NavigationLink("关于") { AboutView() }
+                .navigationTapFeedback()
             }
         }
         .scrollContentBackground(.hidden)
@@ -246,7 +264,10 @@ private struct RetentionZoneView: View {
             }
         }
         .alert("清空所有账号的手动暂存记录？", isPresented: $confirmClearManualRecords) {
-            Button("清空记录", role: .destructive) { store.clear() }
+            Button("清空记录", role: .destructive) {
+                AppHaptics.play()
+                store.clear()
+            }
             Button("取消", role: .cancel) {}
         } message: {
             Text("云端文件仍会保留，清空后无法在这里查看或还原这些文件。")
@@ -313,6 +334,7 @@ private struct RetentionZoneView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 Button("核验并清理", role: .destructive) {
+                    AppHaptics.play()
                     Task { await cleanupEngineRecords([record]) }
                 }
                 .buttonStyle(.bordered)
@@ -342,6 +364,7 @@ private struct RetentionZoneView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 Button("彻底清理云端", role: .destructive) {
+                    AppHaptics.play()
                     Task { await deleteCloud(item: item) }
                 }
                 .buttonStyle(.bordered)
@@ -361,6 +384,7 @@ private struct RetentionZoneView: View {
         busyId = item.id
         defer { busyId = nil }
         do {
+            AppHaptics.play(.strong)
             try await CloudRetentionZone.restoreFromCloud(item: item, drive: drive, fallbackParentId: fallbackParentId)
             statusHint = "已还原：\(item.fileName)"
         } catch {
@@ -382,6 +406,7 @@ private struct RetentionZoneView: View {
         busyId = rec.recordId
         defer { busyId = nil }
         do {
+            AppHaptics.play(.strong)
             _ = try await RetentionZoneEngine.shared.restoreRecord(recordId: rec.recordId, drive: drive)
             engineRecords = RetentionZoneEngine.shared.retainedRecords()
             statusHint = "已安全还原：\(rec.originalName)"
@@ -443,6 +468,7 @@ private struct AiDiagnosticsAndRulesView: View {
                 LabeledContent("单次扫盘预算耗尽", value: "\(snapshot.budgetExhausted)")
                 LabeledContent("AI 平均响应耗时", value: "\(snapshot.avgLatencyMs) ms")
                 Button("重置统计") {
+                    AppHaptics.play()
                     Task {
                         await AiRecognitionDiagnostics.shared.reset()
                         snapshot = await AiRecognitionDiagnostics.shared.snapshot()
@@ -463,6 +489,7 @@ private struct AiDiagnosticsAndRulesView: View {
                 } label: {
                     LabeledContent("本地蒸馏规则库", value: "\(ruleCount) 条")
                 }
+                .navigationTapFeedback()
             } header: {
                 Text("本地蒸馏规则")
             } footer: {
@@ -519,7 +546,7 @@ private struct DistilledRulesLibraryView: View {
     var body: some View {
         VStack(spacing: 0) {
             if !rules.isEmpty {
-                Picker("类型筛选", selection: $typeFilter) {
+                Picker("类型筛选", selection: $typeFilter.withHapticFeedback()) {
                     ForEach(TypeFilter.allCases, id: \.self) { f in
                         Text(f.rawValue).tag(f)
                     }
@@ -602,6 +629,7 @@ private struct DistilledRulesLibraryView: View {
         .alert("清空全部蒸馏规则？", isPresented: $showClearConfirm) {
             Button("取消", role: .cancel) {}
             Button("全部清空", role: .destructive) {
+                AppHaptics.play()
                 Task {
                     await AiRuleDistiller.shared.clear()
                     rules = []
@@ -629,9 +657,9 @@ private struct AiSettingsView: View {
     var body: some View {
         Form {
             Section {
-                Toggle("启用 AI 辅助识别（常规匹配未命中时兜底）", isOn: $settings.aiEnabled)
-                Toggle("多候选歧义语义重排", isOn: $settings.aiEnableCandidateRerank)
-                Toggle("自动蒸馏本地规则（0ms 零消耗复用）", isOn: $settings.aiEnableRuleDistillation)
+                Toggle("启用 AI 辅助识别（常规匹配未命中时兜底）", isOn: $settings.aiEnabled.withHapticFeedback())
+                Toggle("多候选歧义语义重排", isOn: $settings.aiEnableCandidateRerank.withHapticFeedback())
+                Toggle("自动蒸馏本地规则（0ms 零消耗复用）", isOn: $settings.aiEnableRuleDistillation.withHapticFeedback())
                 Stepper("单次扫盘 AI 预算上限：\(settings.aiMaxCallsPerScan) 次", value: $settings.aiMaxCallsPerScan, in: 1...200, step: 5)
             }
 
@@ -698,6 +726,7 @@ private struct AiSettingsView: View {
 
             Section {
                 Button {
+                    AppHaptics.play()
                     Task {
                         testing = true
                         testMsg = nil
@@ -718,6 +747,7 @@ private struct AiSettingsView: View {
                 .disabled(testing || AiRecognizerConfig.validateBaseUrl(settings.aiBaseUrl) != nil || ((settings.aiProxyType == AiRecognizerConfig.proxyHttp || settings.aiProxyType == AiRecognizerConfig.proxySocks) && (settings.aiProxyHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !(1...65535).contains(settings.aiProxyPort))))
 
                 Button("重置熔断并清空 AI 缓存") {
+                    AppHaptics.play()
                     Task {
                         await AiRecognizerClient.shared.clearCache()
                         circuitErr = nil

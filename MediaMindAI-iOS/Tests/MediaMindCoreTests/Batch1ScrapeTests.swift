@@ -98,6 +98,91 @@ final class Batch1ScrapeTests: XCTestCase {
         XCTAssertEqual(merged[0], EpisodeMapping.EpisodeKey(season: 1, episode: 15))
     }
 
+    func testManualMatchComparesCandidateWithOriginalNamesIndependently() {
+        let source = ManualMatchSource(id: "g", folderName: "同名作品 (1998) {movie-tmdb-2020}",
+            folderPath: "/电影/同名作品", sampleName: "同名作品.S00E03.2024.{tv-tmdb-77}.mkv")
+        let candidate = MatchInfo(kind: "tv", id: 77, title: "同名作品", year: "2024")
+        let folder = source.folder.compared(with: candidate)
+        XCTAssertEqual(Set(folder.filter(\.differs).map(\.text)), [
+            "来源年份 1998，候选 2024", "来源类型为电影，候选为剧集", "来源 TMDB 2020，候选 77"
+        ])
+        let file = source.file?.compared(with: candidate) ?? []
+        XCTAssertFalse(file.contains(where: \.differs))
+        XCTAssertTrue(file.contains { $0.text == "来源集号 · S00E03" })
+        let sparse = ManualMatchSource.NameClues("示例.S01E01E03.mkv")
+        XCTAssertTrue(sparse.compared(with: candidate).contains { $0.text == "来源集号 · S01E01E03" })
+        let missingYear = MatchInfo(kind: "movie", id: 2020, title: "同名作品")
+        XCTAssertFalse(source.folder.compared(with: missingYear).contains(where: \.differs))
+        XCTAssertTrue(source.file?.compared(with: missingYear).contains { $0.differs && $0.text.contains("含集号") } == true)
+        let onlyID = ManualMatchSource.NameClues("同名作品 {tmdb-2020}")
+        XCTAssertEqual(onlyID.compared(with: missingYear).map(\.text), ["TMDB 编号一致 · 2020"])
+        XCTAssertTrue(ManualMatchSource.NameClues("影片").compared(with: candidate).isEmpty)
+    }
+
+    func testReviewCardSeparatesUnmatchedCluesFromCandidateDifferences() {
+        var group = PlanGroup(id: "g1", kind: "unmatched", tmdbId: nil, title: "示例", year: "",
+            posterPath: nil, folderId: "d", folderName: "示例", folderNewName: nil, rating: nil,
+            confidence: nil, note: nil, warn: "检查年份", actionIds: [], confirmReasons: [" 检查年份 ", "", "核对目录"])
+        let source = ManualMatchSource.NameClues("示例 (1998) S00E03 {tv-tmdb-2020}.mkv")
+        XCTAssertTrue(group.needsManualMatchReview)
+        XCTAssertNil(group.reviewCandidate)
+        let raw = source.compared(with: group.reviewCandidate)
+        XCTAssertEqual(raw.map(\.text), ["来源年份 · 1998", "来源类型 · 剧集", "来源 TMDB · 2020", "来源集号 · S00E03"])
+        XCTAssertFalse(raw.contains(where: \.differs))
+        XCTAssertEqual(group.manualReviewReasons, ["检查年份", "核对目录"])
+        group.kind = "movie"
+        group.tmdbId = 999
+        group.year = "2024"
+        group.confirmRequired = true
+        XCTAssertTrue(group.needsManualMatchReview)
+        XCTAssertEqual(source.compared(with: group.reviewCandidate).filter(\.differs).count, 4)
+        group.confirmRequired = false
+        XCTAssertFalse(group.needsManualMatchReview)
+        group.kind = "collection"
+        XCTAssertNil(group.reviewCandidate)
+    }
+
+    func testReviewSourceUsesOnlyRemainingOriginalNames() {
+        let group = PlanGroup(id: "g1", kind: "movie", tmdbId: 2020, title: "示例", year: "1998",
+            posterPath: nil, folderId: nil, folderName: "拟建目录 {tmdb-2020}", folderNewName: nil, rating: nil,
+            confidence: nil, note: nil, warn: nil, actionIds: [])
+        let history = makeAction(id: "past", op: "rename", fileId: "v1", oldName: "已提交.mkv")
+        let move = makeAction(id: "move", op: "move", fileId: "v2", oldName: "规划名称.mkv")
+        var remaining = makeAction(id: "next", op: "rename", fileId: "v3", oldName: "其他版本.mkv")
+        remaining.folderPath = "/下载/原始目录"
+        var plan = ScrapePlan(id: "p", accountId: "a", provider: "webdav", createdAt: Date(),
+            roots: [], groups: [group], actions: [history, move, remaining], flags: [])
+        plan.submittedActionIds = ["past"]
+        var source = plan.manualMatchSource(for: group)
+        XCTAssertEqual(source.folderPath, "/下载/原始目录")
+        XCTAssertEqual(source.sampleName, "其他版本.mkv")
+        XCTAssertNil(source.folder.tmdb)
+        XCTAssertNil(plan.manualMatchSource(for: group, restrictedTo: ["past", "move"]).sampleName)
+        plan.scanListings = ["/root": [CloudEntry(fileId: "v2", fileName: "真实来源.mkv", isDir: false)]]
+        source = plan.manualMatchSource(for: group, restrictedTo: ["move"])
+        XCTAssertEqual(source.sampleName, "真实来源.mkv")
+        XCTAssertTrue(source.folderPath.isEmpty)
+    }
+
+    func testDatabaseIdIsNotAReleaseYearAndReviewBlocksStaleSelections() {
+        var g = PlanGroup(id: "g1", kind: "movie", tmdbId: 2020, title: "示例", year: "1998",
+            posterPath: nil, folderId: "dir", folderName: "示例 {movie-tmdb-2020}", folderNewName: nil,
+            rating: nil, confidence: nil, note: nil, warn: nil, actionIds: ["a1"])
+        XCTAssertTrue(ManualConfirmation.evaluateGroup(g, actions: []).isEmpty)
+        g.folderName = "示例 (2024) {movie-tmdb-2020}"
+        let a = makeAction(id: "a1", op: "rename")
+        var plan = ScrapePlan(id: "p", accountId: "a", provider: "webdav", createdAt: Date(),
+            roots: [], groups: [g], actions: [a], flags: [])
+        plan = ManualConfirmation.applyGate(to: plan)
+        XCTAssertTrue(plan.groups[0].needsManualMatchReview)
+        XCTAssertEqual(plan.groups[0].manualReviewReasons.count, 1)
+        plan.actions[0].selected = true
+        XCTAssertTrue(ExecutionEngine.executableActionIds(plan: plan).isEmpty)
+        XCTAssertTrue(ExecutionEngine.executableActionIds(plan: plan, requested: ["a1"]).isEmpty)
+        plan.groups[0].confirmRequired = false
+        XCTAssertEqual(ExecutionEngine.executableActionIds(plan: plan), ["a1"])
+    }
+
     func testManualConfirmationGateBlocksYearAndTmdbContradictions() {
         let g = PlanGroup(id: "g1", kind: "movie", tmdbId: 999, title: "盗梦空间", year: "2010", posterPath: nil, folderId: "/d", folderName: "Inception (2022) {tmdb-123}", folderNewName: nil, rating: nil, confidence: "中", note: nil, warn: nil, actionIds: ["a1"])
         let a = makeAction(id: "a1", op: "rename", groupId: "g1", fileId: "/d/a.mkv", oldName: "Inception.mkv", newName: "盗梦空间 (2010).mkv", selected: true)

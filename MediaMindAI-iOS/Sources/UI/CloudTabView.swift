@@ -128,10 +128,31 @@ private enum CloudFavoritesStore {
     }
 }
 
+struct ArchiveDirectorySelection {
+    let sourceId: String?
+    let choose: (ArchiveTargetDirectory) -> Void
+
+    func allows(_ target: ArchiveTargetDirectory) -> Bool {
+        target.folderId != sourceId && !target.isInDuplicateRetentionZone
+    }
+}
+
 struct CloudDirectoryRequest {
     let account: DriveAccount
     let favorite: FavoriteCloudFolder?
+    var archiveSelection: ArchiveDirectorySelection? = nil
     let onFavoritesChanged: () -> Void
+}
+
+private struct OpenCloudDirectoryKey: EnvironmentKey {
+    static let defaultValue: ((CloudDirectoryRequest) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var openCloudDirectory: ((CloudDirectoryRequest) -> Void)? {
+        get { self[OpenCloudDirectoryKey.self] }
+        set { self[OpenCloudDirectoryKey.self] = newValue }
+    }
 }
 
 struct CloudDirectoryCover: ViewModifier {
@@ -141,6 +162,7 @@ struct CloudDirectoryCover: ViewModifier {
     func body(content: Content) -> some View {
         ZStack {
             content
+                .environment(\.openCloudDirectory, { self.request = $0 })
                 .allowsHitTesting(request == nil)
                 .accessibilityHidden(request != nil)
             if let request {
@@ -160,10 +182,11 @@ private struct CloudFolderLocation: Hashable {
     var favorite: FavoriteCloudFolder? = nil
 }
 
-private struct CloudFolderNavigation: View {
+struct CloudFolderNavigation: View {
     let request: CloudDirectoryRequest
     let close: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var backCenterX: CGFloat?
     @State private var path: [CloudFolderLocation]
     @State private var preloaded: [String: [CloudEntry]] = [:]
 
@@ -183,8 +206,12 @@ private struct CloudFolderNavigation: View {
             page([root])
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button(action: close) { Image(systemName: "chevron.left").foregroundStyle(.primary) }
-                            .accessibilityLabel("返回文件来源")
+                        Button(action: close) {
+                            Image(systemName: "chevron.left")
+                                .foregroundStyle(Color(uiColor: .label))
+                                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midX } action: { backCenterX = $0 }
+                        }
+                            .accessibilityLabel(request.archiveSelection == nil ? "返回文件来源" : "返回整理策略")
                     }
                 }
                 .navigationDestination(for: CloudFolderLocation.self) { location in
@@ -192,11 +219,13 @@ private struct CloudFolderNavigation: View {
                     page([root] + Array(prefix) + [location])
                 }
         }
+        .tint(Color(uiColor: .label))
         .toolbar(.hidden, for: .tabBar)
     }
 
     private func page(_ trail: [CloudFolderLocation]) -> some View {
-        CloudDirectoryBrowserView(account: request.account, pathStack: trail,
+        CloudDirectoryBrowserView(account: request.account, pathStack: trail, backCenterX: backCenterX,
+            archiveSelection: request.archiveSelection, close: close,
             onFavoritesChanged: request.onFavoritesChanged,
             browse: { next in
                 guard path.elementsEqual(trail.dropFirst()) else { return }
@@ -346,6 +375,7 @@ public struct CloudTabView: View {
                 titleVisibility: .visible
             ) {
                 Button("删除账号", role: .destructive) {
+                    AppHaptics.play()
                     if let acct = deleteTarget {
                         store.remove(id: acct.id)
                         favorites.removeAll { $0.accountId == acct.id }
@@ -364,6 +394,7 @@ public struct CloudTabView: View {
             ) {
                 TextField("输入账号备注名（如：光鸭主号）", text: $renameDraft)
                 Button("保存") {
+                    AppHaptics.play()
                     if let acct = renameTarget {
                         let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !trimmed.isEmpty {
@@ -386,6 +417,7 @@ public struct CloudTabView: View {
     }
 
     private func open(account: DriveAccount, favorite: FavoriteCloudFolder?) {
+        AppHaptics.play(.soft)
         store.activeAccountId = account.id
         let request = CloudDirectoryRequest(account: account, favorite: favorite) {
             favorites = CloudFavoritesStore.load()
@@ -396,6 +428,8 @@ public struct CloudTabView: View {
     private func tabHeaderButton(title: String, tab: SourceTab) -> some View {
         let selected = activeTab == tab
         return Button {
+            guard !selected else { return }
+            AppHaptics.play(.selection)
             withAnimation(.easeInOut(duration: 0.18)) {
                 activeTab = tab
             }
@@ -484,6 +518,7 @@ public struct CloudTabView: View {
 
             // 添加文件来源卡片
             Button {
+                AppHaptics.play(.soft)
                 showAddAccount = true
             } label: {
                 HStack(spacing: 14) {
@@ -569,6 +604,7 @@ public struct CloudTabView: View {
                             .buttonStyle(.plain)
 
                             Button {
+                                AppHaptics.play()
                                 favorites.removeAll { $0.id == fav.id }
                                 CloudFavoritesStore.save(favorites)
                             } label: {
@@ -624,6 +660,9 @@ public struct CloudTabView: View {
 private struct CloudDirectoryBrowserView: View {
     let account: DriveAccount
     let pathStack: [CloudFolderLocation]
+    let backCenterX: CGFloat?
+    let archiveSelection: ArchiveDirectorySelection?
+    let close: () -> Void
     let onFavoritesChanged: () -> Void
     let browse: ([CloudFolderLocation]) -> Void
     let takePreloaded: (String) -> [CloudEntry]?
@@ -641,7 +680,13 @@ private struct CloudDirectoryBrowserView: View {
     @State private var favorites: [FavoriteCloudFolder] = CloudFavoritesStore.load()
     @State private var settings = AppSettings.shared
     @State private var archivePrompt: ArchivePrompt?
-    @State private var showingArchivePicker = false
+    @State private var archiveChoices: [ArchiveTargetDirectory] = []
+    @State private var checkingFavorite = false
+    @State private var favoriteCheck: Task<Void, Never>?
+    @State private var refreshCenterX: CGFloat?
+    @State private var pageBounds: CGRect = .zero
+    @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.colorScheme) private var colorScheme
     @State private var archiveOpenRequest: ArchiveTargetDirectory?
     private var initialFavorite: FavoriteCloudFolder? { pathStack.dropFirst().first?.favorite }
     private var usesFavoriteShortcut: Bool { initialFavorite != nil }
@@ -650,11 +695,14 @@ private struct CloudDirectoryBrowserView: View {
         case set(ArchiveTargetDirectory)
         case clear(ArchiveTargetDirectory)
         case openFailed(String)
+        case current(ArchiveTargetDirectory)
+        case unavailable(String)
         case restricted
 
         var title: String {
             switch self {
-            case .set: return "设置归档目录"
+            case .set, .current: return "设置归档目录"
+            case .unavailable: return "无法设置归档目录"
             case .clear: return "清除归档目录设置"
             case .openFailed: return "无法打开归档目录"
             case .restricted: return "无法设为归档目录"
@@ -671,7 +719,7 @@ private struct CloudDirectoryBrowserView: View {
         return archiveTarget
     }
 
-    private var isOpeningArchive: Bool { archiveOpenRequest != nil }
+    private var isOpeningArchive: Bool { archiveOpenRequest != nil || checkingFavorite }
     private var defaultRootId: String { account.provider.rootId }
 
     private var currentFolder: CloudFolderLocation {
@@ -690,8 +738,15 @@ private struct CloudDirectoryBrowserView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            archiveShortcut
-                .padding(.horizontal, 16)
+            Group {
+                if archiveSelection != nil {
+                    archiveLabel(text: pickerTarget?.displayPath ?? currentPathLabel, title: "选择归档目录")
+                } else {
+                    archiveShortcut
+                }
+            }
+                .padding(.leading, leadingIconAxis - DirectoryRowLayout.archiveIconWidth / 2)
+                .padding(.trailing, iconAxis - 22)
                 .padding(.vertical, 4)
             if pathStack.count > 1 {
                 breadcrumbs
@@ -701,7 +756,10 @@ private struct CloudDirectoryBrowserView: View {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(MMTheme.redErr)
                     Text(errorMsg).font(.footnote).foregroundStyle(MMTheme.redErr)
                     Spacer()
-                    Button("重试") { Task { await loadCurrent() } }
+                    Button("重试") {
+                        AppHaptics.play()
+                        Task { await loadCurrent() }
+                    }
                         .font(.caption.weight(.medium))
                         .frame(minWidth: 44, minHeight: 44)
                 }
@@ -711,20 +769,16 @@ private struct CloudDirectoryBrowserView: View {
         }
         .background(Color(uiColor: .systemBackground))
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            scanBar
+            directoryActionBar
         }
         .softTopScrollEdge()
         .navigationTitle(currentFolder.name)
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: usableArchiveTarget?.folderId, initial: true) { _, id in
             withAnimation(rowAnimation) {
+                if archiveSelection != nil { return }
                 visibleEntries = Self.visibleFoldersAndFiles(entries, hiding: id)
                 if let id { selectedIds.remove(id) }
-            }
-        }
-        .sheet(isPresented: $showingArchivePicker) {
-            LibraryDestinationSheet(accountId: account.id) { folderId, displayPath in
-                saveArchiveTarget(.init(folderId: folderId, displayPath: displayPath))
             }
         }
         .alert(archivePrompt?.title ?? "归档目录", isPresented: Binding(
@@ -733,13 +787,21 @@ private struct CloudDirectoryBrowserView: View {
         ), presenting: archivePrompt) { prompt in
             switch prompt {
             case .set(let target):
-                Button("设为归档目录") { saveArchiveTarget(target) }
+                Button("设为归档目录") {
+                    if saveArchiveTarget(target) { AppHaptics.play(.strong) }
+                }
             case .clear(let target):
                 Button("清除", role: .destructive) {
+                    AppHaptics.play()
                     if archiveTarget == target { saveArchiveTarget(nil) }
                 }
-            case .openFailed, .restricted:
-                Button("重新选择") { showingArchivePicker = true }
+            case .current(let target):
+                Button("设当前目录为归档目录") {
+                    if saveArchiveTarget(target) { AppHaptics.play(.strong) }
+                }
+                    .disabled(target.isInDuplicateRetentionZone)
+            case .openFailed, .unavailable, .restricted:
+                EmptyView()
             }
             Button("取消", role: .cancel) {}
         } message: { prompt in
@@ -748,7 +810,9 @@ private struct CloudDirectoryBrowserView: View {
                 Text("此后「\(account.label)」的新计划将归档到 \(target.displayPath)。")
             case .clear(let target):
                 Text("「\(account.label)」的新计划将不再归档到 \(target.displayPath)。")
-            case .openFailed(let message):
+            case .current(let target):
+                Text(target.isInDuplicateRetentionZone ? ArchiveTargetDirectory.duplicateRetentionRestriction : "请先选择一个目标文件夹")
+            case .openFailed(let message), .unavailable(let message):
                 Text(message)
             case .restricted:
                 Text(ArchiveTargetDirectory.duplicateRetentionRestriction)
@@ -756,17 +820,21 @@ private struct CloudDirectoryBrowserView: View {
         }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    toggleFavoriteCurrent()
-                } label: {
-                    Image(systemName: isCurrentFavorited ? "star.fill" : "star")
-                        .foregroundStyle(isCurrentFavorited ? MMTheme.accent : .primary)
+                if archiveSelection == nil {
+                    Button {
+                        toggleFavoriteCurrent()
+                    } label: {
+                        Image(systemName: isCurrentFavorited ? "star.fill" : "star")
+                            .foregroundStyle(isCurrentFavorited ? MMTheme.accent : .primary)
+                    }
+                    .accessibilityLabel(isCurrentFavorited ? "取消收藏当前目录" : "收藏当前目录")
                 }
-                .accessibilityLabel(isCurrentFavorited ? "取消收藏当前目录" : "收藏当前目录")
                 Button {
                     Task { await loadCurrent() }
                 } label: {
                     Image(systemName: "arrow.clockwise")
+                        .foregroundStyle(MMTheme.accent)
+                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midX } action: { refreshCenterX = $0 }
                 }
                 .accessibilityLabel("刷新当前目录")
                 .disabled(isOpeningArchive)
@@ -782,7 +850,12 @@ private struct CloudDirectoryBrowserView: View {
             guard let target = archiveOpenRequest else { return }
             await openArchiveTarget(target)
         }
-        .onDisappear { archiveOpenRequest = nil }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { pageBounds = $0 }
+        .onDisappear {
+            favoriteCheck?.cancel()
+            checkingFavorite = false
+            archiveOpenRequest = nil
+        }
     }
 
     private var breadcrumbs: some View {
@@ -843,15 +916,16 @@ private struct CloudDirectoryBrowserView: View {
                 ForEach(visibleEntries) { entry in
                     if entry.isDir {
                         folderRow(entry)
-                            .modifier(DirectoryRowLayout())
+                            .modifier(DirectoryRowLayout(leadingAxis: leadingIconAxis, trailingAxis: iconAxis))
                     } else {
                         entryLabel(entry)
-                            .modifier(DirectoryRowLayout())
+                            .modifier(DirectoryRowLayout(leadingAxis: leadingIconAxis, trailingAxis: iconAxis))
                     }
                 }
             }
         }
         .listStyle(.plain)
+        .contentMargins(.horizontal, 0, for: .scrollContent)
         .contentMargins(.top, 0, for: .scrollContent)
         .scrollContentBackground(.hidden)
         .refreshable {
@@ -859,17 +933,57 @@ private struct CloudDirectoryBrowserView: View {
         }
     }
 
+    // 以系统工具栏最外侧按钮为基准，在两侧对称排列内容列。
+    private var iconAxis: CGFloat {
+        guard let x = refreshCenterX, pageBounds.width > 0 else { return 38 }
+        let margin = layoutDirection == .rightToLeft ? x - pageBounds.minX : pageBounds.maxX - x
+        return (24...80).contains(margin) ? margin : 38
+    }
+
+    private var leadingIconAxis: CGFloat {
+        guard let x = backCenterX, pageBounds.width > 0 else { return iconAxis }
+        let margin = layoutDirection == .rightToLeft ? pageBounds.maxX - x : x - pageBounds.minX
+        return (24...80).contains(margin) ? margin : iconAxis
+    }
+
     private struct DirectoryRowLayout: ViewModifier {
+        let leadingAxis: CGFloat
+        let trailingAxis: CGFloat
+        static let archiveIconWidth: CGFloat = 48
+
         func body(content: Content) -> some View {
             content
-                .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 8))
+                .listRowInsets(EdgeInsets(top: 0, leading: leadingAxis - DirectoryFolderIcon.width / 2,
+                                          bottom: 0, trailing: trailingAxis - 22))
                 .listRowBackground(Color(uiColor: .systemBackground))
                 .listRowSeparatorTint(Color(uiColor: .separator).opacity(0.55))
         }
     }
 
-    private var scanBar: some View {
-        let disabled = BackgroundScanManager.shared.isScanning || isOpeningArchive || loading || errorMsg != nil
+    private func archivePickerTarget(folder: CloudEntry?) -> ArchiveTargetDirectory {
+        let parts = pathStack.dropFirst().map(\.name) + (folder.map { [$0.fileName] } ?? [])
+        return ArchiveTargetDirectory(folderId: folder?.fileId ?? currentFolder.id,
+                                      displayPath: "/" + parts.joined(separator: "/"))
+    }
+
+    private var pickerTarget: ArchiveTargetDirectory? {
+        guard archiveSelection != nil else { return nil }
+        if let id = selectedIds.first {
+            guard let folder = visibleEntries.first(where: { $0.fileId == id && $0.isDir }) else { return nil }
+            return archivePickerTarget(folder: folder)
+        }
+        return archivePickerTarget(folder: nil)
+    }
+
+    private var directoryActionBar: some View {
+        let target = pickerTarget
+        let picking = archiveSelection != nil
+        let canPerformAction = archiveSelection.map { picker in
+            target.map(picker.allows) == true
+        } ?? !BackgroundScanManager.shared.isScanning
+        let disabled = isOpeningArchive || loading || errorMsg != nil || !canPerformAction
+        let title = picking ? (selectedIds.isEmpty ? "选择当前目录" : "设为归档目录")
+                            : (selectedIds.isEmpty ? "扫描当前目录" : "扫描已选（\(selectedIds.count)）")
         return HStack(spacing: 8) {
             if !selectedIds.isEmpty {
                 Button {
@@ -887,11 +1001,25 @@ private struct CloudDirectoryBrowserView: View {
                 .transition(.move(edge: .leading).combined(with: .opacity))
             }
             Button {
-                startScan()
+                if let archiveSelection {
+                    guard let target, archiveSelection.allows(target) else { return }
+                    guard store.get(id: account.id) != nil else {
+                        archivePrompt = .unavailable("找不到对应的云盘账号")
+                        return
+                    }
+                    archiveSelection.choose(target)
+                    AppHaptics.play(.strong)
+                    close()
+                } else {
+                    startScan()
+                }
             } label: {
-                Label(selectedIds.isEmpty ? "扫描当前目录" : "扫描已选（\(selectedIds.count)）", systemImage: "viewfinder")
+                Label(title, systemImage: picking ? "folder" : "viewfinder")
                     .font(.subheadline.weight(.semibold))
                     .multilineTextAlignment(.center)
+                    // 标题立即替换；外层胶囊仍跟随工具栏的布局动画伸缩。
+                    .contentTransition(.identity)
+                    .transaction { $0.animation = nil }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .frame(maxWidth: .infinity, minHeight: 44)
@@ -907,50 +1035,50 @@ private struct CloudDirectoryBrowserView: View {
         .background(.bar)
     }
 
+    private func archiveLabel(text: String, title: String) -> some View {
+        HStack(spacing: 10) {
+            archiveFolderIcon(isOpen: usableArchiveTarget != nil, width: DirectoryRowLayout.archiveIconWidth)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Text(text)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 8)
+            if isOpeningArchive {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .padding(.trailing, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
     private var archiveShortcut: some View {
         HStack(spacing: 0) {
             Button {
-                if let target = usableArchiveTarget {
-                    archiveOpenRequest = target
-                } else {
-                    showingArchivePicker = true
-                }
+                requestArchiveSetup()
             } label: {
-                HStack(spacing: 10) {
-                    archiveFolderIcon(isOpen: usableArchiveTarget != nil, width: 42)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(archiveTarget == nil ? "归档目录 · 未设置" : "归档目录")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
-                        Text(usableArchiveTarget?.displayPath ?? (archiveTarget == nil ? "选择目录" : "重新选择目录"))
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                            .truncationMode(.middle)
-                    }
-                    Spacer(minLength: 8)
-                    if isOpeningArchive {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                .padding(.leading, 12)
-                .padding(.trailing, 10)
-                .padding(.vertical, 8)
-                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-                .contentShape(Rectangle())
+                archiveLabel(text: selectedIds.isEmpty ? (usableArchiveTarget?.displayPath ?? "请选择一个文件夹设为归档目录") : "设为归档目录",
+                             title: "归档目录")
             }
             .buttonStyle(.plain)
-            .disabled(isOpeningArchive || usableArchiveTarget?.folderId == currentFolder.id)
+            .disabled(isOpeningArchive)
 
             if let target = archiveTarget {
                 Divider().frame(height: 20)
                 Menu {
+                    if let usableArchiveTarget {
+                        Button("打开归档目录", systemImage: "folder") { archiveOpenRequest = usableArchiveTarget }
+                            .disabled(usableArchiveTarget.folderId == currentFolder.id)
+                    }
                     Button("更换归档目录", systemImage: "folder.badge.plus") {
-                        showingArchivePicker = true
+                        requestArchiveSetup()
                     }
                     Button(role: .destructive) {
                         archivePrompt = .clear(target)
@@ -968,6 +1096,38 @@ private struct CloudDirectoryBrowserView: View {
                 .accessibilityLabel("管理归档目录")
                 .disabled(isOpeningArchive)
             }
+        }
+        .popover(isPresented: Binding(get: { !archiveChoices.isEmpty }, set: { if !$0 { archiveChoices = [] } })) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("设置归档目录").font(.headline)
+                Text("此后「\(account.label)」的新计划将归档到").font(.subheadline).foregroundStyle(.secondary)
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(archiveChoices, id: \.folderId) { choice in
+                            Button {
+                                saveArchiveTarget(choice)
+                                archiveChoices = []
+                            } label: {
+                                HStack {
+                                    Text(choice.displayPath.split(separator: "/").last.map(String.init) ?? choice.displayPath)
+                                    Spacer()
+                                    if choice.isInDuplicateRetentionZone { Image(systemName: "lock") }
+                                }
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .disabled(choice.isInDuplicateRetentionZone)
+                            Divider()
+                        }
+                    }
+                }
+                .frame(height: min(CGFloat(archiveChoices.count) * 46, 220))
+                Button("取消", role: .cancel) { archiveChoices = [] }
+            }
+            .padding()
+            .frame(idealWidth: 300)
+            .tint(MMTheme.accent)
+            .presentationCompactAdaptation(.popover)
         }
     }
 
@@ -1031,8 +1191,10 @@ private struct CloudDirectoryBrowserView: View {
 
     private func folderRow(_ entry: CloudEntry) -> some View {
         let isSelected = selectedIds.contains(entry.fileId)
+        let restricted = archiveSelection != nil && archivePickerTarget(folder: entry).isInDuplicateRetentionZone
         return HStack(spacing: 0) {
             Button {
+                AppHaptics.play(.soft)
                 browse(pathStack + [.init(id: entry.fileId, name: entry.fileName)])
             } label: {
                 entryLabel(entry).contentShape(Rectangle())
@@ -1041,20 +1203,31 @@ private struct CloudDirectoryBrowserView: View {
 
             Button {
                 if isSelected { selectedIds.remove(entry.fileId) }
+                else if archiveSelection != nil { selectedIds = [entry.fileId] }
                 else { selectedIds.insert(entry.fileId) }
             } label: {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 18))
-                    .foregroundStyle(isSelected ? MMTheme.accent : Color(uiColor: .secondaryLabel))
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
+                ZStack {
+                    if restricted {
+                        Image(systemName: "lock").foregroundStyle(.secondary)
+                    } else if isSelected {
+                        Circle().fill(colorScheme == .dark ? Color.white : .black)
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(colorScheme == .dark ? Color.black : .white)
+                    } else {
+                        Circle().strokeBorder(Color(uiColor: .secondaryLabel), lineWidth: 1.5)
+                    }
+                }
+                .frame(width: 18, height: 18)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
-            .accessibilityLabel(isSelected ? "取消勾选 \(entry.fileName)" : "勾选 \(entry.fileName) 用于扫描")
+            .accessibilityLabel(isSelected ? "取消勾选 \(entry.fileName)" : "勾选 \(entry.fileName)")
             .accessibilityAddTraits(isSelected ? [.isSelected] : [])
         }
-        .disabled(isOpeningArchive)
-        .contextMenu { archiveActions(for: entry) }
+        .disabled(isOpeningArchive || restricted)
+        .accessibilityHint(restricted ? ArchiveTargetDirectory.duplicateRetentionRestriction : "")
     }
 
     private func entryLabel(_ entry: CloudEntry) -> some View {
@@ -1065,7 +1238,7 @@ private struct CloudDirectoryBrowserView: View {
                 Image(systemName: MediaParser.isVideo(entry.fileName) ? "film" : "doc")
                     .font(.system(size: 16))
                     .foregroundStyle(Color(uiColor: .secondaryLabel))
-                    .frame(width: 24)
+                    .frame(width: DirectoryFolderIcon.width)
                     .accessibilityHidden(true)
             }
             VStack(alignment: .leading, spacing: 2) {
@@ -1084,34 +1257,54 @@ private struct CloudDirectoryBrowserView: View {
         .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
     }
 
-    @ViewBuilder
-    private func archiveActions(for folder: CloudEntry) -> some View {
-        let candidate = currentFolderComponents.map { names in
-            ArchiveTargetDirectory(folderId: folder.fileId, displayPath: "/" + (names + [folder.fileName]).joined(separator: "/"))
+    private func requestArchiveSetup() {
+        guard !isOpeningArchive else { return }
+        guard let names = currentFolderComponents else {
+            archivePrompt = .unavailable("此收藏缺少完整路径，请从网盘根目录进入该文件夹。")
+            return
         }
-        let inRetention = (candidate ?? .init(folderId: folder.fileId, displayPath: "")).isInDuplicateRetentionZone
-        if let target = archiveTarget, target.folderId == folder.fileId {
-            Button(role: .destructive) {
-                archivePrompt = .clear(target)
-            } label: {
-                Label("清除归档目录设置", systemImage: "folder.badge.minus")
-            }
-            .disabled(isOpeningArchive || loading || errorMsg != nil)
-        } else if inRetention {
-            Button("不可设为归档目录", systemImage: "lock") {
-                archivePrompt = .restricted
-            }
-        } else {
-            Button("设为归档目录", systemImage: "archivebox") {
-                // A favorite's display path may omit parent directories in older records.
-                guard !usesFavoriteShortcut, let candidate else {
-                    showingArchivePicker = true
+        let selected = visibleEntries.filter { $0.isDir && selectedIds.contains($0.fileId) }
+        guard selected.count == selectedIds.count, !loading, errorMsg == nil else {
+            archivePrompt = .unavailable("请等目录读取完成，或刷新目录后再试。")
+            return
+        }
+        guard usesFavoriteShortcut else {
+            presentArchiveOptions(parent: names, folders: selected)
+            return
+        }
+
+        // 收藏可能已被移动。用云盘返回的真实路径检查保留区边界。
+        let target = ArchiveTargetDirectory(folderId: currentFolder.id, displayPath: "/" + names.joined(separator: "/"))
+        checkingFavorite = true
+        favoriteCheck = Task {
+            defer { if !Task.isCancelled { checkingFavorite = false } }
+            do {
+                let drive = try store.buildDrive(for: account)
+                let route = try await ArchiveFolderRoute.read(target, drive: drive, rootName: account.label)
+                try Task.checkCancellation()
+                guard selected.allSatisfy({ item in route.entries.contains { $0.isDir && $0.fileId == item.fileId && $0.fileName == item.fileName } }) else {
+                    archivePrompt = .unavailable("勾选的目录已变更，请刷新后再试。")
                     return
                 }
-                archivePrompt = .set(candidate)
+                presentArchiveOptions(parent: route.path.dropFirst().map { $0.name }, folders: selected)
+            } catch {
+                if !Task.isCancelled { archivePrompt = .unavailable("无法核实收藏路径，请从网盘根目录进入该文件夹。") }
             }
-            .tint(MMTheme.accent)
-            .disabled(isOpeningArchive || loading || errorMsg != nil)
+        }
+    }
+
+    private func presentArchiveOptions(parent: [String], folders: [CloudEntry]) {
+        if folders.isEmpty {
+            archivePrompt = .current(.init(folderId: currentFolder.id, displayPath: "/" + parent.joined(separator: "/")))
+            return
+        }
+        let targets = folders.map { folder in
+            ArchiveTargetDirectory(folderId: folder.fileId, displayPath: "/" + (parent + [folder.fileName]).joined(separator: "/"))
+        }
+        if targets.count == 1, let target = targets.first {
+            archivePrompt = target.isInDuplicateRetentionZone ? .restricted : .set(target)
+        } else {
+            archiveChoices = targets
         }
     }
 
@@ -1126,13 +1319,15 @@ private struct CloudDirectoryBrowserView: View {
         return names + pathStack.dropFirst(2).map(\.name)
     }
 
-    private func saveArchiveTarget(_ target: ArchiveTargetDirectory?) {
-        guard store.get(id: account.id) != nil else { return }
+    @discardableResult
+    private func saveArchiveTarget(_ target: ArchiveTargetDirectory?) -> Bool {
+        guard store.get(id: account.id) != nil else { return false }
         guard target?.isInDuplicateRetentionZone != true else {
             archivePrompt = .restricted
-            return
+            return false
         }
         settings.setArchiveTarget(target, for: account.id)
+        return true
     }
 
     private func openArchiveTarget(_ target: ArchiveTargetDirectory) async {
@@ -1169,8 +1364,9 @@ private struct CloudDirectoryBrowserView: View {
         onFavoritesChanged()
     }
 
-    nonisolated private static func sortedEntries(_ values: [CloudEntry]) async -> [CloudEntry] {
-        values.sorted { a, b in
+    nonisolated private static func sortedEntries(_ values: [CloudEntry], foldersOnly: Bool, excluding sourceId: String?) async -> [CloudEntry] {
+        let candidates = foldersOnly ? values.filter { $0.isDir && $0.fileId != sourceId } : values
+        return candidates.sorted { a, b in
             if a.isDir != b.isDir { return a.isDir && !b.isDir }
             return a.fileName.localizedStandardCompare(b.fileName) == .orderedAscending
         }
@@ -1189,10 +1385,11 @@ private struct CloudDirectoryBrowserView: View {
                 let drive = try store.buildDrive(for: account)
                 list = try await drive.list(folderId: currentFolder.id)
             }
-            let sorted = await Self.sortedEntries(list)
+            let sorted = await Self.sortedEntries(list, foldersOnly: archiveSelection != nil,
+                                                  excluding: archiveSelection?.sourceId)
             guard !Task.isCancelled, epoch == loadEpoch else { return }
             entries = sorted
-            visibleEntries = Self.visibleFoldersAndFiles(sorted, hiding: usableArchiveTarget?.folderId)
+            visibleEntries = archiveSelection == nil ? Self.visibleFoldersAndFiles(sorted, hiding: usableArchiveTarget?.folderId) : sorted
             if !selectedIds.isEmpty {
                 selectedIds.formIntersection(visibleEntries.lazy.filter(\.isDir).map(\.fileId))
             }
@@ -1223,40 +1420,47 @@ private struct CloudDirectoryBrowserView: View {
         guard !picked.isEmpty else { return }
         selectedIds.removeAll()
         BackgroundScanManager.shared.startScan(account: account, roots: picked)
+        AppHaptics.play(.strong)
     }
 }
 
 private struct DirectoryFolderIcon: View {
     @Environment(\.colorScheme) private var colorScheme
+    static let width: CGFloat = 30
 
     var body: some View {
-        let cover: Color = colorScheme == .dark ? .white : .black
-        let paper: Color = colorScheme == .dark ? .black : .white
+        let dark = colorScheme == .dark
+        let back = dark ? Color(red: 0.62, green: 0.38, blue: 0.07)
+                        : Color(red: 0.94, green: 0.57, blue: 0.04)
+        let top = dark ? Color(red: 0.85, green: 0.65, blue: 0.16)
+                       : Color(red: 1.0, green: 0.85, blue: 0.04)
+        let bottom = dark ? Color(red: 0.74, green: 0.51, blue: 0.09)
+                          : Color(red: 1.0, green: 0.73, blue: 0.02)
         ZStack(alignment: .topLeading) {
             Path { path in
-                path.move(to: CGPoint(x: 0, y: 6))
+                path.move(to: CGPoint(x: 0, y: 12))
                 path.addLine(to: CGPoint(x: 0, y: 2))
                 path.addQuadCurve(to: CGPoint(x: 2, y: 0), control: .zero)
-                path.addLine(to: CGPoint(x: 8, y: 0))
-                path.addQuadCurve(to: CGPoint(x: 9.5, y: 0.6), control: CGPoint(x: 9, y: 0))
-                path.addLine(to: CGPoint(x: 12, y: 2.6))
-                path.addLine(to: CGPoint(x: 22, y: 2.6))
-                path.addQuadCurve(to: CGPoint(x: 24, y: 4.6), control: CGPoint(x: 24, y: 2.6))
-                path.addLine(to: CGPoint(x: 24, y: 12))
-                path.addLine(to: CGPoint(x: 0, y: 12))
+                path.addLine(to: CGPoint(x: 10, y: 0))
+                path.addQuadCurve(to: CGPoint(x: 11.5, y: 0.6), control: CGPoint(x: 11, y: 0))
+                path.addLine(to: CGPoint(x: 14, y: 2.7))
+                path.addQuadCurve(to: CGPoint(x: 15.6, y: 3.2), control: CGPoint(x: 14.6, y: 3.2))
+                path.addLine(to: CGPoint(x: 28, y: 3.2))
+                path.addQuadCurve(to: CGPoint(x: 30, y: 5.2), control: CGPoint(x: 30, y: 3.2))
+                path.addLine(to: CGPoint(x: 30, y: 12))
                 path.closeSubpath()
             }
-            .fill(cover)
-            RoundedRectangle(cornerRadius: 1.4)
-                .fill(paper)
-                .frame(width: 21, height: 9)
-                .offset(x: 1.5, y: 4)
-            RoundedRectangle(cornerRadius: 1.8)
-                .fill(cover)
-                .frame(width: 24, height: 16)
-                .offset(y: 6)
+            .fill(back)
+            RoundedRectangle(cornerRadius: 2)
+                .fill(dark ? Color(white: 0.78) : .white)
+                .frame(width: 26.5, height: 10)
+                .offset(x: 1.75, y: 4.8)
+            RoundedRectangle(cornerRadius: 2.3)
+                .fill(LinearGradient(colors: [top, bottom], startPoint: .top, endPoint: .bottom))
+                .frame(width: Self.width, height: 20)
+                .offset(y: 7)
         }
-        .frame(width: 24, height: 22)
+        .frame(width: Self.width, height: 27)
         .accessibilityHidden(true)
     }
 }

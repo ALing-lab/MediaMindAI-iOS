@@ -80,6 +80,17 @@ public final class AppSettings: @unchecked Sendable {
         }
     }
 
+    @ObservationIgnored private var storedHapticsEnabled = false
+    public var hapticsEnabled: Bool {
+        get { read(\.hapticsEnabled) { storedHapticsEnabled } }
+        set {
+            update(\.hapticsEnabled) {
+                storedHapticsEnabled = newValue
+                defaults.set(newValue, forKey: "interaction_haptics_enabled")
+            }
+        }
+    }
+
     // 扫描限流
     @ObservationIgnored private var stored_scanAutomatic: Bool = false
     public var scanAutomatic: Bool {
@@ -441,6 +452,7 @@ public final class AppSettings: @unchecked Sendable {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.stored_themeMode = AppThemeMode(rawValue: defaults.string(forKey: "app_theme_mode") ?? "") ?? .system
+        self.storedHapticsEnabled = defaults.bool(forKey: "interaction_haptics_enabled")
         self.stored_scanAutomatic = defaults.object(forKey: "scan_auto") as? Bool ?? true
         if let d = defaults.data(forKey: "global_default_policies_v2"),
            let p = try? JSONDecoder().decode(DefaultPolicies.self, from: d) {

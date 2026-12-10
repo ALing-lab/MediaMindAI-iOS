@@ -3,10 +3,10 @@ import SwiftUI
 import UIKit
 #endif
 
-/// MediaMind AI 视觉配色（与 Android v0.5.78 IosTheme 完全对齐：标志性橙色 #FF8B37）。
+/// MediaMind AI 视觉配色（主题橙色 #FF922E）。
 public enum MMTheme {
-    public static let accent = Color(red: 1.0, green: 0x8B / 255.0, blue: 0x37 / 255.0)
-    public static let accentTint = Color(red: 1.0, green: 0x8B / 255.0, blue: 0x37 / 255.0).opacity(0.14)
+    public static let accent = Color(red: 1.0, green: 0x92 / 255.0, blue: 0x2E / 255.0)
+    public static let accentTint = accent.opacity(0.14)
     public static let purpleBadge = Color(red: 0xAF / 255.0, green: 0x52 / 255.0, blue: 0xDE / 255.0)
     public static let greenOk = Color(red: 0x34 / 255.0, green: 0xC7 / 255.0, blue: 0x59 / 255.0)
     public static let redErr = Color(red: 0xFF / 255.0, green: 0x3B / 255.0, blue: 0x30 / 255.0)
@@ -14,7 +14,7 @@ public enum MMTheme {
     public static func providerColor(_ kind: ProviderKind) -> Color {
         switch kind {
         case .p123: return Color(red: 0x3B / 255.0, green: 0x6C / 255.0, blue: 0xF5 / 255.0)
-        case .guangya: return Color(red: 0xFF / 255.0, green: 0x8B / 255.0, blue: 0x37 / 255.0)
+        case .guangya: return accent
         case .webdav: return Color(red: 0x30 / 255.0, green: 0xB0 / 255.0, blue: 0xC7 / 255.0)
         }
     }
@@ -25,6 +25,101 @@ public enum MMTheme {
         case .guangya: return "sun.max.fill"
         case .webdav: return "externaldrive.connected.to.line.below.fill"
         }
+    }
+}
+
+@MainActor
+enum AppHaptics {
+    enum Interaction { case button, selection, soft, strong }
+    private static let light = UIImpactFeedbackGenerator(style: .light)
+    private static let medium = UIImpactFeedbackGenerator(style: .medium)
+    private static let soft = UIImpactFeedbackGenerator(style: .soft)
+    private static let selection = UISelectionFeedbackGenerator()
+
+    static func play(_ interaction: Interaction = .button) {
+        guard AppSettings.shared.hapticsEnabled else { return }
+        switch interaction {
+        case .button: light.impactOccurred()
+        case .strong: medium.impactOccurred()
+        case .selection: selection.selectionChanged()
+        case .soft: soft.impactOccurred(intensity: 0.35)
+        }
+    }
+}
+
+extension NavigationLink {
+    func navigationTapFeedback() -> some View {
+        simultaneousGesture(TapGesture().onEnded { _ in AppHaptics.play() })
+    }
+}
+
+extension Binding where Value: Equatable {
+    /// Only user writes through this control produce feedback. Preserve the caller's animation.
+    @MainActor
+    func withHapticFeedback() -> Binding<Value> {
+        Binding(get: { wrappedValue }, set: { newValue, transaction in
+            guard wrappedValue != newValue else { return }
+            self.transaction(transaction).wrappedValue = newValue
+            AppHaptics.play(.selection)
+        })
+    }
+}
+
+/// An inline horizontal pager whose selected page determines the enclosing vertical scroll range.
+struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
+    let pages: [Page]
+    @Binding var selection: Page
+    let initialHeight: CGFloat
+    var didMeasure: ((Page, CGFloat) -> Void)? = nil
+    @ViewBuilder let content: (Page) -> Content
+    @State private var heights: [Page: CGFloat] = [:]
+    @Namespace private var viewport
+    @State private var alignedPage: Page?
+    @State private var swipeOrigin: Page?
+
+    private func finishSwipe(at page: Page) {
+        guard let origin = swipeOrigin, alignedPage == page, selection == page else { return }
+        swipeOrigin = nil
+        if origin != page { AppHaptics.play(.selection) }
+    }
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            HStack(alignment: .top, spacing: 0) {
+                ForEach(pages, id: \.self) { page in
+                    content(page)
+                        .containerRelativeFrame(.horizontal)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                            guard height > 0, heights[page] != height else { return }
+                            heights[page] = height
+                            didMeasure?(page, height)
+                        }
+                        .onGeometryChange(for: Bool.self) { proxy in
+                            abs(proxy.frame(in: .named(viewport)).minX) < 0.5 && proxy.size.width > 0
+                        } action: { aligned in
+                            if aligned {
+                                alignedPage = page
+                                finishSwipe(at: page)
+                            } else if alignedPage == page {
+                                alignedPage = nil
+                            }
+                        }
+                        .id(page)
+                }
+            }
+            .scrollTargetLayout()
+        }
+        .scrollIndicators(.hidden)
+        .scrollTargetBehavior(.paging)
+        .coordinateSpace(name: viewport)
+        .scrollPosition(id: Binding<Page?>(get: { selection }, set: { page in
+            guard let page, page != selection else { return }
+            if swipeOrigin == nil { swipeOrigin = selection }
+            selection = page
+            finishSwipe(at: page)
+        }), anchor: .leading)
+        .frame(height: heights[selection] ?? initialHeight)
     }
 }
 
@@ -90,6 +185,7 @@ public struct TmdbImageView: View {
                 } else if failed {
                     if allowRetry {
                         Button {
+                            AppHaptics.play()
                             failed = false
                             attempt += 1
                         } label: {
@@ -410,13 +506,11 @@ public extension View {
 }
 
 
-/// 规避 iOS 26/27 Form/List 内嵌 `.menu` Picker 收起后右侧文字滞留原位不随页面滚动的系统渲染缺陷：
-/// 外观与原生下拉选项行一致，点击弹出原生底部选项表，选中收起后文字严格随列表同步滚动。
+/// 整行接受点击或长按，原生菜单从当前值旁的箭头展开。
 public struct OptionSheetPickerRow<Value: Hashable>: View {
     public let title: String
     @Binding public var selection: Value
     public let options: [(value: Value, label: String)]
-    @State private var showSheet = false
 
     public init(_ title: String, selection: Binding<Value>, options: [(value: Value, label: String)]) {
         self.title = title
@@ -424,36 +518,70 @@ public struct OptionSheetPickerRow<Value: Hashable>: View {
         self.options = options
     }
 
-    private var currentLabel: String {
-        options.first(where: { $0.value == selection })?.label ?? ""
+    public var body: some View {
+        let currentLabel = options.first { $0.value == selection }?.label ?? ""
+        HStack {
+            Text(title)
+                .foregroundStyle(.primary)
+            Spacer(minLength: 12)
+            HStack(spacing: 4) {
+                Text(currentLabel)
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2.weight(.semibold))
+            }
+            .foregroundStyle(MMTheme.accent)
+        }
+        .padding(.horizontal, NativeOptionMenu.rowInset)
+        .frame(minHeight: 44)
+        .accessibilityHidden(true)
+        .overlay {
+            NativeOptionMenu(title: title, currentLabel: currentLabel, menu: menu)
+        }
+        .disabled(options.isEmpty)
+        .listRowInsets(EdgeInsets())
     }
 
-    public var body: some View {
-        Button {
-            showSheet = true
-        } label: {
-            HStack {
-                Text(title)
-                    .foregroundStyle(Color(.label))
-                Spacer(minLength: 12)
-                HStack(spacing: 4) {
-                    Text(currentLabel)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.caption2.weight(.semibold))
-                }
-                .foregroundStyle(MMTheme.accent)
+    private var menu: UIMenu {
+        let items = options.map { option in
+            UIAction(title: option.label, state: option.value == selection ? .on : .off) { _ in
+                if selection != option.value { selection = option.value }
             }
-            .contentShape(Rectangle())
         }
-        .tint(Color(.label))
-        .confirmationDialog(title, isPresented: $showSheet, titleVisibility: .visible) {
-            ForEach(options, id: \.value) { opt in
-                Button(opt.value == selection ? "✓ \(opt.label)" : opt.label) {
-                    selection = opt.value
-                }
-            }
-            Button("取消", role: .cancel) {}
+        return UIMenu(title: title, children: items)
+    }
+}
+
+private struct NativeOptionMenu: UIViewRepresentable {
+    static let rowInset: CGFloat = 20
+    let title: String
+    let currentLabel: String
+    let menu: UIMenu
+
+    final class MenuButton: UIButton {
+        override func menuAttachmentPoint(for configuration: UIContextMenuConfiguration) -> CGPoint {
+            let inset = min(NativeOptionMenu.rowInset + 5, bounds.width / 2)
+            let x = effectiveUserInterfaceLayoutDirection == .rightToLeft ? bounds.minX + inset : bounds.maxX - inset
+            return CGPoint(x: x, y: bounds.midY)
         }
+    }
+
+    func makeUIView(context: Context) -> MenuButton {
+        let button = MenuButton(type: .custom)
+        button.showsMenuAsPrimaryAction = true
+        button.preferredMenuElementOrder = .fixed
+        return button
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: MenuButton, context: Context) -> CGSize? {
+        guard let width = proposal.width, let height = proposal.height else { return nil }
+        return CGSize(width: width, height: height)
+    }
+
+    func updateUIView(_ button: MenuButton, context: Context) {
+        button.menu = menu
+        button.isEnabled = context.environment.isEnabled
+        button.accessibilityLabel = title
+        button.accessibilityValue = currentLabel
     }
 }

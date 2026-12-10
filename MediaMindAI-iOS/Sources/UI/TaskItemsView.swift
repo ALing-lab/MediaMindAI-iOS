@@ -49,7 +49,7 @@ public struct TaskItemsView: View {
         let activeSelection = selectedFailedIds.intersection(failedSet)
 
         VStack(spacing: 0) {
-            Picker("状态筛选", selection: $filter) {
+            Picker("状态筛选", selection: $filter.withHapticFeedback()) {
                 ForEach(Filter.allCases) { f in Text(f.rawValue).tag(f) }
             }
             .pickerStyle(.segmented)
@@ -194,6 +194,7 @@ public struct TaskItemsView: View {
             retryHint = ExecutionEngine.shared.lastStartError
             return
         }
+        AppHaptics.play(.strong)
         let extraDeps = max(0, idsToRun.count - selectedIds.count)
         retryHint = extraDeps > 0
             ? "已提交重试 \(selectedIds.count) 项（自动连带 \(extraDeps) 项前置目录依赖）"

@@ -654,6 +654,19 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
         XCTAssertEqual(TaskLogStatus(walState: "not_applied", walError: "核实确认远端未发生变化").note, "核实确认远端未发生变化")
     }
 
+    func testInteractionHapticsAreOptInAndPersistAcrossLaunches() throws {
+        let suite = "interaction-haptics-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(defaults: defaults)
+        XCTAssertFalse(settings.hapticsEnabled)
+        settings.hapticsEnabled = true
+        let reopened = AppSettings(defaults: defaults)
+        XCTAssertTrue(reopened.hapticsEnabled)
+        reopened.hapticsEnabled = false
+        XCTAssertFalse(AppSettings(defaults: defaults).hapticsEnabled)
+    }
+
     func testSettingsObservationAndConcurrentAccess() throws {
         let suite = "settings-regression-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
