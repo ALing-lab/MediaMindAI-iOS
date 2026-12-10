@@ -23,14 +23,16 @@ public enum MainTab: String, CaseIterable, Identifiable {
 /// 预览从任务卡片以全屏方式打开，不再作为底栏入口。
 public struct AppRootView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @State private var cloudDirectory: CloudDirectoryRequest?
     @State private var selectedTab: MainTab = .cloud
     @State private var scanManager = BackgroundScanManager.shared
     public init() {}
 
     public var body: some View {
         mainContent
+            .modifier(CloudDirectoryCover(request: $cloudDirectory))
             .overlay(alignment: .bottom) {
-                floatingScanBanner.padding(.bottom, sizeClass == .regular ? 24 : 100)
+                floatingScanBanner.padding(.bottom, cloudDirectory != nil ? 64 : (sizeClass == .regular ? 24 : 100))
             }
             .confirmationDialog("待执行计划的默认规则不同，请选择合并后的规则", isPresented: Binding(
                 get: { !scanManager.policyOptions.isEmpty },
@@ -43,9 +45,13 @@ public struct AppRootView: View {
             } message: { Text("仅影响待执行计划，历史任务和云盘文件不会修改。作品自定义将继续保留。") }
             .animation(.easeInOut(duration: 0.22), value: scanManager.isScanning)
             .onChange(of: scanManager.finishedSummary) { _, summary in
-                if summary != nil { selectedTab = .tasks }
+                if summary != nil {
+                    cloudDirectory = nil
+                    selectedTab = .tasks
+                }
             }
             .onChange(of: selectedTab) { _, tab in
+                if tab != .cloud { cloudDirectory = nil }
                 if tab == .tasks, scanManager.finishedSummary != nil { scanManager.dismissBanner() }
             }
     }
@@ -86,7 +92,7 @@ public struct AppRootView: View {
     @ViewBuilder
     private func tabContent(_ tab: MainTab) -> some View {
         switch tab {
-        case .cloud: CloudTabView(onScanFinished: { selectedTab = .tasks })
+        case .cloud: CloudTabView(onScanFinished: { selectedTab = .tasks }, openDirectory: { cloudDirectory = $0 })
         case .tasks: TasksTabView()
         case .settings: SettingsTabView()
         }

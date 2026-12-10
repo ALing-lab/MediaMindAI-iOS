@@ -38,7 +38,7 @@ public struct PreviewTabView: View {
     @State private var strategyError: String?
     @State private var categoryFilter: String?
     @State private var searchQuery = ""
-    @State private var returningToTab: Bool?
+    @State private var capsuleReturnProgress: CGFloat?
     @State private var copiedTaskIdentifier = false
     @State private var filmPolicyRequest: FilmPolicyRequest?
     @State private var batchScrapeEdit: BatchScrapeEdit?
@@ -98,39 +98,43 @@ public struct PreviewTabView: View {
                                 let layout = PreviewCapsuleLayout(
                                     capsuleFrame: geometry[capsule], headerTop: geometry[header].minY,
                                     viewportWidth: geometry.size.width, topBarHeight: topBarHeight,
-                                    compactHeight: compactCapsuleHeight
+                                    compactHeight: compactCapsuleHeight,
+                                    returnProgress: capsuleReturnProgress
                                 )
-                                let returning = returningToTab != nil
-                                previewTopBar(blur: returning ? 0 : layout.progress)
-                                    .animation(tabReturnAnimation, value: returning)
+                                previewTopBar(blur: layout.progress)
                                 PreviewStatusCapsule(
-                                    manualSelected: returningToTab ?? manualTab,
+                                    manualSelected: manualTab,
                                     readyCount: ready.count,
                                     manualCount: manual.count,
-                                    trackHeight: returning ? layout.restingFrame.height : layout.height,
-                                    fontSize: capsuleFontSize - (returning ? 0 : layout.progress)
+                                    trackHeight: layout.height,
+                                    fontSize: capsuleFontSize - layout.progress
                                 ) { requested in
-                                    selectPreviewTab(requested, isAtTop: layout.isAtTop, scroll: scroll)
+                                    guard requested != manualTab else { return }
+                                    capsuleReturnProgress = layout.progress
+                                    manualTab = requested
                                 }
-                                .frame(width: returning ? layout.restingFrame.width : layout.width)
-                                .position(x: geometry.size.width / 2, y: returning ? layout.restingFrame.midY : layout.centerY)
-                                .animation(tabReturnAnimation, value: returning)
-                                .onChange(of: layout.isAtTop) { _, atTop in
-                                    if atTop { finishReturningToTab() }
-                                }
+                                .frame(width: layout.width)
+                                .position(x: geometry.size.width / 2, y: layout.centerY)
                             } else {
                                 previewTopBar(blur: 0)
                             }
                         }
                     }
                     .onChange(of: categoryFilter) { _, _ in scroll.scrollTo(PreviewScrollAnchor.top, anchor: .top) }
-                    .task(id: returningToTab) {
-                        guard let request = returningToTab else { return }
-                        // An interrupted scroll still needs to finish the requested tab change.
-                        do { try await Task.sleep(for: .milliseconds(750)) } catch { return }
-                        guard returningToTab == request else { return }
+                    .onChange(of: manualTab) { _, selected in
+                        // The destination content is already visible. Its scroll range can be zero.
                         scroll.scrollTo(PreviewScrollAnchor.top, anchor: .top)
-                        finishReturningToTab()
+                        guard let progress = capsuleReturnProgress, progress > 0, !reduceMotion else {
+                            capsuleReturnProgress = nil
+                            return
+                        }
+                        withAnimation(tabReturnAnimation, completionCriteria: .removed) {
+                            capsuleReturnProgress = 0
+                        } completion: {
+                            if manualTab == selected && capsuleReturnProgress == 0 {
+                                capsuleReturnProgress = nil
+                            }
+                        }
                     }
                 }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -140,7 +144,6 @@ public struct PreviewTabView: View {
                         }
                         if !searchFocused {
                             bottomActions(plan: plan, manual: manual, visibleIds: visibleIds)
-                                .disabled(returningToTab != nil)
                         }
                     }
                 }
@@ -262,40 +265,18 @@ public struct PreviewTabView: View {
                     Rectangle().fill(.ultraThinMaterial)
                 }
             }
-            .frame(height: topBarHeight + 14)
             .mask(alignment: .top) {
                 VStack(spacing: 0) {
-                    Rectangle().frame(height: topBarHeight)
+                    Rectangle()
                     LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
                         .frame(height: 14)
                 }
             }
+            .padding(.bottom, -14)
+            .ignoresSafeArea(.container, edges: .top)
             .opacity(Double(blur))
             .allowsHitTesting(false)
         }
-    }
-
-    private func selectPreviewTab(_ requested: Bool, isAtTop: Bool, scroll: ScrollViewProxy) {
-        if returningToTab != nil {
-            returningToTab = requested
-            return
-        }
-        guard requested != manualTab else { return }
-        if isAtTop {
-            manualTab = requested
-        } else {
-            returningToTab = requested
-            // Keep the outgoing list's scroll range until the capsule reaches its full-size slot.
-            withAnimation(tabReturnAnimation) {
-                scroll.scrollTo(PreviewScrollAnchor.top, anchor: .top)
-            }
-        }
-    }
-
-    private func finishReturningToTab() {
-        guard let requested = returningToTab else { return }
-        manualTab = requested
-        returningToTab = nil
     }
 
     @ViewBuilder
@@ -1214,27 +1195,25 @@ private struct PreviewHeaderAnchors: PreferenceKey {
 }
 
 private struct PreviewCapsuleLayout {
-    let restingFrame: CGRect
     let centerY: CGFloat
     let width: CGFloat
     let height: CGFloat
     let progress: CGFloat
-    let isAtTop: Bool
 
-    init(capsuleFrame: CGRect, headerTop: CGFloat, viewportWidth: CGFloat, topBarHeight: CGFloat, compactHeight: CGFloat) {
+    init(capsuleFrame: CGRect, headerTop: CGFloat, viewportWidth: CGFloat, topBarHeight: CGFloat, compactHeight: CGFloat,
+         returnProgress: CGFloat?) {
         let dockY = topBarHeight / 2
         let expandedWidth = min(520, capsuleFrame.width)
-        restingFrame = CGRect(x: capsuleFrame.midX - expandedWidth / 2, y: capsuleFrame.minY - headerTop,
+        let restingFrame = CGRect(x: capsuleFrame.midX - expandedWidth / 2, y: capsuleFrame.minY - headerTop,
                               width: expandedWidth, height: capsuleFrame.height)
         let distanceToDock = max(1, restingFrame.midY - dockY)
-        let amount = min(1, max(0, -headerTop / distanceToDock))
+        let amount = returnProgress ?? min(1, max(0, -headerTop / distanceToDock))
         let compactWidth = min(expandedWidth, min(188, max(0, viewportWidth - 144)))
         let widthProgress = amount * (2 - amount)
-        centerY = max(dockY, capsuleFrame.midY)
+        centerY = returnProgress == nil ? max(dockY, capsuleFrame.midY) : restingFrame.midY - amount * distanceToDock
         width = expandedWidth + (compactWidth - expandedWidth) * widthProgress
         height = capsuleFrame.height + (compactHeight - capsuleFrame.height) * amount
         progress = amount
-        isAtTop = headerTop >= -1
     }
 }
 
@@ -1271,6 +1250,7 @@ private struct PreviewStatusCapsule: View {
                 .frame(height: trackHeight)
                 .allowsHitTesting(false)
         }
+        .frame(height: max(44, trackHeight))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("识别状态")
     }
@@ -1729,7 +1709,7 @@ private struct MediaGroupCardRow: View {
                                 if group.kind != "unmatched", archivePaths.isEmpty {
                                     let destination = fp.dstParent.isEmpty ? fp.dstName : "\(fp.dstParent)/\(fp.dstName)"
                                     HStack(spacing: 8) {
-                                        folderPathLine(destination)
+                                        folderPathLine(destination, iconTint: MMTheme.accent)
                                         if let status = archivePreview.status {
                                             Text(status)
                                                 .font(.caption2)
@@ -1747,7 +1727,7 @@ private struct MediaGroupCardRow: View {
                             showArchivePaths = true
                         } label: {
                             HStack(spacing: 6) {
-                                folderPathLine(path, icon: "archivebox.fill", iconTint: MMTheme.accent)
+                                folderPathLine(path, iconTint: MMTheme.accent)
                                 Image(systemName: "chevron.right")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(.tertiary)
@@ -1826,10 +1806,10 @@ private struct MediaGroupCardRow: View {
         }
     }
 
-    private func folderPathLine(_ path: String, icon: String = "folder", tint: Color = .primary,
+    private func folderPathLine(_ path: String, tint: Color = .primary,
                                 iconTint: Color? = nil) -> some View {
         HStack(spacing: 4) {
-            Image(systemName: icon)
+            Image(systemName: "folder")
                 .foregroundStyle(iconTint ?? tint)
                 .accessibilityHidden(true)
             Text(path)
