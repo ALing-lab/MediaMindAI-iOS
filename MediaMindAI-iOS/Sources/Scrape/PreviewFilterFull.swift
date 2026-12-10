@@ -363,6 +363,42 @@ public enum PreviewGrouping {
     }
 }
 
+/// 详情页按源文件名展示原编号，目标编号取自当前计划。
+struct EpisodeNumberPreview: Equatable {
+    let sourceName: String
+    let targetName: String
+    let season: Int?
+    let episode: Int
+
+    var label: String {
+        let targetRange = EpisodeRangeParser.parse(targetName)
+        let targetEpisodes = targetRange?.primaryEpisode == episode && targetRange?.season == season
+            ? (targetRange?.episodes ?? [episode]) : [episode]
+        let target = Self.code(season: season, episodes: targetEpisodes)
+        guard !sourceName.isEmpty else { return "原编号未知 → " + target }
+
+        let source: String
+        if let range = EpisodeRangeParser.parse(sourceName) {
+            source = Self.code(season: range.season, episodes: range.episodes)
+        } else {
+            let parsed = MediaParser.parse(sourceName)
+            guard let first = parsed.episode else { return "原编号未知 → " + target }
+            source = Self.code(season: parsed.season, episodes: [first])
+        }
+        return source == target ? target : source + " → " + target
+    }
+
+    private static func code(season: Int?, episodes: [Int]) -> String {
+        let prefix = season.map { String(format: "S%02d", $0) } ?? ""
+        let numbers = episodes.map { String(format: "E%02d", $0) }
+        if let first = episodes.first, let last = episodes.last,
+           episodes.count > 1, last - first + 1 == episodes.count {
+            return prefix + String(format: "E%02d–E%02d", first, last)
+        }
+        return prefix + numbers.joined()
+    }
+}
+
 enum PreviewVersions {
     struct File: Identifiable {
         let id: String

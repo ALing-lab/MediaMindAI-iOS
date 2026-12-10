@@ -540,9 +540,7 @@ public struct MediaDetailView: View {
 
         VStack(alignment: .leading, spacing: 6) {
             if g.kind == "tv", let epNum = ep.episode {
-                let sNum = ep.season ?? page.seasonNumber ?? 1
-                let code = String(format: "S%02dE%02d", sNum, epNum)
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                VStack(alignment: .leading, spacing: 2) {
                     if let title = meta?.name, !title.isEmpty {
                         Text("第\(epNum)集：\(title)")
                             .font(.subheadline.weight(.semibold))
@@ -552,7 +550,9 @@ public struct MediaDetailView: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
                     }
-                    Text(code)
+                    EpisodeNumberLabel(preview: EpisodeNumberPreview(sourceName: ep.oldFileName,
+                        targetName: ep.newFileName, season: ep.season ?? page.seasonNumber, episode: epNum))
+                        .equatable()
                         .font(.caption2.monospaced())
                         .foregroundStyle(MMTheme.accent)
                 }
@@ -584,10 +584,11 @@ public struct MediaDetailView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(ep.newFileName)
+                    Text(verbatim: ep.newFileName)
                         .font(.caption.monospaced())
                         .foregroundStyle(.primary)
-                        .lineLimit(2)
+                        .lineLimit(g.kind == "tv" ? nil : 2)
+                        .fixedSize(horizontal: false, vertical: true)
 
                     if !ep.oldFileName.isEmpty && ep.oldFileName != ep.newFileName {
                         Text("原：\(ep.oldFileName)")
@@ -727,7 +728,7 @@ public struct MediaDetailView: View {
         for a in fileActions {
             let key = a.fileId ?? a.id
             if let existing = mergedFiles[key] {
-                if existing.op != "rename" && a.op == "rename" {
+                if (existing.op != "rename" && a.op == "rename") || (existing.op == "move" && a.op == "skip") {
                     mergedFiles[key] = a
                 }
             } else {
@@ -841,7 +842,16 @@ public struct MediaDetailView: View {
     }
 
     private func makeEpisodeItem(from fileAct: PlanAction, actions: [PlanAction]) -> DetailEpisodeItem {
-        let newName = fileAct.newName.isEmpty ? fileAct.oldName : fileAct.newName
+        var sourceName = fileAct.oldName
+        if fileAct.op == "move", fileAct.episode != nil {
+            // 移动动作的 oldName 可能已是改名后的名称。
+            sourceName = fileAct.parentId.flatMap { parent in
+                plan?.scanListings?[parent]?.first(where: { $0.fileId == fileAct.fileId })?.fileName
+            } ?? ""
+        }
+        let keepsOriginal = fileAct.episode != nil && fileAct.op == "rename" && !fileAct.done
+            && (!fileAct.selected || !PlanSelection.executable(fileAct))
+        let newName = fileAct.newName.isEmpty || keepsOriginal ? fileAct.oldName : fileAct.newName
         let stem = MediaParser.splitNameExt(newName).0
         let epNfoAct = actions.first {
             $0.op == "artwork" && $0.kind == "episode_nfo"
@@ -858,7 +868,7 @@ public struct MediaDetailView: View {
             metadataSeason: fileAct.metadataSeason ?? fileAct.season,
             metadataEpisode: fileAct.metadataEpisode ?? fileAct.episode,
             newFileName: newName,
-            oldFileName: fileAct.oldName,
+            oldFileName: sourceName,
             episodeNfoFileName: epNfoAct?.newName ?? "\(stem).nfo",
             episodeThumbFileName: epThumbAct?.newName ?? "\(stem)-thumb.jpg",
             thumbUrl: epThumbAct?.artworkUrl
@@ -962,6 +972,12 @@ private struct DetailPage: Identifiable {
     let posterUrl: String?
     let nfoFileName: String?
     let episodes: [DetailEpisodeItem]
+}
+
+private struct EpisodeNumberLabel: View, Equatable {
+    let preview: EpisodeNumberPreview
+
+    var body: some View { Text(verbatim: preview.label) }
 }
 
 private struct DetailEpisodeItem: Identifiable {

@@ -64,6 +64,20 @@ final class Batch1ScrapeTests: XCTestCase {
         XCTAssertEqual(PlanSelection.selectedIds(plan: rechecked), ["mk1", "mv1"])
     }
 
+    func testEpisodeNumberPreviewUsesSourceNameAndPlannedNumbering() {
+        func label(_ source: String, _ target: String, _ season: Int, _ episode: Int) -> String {
+            EpisodeNumberPreview(sourceName: source, targetName: target, season: season, episode: episode).label
+        }
+        XCTAssertEqual(label("Show.S01E13.mkv", "Show - S02E01.mkv", 2, 1), "S01E13 → S02E01")
+        XCTAssertEqual(label("Show.S02E01.mkv", "Show - S01E13.mkv", 1, 13), "S02E01 → S01E13")
+        XCTAssertEqual(label("第13集.mkv", "Show - S02E01.mkv", 2, 1), "E13 → S02E01")
+        XCTAssertEqual(label("special.S00E01.mkv", "Show - S00E01.mkv", 0, 1), "S00E01")
+        XCTAssertEqual(label("Show.S01E01E03.mkv", "Show - S01E01-E03.mkv", 1, 1),
+                       "S01E01E03 → S01E01–E03")
+        XCTAssertEqual(label("幕后花絮.mkv", "Show - S00E02.mkv", 0, 2), "原编号未知 → S00E02")
+        XCTAssertEqual(label("", "Show - S01E04.mkv", 1, 4), "原编号未知 → S01E04")
+    }
+
     func testEpisodeStrategySplitSequentialAbsoluteAndMerge() throws {
         let eps = [
             EpisodeMapping.EpisodeKey(season: 1, episode: 1),
@@ -206,6 +220,37 @@ final class Batch1ScrapeTests: XCTestCase {
         XCTAssertEqual(previews[disc.id]?.files.first?.isBdmvDirectory, true)
         XCTAssertEqual(previews[split.id]?.files.map(\.id), ["part1", "part2"])
         XCTAssertTrue(previews[split.id]?.versions.isEmpty == true)
+    }
+
+    func testConflictDetectorStillReportsAnOccupiedStandardName() throws {
+        let name = "Show - S01E01.mkv"
+        let existing = makeAction(id: "existing", op: "skip", fileId: "episode", oldName: name, newName: name)
+        let disabled = makeAction(id: "disabled", op: "rename", fileId: "disabled-file", newName: name, enabled: false)
+        let deletion = makeAction(id: "delete", op: "delete", fileId: "deleted-file", newName: name)
+        XCTAssertTrue(ConflictDetector.detect(in: [existing, disabled, deletion]).isEmpty)
+
+        let incoming = makeAction(id: "incoming", op: "move", fileId: "other-episode", parentId: "/other",
+            newName: name.uppercased(), destParentId: "/root")
+        let conflicts = ConflictDetector.detect(in: [existing, disabled, deletion, incoming])
+        XCTAssertEqual(conflicts.count, 1)
+        let conflict = try XCTUnwrap(conflicts.first)
+        XCTAssertEqual(conflict.parentId, "/root")
+        XCTAssertEqual(Set(conflict.actionIds), ["existing", "incoming"])
+    }
+
+    func testConflictDetectorAllowsEpisodeNfoAfterItsCompanionMove() throws {
+        let name = "Show - S01E01.nfo"
+        let companion = makeAction(id: "companion-move", op: "move", fileId: "existing-nfo",
+            oldName: name, newName: name, destRef: "season", kind: "companion", season: 1, episode: 1)
+        let scrape = makeAction(id: "scrape", op: "artwork", parentId: nil, oldName: "", newName: name,
+            destRef: "season", kind: "episode_nfo", season: 1, episode: 1)
+        XCTAssertTrue(ConflictDetector.detect(in: [companion, scrape]).isEmpty)
+
+        let competing = makeAction(id: "other-move", op: "move", fileId: "other-nfo", parentId: "/other",
+            oldName: name, newName: name, destRef: "season", kind: "companion", season: 1, episode: 1)
+        let conflicts = ConflictDetector.detect(in: [companion, scrape, competing])
+        XCTAssertEqual(conflicts.count, 1)
+        XCTAssertEqual(Set(try XCTUnwrap(conflicts.first).actionIds), ["companion-move", "other-move"])
     }
 
     func testLibraryDestinationTargetsAndEpisodeAssets() throws {

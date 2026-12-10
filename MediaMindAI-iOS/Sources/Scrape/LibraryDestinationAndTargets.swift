@@ -270,7 +270,7 @@ public final class LibraryTargets {
 
 /// 1:1 逐行复刻自 Android `EpisodeAssets.kt`（40 行）：动态开关剧集单集 NFO 与单集剧照（保留已有 companion 侧车文件）。
 public enum EpisodeAssets {
-    private static func isSidecar(_ a: PlanAction) -> Bool {
+    static func isSidecar(_ a: PlanAction) -> Bool {
         a.kind == "episode_nfo" || (a.kind == "image" && a.episode != nil && a.newName.hasSuffix("-thumb.jpg"))
     }
 

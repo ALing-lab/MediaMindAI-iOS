@@ -404,14 +404,13 @@ public enum Scanner {
         }
         plan = await DuplicateRetentionPlanner.apply(plan: plan, policies: global, drive: drive)
         plan = ManualConfirmation.applyGate(to: plan, standardSpec: false)
+        plan = applyingScanSwitches(to: plan, global: global)
+        plan = EpisodeAssets.applyingPolicies(to: plan, global: global)
 
         let conflicts = ConflictDetector.detect(in: plan.actions)
         for c in conflicts {
             plan.flags.append("⚠️ 命名冲突：目标文件「\(c.targetName)」存在 \(c.actionIds.count) 处重复，请在预览页检查勾选")
         }
-
-        plan = applyingScanSwitches(to: plan, global: global)
-        plan = EpisodeAssets.applyingPolicies(to: plan, global: global)
 
         // 原子持久化至独立 PlanStore
         if persistResult { _ = try? PlanStore.shared.save(plan) }

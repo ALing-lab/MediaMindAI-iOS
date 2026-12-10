@@ -292,7 +292,7 @@ public enum SeriesMerger {
     }
 }
 
-/// 命名冲突检测器（对标 Android 扫描冲突保护）。
+/// 检查计划中争用同一目标名称的操作。
 public enum ConflictDetector {
     public struct Conflict: Identifiable, Sendable {
         public let id = UUID()
@@ -308,15 +308,44 @@ public enum ConflictDetector {
     }
 
     public static func detect(in actions: [PlanAction]) -> [Conflict] {
-        let grouped = Dictionary(grouping: actions.filter { $0.selected && !$0.done && !$0.newName.isEmpty }) { act -> String in
-            let p = act.destRef ?? act.destParentId ?? act.parentId ?? "root"
-            return "\(p)|\(act.newName.lowercased())"
+        let claims = actions.filter { action in
+            guard action.selected, !action.newName.isEmpty else { return false }
+            if action.op == "skip" {
+                // 已符合命名的文件仍占用原路径，其他文件改名或移入时需要检查它。
+                return action.enabled && !action.done && action.blocked == nil
+                    && action.fileId != nil && action.parentId != nil && action.oldName == action.newName
+            }
+            return action.op != "delete" && PlanSelection.executable(action)
         }
-        return grouped.compactMap { (_, list) in
-            guard list.count > 1 else { return nil }
-            let first = list[0]
-            return Conflict(parentId: first.destParentId ?? first.parentId ?? "root", targetName: first.newName, actionIds: list.map(\.id))
+        let grouped = Dictionary(grouping: claims) { action -> String in
+            let parent = action.destRef ?? action.destParentId ?? action.parentId ?? "root"
+            return "\(parent)|\(action.newName.lowercased())"
         }
+        return grouped.values.compactMap { list in
+            guard list.count > 1, list.contains(where: { $0.op != "skip" }) else { return nil }
+            let conflicting = list.filter { action in
+                list.contains { other in action.id != other.id && clash(action, other) }
+            }
+            guard let first = conflicting.first else { return nil }
+            return Conflict(parentId: first.destParentId ?? first.parentId ?? "root", targetName: first.newName,
+                actionIds: conflicting.map(\.id))
+        }
+    }
+
+    private static func clash(_ first: PlanAction, _ second: PlanAction) -> Bool {
+        if first.op == "skip" && second.op == "skip" { return false }
+        if let id = first.fileId, id == second.fileId { return false }
+        if first.op == "artwork" { return !followsEpisodeCompanion(first, second) }
+        if second.op == "artwork" { return !followsEpisodeCompanion(second, first) }
+        return true
+    }
+
+    private static func followsEpisodeCompanion(_ asset: PlanAction, _ companion: PlanAction) -> Bool {
+        // 同集侧车先保留、改名或移动，上传阶段再依刮削策略保留或更新同一路径。
+        EpisodeAssets.isSidecar(asset) && companion.kind == "companion" && companion.fileId != nil
+            && asset.groupId == companion.groupId
+            && asset.season != nil && asset.season == companion.season
+            && asset.episode != nil && asset.episode == companion.episode
     }
 }
 

@@ -2025,6 +2025,40 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         }
     }
 
+    func testStandardEpisodeNamesAndExistingNfoDoNotCreateNamingConflicts() async throws {
+        let title = "方圆八百米"
+        let show = MatchInfo(kind: "tv", id: 278868, title: title, year: "2026")
+        let provider = MockScannerTmdb(movies: [:], shows: [title: show], seasonCounts: [278868: [1: 20]])
+        let season = CloudEntry(fileId: "season", fileName: "Season 01", isDir: true, parentFileId: "show")
+        let roots = [PlanRoot(folderId: "show", name: title, parentId: "0")]
+        var policies = DefaultPolicies()
+        policies.episodeNfo = true
+        let files: [CloudEntry] = (1...20).flatMap { episode in
+            let stem = StandardNaming.episodeFileBase(title: title, season: 1, episode: episode,
+                tmdbId: show.id, fileStem: "2160p 60fps HDR DDP2.0", options: policies.tvNaming.fileOptions())
+            return [
+                CloudEntry(fileId: "episode-\(episode)", fileName: stem + ".mkv", isDir: false, size: 100, parentFileId: "season"),
+                CloudEntry(fileId: "nfo-\(episode)", fileName: stem + ".nfo", isDir: false, size: 10, parentFileId: "season")
+            ]
+        }
+        let drive = MockScrapeDrive(tree: ["show": [season], "season": files])
+
+        for fullScrape in [false, true] {
+            policies.fullScrape = fullScrape
+            let plan = try await Scanner.scan(roots: roots, drive: drive, tmdbProvider: provider,
+                globalPolicies: policies, persistResult: false)
+            XCTAssertEqual(plan.actions.filter { $0.op == "skip" && $0.kind == "file" }.count, 20)
+            let existingNfo = plan.actions.filter { $0.op == "skip" && $0.kind == "companion" }
+            let nfoActions = plan.actions.filter { $0.kind == "episode_nfo" && $0.selected }
+            XCTAssertEqual(existingNfo.count, 20)
+            XCTAssertEqual(nfoActions.count, 20)
+            XCTAssertEqual(Set(existingNfo.map(\.newName)), Set(nfoActions.map(\.newName)))
+            XCTAssertTrue(nfoActions.allSatisfy { $0.replaceExisting == fullScrape })
+            XCTAssertEqual(ConflictDetector.detect(in: plan.actions).count, 0)
+            XCTAssertFalse(plan.flags.contains { $0.hasPrefix("⚠️ 命名冲突：") })
+        }
+    }
+
     func testManualReplanCreatesEpisodeAssetsWithoutChangingUnrelatedGroup() async throws {
         let video = CloudEntry(fileId: "episode", fileName: "Show.S01E01.mkv", isDir: false, size: 100, parentFileId: "show")
         let show = MatchInfo(kind: "tv", id: 777, title: "Show")
