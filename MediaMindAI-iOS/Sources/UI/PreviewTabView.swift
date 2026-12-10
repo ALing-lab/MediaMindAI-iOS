@@ -49,6 +49,7 @@ public struct PreviewTabView: View {
     @State private var filmPolicyRequest: FilmPolicyRequest?
     @State private var batchScrapeEdit: BatchScrapeEdit?
     @State private var batchScrapeNotice: String?
+    @State private var showingNamingConflicts = false
     @State private var changeReviewError: String?
     @State private var changeSummary: ExecutionChangeSummary?
     @State private var showRenameScope = false
@@ -232,6 +233,9 @@ public struct PreviewTabView: View {
                     }
                 }
             }
+            .sheet(isPresented: $showingNamingConflicts) {
+                if let plan = activePlan { NamingConflictDetails(plan: plan) }
+            }
             .sheet(item: $changeSummary) { summary in
                 ExecutionChangeSheet(summary: summary)
             }
@@ -316,8 +320,15 @@ public struct PreviewTabView: View {
         if !isManual {
             let conflicts = ConflictDetector.detect(in: plan.actions)
             if let conflict = conflicts.first {
-                Label("检测到 \(conflicts.count) 处命名冲突（如：\(conflict.targetName)），请检查勾选", systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption).foregroundStyle(.orange).padding(.horizontal, 20)
+                Button {
+                    showingNamingConflicts = true
+                } label: {
+                    Label("检测到 \(conflicts.count) 处命名冲突（如：\(conflict.targetName)），查看来源", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption).foregroundStyle(.orange).multilineTextAlignment(.leading)
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 20)
             }
             if !plan.renameOnlyGroupIds.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
@@ -354,7 +365,6 @@ public struct PreviewTabView: View {
 
     private func taskIdentifier(_ plan: ScrapePlan) -> some View {
         Button {
-            AppHaptics.play()
             UIPasteboard.general.string = plan.id
             copyReceipt = UUID()
         } label: {
@@ -455,7 +465,7 @@ public struct PreviewTabView: View {
             .font(.subheadline).padding(.horizontal, 12).padding(.vertical, 10)
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
             if !manualTab, !categories.isEmpty {
-                Menu {
+                AppActionMenu {
                     categoryFilterOptions(categories)
                 } label: {
                     ViewThatFits(in: .horizontal) {
@@ -617,7 +627,6 @@ public struct PreviewTabView: View {
                 Text("已选 \(batchSelectedManualIds.count) 组待确认项").font(.subheadline).foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    AppHaptics.play()
                     presentRematch(groups: manual.filter { batchSelectedManualIds.contains($0.id) })
                 } label: {
                     Text("批量匹配 (\(batchSelectedManualIds.count))")
@@ -645,7 +654,6 @@ public struct PreviewTabView: View {
             VStack(spacing: 5) {
                 if !ids.isEmpty {
                     Button {
-                        AppHaptics.play()
                         do {
                             changeSummary = try ExecutionEngine.shared.previewChanges(in: plan)
                         } catch {
@@ -676,7 +684,7 @@ public struct PreviewTabView: View {
                     } message: { Text(changeReviewError ?? "") }
                 }
                 HStack(spacing: 10) {
-                    Menu {
+                    AppActionMenu {
                         if !visibleActions.isEmpty {
                             Section("当前显示的作品") {
                                 Button("全选显示项") { setVisibleSelection(true, groupIds: visibleIds) }
@@ -830,12 +838,10 @@ public struct PreviewTabView: View {
                     }
                     if unaffectedCount > 0, !conflicts.isEmpty {
                         Button("保留这些作品，仅修改其余 \(unaffectedCount) 部") {
-                            AppHaptics.play()
                             applyBatchScraping(edit, includingConflicts: false)
                         }
                     }
                     Button("应用到全部 \(edit.changes.count) 部") {
-                        AppHaptics.play()
                         applyBatchScraping(edit, includingConflicts: true)
                     }
                     if let batchScrapeNotice {
@@ -897,7 +903,6 @@ public struct PreviewTabView: View {
         do {
             let drive = try AccountStore.shared.buildDrive(for: acct)
             if ExecutionEngine.shared.enqueueOrStart(plan: plan, drive: drive) {
-                AppHaptics.play(.strong)
                 onStartExecution()
                 dismiss()
             } else {
@@ -1040,7 +1045,6 @@ public struct PreviewTabView: View {
            let acct = AccountStore.shared.accounts.first(where: { $0.id == plan.accountId }),
            let drive = try? AccountStore.shared.buildDrive(for: acct) {
             rematchApplying = true
-            AppHaptics.play(.strong)
             rematchError = nil
             Task {
                 do {
@@ -1147,7 +1151,6 @@ public struct PreviewTabView: View {
 
     private func applyManualMatchLocalFallback(groups: [PlanGroup], match: MatchInfo) {
         guard let activePlan else { return }
-        AppHaptics.play(.strong)
         let snapshot = activePlan.policySnapshot ?? .capture(accountId: activePlan.accountId)
         var plan = activePlan.withPolicySnapshot(snapshot)
         let global = snapshot.defaults
@@ -1346,7 +1349,7 @@ private struct PreviewStatusCapsule: View {
     private func tabButton(manual: Bool, title: String, shortTitle: String, count: Int) -> some View {
         let selected = manualSelected == manual
         return Button {
-            if !selected { AppHaptics.play(.selection) }
+            if !selected { AppHaptics.selectionChanged() }
             onSelect(manual)
         } label: {
             ViewThatFits(in: .horizontal) {
@@ -1630,7 +1633,6 @@ private struct MediaGroupCardRow: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .top, spacing: 12) {
                 Button {
-                    AppHaptics.play()
                     onOpenDetail()
                 } label: {
                     HStack(alignment: .top, spacing: 12) {
@@ -1747,7 +1749,6 @@ private struct MediaGroupCardRow: View {
 
                         if group.kind == "unmatched" {
                             Button("保留区") {
-                                AppHaptics.play()
                                 onParkRetention()
                             }
                             .font(.caption2)
@@ -1778,7 +1779,6 @@ private struct MediaGroupCardRow: View {
                     if !fp.srcName.isEmpty {
                         let source = fp.srcParent.isEmpty ? fp.srcName : "\(fp.srcParent)/\(fp.srcName)"
                         Button {
-                            AppHaptics.play()
                             onOpenDetail()
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
@@ -1801,7 +1801,6 @@ private struct MediaGroupCardRow: View {
                     }
                     if let path = LibraryDestination.cardSummaryPath(archivePaths) {
                         Button {
-                            AppHaptics.play()
                             showArchivePaths = true
                         } label: {
                             HStack(spacing: 6) {
@@ -1821,7 +1820,6 @@ private struct MediaGroupCardRow: View {
 
             VStack(alignment: .leading, spacing: 0) {
                 Button {
-                    AppHaptics.play()
                     withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) {
                         expanded.toggle()
                     }
@@ -1861,7 +1859,7 @@ private struct MediaGroupCardRow: View {
                     Text(path)
                         .font(.subheadline)
                         .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
+                        .appCopyable(path)
                 }
                 .navigationTitle("归档目录")
                 .navigationBarTitleDisplayMode(.inline)
@@ -1979,7 +1977,6 @@ private struct MediaGroupCardRow: View {
                 return "手动识别"
             }()
             Button {
-                AppHaptics.play()
                 onRematch(rematchSeason)
             } label: {
                 Label(rematchTitle, systemImage: "magnifyingglass")
@@ -2044,7 +2041,7 @@ private struct MediaGroupCardRow: View {
         onSelect: @escaping (PreviewVersions.Version.ID) -> Void
     ) -> some View {
         let title = isEpisode ? "\(current.label)，\(current.items.count) 集" : current.label
-        return Menu {
+        return AppActionMenu {
             Section("切换仅影响预览，执行按已勾选操作") {
                 ForEach(versions) { version in
                     let optionTitle = isEpisode ? "\(version.label) · \(version.items.count) 集"
@@ -2173,7 +2170,7 @@ private struct ExecutionChangeSheet: View {
         ForEach(work.archivePaths, id: \.self) { path in
             VStack(alignment: .leading, spacing: 4) {
                 Label("归档目录", systemImage: "folder").font(.caption).foregroundStyle(.secondary)
-                Text(verbatim: path).textSelection(.enabled)
+                Text(verbatim: path).appCopyable(path)
             }
         }
         ForEach(work.actions) { action in
@@ -2205,4 +2202,52 @@ private struct ExecutionChangeSheet: View {
         }
     }
 
+}
+
+private struct NamingConflictDetails: View {
+    let plan: ScrapePlan
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let conflicts = ConflictDetector.detect(in: plan.actions)
+        let actions = Dictionary(plan.actions.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        NavigationStack {
+            List {
+                if conflicts.isEmpty { Text("当前没有命名冲突") }
+                ForEach(conflicts, id: \.actionIds) { conflict in
+                    Section {
+                        ForEach(conflict.actionIds, id: \.self) { id in
+                            if let action = actions[id] {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    if action.op == "artwork" {
+                                        let title = action.newName.lowercased().hasSuffix(".nfo") ? "生成 NFO" : "写入刮削素材"
+                                        Label(title, systemImage: "doc.badge.plus").appCopyable(title)
+                                    } else if action.op == "mkdir" {
+                                        Label("新建目录", systemImage: "folder.badge.plus").appCopyable("新建目录")
+                                    } else {
+                                        let observedName = action.parentId.flatMap { plan.scanListings?[$0] }?
+                                            .first { $0.fileId == action.fileId }?.fileName
+                                        let name = observedName ?? (action.oldName.isEmpty ? action.newName : action.oldName)
+                                        Text(name).appCopyable(name)
+                                        if let parent = action.parentId { Text("来源目录：\(parent)").foregroundStyle(.secondary).appCopyable(parent) }
+                                        if let file = action.fileId, !file.isEmpty {
+                                            Text("文件 ID：\(file)").foregroundStyle(.secondary).appCopyable(file)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } header: {
+                        Text(conflict.targetName)
+                    } footer: {
+                        let firstAction = conflict.actionIds.first.flatMap { actions[$0] }
+                        let target = firstAction?.destLabel ?? firstAction?.destRef.flatMap { actions[$0]?.newName } ?? conflict.parentId
+                        Text("目标目录：\(target)")
+                    }
+                }
+            }
+            .navigationTitle("命名冲突来源").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+        }
+    }
 }

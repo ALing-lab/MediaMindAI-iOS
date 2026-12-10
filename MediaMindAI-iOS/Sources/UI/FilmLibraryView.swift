@@ -97,12 +97,7 @@ public struct FilmLibraryView: View {
     public var body: some View {
         VStack(spacing: 0) {
             if !completedRecords.isEmpty {
-                Picker("分类筛选", selection: $kindFilter.withHapticFeedback()) {
-                    ForEach(LibraryKindFilter.allCases, id: \.self) { f in
-                        Text(f.rawValue).tag(f)
-                    }
-                }
-                .pickerStyle(.segmented)
+                SettingSegments("分类筛选", selection: $kindFilter, values: LibraryKindFilter.allCases) { $0.rawValue }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
             }

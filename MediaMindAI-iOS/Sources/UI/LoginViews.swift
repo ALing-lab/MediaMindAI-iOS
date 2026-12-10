@@ -13,7 +13,6 @@ public struct AddAccountSheet: View {
                 Section("选择网盘提供方") {
                     ForEach(ProviderKind.allCases) { kind in
                         Button {
-                            AppHaptics.play()
                             selectedProvider = kind
                         } label: {
                             HStack(spacing: 12) {
@@ -118,7 +117,6 @@ public struct GuangyaLoginView: View {
                         .disabled(challenge != nil || sending || submitting)
                     if challenge != nil {
                         Button("更换号码") {
-                            AppHaptics.play()
                             changePhone()
                         }
                             .buttonStyle(.borderless)
@@ -133,7 +131,6 @@ public struct GuangyaLoginView: View {
                         .focused($focusedField, equals: .code)
                         .disabled(submitting)
                     Button {
-                        AppHaptics.play()
                         Task { await requestSms() }
                     } label: {
                         Text(countdown > 0 ? "\(countdown)s" : (sending ? "发送中…" : "获取验证码"))
@@ -161,7 +158,6 @@ public struct GuangyaLoginView: View {
 
             Section {
                 Button {
-                    AppHaptics.play()
                     Task { await submitLogin() }
                 } label: {
                     HStack {
@@ -303,7 +299,6 @@ public struct Pan123LoginView: View {
             }
             Section {
                 Button {
-                    AppHaptics.play()
                     Task { await loginPassword() }
                 } label: {
                     HStack {
@@ -418,7 +413,6 @@ public struct WebDavLoginView: View {
 
                     ForEach(Array(WebDavAddress.examples.enumerated()), id: \.offset) { _, ex in
                         Button {
-                            AppHaptics.play()
                             baseUrl = ex.url
                         } label: {
                             HStack {
@@ -433,7 +427,7 @@ public struct WebDavLoginView: View {
 
             if baseUrl.lowercased().hasPrefix("https://") {
                 Section {
-                    Toggle("信任自签名 HTTPS 证书（TOFU 固定指纹）", isOn: $trustSelfSigned.withHapticFeedback())
+                    Toggle("信任自签名 HTTPS 证书（TOFU 固定指纹）", isOn: $trustSelfSigned)
                     if trustSelfSigned {
                         TextField("SHA-256 指纹（留空则首次连接时弹窗确认）", text: $certPin)
                             .font(.caption.monospaced())
@@ -456,7 +450,6 @@ public struct WebDavLoginView: View {
 
             Section {
                 Button {
-                    AppHaptics.play()
                     Task { await connect() }
                 } label: {
                     HStack {
@@ -481,7 +474,6 @@ public struct WebDavLoginView: View {
             presenting: pendingUntrusted
         ) { cert in
             Button("信任并固定此指纹") {
-                AppHaptics.play()
                 trustSelfSigned = true
                 certPin = cert.fingerprint
                 pendingUntrusted = nil

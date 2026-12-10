@@ -14,18 +14,9 @@ public struct TasksTabView: View {
         case completed = 1
     }
 
-    private enum ScrollAnchor: Hashable { case top }
-
-    private struct PageMeasurement: Equatable {
-        let tab: TaskFilterTab
-        let height: CGFloat
-    }
-
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var viewportHeight: CGFloat = 0
     @State private var pickerHeight: CGFloat = 0
-    @State private var pageHeights: [TaskFilterTab: CGFloat] = [:]
-    @State private var settledTab: TaskFilterTab = .active
     @State private var taskMotion = PageMotion()
     @State private var selectedTab: TaskFilterTab = .active
     @State private var engine = ExecutionEngine.shared
@@ -101,7 +92,7 @@ public struct TasksTabView: View {
     }
 
     private var taskStatusPicker: some View {
-        MotionSegments(pages: TaskFilterTab.allCases, selection: $selectedTab, motion: taskMotion) { tab in
+        MotionSegments(pages: TaskFilterTab.allCases, selection: $selectedTab, motion: taskMotion, nativeLabel: "任务状态") { tab in
             tab == .completed ? "已完成" : (activeCount > 0 ? "进行中 (\(activeCount))" : "进行中")
         }
         .padding(.horizontal, 16)
@@ -109,49 +100,26 @@ public struct TasksTabView: View {
         .padding(.bottom, 10)
     }
 
-    private var measuredPage: PageMeasurement? {
-        pageHeights[settledTab].map { PageMeasurement(tab: settledTab, height: $0 + pickerHeight) }
-    }
-
-    private var pageFits: Bool {
-        guard let page = measuredPage, page.tab == selectedTab,
-              viewportHeight > 0, page.height > 0 else { return false }
-        return page.height <= viewportHeight + 0.5
-    }
-
     private var taskPageContent: some View {
         let pendingChecks = JournalReconciler.pendingTasks(journal: journal.uncertainRows(), wal: ReversibleWalStore.shared.uncertainRecords())
-        return ScrollViewReader { scroll in
-            ScrollView {
-                VStack(spacing: 0) {
-                    // A pinned header moves on screen. Use a separate stationary content anchor.
-                    Color.clear.frame(height: 0).id(ScrollAnchor.top)
-                    LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
-                        Section {
-                            InlineSegmentedPager(pages: TaskFilterTab.allCases, selection: $selectedTab,
-                                initialHeight: max(1, viewportHeight - pickerHeight),
-                                motion: taskMotion, didSettle: { settledTab = $0 }, didMeasure: { pageHeights[$0] = $1 }) { tab in
-                                taskPageRows(for: tab, pendingChecks: pendingChecks)
-                            }
-                        } header: {
-                            taskStatusPicker
-                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pickerHeight = $0 }
-                        }
+        return ScrollView {
+            LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
+                Section {
+                    InlineSegmentedPager(pages: TaskFilterTab.allCases, selection: $selectedTab,
+                                         initialHeight: max(1, viewportHeight - pickerHeight), motion: taskMotion) { tab in
+                        taskPageRows(for: tab, pendingChecks: pendingChecks)
                     }
-                }
-            }
-            .scrollBounceBehavior(.always, axes: .vertical)
-            .scrollTargetBehavior(TaskPageScrollTarget(fits: pageFits))
-            .onGeometryChange(for: CGFloat.self) { geometry in
-                max(0, geometry.size.height - geometry.safeAreaInsets.top - geometry.safeAreaInsets.bottom)
-            } action: { viewportHeight = $0 }
-            .onChange(of: measuredPage) { previous, current in
-                guard let current, previous?.tab != current.tab, pageFits else { return }
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) {
-                    scroll.scrollTo(ScrollAnchor.top, anchor: .top)
+                    .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+                } header: {
+                    taskStatusPicker
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pickerHeight = $0 }
                 }
             }
         }
+        .scrollBounceBehavior(.always, axes: .vertical)
+        .onGeometryChange(for: CGFloat.self) { geometry in
+            max(0, geometry.size.height - geometry.safeAreaInsets.top - geometry.safeAreaInsets.bottom)
+        } action: { viewportHeight = $0 }
         .background {
             ZStack(alignment: .top) {
                 Color(.systemGroupedBackground).ignoresSafeArea()
@@ -165,14 +133,15 @@ public struct TasksTabView: View {
         let hasBanners = !missingBackupControls.isEmpty || !unverifiedAssetControls.isEmpty || !interruptedUndoControls.isEmpty || reconcileHint != nil || !pendingChecks.isEmpty
         let isTabEmpty = (tab == .active && activeCount == 0) || (tab == .completed && completedRuns.isEmpty)
         if isTabEmpty && !hasBanners {
-            ContentUnavailableView(
-                tab == .active ? "暂无进行中的任务" : "暂无已完成任务",
-                systemImage: tab == .active ? "bolt.circle" : "checkmark.circle",
-                description: Text(tab == .active
-                                  ? "在「云盘」扫描完成后，待执行任务会显示在这里。"
-                                  : "执行完成或已取消的任务记录会归档在这里，可随时查看日志与一键回滚。")
-            )
-            .frame(maxWidth: .infinity, minHeight: max(0, viewportHeight - pickerHeight))
+            TaskEmptyLayout(availableHeight: max(0, viewportHeight - pickerHeight)) {
+                ContentUnavailableView(
+                    tab == .active ? "暂无进行中的任务" : "暂无已完成任务",
+                    systemImage: tab == .active ? "bolt.circle" : "checkmark.circle",
+                    description: Text(tab == .active
+                                      ? "在「云盘」扫描完成后，待执行任务会显示在这里。"
+                                      : "执行完成或已取消的任务记录会归档在这里，可随时查看日志与一键回滚。")
+                )
+            }
         } else {
             LazyVStack(spacing: 12) {
                 ForEach(interruptedUndoControls) { control in
@@ -243,7 +212,7 @@ public struct TasksTabView: View {
                 if activeId == nil, interrupted.count == 1, let task = interrupted.first {
                     reconciliationButton(taskId: task.id, title: "核实任务 \(task.id)", busyTitle: "核实中…")
                 } else {
-                    Menu {
+                    AppActionMenu {
                         ForEach(interrupted) { task in
                             Button("\(task.id) · \(task.actionCount) 项待核实") {
                                 Task { await runReconcile(taskId: task.id) }
@@ -347,7 +316,6 @@ public struct TasksTabView: View {
             }
             .alert("保留云盘上的素材？", isPresented: Binding(get: { keepUploadChoice != nil }, set: { if !$0 { keepUploadChoice = nil } }), presenting: keepUploadChoice) { row in
                 Button("保留并继续") {
-                    AppHaptics.play()
                     Task { await keepUploadAndContinue(row) }
                 }
                 Button("取消", role: .cancel) { keepUploadChoice = nil }
@@ -356,7 +324,6 @@ public struct TasksTabView: View {
             }
             .alert("停止当前任务？", isPresented: $showStopConfirm) {
                 Button("停止并保留已完成项") {
-                    AppHaptics.play()
                     let run = stoppingRun
                     if let run {
                         let acctId = !run.accountId.isEmpty ? run.accountId : (AccountStore.shared.activeAccount?.id ?? "")
@@ -382,7 +349,6 @@ public struct TasksTabView: View {
                             Task {
                                 do {
                                     let ctrl = try TaskCancellation.shared.request(taskId: run.id, accountId: acct.id, undo: true)
-                                    AppHaptics.play(.strong)
                                     let done = await TaskCancellation.shared.apply(control: ctrl, drive: drive)
                                     await MainActor.run {
                                         if done.state == "completed" {
@@ -418,7 +384,6 @@ public struct TasksTabView: View {
                 presenting: pendingDeleteRun
             ) { target in
                 Button("删除本次记录", role: .destructive) {
-                    AppHaptics.play()
                     let isActive = engine.currentRun?.id == target.id && (engine.isRunning || engine.isPaused)
                     store.deleteTask(id: target.id, allowPaused: !isActive)
                     pendingDeleteRun = nil
@@ -452,7 +417,6 @@ public struct TasksTabView: View {
                 let drive = try AccountStore.shared.buildDrive(for: account)
                 let request = try cancellation.request(taskId: control.taskId, accountId: control.accountId, undo: true,
                                                        acceptedSubstitutions: control.missingBackupIds)
-                AppHaptics.play(.strong)
                 let result = await cancellation.apply(control: request, drive: drive)
                 reconcileHint = result.state == "completed" ? "已补齐并完成撤销" : "撤销仍有缺失备份、冲突或待核实日志，请核实后重试"
             } catch {
@@ -491,7 +455,6 @@ public struct TasksTabView: View {
                     request = try cancellation.request(taskId: control.taskId, accountId: control.accountId, undo: true,
                         acceptedUnverifiedAssetIds: control.unverifiedAssetIds)
                 }
-                AppHaptics.play(.strong)
                 let result = await cancellation.apply(control: request, drive: drive)
                 let summary = ExecutionEngine.rollbackSummary(runId: control.taskId)
                 reconcileHint = result.state == "completed"
@@ -553,18 +516,15 @@ public struct TasksTabView: View {
                 subtitle: "\(providerDisplay(plan.provider)) · \(plan.roots.map(\.name).joined(separator: "、"))",
                 badgeText: "", badgeColor: MMTheme.accent)
                 .contentShape(Rectangle()).onTapGesture {
-                    AppHaptics.play()
                     previewPlan = plan
                 }
             pipelineStepRow(steps: [("识别", .done), ("待执行", .active), ("整理", .pending), ("刮削", .pending)])
                 .contentShape(Rectangle()).onTapGesture {
-                    AppHaptics.play()
                     previewPlan = plan
                 }
             if let update = plan.flags.last(where: { $0.hasPrefix("扫描更新：") }) {
                 Text(update).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
                     .contentShape(Rectangle()).onTapGesture {
-                        AppHaptics.play()
                         previewPlan = plan
                     }
             }
@@ -579,9 +539,7 @@ public struct TasksTabView: View {
                         reconcileHint = "找不到任务所属云盘账号，请检查账号配置"
                         return
                     }
-                    if engine.enqueueOrStart(plan: plan, drive: drive) {
-                        AppHaptics.play(.strong)
-                    } else {
+                    if !engine.enqueueOrStart(plan: plan, drive: drive) {
                         reconcileHint = engine.lastStartError
                     }
                 } label: {
@@ -593,7 +551,6 @@ public struct TasksTabView: View {
             .buttonStyle(.plain).foregroundStyle(MMTheme.accent)
             cardFooterRow(fileCount: uniqueVideoCount(in: plan, pendingOnly: true) ?? 0, folderCount: plan.groups.count, extraCount: nil, date: plan.createdAt)
                 .contentShape(Rectangle()).onTapGesture {
-                    AppHaptics.play()
                     previewPlan = plan
                 }
         }
@@ -603,7 +560,6 @@ public struct TasksTabView: View {
                 .fill(Color(.secondarySystemGroupedBackground))
                 .contentShape(RoundedRectangle(cornerRadius: 16))
                 .onTapGesture {
-                    AppHaptics.play()
                     previewPlan = plan
                 }
                 .accessibilityLabel("预览扫描计划 \(plan.id)")
@@ -677,7 +633,6 @@ public struct TasksTabView: View {
                 Spacer()
 
                 Button {
-                    AppHaptics.play()
                     engine.isPaused.toggle()
                 } label: {
                     Text(engine.isPaused ? "继续任务" : "暂停任务")
@@ -697,7 +652,7 @@ public struct TasksTabView: View {
                 Text("查看执行详情（\(max(1, attemptCount(run))) 次尝试）")
                     .font(.caption).foregroundStyle(MMTheme.accent)
             }
-            .navigationTapFeedback()
+
         }
         .padding(14)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -784,7 +739,7 @@ public struct TasksTabView: View {
                 }
                 .contentShape(Rectangle())
             }
-            .navigationTapFeedback()
+
             .buttonStyle(.plain)
 
             if needsReconcile, let reason = pendingReconcileReasons[run.id] ?? run.errors.last {
@@ -830,7 +785,7 @@ public struct TasksTabView: View {
                             continuePaused(current, plan: pausedPlan, drive: drive)
                         }
                     } else {
-                        if continuePaused(run, plan: pausedPlan, drive: drive) { AppHaptics.play(.strong) }
+                        continuePaused(run, plan: pausedPlan, drive: drive)
                     }
                 } label: {
                     Text(upload != nil ? "保留并继续" : (needsReconcile ? "核实后继续" : "继续任务"))
@@ -860,9 +815,7 @@ public struct TasksTabView: View {
             reconcileHint = "排队任务的计划或账号不可用，请移出队列后重新扫描"
             return
         }
-        if engine.startQueued(item, plan: plan, drive: drive) {
-            AppHaptics.play(.strong)
-        } else {
+        if !engine.startQueued(item, plan: plan, drive: drive) {
             reconcileHint = engine.lastStartError ?? "任务未启动，排队记录已保留"
         }
     }
@@ -895,7 +848,6 @@ public struct TasksTabView: View {
                         .font(.caption.weight(.medium)).foregroundStyle(MMTheme.accent)
                 }
                 Button("移出队列") {
-                    AppHaptics.play()
                     queue.remove(id: item.id)
                 }
                 .font(.caption.weight(.medium))
@@ -914,7 +866,7 @@ public struct TasksTabView: View {
                 } label: {
                     Text("查看历史尝试").font(.caption).foregroundStyle(MMTheme.accent)
                 }
-                .navigationTapFeedback()
+
             }
         }
         .padding(14)
@@ -934,6 +886,9 @@ public struct TasksTabView: View {
         let isDone = run.isSuccessful
         let hasScrape = artworkCount > 0 || (linkedPlan?.actions.contains { $0.op == "artwork" && $0.done } ?? false)
         let hasRollback = journal.hasRollbackableRows(runId: run.id) || walRows.contains(where: { $0.state == "applied" })
+
+        let hasUncertain = rows.contains(where: { $0.status == .prepared || $0.status == .uncertain || $0.status == .undoPrepared })
+            || walRows.contains(where: { $0.state == "uncertain" || $0.state == "prepared" || $0.state == "undo_prepared" })
 
         let steps: [(String, StepState)] = isStopped
             ? [("识别", .cancelled), ("整理", .cancelled), ("刮削", .cancelled)]
@@ -1022,12 +977,10 @@ public struct TasksTabView: View {
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .contentShape(Rectangle())
         }
-        .navigationTapFeedback()
+
         .buttonStyle(.plain)
-        .contextMenu {
-            let hasUncertain = rows.contains(where: { $0.status == .prepared || $0.status == .uncertain || $0.status == .undoPrepared })
-                || walRows.contains(where: { $0.state == "uncertain" || $0.state == "prepared" || $0.state == "undo_prepared" })
-            if run.status == "paused", !hasUncertain,
+        .modifier(AppContextActions(enabled: !hasUncertain) {
+            if run.status == "paused",
                let pausedPlan = linkedPlan,
                let acct = AccountStore.shared.get(id: run.accountId),
                let drive = try? AccountStore.shared.buildDrive(for: acct) {
@@ -1037,14 +990,12 @@ public struct TasksTabView: View {
                     Label("继续任务", systemImage: "play.fill")
                 }
             }
-            if !hasUncertain {
-                Button(role: .destructive) {
-                    pendingDeleteRun = run
-                } label: {
-                    Label("删除本次尝试记录", systemImage: "trash")
-                }
+            Button(role: .destructive) {
+                pendingDeleteRun = run
+            } label: {
+                Label("删除本次尝试记录", systemImage: "trash")
             }
-        }
+        })
     }
 
     // MARK: - 共享卡片子组件
@@ -1227,14 +1178,19 @@ private struct TaskStepIcon: View {
 }
 
 
-/// A short page may follow the finger, but its resting offset is the top.
-private struct TaskPageScrollTarget: ScrollTargetBehavior {
-    let fits: Bool
+/// Center the message without adding trailing content that could keep the large title collapsed.
+private struct TaskEmptyLayout: Layout {
+    let availableHeight: CGFloat
 
-    func updateTarget(_ target: inout ScrollTarget, context: TargetContext) {
-        if fits && context.axes.contains(.vertical) {
-            target.rect.origin.y = 0
-            target.anchor = .top
-        }
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let message = subviews.first else { return .zero }
+        let size = message.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        let topInset = max(0, (availableHeight - size.height) / 2)
+        return CGSize(width: proposal.width ?? size.width, height: topInset + size.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: CGPoint(x: bounds.midX, y: bounds.maxY), anchor: .bottom,
+                              proposal: ProposedViewSize(width: bounds.width, height: nil))
     }
 }

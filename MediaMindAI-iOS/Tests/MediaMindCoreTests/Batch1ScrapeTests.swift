@@ -362,6 +362,27 @@ final class Batch1ScrapeTests: XCTestCase {
         XCTAssertEqual(Set(try XCTUnwrap(conflicts.first).actionIds), ["companion-move", "other-move"])
     }
 
+    func testExistingArtworkCompanionSharesOnlyItsOwnWorkTarget() {
+        let assets = [("poster.jpg", "image"), ("fanart.jpg", "image"), ("backdrop.jpg", "image"),
+                      ("clearlogo.png", "clearlogo"), ("movie.nfo", "movie_nfo"), ("tvshow.nfo", "tvshow_nfo"),
+                      ("season02-poster.jpg", "image"), ("season.nfo", "season_nfo")]
+        for (name, kind) in assets {
+            let season = name.hasPrefix("season") ? 2 : nil
+            let existing = makeAction(id: "existing", op: "skip", fileId: "file-a", oldName: name, newName: name, kind: "companion", season: season)
+            let writer = makeAction(id: "writer", op: "artwork", newName: name, kind: kind, season: season)
+            let foreign = makeAction(id: "other-work", op: "artwork", groupId: "g2", newName: name, kind: kind, season: season)
+            let incoming = makeAction(id: "incoming", op: "move", fileId: "file-b", parentId: "elsewhere", oldName: name,
+                                      newName: name, destParentId: "/root", kind: "companion", season: season)
+            let elsewhere = makeAction(id: "elsewhere", op: "artwork", parentId: "another-folder", newName: name, kind: kind, season: season)
+            XCTAssertTrue(ConflictDetector.detect(in: [existing, writer, elsewhere]).isEmpty, name)
+            XCTAssertEqual(ConflictDetector.detect(in: [existing, foreign]).count, 1, name)
+            let clash = ConflictDetector.detect(in: [incoming, writer, existing])
+            XCTAssertEqual(Set(clash.first?.actionIds ?? []), Set(["existing", "incoming"]), name)
+            let second = makeAction(id: "second", op: "skip", fileId: "file-b", oldName: name, newName: name, kind: "companion", season: season)
+            XCTAssertEqual(Set(ConflictDetector.detect(in: [existing, second, writer]).first?.actionIds ?? []), Set(["existing", "second"]), name)
+        }
+    }
+
     func testLibraryDestinationTargetsAndEpisodeAssets() throws {
         XCTAssertTrue(LibraryTargets.overlap([
             LibraryTarget(accountId: "a", folderId: "/Movies", path: "/Movies"),

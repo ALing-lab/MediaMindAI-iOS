@@ -32,40 +32,122 @@ public enum MMTheme {
 
 @MainActor
 enum AppHaptics {
-    enum Interaction { case button, selection, soft, strong }
-    private static let light = UIImpactFeedbackGenerator(style: .light)
-    private static let medium = UIImpactFeedbackGenerator(style: .medium)
-    private static let soft = UIImpactFeedbackGenerator(style: .soft)
     private static let selection = UISelectionFeedbackGenerator()
+    private static let tabImpact = UIImpactFeedbackGenerator(style: .medium)
 
-    static func play(_ interaction: Interaction = .button) {
+    static func selectionChanged() {
         guard AppSettings.shared.hapticsEnabled else { return }
-        switch interaction {
-        case .button: light.impactOccurred()
-        case .strong: medium.impactOccurred()
-        case .selection: selection.selectionChanged()
-        case .soft: soft.impactOccurred(intensity: 0.35)
+        selection.selectionChanged()
+    }
+
+    static func mainTabChanged() {
+        guard AppSettings.shared.hapticsEnabled else { return }
+        tabImpact.impactOccurred()
+    }
+}
+
+/// Native switches provide their own feedback. Use a quiet control when muted.
+struct AppSwitchStyle: ToggleStyle {
+    @ViewBuilder
+    func makeBody(configuration: Configuration) -> some View {
+        if AppSettings.shared.hapticsEnabled {
+            Toggle(configuration).toggleStyle(.switch)
+        } else {
+            Toggle(configuration).toggleStyle(QuietSwitchStyle())
         }
     }
 }
 
-extension NavigationLink {
-    func navigationTapFeedback() -> some View {
-        simultaneousGesture(TapGesture().onEnded { _ in
-            Task { @MainActor in AppHaptics.play() }
-        })
+struct QuietSwitchStyle: ToggleStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.layoutDirection) private var direction
+
+    func makeBody(configuration: Configuration) -> some View {
+        Button {
+            configuration.isOn.toggle()
+        } label: {
+            HStack {
+                configuration.label
+                Spacer(minLength: 8)
+                QuietSwitchFace(isOn: configuration.isOn, reduceMotion: reduceMotion)
+                    .fixedSize()
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .overlay {
+                        Color.clear.contentShape(Rectangle())
+                            .highPriorityGesture(DragGesture(minimumDistance: 8).onEnded { drag in
+                                guard abs(drag.translation.width) > abs(drag.translation.height) else { return }
+                                configuration.isOn = (drag.translation.width > 0) == (direction == .leftToRight)
+                            })
+                    }
+            }
+            .frame(minHeight: 32)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityRepresentation { Toggle(configuration).toggleStyle(.switch) }
     }
 }
 
-extension Binding where Value: Equatable {
-    /// Only user writes through this control produce feedback. Preserve the caller's animation.
-    @MainActor
-    func withHapticFeedback() -> Binding<Value> {
-        Binding(get: { wrappedValue }, set: { newValue, transaction in
-            guard wrappedValue != newValue else { return }
-            self.transaction(transaction).wrappedValue = newValue
-            AppHaptics.play(.selection)
-        })
+/// UIKit renders its own thumb and spring; only the surrounding SwiftUI button handles touch.
+private struct QuietSwitchFace: UIViewRepresentable {
+    var isOn: Bool
+    var reduceMotion: Bool
+
+    func makeUIView(context: Context) -> UISwitch {
+        let face = UISwitch()
+        face.isUserInteractionEnabled = false
+        face.isAccessibilityElement = false
+        face.onTintColor = UIColor(MMTheme.accent)
+        face.setOn(isOn, animated: false)
+        return face
+    }
+
+    func updateUIView(_ face: UISwitch, context: Context) {
+        guard face.isOn != isOn else { return }
+        face.setOn(isOn, animated: !reduceMotion && face.window != nil)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UISwitch, context: Context) -> CGSize? {
+        uiView.sizeThatFits(UIView.layoutFittingCompressedSize)
+    }
+}
+
+struct SettingSegments<Value: Hashable>: View {
+    let label: String
+    @Binding var selection: Value
+    let values: [Value]
+    let title: (Value) -> String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var motion = PageMotion()
+
+    init(_ label: String, selection: Binding<Value>, values: [Value], title: @escaping (Value) -> String) {
+        self.label = label
+        _selection = selection
+        self.values = values
+        self.title = title
+    }
+
+    var body: some View {
+        if AppSettings.shared.hapticsEnabled {
+            Picker(label, selection: $selection) {
+                ForEach(values, id: \.self) { Text(title($0)).tag($0) }
+            }
+            .pickerStyle(.segmented)
+        } else {
+            MotionSegments(pages: values, selection: $selection, motion: motion, title: title)
+                .accessibilityLabel(label)
+                .onReceive(motion.commands) { command in
+                    switch command {
+                    case .scrub(let index): motion.index = index
+                    case .snap(let index):
+                        withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) {
+                            motion.index = nil
+                            if values.indices.contains(index) { selection = values[index] }
+                        }
+                    }
+                }
+        }
     }
 }
 
@@ -80,6 +162,47 @@ enum PageTrackGeometry {
         let cell = width / CGFloat(max(1, count))
         let x = (index + 0.5) * cell
         return rightToLeft ? width - x : x
+    }
+}
+
+struct QuietSegmentIndicator: View, Animatable {
+    var progress: CGFloat
+    let count: Int
+    let rtl: Bool
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let cell = proxy.size.width / CGFloat(max(1, count))
+            let stretch = abs(sin(.pi * progress))
+            surface
+                .frame(width: max(0, cell - 4 + cell * 0.18 * stretch),
+                       height: max(0, proxy.size.height - 4 + 5 * stretch))
+                .position(x: PageTrackGeometry.center(for: progress, width: proxy.size.width, count: count, rightToLeft: rtl), y: proxy.size.height / 2)
+        }
+    }
+
+    @ViewBuilder private var surface: some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26, *), !reduceTransparency {
+            Capsule().fill(.clear).glassEffect(.clear, in: Capsule())
+        } else {
+            fallback
+        }
+        #else
+        fallback
+        #endif
+    }
+
+    private var fallback: some View {
+        Capsule().fill(Color(uiColor: .secondarySystemGroupedBackground))
+            .overlay { Capsule().strokeBorder(.primary.opacity(0.1), lineWidth: 0.6) }
+            .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
     }
 }
 
@@ -132,28 +255,40 @@ struct MotionSegments<Page: Hashable>: View {
     @Binding var selection: Page
     let motion: PageMotion
     var tint: Color? = nil
+    let nativeLabel: String?
     let scrollableTrack: Bool
     let title: (Page) -> String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var direction
-    @Environment(\.colorScheme) private var scheme
 
-    init(pages: [Page], selection: Binding<Page>, motion: PageMotion, tint: Color? = nil, scrollableTrack: Bool = false,
+    init(pages: [Page], selection: Binding<Page>, motion: PageMotion, nativeLabel: String? = nil, tint: Color? = nil, scrollableTrack: Bool = false,
          title: @escaping (Page) -> String) {
         self.pages = pages
         self._selection = selection
         self.motion = motion
+        self.nativeLabel = nativeLabel
         self.tint = tint
         self.scrollableTrack = scrollableTrack
         self.title = title
     }
 
     var body: some View {
+        if let nativeLabel, AppSettings.shared.hapticsEnabled {
+            Picker(nativeLabel, selection: $selection) {
+                ForEach(pages, id: \.self) { Text(title($0)).tag($0) }
+            }
+            .pickerStyle(.segmented)
+        } else {
+            track
+        }
+    }
+
+    private var track: some View {
         HStack(spacing: 0) {
             ForEach(pages, id: \.self) { page in
                 Button {
                     guard selection != page else { return }
-                    AppHaptics.play(.selection)
+                    AppHaptics.selectionChanged()
                     withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) { selection = page }
                 } label: {
                     Text(title(page))
@@ -173,11 +308,14 @@ struct MotionSegments<Page: Hashable>: View {
                 let count = CGFloat(max(1, pages.count))
                 let width = geo.size.width / count
                 let index = motion.index ?? CGFloat(pages.firstIndex(of: selection) ?? 0)
-                Capsule()
-                    .fill(tint ?? (scheme == .dark ? Color(uiColor: .systemGray2) : .white))
-                    .frame(width: max(0, width - 4), height: max(0, geo.size.height - 4))
-                    .position(x: PageTrackGeometry.center(for: index, width: geo.size.width, count: pages.count, rightToLeft: direction == .rightToLeft),
-                              y: geo.size.height / 2)
+                if let tint {
+                    Capsule().fill(tint)
+                        .frame(width: max(0, width - 4), height: max(0, geo.size.height - 4))
+                        .position(x: PageTrackGeometry.center(for: index, width: geo.size.width, count: pages.count,
+                                                              rightToLeft: direction == .rightToLeft), y: geo.size.height / 2)
+                } else {
+                    QuietSegmentIndicator(progress: index, count: pages.count, rtl: direction == .rightToLeft)
+                }
             }
         }
         .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
@@ -225,7 +363,7 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
         requestedPage = nil
         if selection != page {
             selection = page
-            AppHaptics.play(.selection)
+            AppHaptics.selectionChanged()
         }
         guard settledPage != page else { return }
         settledPage = page
@@ -378,7 +516,6 @@ public struct TmdbImageView: View {
                 } else if failed {
                     if allowRetry {
                         Button {
-                            AppHaptics.play()
                             failed = false
                             attempt += 1
                         } label: {
@@ -703,8 +840,101 @@ public extension View {
 }
 
 
+/// Use the platform's slide-to-select menu when feedback is enabled.
+struct AppActionMenu<Actions: View, Title: View>: View {
+    @ViewBuilder let actions: () -> Actions
+    @ViewBuilder let label: () -> Title
+    @State private var open = false
+
+    init(@ViewBuilder actions: @escaping () -> Actions, @ViewBuilder label: @escaping () -> Title) {
+        self.actions = actions
+        self.label = label
+    }
+
+    var body: some View {
+        if AppSettings.shared.hapticsEnabled {
+            Menu(content: actions, label: label)
+        } else {
+            Button { open = true } label: { label() }
+                .buttonStyle(.plain)
+                .modifier(QuietMenuPresentation(open: $open, actions: actions))
+        }
+    }
+}
+
+private struct QuietMenuPresentation<Actions: View>: ViewModifier {
+    @Binding var open: Bool
+    @ViewBuilder let actions: () -> Actions
+    @State private var pending: (() -> Void)?
+
+    init(open: Binding<Bool>, @ViewBuilder actions: @escaping () -> Actions) {
+        _open = open
+        self.actions = actions
+    }
+
+    func body(content: Content) -> some View {
+        content.popover(isPresented: $open, attachmentAnchor: .point(.trailing)) {
+            ViewThatFits(in: .vertical) {
+                menuItems
+                ScrollView { menuItems }
+            }
+            .frame(idealWidth: 260)
+            .presentationCompactAdaptation(.popover)
+            .onDisappear {
+                let action = pending
+                pending = nil
+                action?()
+            }
+        }
+    }
+
+    private var menuItems: some View {
+        VStack(alignment: .leading, spacing: 0) { actions() }
+            .padding(8)
+            .buttonStyle(QuietMenuItemStyle { action in
+                pending = action
+                open = false
+            })
+    }
+}
+
+private struct QuietMenuItemStyle: PrimitiveButtonStyle {
+    let choose: (@escaping () -> Void) -> Void
+    func makeBody(configuration: Configuration) -> some View {
+        Button(role: configuration.role) { choose { configuration.trigger() } } label: {
+            configuration.label
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct AppContextActions<Actions: View>: ViewModifier {
+    let enabled: Bool
+    @ViewBuilder let actions: () -> Actions
+    @State private var open = false
+    init(enabled: Bool, @ViewBuilder actions: @escaping () -> Actions) {
+        self.enabled = enabled
+        self.actions = actions
+    }
+
+    func body(content: Content) -> some View {
+        if !enabled {
+            content
+        } else if AppSettings.shared.hapticsEnabled {
+            content.contextMenu(menuItems: actions)
+        } else {
+            content.simultaneousGesture(LongPressGesture().onEnded { _ in open = true })
+                .modifier(QuietMenuPresentation(open: $open, actions: actions))
+        }
+    }
+}
+
 /// 整行接受点击或长按，原生菜单从当前值旁的箭头展开。
 public struct OptionSheetPickerRow<Value: Hashable>: View {
+    @State private var quietOptionsOpen = false
     public let title: String
     @Binding public var selection: Value
     public let options: [(value: Value, label: String)]
@@ -733,7 +963,23 @@ public struct OptionSheetPickerRow<Value: Hashable>: View {
         .frame(minHeight: 44)
         .accessibilityHidden(true)
         .overlay {
-            NativeOptionMenu(title: title, currentLabel: currentLabel, menu: menu)
+            if AppSettings.shared.hapticsEnabled {
+                NativeOptionMenu(title: title, currentLabel: currentLabel, menu: menu)
+            } else {
+                Button { quietOptionsOpen = true } label: {
+                    Color.clear.contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(title)
+                .accessibilityValue(currentLabel)
+                .popover(isPresented: $quietOptionsOpen, attachmentAnchor: .point(.trailing)) {
+                    QuietOptions(title: title, options: options, selected: selection) { value in
+                        selection = value
+                        quietOptionsOpen = false
+                    }
+                    .presentationCompactAdaptation(.popover)
+                }
+            }
         }
         .disabled(options.isEmpty)
         .listRowInsets(EdgeInsets())
@@ -746,6 +992,86 @@ public struct OptionSheetPickerRow<Value: Hashable>: View {
             }
         }
         return UIMenu(title: title, children: items)
+    }
+}
+
+/// Short lists support sliding inside the open menu. Long lists keep native scrolling.
+private struct QuietOptions<Value: Hashable>: View {
+    let title: String
+    let options: [(value: Value, label: String)]
+    let selected: Value
+    let choose: (Value) -> Void
+    @Namespace private var list
+    @State private var frames: [Value: CGRect] = [:]
+    @GestureState private var highlighted: Value?
+
+    init(title: String, options: [(value: Value, label: String)], selected: Value,
+         choose: @escaping (Value) -> Void) {
+        self.title = title
+        self.options = options
+        self.selected = selected
+        self.choose = choose
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Text(title).font(.footnote).foregroundStyle(.secondary).padding(8)
+            ViewThatFits(in: .vertical) {
+                rows(measure: true)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .highPriorityGesture(DragGesture(minimumDistance: 5, coordinateSpace: .named(list))
+                        .updating($highlighted) { drag, value, _ in value = option(at: drag.location) }
+                        .onEnded { drag in
+                            if let value = option(at: drag.location) { choose(value) }
+                        })
+                    .coordinateSpace(name: list)
+                ScrollView { rows(measure: false) }
+            }
+        }
+        .padding(8)
+        .frame(idealWidth: 260)
+    }
+
+    private func option(at point: CGPoint) -> Value? {
+        options.first { frames[$0.value]?.contains(point) == true }?.value
+    }
+
+    private func rows(measure: Bool) -> some View {
+        VStack(spacing: 0) {
+            ForEach(options, id: \.value) { option in
+                Button { choose(option.value) } label: {
+                    HStack {
+                        Text(option.label)
+                        Spacer(minLength: 12)
+                        if selected == option.value { Image(systemName: "checkmark").foregroundStyle(MMTheme.accent) }
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .background(highlighted == option.value ? Color.primary.opacity(0.12) : .clear,
+                                in: RoundedRectangle(cornerRadius: 10))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected == option.value ? .isSelected : [])
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(list)) } action: { frame in
+                    if measure { frames[option.value] = frame }
+                }
+            }
+        }
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func appCopyable(_ text: String) -> some View {
+        if AppSettings.shared.hapticsEnabled {
+            self.textSelection(.enabled)
+        } else {
+            self.modifier(AppContextActions(enabled: true) {
+                Button("复制") { UIPasteboard.general.string = text }
+            })
+            .accessibilityAction(named: Text("复制")) { UIPasteboard.general.string = text }
+        }
     }
 }
 

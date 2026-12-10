@@ -28,8 +28,6 @@ public struct DefaultPolicyScreen: View {
     @State private var settings = AppSettings.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var categoryMotion = PageMotion()
-    @State private var namingMotion = PageMotion()
-    @State private var artworkMotion = PageMotion()
     @State private var category: PolicyCategory
     @State private var organizeIsTv: Bool = false
     @State private var scrapeIsTv: Bool = true
@@ -76,7 +74,7 @@ public struct DefaultPolicyScreen: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            MotionSegments(pages: PolicyCategory.allCases, selection: $category, motion: categoryMotion) { $0.title }
+            MotionSegments(pages: PolicyCategory.allCases, selection: $category, motion: categoryMotion, nativeLabel: "策略类别") { $0.title }
             .padding(.horizontal, 20)
             .padding(.vertical, 8)
 
@@ -98,7 +96,6 @@ public struct DefaultPolicyScreen: View {
                         }
                         Section {
                             Button("恢复本页默认值", role: .destructive) {
-                                AppHaptics.play()
                                 resetCategory(page)
                             }
                                 .frame(maxWidth: .infinity, alignment: .center)
@@ -132,10 +129,10 @@ public struct DefaultPolicyScreen: View {
     @ViewBuilder
     private var organizeSections: some View {
         Section {
-            Toggle("启用文件与目录整理", isOn: policiesBinding.organizeEnabled.withHapticFeedback())
-            Toggle("文件重命名", isOn: policiesBinding.renameFiles.withHapticFeedback())
-            Toggle("文件夹重命名", isOn: policiesBinding.renameFolders.withHapticFeedback())
-            Toggle("整理季目录", isOn: policiesBinding.seasonFolders.withHapticFeedback())
+            Toggle("启用文件与目录整理", isOn: policiesBinding.organizeEnabled)
+            Toggle("文件重命名", isOn: policiesBinding.renameFiles)
+            Toggle("文件夹重命名", isOn: policiesBinding.renameFolders)
+            Toggle("整理季目录", isOn: policiesBinding.seasonFolders)
         } header: {
             Text("整理开关")
         } footer: {
@@ -143,9 +140,7 @@ public struct DefaultPolicyScreen: View {
         }
 
         Section("实时命名预览") {
-            MotionSegments(pages: [false, true], selection: $organizeIsTv, motion: namingMotion) { $0 ? "剧集" : "电影" }
-
-            InlineSegmentedPager(pages: [false, true], selection: $organizeIsTv, initialHeight: 220, motion: namingMotion) { isTv in
+            PolicyMediaPager(isTV: $organizeIsTv, tvFirst: false) { isTv in
                 let prefs = isTv ? currentPolicies.tvNaming : currentPolicies.movieNaming
                 VStack(spacing: 12) {
                     NamingPreviewShowcaseCard(
@@ -166,43 +161,43 @@ public struct DefaultPolicyScreen: View {
                     )
                 }
             }
-            .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
+            .listRowInsets(EdgeInsets())
         }
 
         if currentPolicies.renameFiles {
             Section(organizeIsTv ? "剧集文件名偏好" : "电影文件名偏好") {
-                Toggle("TMDB 标签", isOn: activeNamingBinding.fileTmdbEnabled.withHapticFeedback())
+                Toggle("TMDB 标签", isOn: activeNamingBinding.fileTmdbEnabled)
                 if activeNamingBinding.wrappedValue.fileTmdbEnabled {
                     OptionSheetPickerRow("TMDB 标签样式", selection: activeNamingBinding.fileTmdbStyle, options: tmdbStyles)
                 }
                 OptionSheetPickerRow("文件名分隔符", selection: activeNamingBinding.fileSeparator, options: separators)
-                Toggle("文件名年份", isOn: activeNamingBinding.fileYearEnabled.withHapticFeedback())
+                Toggle("文件名年份", isOn: activeNamingBinding.fileYearEnabled)
                 if activeNamingBinding.wrappedValue.fileYearEnabled {
                     OptionSheetPickerRow("年份样式", selection: activeNamingBinding.fileYearStyle, options: yearStyles)
                 }
                 OptionSheetPickerRow("文件名语言偏好", selection: activeNamingBinding.fileLanguage, options: langOptions)
-                Toggle("保留附加信息", isOn: activeNamingBinding.keepExtraInfo.withHapticFeedback())
+                Toggle("保留附加信息", isOn: activeNamingBinding.keepExtraInfo)
                 if activeNamingBinding.wrappedValue.keepExtraInfo {
-                    Toggle("分辨率（如 2160p、1080p）", isOn: activeNamingBinding.keepResolution.withHapticFeedback())
-                    Toggle("帧率（如 60fps、120fps）", isOn: activeNamingBinding.keepFps.withHapticFeedback())
-                    Toggle("动态范围（HDR / DV / SDR）", isOn: activeNamingBinding.keepQuality.withHapticFeedback())
+                    Toggle("分辨率（如 2160p、1080p）", isOn: activeNamingBinding.keepResolution)
+                    Toggle("帧率（如 60fps、120fps）", isOn: activeNamingBinding.keepFps)
+                    Toggle("动态范围（HDR / DV / SDR）", isOn: activeNamingBinding.keepQuality)
                     if activeNamingBinding.wrappedValue.keepQuality {
-                        Toggle("缺失动态范围时默认补 SDR", isOn: activeNamingBinding.defaultSdrWhenMissing.withHapticFeedback())
+                        Toggle("缺失动态范围时默认补 SDR", isOn: activeNamingBinding.defaultSdrWhenMissing)
                     }
-                    Toggle("音轨（如 TrueHD 7.1、Atmos）", isOn: activeNamingBinding.keepAudio.withHapticFeedback())
+                    Toggle("音轨（如 TrueHD 7.1、Atmos）", isOn: activeNamingBinding.keepAudio)
                 }
             }
         }
 
         if currentPolicies.renameFolders {
             Section(organizeIsTv ? "剧集文件夹命名偏好" : "电影文件夹命名偏好") {
-                Toggle("与文件名保持一致", isOn: activeNamingBinding.folderMatchFileName.withHapticFeedback())
-                Toggle("TMDB 标签", isOn: activeNamingBinding.folderTmdbEnabled.withHapticFeedback())
+                Toggle("与文件名保持一致", isOn: activeNamingBinding.folderMatchFileName)
+                Toggle("TMDB 标签", isOn: activeNamingBinding.folderTmdbEnabled)
                 if activeNamingBinding.wrappedValue.folderTmdbEnabled {
                     OptionSheetPickerRow("TMDB 标签样式", selection: activeNamingBinding.folderTmdbStyle, options: tmdbStyles)
                 }
                 OptionSheetPickerRow("文件夹分隔符", selection: activeNamingBinding.folderSeparator, options: separators)
-                Toggle("文件夹年份", isOn: activeNamingBinding.folderYearEnabled.withHapticFeedback())
+                Toggle("文件夹年份", isOn: activeNamingBinding.folderYearEnabled)
                 if activeNamingBinding.wrappedValue.folderYearEnabled {
                     OptionSheetPickerRow("年份样式", selection: activeNamingBinding.folderYearStyle, options: yearStyles)
                 }
@@ -222,7 +217,6 @@ public struct DefaultPolicyScreen: View {
                 )
                 let target = settings.archiveTargets[account.id]
                 Button {
-                    AppHaptics.play()
                     if let openCloudDirectory {
                         let picker = ArchiveDirectorySelection(sourceId: nil) { target in
                             settings.setArchiveTarget(target, for: account.id)
@@ -251,7 +245,6 @@ public struct DefaultPolicyScreen: View {
                 }
                 if target != nil {
                     Button("清除归档目录设置", role: .destructive) {
-                        AppHaptics.play()
                         settings.setArchiveTarget(nil, for: account.id)
                     }
                 }
@@ -271,7 +264,7 @@ public struct DefaultPolicyScreen: View {
         }
 
         Section {
-            Toggle("确定重复项自动移入保留区", isOn: policiesBinding.autoMoveConfirmedDuplicates.withHapticFeedback())
+            Toggle("确定重复项自动移入保留区", isOn: policiesBinding.autoMoveConfirmedDuplicates)
         } header: {
             Text("重复文件处理（全局）")
         } footer: {
@@ -284,13 +277,9 @@ public struct DefaultPolicyScreen: View {
     @ViewBuilder
     private var scrapeSections: some View {
         Section {
-            Toggle("启用海报与 NFO 刮削", isOn: policiesBinding.scrapeEnabled.withHapticFeedback())
+            Toggle("启用海报与 NFO 刮削", isOn: policiesBinding.scrapeEnabled)
             if currentPolicies.scrapeEnabled {
-                Picker("刮削模式", selection: policiesBinding.fullScrape.withHapticFeedback()) {
-                    Text("只刮削缺失文件").tag(false)
-                    Text("完整刮削").tag(true)
-                }
-                .pickerStyle(.segmented)
+                SettingSegments("刮削模式", selection: policiesBinding.fullScrape, values: [false, true]) { $0 ? "完整刮削" : "只刮削缺失文件" }
             }
         } header: {
             Text("刮削文件策略")
@@ -318,49 +307,59 @@ public struct DefaultPolicyScreen: View {
             }
 
             Section {
-                MotionSegments(pages: [true, false], selection: $scrapeIsTv, motion: artworkMotion) {
-                    $0 ? "剧集" : "电影"
+                PolicyMediaPager(isTV: $scrapeIsTv, tvFirst: true) { isTV in
+                    VStack(alignment: .leading, spacing: 10) {
+                        artworkOptions(isTv: isTV)
+                        if isTV {
+                            Divider()
+                            artworkSubheading("季素材设置")
+                            Toggle("季海报", isOn: policiesBinding.seasonPoster)
+                            Divider()
+                            artworkSubheading("集素材设置")
+                            Toggle("集 NFO", isOn: policiesBinding.episodeNfo)
+                            if currentPolicies.episodeNfo {
+                                nfoFieldsButton(isEpisode: true, isTv: true)
+                            }
+                            Toggle("集缩略图", isOn: policiesBinding.episodeThumb)
+                        }
+                    }
                 }
-                InlineSegmentedPager(pages: [true, false], selection: $scrapeIsTv,
-                                     initialHeight: 280, motion: artworkMotion) { isTv in
-                    artworkOptions(isTv: isTv)
-                }
+                .listRowInsets(EdgeInsets())
             } header: {
                 Text("素材设置")
             } footer: {
-                Text("已有同名文件会保留，不覆盖；只补充缺失素材。")
+                artworkPolicyNote
             }
         }
     }
 
+    private func artworkSubheading(_ title: String) -> some View {
+        Text(title)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private var artworkPolicyNote: some View {
+        Text(currentPolicies.fullScrape
+             ? "重新生成所选素材，同名旧文件先备份。"
+             : "已有同名文件会保留，只补充缺失素材。")
+    }
+
+    @ViewBuilder
     private func artworkOptions(isTv: Bool) -> some View {
         let media = isTv ? policiesBinding.tv : policiesBinding.movie
-        return VStack(alignment: .leading, spacing: 10) {
-            Toggle(isTv ? "剧 NFO" : "电影 NFO", isOn: media.nfo.withHapticFeedback())
-            if media.wrappedValue.nfo {
-                nfoFieldsButton(isEpisode: false, isTv: isTv)
-            }
-            Divider()
-            Toggle("海报 · poster.jpg", isOn: media.poster.withHapticFeedback())
-            Toggle("背景图 · fanart.jpg", isOn: media.fanart.withHapticFeedback())
-            Toggle("Logo 图片 · clearlogo.png", isOn: media.logo.withHapticFeedback())
-            if isTv {
-                Divider()
-                Text("季素材设置").font(.subheadline).foregroundStyle(.secondary)
-                Toggle("季海报", isOn: policiesBinding.seasonPoster.withHapticFeedback())
-                Divider()
-                Text("集素材设置").font(.subheadline).foregroundStyle(.secondary)
-                Toggle("集 NFO", isOn: policiesBinding.episodeNfo.withHapticFeedback())
-                if currentPolicies.episodeNfo { nfoFieldsButton(isEpisode: true, isTv: true) }
-                Toggle("集缩略图", isOn: policiesBinding.episodeThumb.withHapticFeedback())
-            }
+        Toggle(isTv ? "剧 NFO" : "电影 NFO", isOn: media.nfo)
+        if media.wrappedValue.nfo {
+            nfoFieldsButton(isEpisode: false, isTv: isTv)
         }
-        .padding(.vertical, 6)
+        Toggle("海报 · poster.jpg", isOn: media.poster)
+        Toggle("背景图 · fanart.jpg", isOn: media.fanart)
+        Toggle("Logo 图片 · clearlogo.png", isOn: media.logo)
     }
 
     private func nfoFieldsButton(isEpisode: Bool, isTv: Bool) -> some View {
         Button {
-            AppHaptics.play()
             nfoSheetIsEpisode = isEpisode
             nfoSheetTitle = (isEpisode ? "集" : (isTv ? "剧" : "电影")) + " NFO 基础信息设置"
         } label: {
@@ -409,10 +408,10 @@ public struct DefaultPolicyScreen: View {
         }
 
         Section {
-            Toggle("合并同系列", isOn: policiesBinding.mergeSeries.withHapticFeedback())
+            Toggle("合并同系列", isOn: policiesBinding.mergeSeries)
             if currentPolicies.mergeSeries {
-                Toggle("归并电影合集", isOn: policiesBinding.mergeMovieSeries.withHapticFeedback())
-                Toggle("归并同剧多季", isOn: policiesBinding.mergeTvSeries.withHapticFeedback())
+                Toggle("归并电影合集", isOn: policiesBinding.mergeMovieSeries)
+                Toggle("归并同剧多季", isOn: policiesBinding.mergeTvSeries)
             }
         } header: {
             Text("同系列归并")
@@ -537,7 +536,7 @@ struct FilmPolicyScreen: View {
                         edited.renameOnly = enabled
                         apply(edited)
                     }
-                ).withHapticFeedback())
+                ))
             } header: {
                 if !title.isEmpty { Text(title) }
             } footer: {
@@ -546,7 +545,7 @@ struct FilmPolicyScreen: View {
 
             if !overrides.renameOnly {
                 Section {
-                    Toggle("刮削素材", isOn: policies.scrapeEnabled.withHapticFeedback())
+                    Toggle("刮削素材", isOn: policies.scrapeEnabled)
                 } footer: {
                     Text("关闭后停止写入 NFO 和下载图片，仍可按计划整理和归档。")
                 }
@@ -554,16 +553,12 @@ struct FilmPolicyScreen: View {
 
             if !overrides.renameOnly && effective.scrapeEnabled {
                 Section {
-                    Picker("素材写入", selection: policies.fullScrape.withHapticFeedback()) {
-                        Text("只补缺失").tag(false)
-                        Text("完整刮削").tag(true)
-                    }
-                    .pickerStyle(.segmented)
+                    SettingSegments("素材写入", selection: policies.fullScrape, values: [false, true]) { $0 ? "完整刮削" : "只补缺失" }
                     .accessibilityLabel("作品素材写入模式")
-                    Toggle("NFO", isOn: media.nfo.withHapticFeedback())
-                    Toggle("海报", isOn: media.poster.withHapticFeedback())
-                    Toggle("背景图", isOn: media.fanart.withHapticFeedback())
-                    Toggle("透明 Logo", isOn: media.logo.withHapticFeedback())
+                    Toggle("NFO", isOn: media.nfo)
+                    Toggle("海报", isOn: media.poster)
+                    Toggle("背景图", isOn: media.fanart)
+                    Toggle("透明 Logo", isOn: media.logo)
                 } header: {
                     Text("作品素材")
                 } footer: {
@@ -574,9 +569,9 @@ struct FilmPolicyScreen: View {
                 }
                 if isTv {
                     Section("季与分集素材") {
-                        Toggle("季海报", isOn: policies.seasonPoster.withHapticFeedback())
-                        Toggle("单集 NFO", isOn: policies.episodeNfo.withHapticFeedback())
-                        Toggle("单集缩略图", isOn: policies.episodeThumb.withHapticFeedback())
+                        Toggle("季海报", isOn: policies.seasonPoster)
+                        Toggle("单集 NFO", isOn: policies.episodeNfo)
+                        Toggle("单集缩略图", isOn: policies.episodeThumb)
                     }
                 }
             }
@@ -603,7 +598,6 @@ struct FilmPolicyScreen: View {
         }
         .confirmationDialog("恢复本计划默认", isPresented: $showRestoreConfirmation, titleVisibility: .visible) {
             Button("恢复默认", role: .destructive) {
-                AppHaptics.play()
                 apply(FilmOverride())
             }
         } message: {
@@ -813,5 +807,195 @@ public struct NfoFieldsSheet: View {
             .clipShape(RoundedRectangle(cornerRadius: 12))
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// A two-page viewport inside the scrolling policy form.
+private struct PolicyMediaPager<Page: View>: View {
+    @Binding var isTV: Bool
+    let tvFirst: Bool
+    @ViewBuilder let page: (Bool) -> Page
+    @Environment(\.layoutDirection) private var direction
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var card
+    @State private var trackBottom: CGFloat = 0
+    @State private var width: CGFloat = 0
+    @State private var heights: [Bool: CGFloat] = [:]
+    @State private var dragProgress: CGFloat?
+
+    init(isTV: Binding<Bool>, tvFirst: Bool, @ViewBuilder page: @escaping (Bool) -> Page) {
+        self.tvFirst = tvFirst
+        _isTV = isTV
+        self.page = page
+    }
+
+    private var pageOrder: [Bool] { [tvFirst, !tvFirst] }
+    private func index(for tv: Bool) -> CGFloat { tv == tvFirst ? 0 : 1 }
+    private func tv(at position: CGFloat) -> Bool { position < 0.5 ? tvFirst : !tvFirst }
+    private var progress: CGFloat { dragProgress ?? index(for: isTV) }
+    private var sign: CGFloat { direction == .leftToRight ? 1 : -1 }
+
+    private var pageHeight: CGFloat? {
+        guard let first = heights[tvFirst], let second = heights[!tvFirst] else { return nil }
+        return first + (second - first) * progress
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            typeControl
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(card)).maxY } action: { trackBottom = $0 }
+            Divider()
+            ZStack(alignment: .top) {
+                ForEach(pageOrder, id: \.self) { tv in
+                    page(tv)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { heights[tv] = $0 }
+                        .clipped()
+                        .offset(x: (index(for: tv) - progress) * width * sign)
+                        .opacity(width == 0 && tv != isTV ? 0 : 1)
+                        .allowsHitTesting(tv == isTV && dragProgress == nil)
+                        .accessibilityHidden(tv != isTV)
+                }
+            }
+            .frame(height: pageHeight, alignment: .top)
+            .clipped()
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .coordinateSpace(name: card)
+        .background {
+            PolicyMediaCardPan(nativeTrackBottom: AppSettings.shared.hapticsEnabled ? trackBottom : 0) { translation, velocity, startY, state in
+                guard width > 0 else { return }
+                let track = startY <= trackBottom
+                let factor = (track ? 2 : -1) * sign / width
+                let position = index(for: isTV) + translation * factor
+                switch state {
+                case .began, .changed:
+                    dragProgress = min(1, max(0, position))
+                case .ended:
+                    settle(onTV: tv(at: position + velocity * factor * 0.12))
+                default:
+                    settle(onTV: isTV)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var typeControl: some View {
+        if AppSettings.shared.hapticsEnabled {
+            Picker("媒体类型", selection: Binding(
+                get: { tv(at: progress) },
+                set: { settle(onTV: $0, nativeControl: true) }
+            )) {
+                ForEach(pageOrder, id: \.self) { tv in
+                    Text(tv ? "剧集" : "电影").tag(tv)
+                }
+            }
+            .pickerStyle(.segmented)
+        } else {
+            HStack(spacing: 0) {
+                ForEach(pageOrder, id: \.self) { tv in
+                    Button {
+                        settle(onTV: tv)
+                    } label: {
+                        Text(tv ? "剧集" : "电影")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, minHeight: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(tv == isTV ? .isSelected : [])
+                }
+            }
+            .background {
+                QuietSegmentIndicator(progress: progress, count: 2, rtl: direction == .rightToLeft)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+        }
+    }
+
+    private func settle(onTV tv: Bool, nativeControl: Bool = false) {
+        if tv != isTV && !nativeControl { AppHaptics.selectionChanged() }
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.30)) {
+            dragProgress = nil
+            isTV = tv
+        }
+    }
+}
+
+/// The form gets vertical pans. Its ancestor policy pager waits for a horizontal
+/// pan that began inside this card, including an outward swipe on the end page.
+private struct PolicyMediaCardPan: UIViewRepresentable {
+    typealias Handler = (CGFloat, CGFloat, CGFloat, UIGestureRecognizer.State) -> Void
+    let nativeTrackBottom: CGFloat
+    let update: Handler
+
+    func makeUIView(context: Context) -> Marker {
+        let marker = Marker()
+        marker.isUserInteractionEnabled = false
+        marker.nativeTrackBottom = nativeTrackBottom
+        marker.update = update
+        return marker
+    }
+
+    func updateUIView(_ marker: Marker, context: Context) {
+        marker.nativeTrackBottom = nativeTrackBottom
+        marker.update = update
+    }
+    static func dismantleUIView(_ marker: Marker, coordinator: ()) { marker.detach() }
+
+    final class Marker: UIView, UIGestureRecognizerDelegate {
+        var nativeTrackBottom: CGFloat = 0
+        var update: Handler?
+        private var startY: CGFloat = 0
+        private lazy var pan: UIPanGestureRecognizer = {
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(moved(_:)))
+            pan.maximumNumberOfTouches = 1
+            pan.delegate = self
+            return pan
+        }()
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            detach()
+            guard window != nil else { return }
+            var ancestor = superview
+            while let view = ancestor {
+                if let scroll = view as? UIScrollView {
+                    scroll.addGestureRecognizer(pan)
+                    return
+                }
+                ancestor = view.superview
+            }
+        }
+
+        func detach() { pan.view?.removeGestureRecognizer(pan) }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            let point = touch.location(in: self)
+            guard bounds.contains(point), point.y >= nativeTrackBottom else { return false }
+            startY = point.y
+            return true
+        }
+
+        override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            let v = pan.velocity(in: self)
+            return abs(v.x) > abs(v.y)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            guard let scroll = other.view as? UIScrollView, other === scroll.panGestureRecognizer else { return false }
+            return isDescendant(of: scroll)
+        }
+
+        @objc private func moved(_ sender: UIPanGestureRecognizer) {
+            update?(sender.translation(in: self).x, sender.velocity(in: self).x, startY, sender.state)
+        }
     }
 }

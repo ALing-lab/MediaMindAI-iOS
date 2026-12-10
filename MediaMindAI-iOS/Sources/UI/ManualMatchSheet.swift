@@ -179,11 +179,7 @@ public struct ManualMatchSheet: View {
             VStack(spacing: 0) {
                 // 顶部类型切换 + 搜索栏
                 VStack(spacing: 10) {
-                    Picker("类型", selection: $kind.withHapticFeedback()) {
-                        Text("剧集 / 综艺").tag("tv")
-                        Text("电影").tag("movie")
-                    }
-                    .pickerStyle(.segmented)
+                    SettingSegments("类型", selection: $kind, values: ["tv", "movie"]) { $0 == "tv" ? "剧集 / 综艺" : "电影" }
                     .disabled(busy || applying)
                     .onChange(of: kind) { _, _ in clearSearchResults() }
 
@@ -203,7 +199,6 @@ public struct ManualMatchSheet: View {
                         .disabled(busy || applying)
 
                         Button {
-                            AppHaptics.play()
                             Task { await runSearch() }
                         } label: {
                             HStack(spacing: 4) {
@@ -410,7 +405,6 @@ public struct ManualMatchSheet: View {
             if kind == "movie" && !grp.files.isEmpty {
                 let isExpanded = expandedMovieGroups.contains(grp.key)
                 Button {
-                    AppHaptics.play()
                     withAnimation(.easeInOut(duration: 0.2)) {
                         if isExpanded {
                             expandedMovieGroups.remove(grp.key)

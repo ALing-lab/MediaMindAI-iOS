@@ -617,6 +617,53 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
         XCTAssertEqual(drive.renameCallsForTest, 0)
     }
 
+    func testSameNamedCloudArtworkIsCheckedBeforeAnyWrite() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let wal = ReversibleWalStore(storageURL: url)
+        let drive = InMemoryCloudDrive()
+        let tx = ReversibleTransaction(taskId: "artwork-check", drive: drive, wal: wal)
+        for name in ["poster.jpg", "season02-poster.jpg", "fanart.jpg", "clearlogo.png", "Show.S01E02.nfo"] {
+            let first = drive.seedFile(parentId: "0", name: name)
+            let written = try await tx.upload(action: "keep-" + name, parent: "0", name: name) {
+                XCTFail("已有素材应直接保留"); return Data()
+            }
+            XCTAssertFalse(written)
+            let second = drive.seedFile(parentId: "0", name: name)
+            for replace in [false, true] {
+                do {
+                    _ = try await tx.upload(action: "\(name)-\(replace)", parent: "0", name: name, replaceExisting: replace) {
+                        XCTFail("同名对象不唯一时不能准备写入"); return Data()
+                    }
+                    XCTFail("应拒绝歧义目标")
+                } catch {
+                    XCTAssertTrue(error.localizedDescription.contains("多个同名"), error.localizedDescription)
+                }
+            }
+            XCTAssertEqual(drive.node(id: first)?.parentId, "0")
+            XCTAssertEqual(drive.node(id: second)?.parentId, "0")
+        }
+    }
+
+    func testFullScrapeBacksUpSingleExistingPosterBeforeUpdatingIt() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let wal = ReversibleWalStore(storageURL: url)
+        let drive = InMemoryCloudDrive()
+        let original = drive.seedFile(parentId: "0", name: "poster.jpg", size: 3, data: Data("old".utf8))
+        let tx = ReversibleTransaction(taskId: "poster-update", drive: drive, wal: wal)
+        let written = try await tx.upload(action: "poster", parent: "0", name: "poster.jpg", replaceExisting: true) {
+            Data("new".utf8)
+        }
+        XCTAssertTrue(written)
+        let backup = try XCTUnwrap(wal.find(taskId: "poster-update", actionId: "poster:backup"))
+        XCTAssertEqual(backup.state, "applied")
+        XCTAssertEqual(drive.node(id: original)?.parentId, backup.after?.parent)
+        XCTAssertEqual(drive.node(id: original)?.data, Data("old".utf8))
+        let current = try await drive.uniqueEntry(parentId: "0", name: "poster.jpg")
+        XCTAssertEqual(drive.node(id: try XCTUnwrap(current?.fileId))?.data, Data("new".utf8))
+    }
+
     func testOrdinaryUploadAndRenameUseThreeAndTwoDirectoryReads() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }

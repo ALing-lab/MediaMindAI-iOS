@@ -138,7 +138,7 @@ public struct CompletedTaskDetailScreen: View {
     }
 
     private var attemptSelector: some View {
-        Menu {
+        AppActionMenu {
             ForEach(attempts) { attempt in
                 Button {
                     selectedAttemptId = attempt.id
@@ -542,7 +542,6 @@ public struct CompletedTaskDetailScreen: View {
                     Spacer(minLength: 4)
 
                     Button("查看日志") {
-                        AppHaptics.play()
                         logRequest = TaskLogRequest(groupId: g.id, title: g.title.isEmpty ? g.folderName : g.title)
                     }
                     .font(.caption.weight(.medium))
@@ -615,7 +614,7 @@ public struct CompletedTaskDetailScreen: View {
                 } label: {
                     actionRowLabel(icon: "checklist", title: "查看逐条计划操作明细", tint: .primary)
                 }
-                .navigationTapFeedback()
+
                 .buttonStyle(.plain)
             }
 
@@ -734,7 +733,6 @@ public struct CompletedTaskDetailScreen: View {
             retryHint = ExecutionEngine.shared.lastStartError
             return
         }
-        AppHaptics.play(.strong)
         retryHint = "已提交 \(targetIds.count) 项未完成操作"
     }
 
@@ -761,7 +759,6 @@ public struct CompletedTaskDetailScreen: View {
                 request = try cancellation.request(taskId: taskId, accountId: accountId, undo: true,
                     acceptedUnverifiedAssetIds: control?.unverifiedAssetIds ?? [])
             }
-            AppHaptics.play(.strong)
             let result = await cancellation.apply(control: request, drive: drive)
             let summary = ExecutionEngine.rollbackSummary(runId: taskId)
             let legacy = ReversibleWalStore.shared.rows(taskId: taskId).isEmpty
@@ -906,7 +903,7 @@ private struct TaskExecutionLogSheet: View {
                         let isOn = selectedTab == tab
                         Button {
                             guard !isOn else { return }
-                            AppHaptics.play(.selection)
+                            AppHaptics.selectionChanged()
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 selectedTab = tab
                             }

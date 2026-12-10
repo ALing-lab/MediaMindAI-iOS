@@ -24,7 +24,6 @@ public struct TmdbSettingsView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                 Button("保存密钥") {
-                    AppHaptics.play()
                     KeychainStore.tmdbApiKey = apiKey
                     savedHint = true
                 }
@@ -47,14 +46,12 @@ public struct TmdbSettingsView: View {
 
                 HStack(spacing: 8) {
                     Button("api.tmdb.org（推荐）") {
-                        AppHaptics.play()
                         settings.tmdbApiBase = TmdbNetConfig.altApi
                     }
                     .buttonStyle(.bordered)
                     .font(.caption)
 
                     Button("api.themoviedb.org") {
-                        AppHaptics.play()
                         settings.tmdbApiBase = TmdbNetConfig.defaultApi
                     }
                     .buttonStyle(.bordered)
@@ -84,7 +81,7 @@ public struct TmdbSettingsView: View {
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                Toggle("官方图片不通时自动试公共镜像", isOn: $settings.tmdbPublicMirrors.withHapticFeedback())
+                Toggle("官方图片不通时自动试公共镜像", isOn: $settings.tmdbPublicMirrors)
             } header: {
                 Text("图片地址与镜像回退")
             } footer: {
@@ -116,7 +113,6 @@ public struct TmdbSettingsView: View {
 
             Section("连通性测试") {
                 Button {
-                    AppHaptics.play()
                     Task { await runApiTest() }
                 } label: {
                     HStack {
@@ -133,7 +129,6 @@ public struct TmdbSettingsView: View {
                 }
 
                 Button {
-                    AppHaptics.play()
                     Task { await runImageTest() }
                 } label: {
                     HStack {
@@ -213,7 +208,7 @@ public struct DiagnosticLogView: View {
         VStack(spacing: 0) {
             List {
             Section {
-                Toggle("开启 2 MB 滚动落盘日志（net.log）", isOn: $settings.netLogFileEnabled.withHapticFeedback())
+                Toggle("开启 2 MB 滚动落盘日志（net.log）", isOn: $settings.netLogFileEnabled)
                 if let last = activity.last, !last.isEmpty {
                     LabeledContent("最近活动", value: last)
                         .font(.caption)
@@ -233,11 +228,7 @@ public struct DiagnosticLogView: View {
             }
 
             Section {
-                Picker("筛选", selection: $onlyErrors.withHapticFeedback()) {
-                    Text("全部").tag(false)
-                    Text("仅错误").tag(true)
-                }
-                .pickerStyle(.segmented)
+                SettingSegments("筛选", selection: $onlyErrors, values: [false, true]) { $0 ? "仅错误" : "全部" }
 
                 if filteredEntries.isEmpty {
                     ContentUnavailableView("暂无匹配日志", systemImage: "doc.text", description: Text("网络请求与错误会自动记录并脱敏。"))
@@ -325,7 +316,6 @@ public struct StorageCacheView: View {
 
             Section("分项清理") {
                 Button("清除 TMDB 与图片缓存") {
-                    AppHaptics.play()
                     Task {
                         await TmdbClient.shared.clearCache()
                         await ArtworkFetcher.shared.clearMemoryCache()
@@ -336,7 +326,6 @@ public struct StorageCacheView: View {
                     }
                 }
                 Button("清除本地扫描计划与排队") {
-                    AppHaptics.play()
                     PlanAndTaskStore.shared.clearAllCache()
                     PlanStore.shared.reset()
                     TaskQueue.shared.clear()
@@ -344,7 +333,6 @@ public struct StorageCacheView: View {
                     statusHint = "已清理本地计划与任务队列"
                 }
                 Button("清空全部诊断日志", role: .destructive) {
-                    AppHaptics.play()
                     Task {
                         await NetLog.shared.clear()
                         CrashReporter.clear()
@@ -378,7 +366,7 @@ public struct HistoryManageView: View {
                         settings.rememberHistory = on
                         store.setEnabled(on)
                     }
-                ).withHapticFeedback())
+                ))
             } footer: {
                 Text("开启后，执行成功的作品目录会记住 TMDB 匹配身份，下次扫描直接复用并跳过已整理视频。")
             }
@@ -402,10 +390,9 @@ public struct HistoryManageView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .padding(.vertical, 2)
-                    }
-                    .onDelete { idxs in
-                        let ids = idxs.compactMap { store.runs.indices.contains($0) ? store.runs[$0].id : nil }
-                        for id in ids { store.deleteRun(id: id) }
+                        .swipeActions(allowsFullSwipe: settings.hapticsEnabled) {
+                            Button("删除", role: .destructive) { store.deleteRun(id: run.id) }
+                        }
                     }
                 }
             }
@@ -417,10 +404,9 @@ public struct HistoryManageView: View {
                             Text(rec.matchedTitle).font(.subheadline.weight(.medium))
                             Text("\(rec.folderName) · \(rec.actionCount) 项").font(.caption).foregroundStyle(.secondary)
                         }
-                    }
-                    .onDelete { idxs in
-                        let ids = idxs.compactMap { store.records.indices.contains($0) ? store.records[$0].id : nil }
-                        for id in ids { store.remove(id: id) }
+                        .swipeActions(allowsFullSwipe: settings.hapticsEnabled) {
+                            Button("删除", role: .destructive) { store.remove(id: rec.id) }
+                        }
                     }
                 }
             }
@@ -437,7 +423,6 @@ public struct HistoryManageView: View {
         }
         .confirmationDialog("清空全部历史记忆？", isPresented: $showClearConfirm, titleVisibility: .visible) {
             Button("确认清空", role: .destructive) {
-                AppHaptics.play()
                 store.clear()
                 PlanAndTaskStore.shared.clearOrganizedFolders()
             }
@@ -514,11 +499,11 @@ public struct AboutView: View {
                         .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 16))
                         VStack(spacing: 12) {
                             NavigationLink("开源许可与组件声明") { LicensesView().toolbarBackground(.automatic, for: .navigationBar) }
-                            .navigationTapFeedback()
+
                             NavigationLink("开源协议") { AboutLicenseView().toolbarBackground(.automatic, for: .navigationBar) }
-                            .navigationTapFeedback()
+
                             NavigationLink("隐私政策") { AboutPrivacyView().toolbarBackground(.automatic, for: .navigationBar) }
-                            .navigationTapFeedback()
+
                         }
                         .font(.footnote).foregroundStyle(.blue)
                     }
@@ -586,7 +571,6 @@ public struct AboutView: View {
         .alert("检查更新", isPresented: $showUpdate) {
             if let url = URL(string: release?.htmlUrl ?? UpdateChecker.releasesPageUrl) {
                 Button(release == nil ? "打开发布页" : "前往更新") {
-                    AppHaptics.play()
                     openURL(url)
                 }
             }
@@ -669,7 +653,7 @@ private struct AboutMonogram: View {
 private struct AboutLicenseView: View {
     var body: some View {
         ScrollView {
-            Text(license).font(.caption.monospaced()).textSelection(.enabled).padding()
+            Text(license).font(.caption.monospaced()).appCopyable(license).padding()
         }
         .softTopScrollEdge()
         .navigationTitle("开源协议").navigationBarTitleDisplayMode(.inline)

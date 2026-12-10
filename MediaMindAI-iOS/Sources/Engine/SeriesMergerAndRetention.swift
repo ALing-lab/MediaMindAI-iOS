@@ -313,39 +313,60 @@ public enum ConflictDetector {
             if action.op == "skip" {
                 // 已符合命名的文件仍占用原路径，其他文件改名或移入时需要检查它。
                 return action.enabled && !action.done && action.blocked == nil
-                    && action.fileId != nil && action.parentId != nil && action.oldName == action.newName
+                    && action.fileId?.isEmpty == false && action.parentId != nil && action.oldName == action.newName
             }
             return action.op != "delete" && PlanSelection.executable(action)
         }
-        let grouped = Dictionary(grouping: claims) { action -> String in
-            let parent = action.destRef ?? action.destParentId ?? action.parentId ?? "root"
-            return "\(parent)|\(action.newName.lowercased())"
+        struct Target: Hashable {
+            let directory: String
+            let isPlannedDirectory: Bool
+            let name: String
         }
-        return grouped.values.compactMap { list in
+        let grouped = Dictionary(grouping: claims) { action in
+            Target(directory: action.destRef ?? action.destParentId ?? action.parentId ?? "root",
+                   isPlannedDirectory: action.destRef != nil, name: action.newName.lowercased())
+        }
+        return grouped.compactMap { target, list -> Conflict? in
             guard list.count > 1, list.contains(where: { $0.op != "skip" }) else { return nil }
             let conflicting = list.filter { action in
                 list.contains { other in action.id != other.id && clash(action, other) }
             }
             guard let first = conflicting.first else { return nil }
-            return Conflict(parentId: first.destParentId ?? first.parentId ?? "root", targetName: first.newName,
-                actionIds: conflicting.map(\.id))
-        }
+            return Conflict(parentId: target.directory, targetName: first.newName, actionIds: conflicting.map(\.id))
+        }.sorted { ($0.targetName, $0.parentId) < ($1.targetName, $1.parentId) }
     }
 
     private static func clash(_ first: PlanAction, _ second: PlanAction) -> Bool {
-        if first.op == "skip" && second.op == "skip" { return false }
-        if let id = first.fileId, id == second.fileId { return false }
-        if first.op == "artwork" { return !followsEpisodeCompanion(first, second) }
-        if second.op == "artwork" { return !followsEpisodeCompanion(second, first) }
+        if let id = first.fileId, !id.isEmpty, id == second.fileId { return false }
+        if first.op == "artwork" { return !followsCompanion(first, second) }
+        if second.op == "artwork" { return !followsCompanion(second, first) }
         return true
     }
 
-    private static func followsEpisodeCompanion(_ asset: PlanAction, _ companion: PlanAction) -> Bool {
-        // 同集侧车先保留、改名或移动，上传阶段再依刮削策略保留或更新同一路径。
-        EpisodeAssets.isSidecar(asset) && companion.kind == "companion" && companion.fileId != nil
-            && asset.groupId == companion.groupId
-            && asset.season != nil && asset.season == companion.season
-            && asset.episode != nil && asset.episode == companion.episode
+    private static func followsCompanion(_ asset: PlanAction, _ source: PlanAction) -> Bool {
+        guard source.kind == "companion", source.fileId?.isEmpty == false,
+              ["skip", "rename", "move"].contains(source.op),
+              (asset.destRef ?? asset.destParentId ?? asset.parentId)?.isEmpty == false,
+              (source.destRef ?? source.destParentId ?? source.parentId)?.isEmpty == false,
+              !asset.groupId.isEmpty, asset.groupId == source.groupId else { return false }
+        if let tmdb = asset.tmdbId, let other = source.tmdbId, tmdb != other { return false }
+        if EpisodeAssets.isSidecar(asset) {
+            return asset.season != nil && asset.season == source.season
+                && asset.episode != nil && asset.episode == source.episode
+        }
+        guard asset.episode == nil, source.episode == nil else { return false }
+        if let season = source.season, season != asset.season { return false }
+        let name = asset.newName.lowercased()
+        switch asset.kind {
+        case "image":
+            let role = ExistingAssets.imageRole(of: name)
+            return role == "poster" || role == "background"
+        case "clearlogo": return ExistingAssets.imageRole(of: name) == "logo"
+        case "movie_nfo": return name == "movie.nfo"
+        case "tvshow_nfo": return name == "tvshow.nfo"
+        case "season_nfo": return name == "season.nfo" && asset.season != nil && asset.season == source.season
+        default: return false
+        }
     }
 }
 

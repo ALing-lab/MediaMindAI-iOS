@@ -375,7 +375,6 @@ public struct CloudTabView: View {
                 titleVisibility: .visible
             ) {
                 Button("删除账号", role: .destructive) {
-                    AppHaptics.play()
                     if let acct = deleteTarget {
                         store.remove(id: acct.id)
                         favorites.removeAll { $0.accountId == acct.id }
@@ -394,7 +393,6 @@ public struct CloudTabView: View {
             ) {
                 TextField("输入账号备注名（如：光鸭主号）", text: $renameDraft)
                 Button("保存") {
-                    AppHaptics.play()
                     if let acct = renameTarget {
                         let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !trimmed.isEmpty {
@@ -417,7 +415,6 @@ public struct CloudTabView: View {
     }
 
     private func open(account: DriveAccount, favorite: FavoriteCloudFolder?) {
-        AppHaptics.play(.soft)
         store.activeAccountId = account.id
         let request = CloudDirectoryRequest(account: account, favorite: favorite) {
             favorites = CloudFavoritesStore.load()
@@ -429,7 +426,7 @@ public struct CloudTabView: View {
         let selected = activeTab == tab
         return Button {
             guard !selected else { return }
-            AppHaptics.play(.selection)
+            AppHaptics.selectionChanged()
             withAnimation(.easeInOut(duration: 0.18)) {
                 activeTab = tab
             }
@@ -476,7 +473,7 @@ public struct CloudTabView: View {
                     }
                     .buttonStyle(.plain)
 
-                    Menu {
+                    AppActionMenu {
                         Button {
                             renameDraft = acct.label
                             renameTarget = acct
@@ -518,7 +515,6 @@ public struct CloudTabView: View {
 
             // 添加文件来源卡片
             Button {
-                AppHaptics.play(.soft)
                 showAddAccount = true
             } label: {
                 HStack(spacing: 14) {
@@ -604,7 +600,6 @@ public struct CloudTabView: View {
                             .buttonStyle(.plain)
 
                             Button {
-                                AppHaptics.play()
                                 favorites.removeAll { $0.id == fav.id }
                                 CloudFavoritesStore.save(favorites)
                             } label: {
@@ -757,7 +752,6 @@ private struct CloudDirectoryBrowserView: View {
                     Text(errorMsg).font(.footnote).foregroundStyle(MMTheme.redErr)
                     Spacer()
                     Button("重试") {
-                        AppHaptics.play()
                         Task { await loadCurrent() }
                     }
                         .font(.caption.weight(.medium))
@@ -788,16 +782,15 @@ private struct CloudDirectoryBrowserView: View {
             switch prompt {
             case .set(let target):
                 Button("设为归档目录") {
-                    if saveArchiveTarget(target) { AppHaptics.play(.strong) }
+                    saveArchiveTarget(target)
                 }
             case .clear(let target):
                 Button("清除", role: .destructive) {
-                    AppHaptics.play()
                     if archiveTarget == target { saveArchiveTarget(nil) }
                 }
             case .current(let target):
                 Button("设当前目录为归档目录") {
-                    if saveArchiveTarget(target) { AppHaptics.play(.strong) }
+                    saveArchiveTarget(target)
                 }
                     .disabled(target.isInDuplicateRetentionZone)
             case .openFailed, .unavailable, .restricted:
@@ -863,7 +856,7 @@ private struct CloudDirectoryBrowserView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     if pathStack.count > 3 {
-                        Menu {
+                        AppActionMenu {
                             ForEach(0..<(pathStack.count - 2), id: \.self) { index in
                                 Button(pathStack[index].name) { browse(Array(pathStack.prefix(index + 1))) }
                             }
@@ -913,7 +906,39 @@ private struct CloudDirectoryBrowserView: View {
         return entries.filter { !$0.isDir || $0.fileId != id }
     }
 
+    @Namespace private var listViewport
+    @State private var pulledPastRefreshThreshold = false
+
+    @ViewBuilder
     private var directoryList: some View {
+        if settings.hapticsEnabled {
+            directoryRows.refreshable { if !isOpeningArchive { await loadCurrent() } }
+        } else {
+            directoryRows
+                .coordinateSpace(name: listViewport)
+                .simultaneousGesture(DragGesture(minimumDistance: 12).onEnded { drag in
+                    defer { pulledPastRefreshThreshold = false }
+                    guard pulledPastRefreshThreshold, drag.translation.height > 50,
+                          drag.translation.height > abs(drag.translation.width),
+                          !loading, !isOpeningArchive else { return }
+                    Task { await loadCurrent() }
+                })
+        }
+    }
+
+    @ViewBuilder
+    private func refreshMarker<V: View>(_ view: V, first: Bool) -> some View {
+        if first && !settings.hapticsEnabled {
+            let space = listViewport
+            view.onGeometryChange(for: Bool.self) {
+                $0.frame(in: .named(space)).minY >= 50
+            } action: { pulledPastRefreshThreshold = $0 }
+        } else {
+            view
+        }
+    }
+
+    private var directoryRows: some View {
         List {
             if loading && visibleEntries.isEmpty {
                 ProgressView("正在读取目录…")
@@ -921,17 +946,14 @@ private struct CloudDirectoryBrowserView: View {
                     .padding(.vertical, 20)
                     .listRowSeparator(.hidden)
             } else if visibleEntries.isEmpty && errorMsg == nil {
-                ContentUnavailableView("空目录", systemImage: "folder")
+                refreshMarker(ContentUnavailableView("空目录", systemImage: "folder"), first: true)
                     .listRowSeparator(.hidden)
             } else {
                 ForEach(visibleEntries) { entry in
-                    if entry.isDir {
-                        folderRow(entry)
-                            .modifier(DirectoryRowLayout(leadingAxis: leadingIconAxis, trailingAxis: iconAxis))
-                    } else {
-                        entryLabel(entry)
-                            .modifier(DirectoryRowLayout(leadingAxis: leadingIconAxis, trailingAxis: iconAxis))
-                    }
+                    refreshMarker(Group {
+                        if entry.isDir { folderRow(entry) } else { entryLabel(entry) }
+                    }, first: entry.id == visibleEntries.first?.id)
+                    .modifier(DirectoryRowLayout(leadingAxis: leadingIconAxis, trailingAxis: iconAxis))
                 }
             }
         }
@@ -939,9 +961,6 @@ private struct CloudDirectoryBrowserView: View {
         .contentMargins(.horizontal, 0, for: .scrollContent)
         .contentMargins(.top, 0, for: .scrollContent)
         .scrollContentBackground(.hidden)
-        .refreshable {
-            if !isOpeningArchive { await loadCurrent() }
-        }
     }
 
     // 以系统工具栏最外侧按钮为基准，在两侧对称排列内容列。
@@ -1019,7 +1038,6 @@ private struct CloudDirectoryBrowserView: View {
                         return
                     }
                     archiveSelection.choose(target)
-                    AppHaptics.play(.strong)
                     close()
                 } else {
                     startScan()
@@ -1083,7 +1101,7 @@ private struct CloudDirectoryBrowserView: View {
 
             if let target = archiveTarget {
                 Divider().frame(height: 20)
-                Menu {
+                AppActionMenu {
                     if let usableArchiveTarget {
                         Button("打开归档目录", systemImage: "folder") { archiveOpenRequest = usableArchiveTarget }
                             .disabled(usableArchiveTarget.folderId == currentFolder.id)
@@ -1216,7 +1234,6 @@ private struct CloudDirectoryBrowserView: View {
         let restricted = archiveSelection != nil && archivePickerTarget(folder: entry).isInDuplicateRetentionZone
         return HStack(spacing: 0) {
             Button {
-                AppHaptics.play(.soft)
                 browse(pathStack + [.init(id: entry.fileId, name: entry.fileName)])
             } label: {
                 entryLabel(entry).contentShape(Rectangle())
@@ -1447,7 +1464,6 @@ private struct CloudDirectoryBrowserView: View {
         guard !picked.isEmpty else { return }
         selectedIds.removeAll()
         BackgroundScanManager.shared.startScan(account: account, roots: picked)
-        AppHaptics.play(.strong)
     }
 }
 
