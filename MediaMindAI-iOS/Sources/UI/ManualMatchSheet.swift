@@ -699,6 +699,7 @@ public struct EpisodeStrategySheet: View {
                         Button {
                             if option != picked {
                                 picked = option
+                                AppHaptics.selectionChanged()
                                 onConfirm(option)
                             }
                         } label: {
@@ -726,6 +727,7 @@ public struct EpisodeStrategySheet: View {
                 if !episodeGroups.isEmpty, let onSelectEpisodeGroup {
                     Section("剧集组（TMDB Episode Groups）") {
                         Button {
+                            if selectedEpisodeGroupId != nil { AppHaptics.selectionChanged() }
                             onSelectEpisodeGroup(nil)
                         } label: {
                             HStack {
@@ -740,6 +742,7 @@ public struct EpisodeStrategySheet: View {
 
                         ForEach(episodeGroups, id: \.id) { grp in
                             Button {
+                                if selectedEpisodeGroupId != grp.id { AppHaptics.selectionChanged() }
                                 onSelectEpisodeGroup(grp.id)
                             } label: {
                                 HStack {

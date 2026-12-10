@@ -415,6 +415,7 @@ public struct CloudTabView: View {
     }
 
     private func open(account: DriveAccount, favorite: FavoriteCloudFolder?) {
+        AppHaptics.navigationRowOpened()
         store.activeAccountId = account.id
         let request = CloudDirectoryRequest(account: account, favorite: favorite) {
             favorites = CloudFavoritesStore.load()
@@ -426,7 +427,7 @@ public struct CloudTabView: View {
         let selected = activeTab == tab
         return Button {
             guard !selected else { return }
-            AppHaptics.selectionChanged()
+            AppHaptics.segmentChanged()
             withAnimation(.easeInOut(duration: 0.18)) {
                 activeTab = tab
             }
@@ -515,6 +516,7 @@ public struct CloudTabView: View {
 
             // 添加文件来源卡片
             Button {
+                AppHaptics.navigationRowOpened()
                 showAddAccount = true
             } label: {
                 HStack(spacing: 14) {
@@ -652,6 +654,32 @@ public struct CloudTabView: View {
 
 // MARK: - 网盘目录浏览与扫描页（推入二级页）
 
+private struct DirectoryActionLabel: View, Animatable {
+    let idleTitle: String
+    let selectedTitle: String
+    let symbol: String
+    var progress: Double
+
+    var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    var body: some View {
+        // 同一份标签在接近透明时换字，连续反向勾选也沿当前伸缩进度返回。
+        let phase = min(1, max(0, progress))
+        let opacity = max(0, (abs(2 * phase - 1) - 0.08) / 0.92)
+        Label {
+            Text(verbatim: phase < 0.5 ? idleTitle : selectedTitle)
+        } icon: {
+            Image(systemName: symbol)
+        }
+        .contentTransition(.identity)
+        .transaction { $0.animation = nil }
+        .opacity(opacity)
+    }
+}
+
 private struct CloudDirectoryBrowserView: View {
     let account: DriveAccount
     let pathStack: [CloudFolderLocation]
@@ -669,6 +697,7 @@ private struct CloudDirectoryBrowserView: View {
     @State private var entries: [CloudEntry] = []
     @State private var visibleEntries: [CloudEntry] = []
     @State private var selectedIds: Set<String> = []
+    @State private var lastNonemptySelectionCount = 1
     @State private var loading = true
     @State private var errorMsg: String?
     @State private var loadEpoch = 0
@@ -676,6 +705,7 @@ private struct CloudDirectoryBrowserView: View {
     @State private var settings = AppSettings.shared
     @State private var archivePrompt: ArchivePrompt?
     @State private var archiveChoices: [ArchiveTargetDirectory] = []
+    @ScaledMetric(relativeTo: .body) private var archiveChoiceHeight: CGFloat = 44
     @State private var checkingFavorite = false
     @State private var favoriteCheck: Task<Void, Never>?
     @State private var refreshCenterX: CGFloat?
@@ -752,6 +782,7 @@ private struct CloudDirectoryBrowserView: View {
                     Text(errorMsg).font(.footnote).foregroundStyle(MMTheme.redErr)
                     Spacer()
                     Button("重试") {
+                        AppHaptics.selectionChanged()
                         Task { await loadCurrent() }
                     }
                         .font(.caption.weight(.medium))
@@ -858,7 +889,10 @@ private struct CloudDirectoryBrowserView: View {
                     if pathStack.count > 3 {
                         AppActionMenu {
                             ForEach(0..<(pathStack.count - 2), id: \.self) { index in
-                                Button(pathStack[index].name) { browse(Array(pathStack.prefix(index + 1))) }
+                                Button(pathStack[index].name) {
+                                    AppHaptics.navigationRowOpened()
+                                    browse(Array(pathStack.prefix(index + 1)))
+                                }
                             }
                         } label: {
                             Image(systemName: "ellipsis").frame(minWidth: 44, minHeight: 44)
@@ -873,6 +907,7 @@ private struct CloudDirectoryBrowserView: View {
                         } else {
                             Button {
                                 browse(Array(pathStack.prefix(idx + 1)))
+                                AppHaptics.navigationRowOpened()
                             } label: {
                                 Text(segment.name)
                                     .font(.caption.weight(.medium))
@@ -1012,8 +1047,10 @@ private struct CloudDirectoryBrowserView: View {
             target.map(picker.allows) == true
         } ?? !BackgroundScanManager.shared.isScanning
         let disabled = isOpeningArchive || loading || errorMsg != nil || !canPerformAction
-        let title = picking ? (selectedIds.isEmpty ? "选择当前目录" : "设为归档目录")
-                            : (selectedIds.isEmpty ? "扫描当前目录" : "扫描已选（\(selectedIds.count)）")
+        let hasSelection = !selectedIds.isEmpty
+        let count = hasSelection ? selectedIds.count : lastNonemptySelectionCount
+        let idleTitle = picking ? "选择当前目录" : "扫描当前目录"
+        let selectedTitle = picking ? "设为归档目录" : "扫描已选（\(count)）"
         return HStack(spacing: 8) {
             if !selectedIds.isEmpty {
                 Button {
@@ -1037,18 +1074,19 @@ private struct CloudDirectoryBrowserView: View {
                         archivePrompt = .unavailable("找不到对应的云盘账号")
                         return
                     }
+                    let previous = archiveTarget
                     archiveSelection.choose(target)
+                    archiveTargetFeedback(previous: previous)
                     close()
                 } else {
                     startScan()
                 }
             } label: {
-                Label(title, systemImage: picking ? "folder" : "viewfinder")
+                DirectoryActionLabel(idleTitle: idleTitle, selectedTitle: selectedTitle,
+                                     symbol: picking ? "folder" : "viewfinder",
+                                     progress: hasSelection ? 1 : 0)
                     .font(.subheadline.weight(.semibold))
                     .multilineTextAlignment(.center)
-                    // 标题立即替换；外层胶囊仍跟随工具栏的布局动画伸缩。
-                    .contentTransition(.identity)
-                    .transaction { $0.animation = nil }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .frame(maxWidth: .infinity, minHeight: 44)
@@ -1056,7 +1094,11 @@ private struct CloudDirectoryBrowserView: View {
                     .background(disabled ? Color(uiColor: .tertiarySystemFill) : MMTheme.accent, in: Capsule())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(Text(verbatim: hasSelection ? selectedTitle : idleTitle))
             .disabled(disabled)
+        }
+        .onChange(of: selectedIds.count) { _, count in
+            if count > 0 { lastNonemptySelectionCount = count }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 7)
@@ -1090,22 +1132,28 @@ private struct CloudDirectoryBrowserView: View {
 
     private var archiveShortcut: some View {
         HStack(spacing: 0) {
-            Button {
-                requestArchiveSetup()
-            } label: {
-                archiveLabel(text: selectedIds.isEmpty ? (usableArchiveTarget?.displayPath ?? "请选择一个文件夹设为归档目录") : "设为归档目录",
-                             title: "归档目录")
-            }
-            .buttonStyle(.plain)
-            .disabled(isOpeningArchive)
-
             if let target = archiveTarget {
+                Button {
+                    AppHaptics.navigationRowOpened()
+                    archiveOpenRequest = target
+                } label: {
+                    HStack(spacing: 0) {
+                        archiveLabel(text: target.displayPath, title: "归档目录")
+                        Image(systemName: "chevron.forward")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                            .padding(.trailing, 10)
+                            .accessibilityHidden(true)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("打开归档目录")
+                .accessibilityValue(target.displayPath)
+                .disabled(isOpeningArchive || target.isInDuplicateRetentionZone || target.folderId == currentFolder.id)
+
                 Divider().frame(height: 20)
                 AppActionMenu {
-                    if let usableArchiveTarget {
-                        Button("打开归档目录", systemImage: "folder") { archiveOpenRequest = usableArchiveTarget }
-                            .disabled(usableArchiveTarget.folderId == currentFolder.id)
-                    }
                     Button("更换归档目录", systemImage: "folder.badge.plus") {
                         requestArchiveSetup()
                     }
@@ -1124,39 +1172,57 @@ private struct CloudDirectoryBrowserView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("管理归档目录")
                 .disabled(isOpeningArchive)
+            } else {
+                Button {
+                    AppHaptics.navigationRowOpened()
+                    requestArchiveSetup()
+                } label: {
+                    archiveLabel(text: selectedIds.isEmpty ? "请选择一个文件夹设为归档目录" : "设为归档目录",
+                                 title: "归档目录")
+                }
+                .buttonStyle(.plain)
+                .disabled(isOpeningArchive)
             }
         }
         .popover(isPresented: Binding(get: { !archiveChoices.isEmpty }, set: { if !$0 { archiveChoices = [] } })) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("设置归档目录").font(.headline)
                 Text("此后「\(account.label)」的新计划将归档到").font(.subheadline).foregroundStyle(.secondary)
-                ScrollView {
-                    VStack(spacing: 0) {
-                        ForEach(archiveChoices, id: \.folderId) { choice in
-                            Button {
-                                saveArchiveTarget(choice)
-                                archiveChoices = []
-                            } label: {
-                                HStack {
-                                    Text(choice.displayPath.split(separator: "/").last.map(String.init) ?? choice.displayPath)
-                                    Spacer()
-                                    if choice.isInDuplicateRetentionZone { Image(systemName: "lock") }
-                                }
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
-                            }
-                            .disabled(choice.isInDuplicateRetentionZone)
-                            Divider()
-                        }
-                    }
+                if archiveChoices.count > 4 {
+                    ScrollView(.vertical) { archiveChoiceRows }
+                        .frame(height: max(44, archiveChoiceHeight) * 4)
+                } else {
+                    archiveChoiceRows
                 }
-                .frame(height: min(CGFloat(archiveChoices.count) * 46, 220))
                 Button("取消", role: .cancel) { archiveChoices = [] }
             }
             .padding()
             .frame(idealWidth: 300)
             .tint(MMTheme.accent)
             .presentationCompactAdaptation(.popover)
+        }
+    }
+
+    private var archiveChoiceRows: some View {
+        VStack(spacing: 0) {
+            ForEach(archiveChoices, id: \.folderId) { choice in
+                Button {
+                    saveArchiveTarget(choice)
+                    archiveChoices = []
+                } label: {
+                    HStack {
+                        Text(choice.displayPath.split(separator: "/").last.map(String.init) ?? choice.displayPath)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        if choice.isInDuplicateRetentionZone { Image(systemName: "lock") }
+                    }
+                    .frame(height: max(44, archiveChoiceHeight))
+                    .contentShape(Rectangle())
+                }
+                .disabled(choice.isInDuplicateRetentionZone)
+                .overlay(alignment: .bottom) { Divider().allowsHitTesting(false) }
+            }
         }
     }
 
@@ -1235,6 +1301,7 @@ private struct CloudDirectoryBrowserView: View {
         return HStack(spacing: 0) {
             Button {
                 browse(pathStack + [.init(id: entry.fileId, name: entry.fileName)])
+                AppHaptics.navigationRowOpened()
             } label: {
                 entryLabel(entry).contentShape(Rectangle())
             }
@@ -1370,8 +1437,19 @@ private struct CloudDirectoryBrowserView: View {
             archivePrompt = .restricted
             return false
         }
+        let previous = archiveTarget
         settings.setArchiveTarget(target, for: account.id)
+        archiveTargetFeedback(previous: previous)
         return true
+    }
+
+    private func archiveTargetFeedback(previous: ArchiveTargetDirectory?) {
+        guard archiveTarget != previous else { return }
+        if archiveTarget != nil {
+            AppHaptics.archiveDirectorySet()
+        } else {
+            AppHaptics.selectionChanged()
+        }
     }
 
     private func openArchiveTarget(_ target: ArchiveTargetDirectory) async {
@@ -1464,6 +1542,7 @@ private struct CloudDirectoryBrowserView: View {
         guard !picked.isEmpty else { return }
         selectedIds.removeAll()
         BackgroundScanManager.shared.startScan(account: account, roots: picked)
+        AppHaptics.selectionChanged()
     }
 }
 

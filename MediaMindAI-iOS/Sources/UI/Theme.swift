@@ -33,6 +33,7 @@ public enum MMTheme {
 @MainActor
 enum AppHaptics {
     private static let selection = UISelectionFeedbackGenerator()
+    private static let lightImpact = UIImpactFeedbackGenerator(style: .light)
     private static let tabImpact = UIImpactFeedbackGenerator(style: .medium)
 
     static func selectionChanged() {
@@ -40,9 +41,36 @@ enum AppHaptics {
         selection.selectionChanged()
     }
 
+    static func navigationRowOpened() {
+        guard AppSettings.shared.hapticsEnabled else { return }
+        lightImpact.impactOccurred(intensity: 0.55)
+    }
+
+    static func segmentChanged() {
+        guard AppSettings.shared.hapticsEnabled else { return }
+        lightImpact.impactOccurred(intensity: 0.70)
+    }
+
+    static func archiveDirectorySet() {
+        guard AppSettings.shared.hapticsEnabled else { return }
+        lightImpact.impactOccurred(intensity: 0.70)
+    }
+
     static func mainTabChanged() {
         guard AppSettings.shared.hapticsEnabled else { return }
         tabImpact.impactOccurred()
+    }
+}
+
+extension Binding where Value: Equatable {
+    /// Emit only for an actual user write through this control, preserving the animation transaction.
+    @MainActor
+    func withSelectionFeedback(_ feedback: @escaping @MainActor () -> Void) -> Binding<Value> {
+        Binding(get: { wrappedValue }, set: { value, transaction in
+            guard wrappedValue != value else { return }
+            self.transaction(transaction).wrappedValue = value
+            feedback()
+        })
     }
 }
 
@@ -113,6 +141,65 @@ private struct QuietSwitchFace: UIViewRepresentable {
     }
 }
 
+/// Handle a committed user selection directly at the native control. Updating
+/// selectedSegmentIndex to follow a page swipe does not send valueChanged.
+struct NativeSegments<Value: Hashable>: UIViewRepresentable {
+    let label: String
+    @Binding var selection: Value
+    let values: [Value]
+    let title: (Value) -> String
+
+    @MainActor
+    final class Coordinator {
+        var picker: NativeSegments
+
+        init(_ picker: NativeSegments) { self.picker = picker }
+
+        func selected(_ index: Int) {
+            guard picker.values.indices.contains(index) else { return }
+            let next = picker.values[index]
+            guard next != picker.selection else { return }
+            AppHaptics.segmentChanged()
+            picker.selection = next
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UISegmentedControl {
+        let control = UISegmentedControl(items: values.map(title))
+        control.addAction(UIAction { [weak control, coordinator = context.coordinator] _ in
+            guard let control else { return }
+            coordinator.selected(control.selectedSegmentIndex)
+        }, for: .valueChanged)
+        return control
+    }
+
+    func updateUIView(_ control: UISegmentedControl, context: Context) {
+        context.coordinator.picker = self
+        control.accessibilityLabel = label
+        control.isEnabled = context.environment.isEnabled
+        while control.numberOfSegments > values.count {
+            control.removeSegment(at: control.numberOfSegments - 1, animated: false)
+        }
+        for (index, value) in values.enumerated() {
+            let text = title(value)
+            if index >= control.numberOfSegments {
+                control.insertSegment(withTitle: text, at: index, animated: false)
+            } else if control.titleForSegment(at: index) != text {
+                control.setTitle(text, forSegmentAt: index)
+            }
+        }
+        let index = values.firstIndex(of: selection) ?? UISegmentedControl.noSegment
+        if control.selectedSegmentIndex != index { control.selectedSegmentIndex = index }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UISegmentedControl, context: Context) -> CGSize? {
+        let naturalSize = uiView.intrinsicContentSize
+        return CGSize(width: proposal.width ?? naturalSize.width, height: naturalSize.height)
+    }
+}
+
 struct SettingSegments<Value: Hashable>: View {
     let label: String
     @Binding var selection: Value
@@ -130,10 +217,7 @@ struct SettingSegments<Value: Hashable>: View {
 
     var body: some View {
         if AppSettings.shared.hapticsEnabled {
-            Picker(label, selection: $selection) {
-                ForEach(values, id: \.self) { Text(title($0)).tag($0) }
-            }
-            .pickerStyle(.segmented)
+            NativeSegments(label: label, selection: $selection, values: values, title: title)
         } else {
             MotionSegments(pages: values, selection: $selection, motion: motion, title: title)
                 .accessibilityLabel(label)
@@ -274,10 +358,7 @@ struct MotionSegments<Page: Hashable>: View {
 
     var body: some View {
         if let nativeLabel, AppSettings.shared.hapticsEnabled {
-            Picker(nativeLabel, selection: $selection) {
-                ForEach(pages, id: \.self) { Text(title($0)).tag($0) }
-            }
-            .pickerStyle(.segmented)
+            NativeSegments(label: nativeLabel, selection: $selection, values: pages, title: title)
         } else {
             track
         }
@@ -288,7 +369,7 @@ struct MotionSegments<Page: Hashable>: View {
             ForEach(pages, id: \.self) { page in
                 Button {
                     guard selection != page else { return }
-                    AppHaptics.selectionChanged()
+                    AppHaptics.segmentChanged()
                     withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) { selection = page }
                 } label: {
                     Text(title(page))
@@ -329,6 +410,7 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
     @Binding var selection: Page
     let initialHeight: CGFloat
     let motion: PageMotion
+    let shortPageViewport: CGFloat?
     var fixedHeight: CGFloat? = nil
     @Environment(\.layoutDirection) private var direction
     var didSettle: ((Page) -> Void)? = nil
@@ -346,12 +428,13 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
     @State private var alignedPage: Page?
 
     init(pages: [Page], selection: Binding<Page>, initialHeight: CGFloat, motion: PageMotion,
-         fixedHeight: CGFloat? = nil, didSettle: ((Page) -> Void)? = nil,
+         fixedHeight: CGFloat? = nil, shortPageViewport: CGFloat? = nil, didSettle: ((Page) -> Void)? = nil,
          didMeasure: ((Page, CGFloat) -> Void)? = nil, @ViewBuilder content: @escaping (Page) -> Content) {
         self.pages = pages
         self._selection = selection
         self.initialHeight = initialHeight
         self.motion = motion
+        self.shortPageViewport = shortPageViewport
         self.fixedHeight = fixedHeight
         self.didSettle = didSettle
         self.didMeasure = didMeasure
@@ -362,12 +445,21 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
         guard !scrubbing, (settledPage != nil || selection == page), requestedPage == nil || requestedPage == page else { return }
         requestedPage = nil
         if selection != page {
+            AppHaptics.segmentChanged()
             selection = page
-            AppHaptics.selectionChanged()
         }
         guard settledPage != page else { return }
         settledPage = page
         didSettle?(page)
+    }
+
+    private var pagerHeight: CGFloat {
+        if let fixedHeight { return fixedHeight }
+        let current = heights[settledPage ?? selection] ?? initialHeight
+        guard let shortPageViewport else { return current }
+        // Short pages share a viewport so sliding to an empty page cannot move its message vertically.
+        let tallestShortPage = pages.compactMap { heights[$0] }.filter { $0 <= shortPageViewport }.max() ?? 0
+        return max(current, tallestShortPage)
     }
 
     var body: some View {
@@ -398,6 +490,8 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
                                     if scrollPage == page { settle(page) }
                                 } else if alignedPage == page { alignedPage = nil }
                             }
+                            // Measure the intrinsic page first, then give both scroll targets the same top and height.
+                            .frame(height: shortPageViewport == nil ? nil : pagerHeight, alignment: .top)
                             .accessibilityHidden(selection != page)
                             .id(page)
                     }
@@ -408,7 +502,7 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
             .scrollIndicators(.hidden)
             .scrollTargetBehavior(.paging)
             .coordinateSpace(name: viewport)
-            .scrollPosition(id: $scrollPage, anchor: .leading)
+            .scrollPosition(id: $scrollPage, anchor: shortPageViewport == nil ? .leading : .topLeading)
             .onChange(of: scrollPage) { _, page in
                 if let page, alignedPage == page { settle(page) }
             }
@@ -417,7 +511,7 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
                 requestedPage = page
                 withAnimation(scrollPage == nil || reduceMotion ? nil : .smooth(duration: 0.28)) {
                     if scrollPage == page {
-                        reader.scrollTo(page, anchor: .leading)
+                        reader.scrollTo(page, anchor: shortPageViewport == nil ? .leading : .topLeading)
                     } else {
                         scrollPage = page
                     }
@@ -426,7 +520,7 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
             .simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { drag in
                 if abs(drag.translation.width) > abs(drag.translation.height) { requestedPage = nil }
             })
-            .frame(height: fixedHeight ?? heights[settledPage ?? selection] ?? initialHeight)
+            .frame(height: pagerHeight, alignment: .top)
             .onReceive(motion.commands) { command in
                 switch command {
                 case let .scrub(index):
@@ -441,7 +535,7 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
                     let page = pages[index]
                     requestedPage = page
                     withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) {
-                        reader.scrollTo(page, anchor: .leading)
+                        reader.scrollTo(page, anchor: shortPageViewport == nil ? .leading : .topLeading)
                     }
                     if alignedPage == page { settle(page) }
                 }
@@ -932,9 +1026,10 @@ struct AppContextActions<Actions: View>: ViewModifier {
     }
 }
 
-/// 整行接受点击或长按，原生菜单从当前值旁的箭头展开。
+/// 从行尾的当前值与箭头打开菜单。
 public struct OptionSheetPickerRow<Value: Hashable>: View {
     @State private var quietOptionsOpen = false
+    @State private var pendingQuietCommit: (() -> Void)?
     public let title: String
     @Binding public var selection: Value
     public let options: [(value: Value, label: String)]
@@ -950,49 +1045,50 @@ public struct OptionSheetPickerRow<Value: Hashable>: View {
         HStack {
             Text(title)
                 .foregroundStyle(.primary)
+                .accessibilityHidden(true)
             Spacer(minLength: 12)
-            HStack(spacing: 4) {
-                Text(currentLabel)
-                    .lineLimit(1)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption2.weight(.semibold))
-            }
-            .foregroundStyle(MMTheme.accent)
-        }
-        .padding(.horizontal, NativeOptionMenu.rowInset)
-        .frame(minHeight: 44)
-        .accessibilityHidden(true)
-        .overlay {
             if AppSettings.shared.hapticsEnabled {
-                NativeOptionMenu(title: title, currentLabel: currentLabel, menu: menu)
+                NativeOptionMenu(title: title, currentLabel: currentLabel) { button in
+                    options.map { option in
+                        UIAction(title: option.label, state: option.value == selection ? .on : .off) { [weak button] _ in
+                            guard selection != option.value else { return }
+                            AppHaptics.selectionChanged()
+                            button?.commitAfterDismissal { selection = option.value }
+                        }
+                    }
+                }
             } else {
                 Button { quietOptionsOpen = true } label: {
-                    Color.clear.contentShape(Rectangle())
+                    HStack(spacing: 4) {
+                        Text(currentLabel).lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down").font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(MMTheme.accent)
+                    .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(title)
                 .accessibilityValue(currentLabel)
                 .popover(isPresented: $quietOptionsOpen, attachmentAnchor: .point(.trailing)) {
                     QuietOptions(title: title, options: options, selected: selection) { value in
-                        selection = value
+                        if value != selection { pendingQuietCommit = { selection = value } }
                         quietOptionsOpen = false
                     }
                     .presentationCompactAdaptation(.popover)
+                    .onDisappear {
+                        let commit = pendingQuietCommit
+                        pendingQuietCommit = nil
+                        commit?()
+                    }
                 }
             }
         }
+        .padding(.horizontal, 20)
         .disabled(options.isEmpty)
         .listRowInsets(EdgeInsets())
     }
 
-    private var menu: UIMenu {
-        let items = options.map { option in
-            UIAction(title: option.label, state: option.value == selection ? .on : .off) { _ in
-                if selection != option.value { selection = option.value }
-            }
-        }
-        return UIMenu(title: title, children: items)
-    }
 }
 
 /// Short lists support sliding inside the open menu. Long lists keep native scrolling.
@@ -1076,14 +1172,59 @@ extension View {
 }
 
 private struct NativeOptionMenu: UIViewRepresentable {
-    static let rowInset: CGFloat = 20
     let title: String
     let currentLabel: String
-    let menu: UIMenu
+    let items: (MenuButton) -> [UIAction]
 
-    final class MenuButton: UIButton {
+    final class MenuButton: UIButton, UIGestureRecognizerDelegate {
+        var menuItems: ((MenuButton) -> [UIAction])?
+        private var menuIsVisible = false
+        private var pendingCommit: (() -> Void)?
+
+        func commitAfterDismissal(_ commit: @escaping () -> Void) {
+            if menuIsVisible { pendingCommit = commit } else { commit() }
+        }
+
+        override func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                             willDisplayMenuFor configuration: UIContextMenuConfiguration,
+                                             animator: UIContextMenuInteractionAnimating?) {
+            super.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: animator)
+            menuIsVisible = true
+        }
+
+        override func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                             willEndFor configuration: UIContextMenuConfiguration,
+                                             animator: UIContextMenuInteractionAnimating?) {
+            super.contextMenuInteraction(interaction, willEndFor: configuration, animator: animator)
+            let finish: () -> Void = {
+                self.menuIsVisible = false
+                let commit = self.pendingCommit
+                self.pendingCommit = nil
+                commit?()
+            }
+            if let animator { animator.addCompletion(finish) } else { finish() }
+        }
+
+        func observeMenuTap() {
+            let tap = UITapGestureRecognizer(target: self, action: #selector(didTapRow))
+            tap.cancelsTouchesInView = false
+            tap.delaysTouchesEnded = false
+            tap.delegate = self
+            addGestureRecognizer(tap)
+        }
+
+        @objc private func didTapRow() {
+            guard isEnabled, menu != nil else { return }
+            AppHaptics.navigationRowOpened()
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            true
+        }
+
         override func menuAttachmentPoint(for configuration: UIContextMenuConfiguration) -> CGPoint {
-            let inset = min(NativeOptionMenu.rowInset + 5, bounds.width / 2)
+            let inset = min(5, bounds.width / 2)
             let x = effectiveUserInterfaceLayoutDirection == .rightToLeft ? bounds.minX + inset : bounds.maxX - inset
             return CGPoint(x: x, y: bounds.midY)
         }
@@ -1091,18 +1232,40 @@ private struct NativeOptionMenu: UIViewRepresentable {
 
     func makeUIView(context: Context) -> MenuButton {
         let button = MenuButton(type: .custom)
+        var face = UIButton.Configuration.plain()
+        face.contentInsets = .zero
+        face.baseForegroundColor = UIColor(MMTheme.accent)
+        face.image = UIImage(systemName: "chevron.up.chevron.down",
+                             withConfiguration: UIImage.SymbolConfiguration(textStyle: .caption2, scale: .medium))
+        face.imagePlacement = .trailing
+        face.imagePadding = 4
+        face.titleLineBreakMode = .byTruncatingTail
+        button.configuration = face
+        button.contentHorizontalAlignment = .trailing
         button.showsMenuAsPrimaryAction = true
         button.preferredMenuElementOrder = .fixed
+        button.observeMenuTap()
         return button
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: MenuButton, context: Context) -> CGSize? {
-        guard let width = proposal.width, let height = proposal.height else { return nil }
-        return CGSize(width: width, height: height)
+        let natural = uiView.intrinsicContentSize
+        let width = max(44, natural.width)
+        return CGSize(width: min(width, proposal.width ?? width), height: max(44, natural.height))
     }
 
     func updateUIView(_ button: MenuButton, context: Context) {
-        button.menu = menu
+        button.menuItems = items
+        if button.configuration?.title != currentLabel {
+            button.configuration?.title = currentLabel
+        }
+        if button.menu?.title != title {
+            let options = UIDeferredMenuElement.uncached { [weak button] complete in
+                guard let button else { complete([]); return }
+                complete(button.menuItems?(button) ?? [])
+            }
+            button.menu = UIMenu(title: title, children: [options])
+        }
         button.isEnabled = context.environment.isEnabled
         button.accessibilityLabel = title
         button.accessibilityValue = currentLabel

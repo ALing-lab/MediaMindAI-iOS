@@ -225,6 +225,7 @@ public struct DefaultPolicyScreen: View {
                     } else {
                         destinationAccount = account
                     }
+                    AppHaptics.navigationRowOpened()
                 } label: {
                     HStack {
                         Text("归档目录").foregroundStyle(.primary)
@@ -307,7 +308,7 @@ public struct DefaultPolicyScreen: View {
             }
 
             Section {
-                PolicyMediaPager(isTV: $scrapeIsTv, tvFirst: true) { isTV in
+                PolicyMediaPager(isTV: $scrapeIsTv, tvFirst: true, reservesTallestPage: true) { isTV in
                     VStack(alignment: .leading, spacing: 10) {
                         artworkOptions(isTv: isTV)
                         if isTV {
@@ -360,6 +361,7 @@ public struct DefaultPolicyScreen: View {
 
     private func nfoFieldsButton(isEpisode: Bool, isTv: Bool) -> some View {
         Button {
+            AppHaptics.navigationRowOpened()
             nfoSheetIsEpisode = isEpisode
             nfoSheetTitle = (isEpisode ? "集" : (isTv ? "剧" : "电影")) + " NFO 基础信息设置"
         } label: {
@@ -386,7 +388,9 @@ public struct DefaultPolicyScreen: View {
             ForEach(EpisodeStrategy.allCases, id: \.self) { option in
                 let isSelected = currentPolicies.episodeStrategy == option.rawValue
                 Button {
+                    guard !isSelected else { return }
                     policiesBinding.wrappedValue.episodeStrategy = option.rawValue
+                    AppHaptics.selectionChanged()
                 } label: {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 4) {
@@ -810,20 +814,22 @@ public struct NfoFieldsSheet: View {
     }
 }
 
-/// A two-page viewport inside the scrolling policy form.
+/// One visible media page; forms can reserve the height of the larger option set.
 private struct PolicyMediaPager<Page: View>: View {
     @Binding var isTV: Bool
     let tvFirst: Bool
+    let reservesTallestPage: Bool
     @ViewBuilder let page: (Bool) -> Page
     @Environment(\.layoutDirection) private var direction
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var card
     @State private var trackBottom: CGFloat = 0
     @State private var width: CGFloat = 0
-    @State private var heights: [Bool: CGFloat] = [:]
     @State private var dragProgress: CGFloat?
 
-    init(isTV: Binding<Bool>, tvFirst: Bool, @ViewBuilder page: @escaping (Bool) -> Page) {
+    init(isTV: Binding<Bool>, tvFirst: Bool, reservesTallestPage: Bool = false,
+         @ViewBuilder page: @escaping (Bool) -> Page) {
+        self.reservesTallestPage = reservesTallestPage
         self.tvFirst = tvFirst
         _isTV = isTV
         self.page = page
@@ -835,39 +841,54 @@ private struct PolicyMediaPager<Page: View>: View {
     private var progress: CGFloat { dragProgress ?? index(for: isTV) }
     private var sign: CGFloat { direction == .leftToRight ? 1 : -1 }
 
-    private var pageHeight: CGFloat? {
-        guard let first = heights[tvFirst], let second = heights[!tvFirst] else { return nil }
-        return first + (second - first) * progress
+    // Keep the interactive movement within the card's horizontal inset.
+    private var dragOffset: CGFloat {
+        guard !reduceMotion, let dragProgress else { return 0 }
+        return (index(for: isTV) - dragProgress) * 16 * sign
     }
 
     var body: some View {
         VStack(spacing: 12) {
             typeControl
-            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(card)).maxY } action: { trackBottom = $0 }
+                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(card)).maxY } action: { trackBottom = $0 }
             Divider()
-            ZStack(alignment: .top) {
-                ForEach(pageOrder, id: \.self) { tv in
-                    page(tv)
+            ZStack(alignment: .topLeading) {
+                if reservesTallestPage {
+                    // This layout-only copy holds space at the same width and Dynamic Type size.
+                    page(!isTV)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { heights[tv] = $0 }
-                        .clipped()
-                        .offset(x: (index(for: tv) - progress) * width * sign)
-                        .opacity(width == 0 && tv != isTV ? 0 : 1)
-                        .allowsHitTesting(tv == isTV && dragProgress == nil)
-                        .accessibilityHidden(tv != isTV)
+                        .hidden()
+                        .accessibilityHidden(true)
+                        .allowsHitTesting(false)
                 }
+                VStack(spacing: 0) {
+                    page(isTV)
+                        .id(isTV)
+                        .transition(.identity)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .keyframeAnimator(initialValue: CGFloat(1), trigger: isTV) { content, reveal in
+                    let edge: CGFloat = isTV == tvFirst ? -1 : 1
+                    content
+                        .opacity(reduceMotion ? 1 : 0.65 + 0.35 * Double(reveal))
+                        .offset(x: dragOffset + (reduceMotion ? 0 : (1 - reveal) * 16 * edge * sign))
+                } keyframes: { _ in
+                    MoveKeyframe(CGFloat.zero)
+                    CubicKeyframe(CGFloat(1), duration: 0.24)
+                }
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(height: pageHeight, alignment: .top)
-            .clipped()
+            .allowsHitTesting(dragProgress == nil)
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .coordinateSpace(name: card)
+        .onDisappear { dragProgress = nil }
         .background {
             PolicyMediaCardPan(nativeTrackBottom: AppSettings.shared.hapticsEnabled ? trackBottom : 0) { translation, velocity, startY, state in
-                guard width > 0 else { return }
+                guard width > 0 else { dragProgress = nil; return }
                 let track = startY <= trackBottom
                 let factor = (track ? 2 : -1) * sign / width
                 let position = index(for: isTV) + translation * factor
@@ -885,15 +906,8 @@ private struct PolicyMediaPager<Page: View>: View {
 
     @ViewBuilder private var typeControl: some View {
         if AppSettings.shared.hapticsEnabled {
-            Picker("媒体类型", selection: Binding(
-                get: { tv(at: progress) },
-                set: { settle(onTV: $0, nativeControl: true) }
-            )) {
-                ForEach(pageOrder, id: \.self) { tv in
-                    Text(tv ? "剧集" : "电影").tag(tv)
-                }
-            }
-            .pickerStyle(.segmented)
+            NativeSegments(label: "媒体类型", selection: Binding(get: { isTV }, set: applySelection),
+                           values: pageOrder) { $0 ? "剧集" : "电影" }
         } else {
             HStack(spacing: 0) {
                 ForEach(pageOrder, id: \.self) { tv in
@@ -919,8 +933,12 @@ private struct PolicyMediaPager<Page: View>: View {
         }
     }
 
-    private func settle(onTV tv: Bool, nativeControl: Bool = false) {
-        if tv != isTV && !nativeControl { AppHaptics.selectionChanged() }
+    private func settle(onTV tv: Bool) {
+        if tv != isTV { AppHaptics.segmentChanged() }
+        applySelection(tv)
+    }
+
+    private func applySelection(_ tv: Bool) {
         withAnimation(reduceMotion ? nil : .smooth(duration: 0.30)) {
             dragProgress = nil
             isTV = tv

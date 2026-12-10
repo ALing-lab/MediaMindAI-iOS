@@ -343,7 +343,7 @@ public struct MediaDetailView: View {
                         ForEach(Array(pageList.enumerated()), id: \.element.id) { idx, item in
                             Button {
                                 guard idx != safeIndex else { return }
-                                AppHaptics.selectionChanged()
+                                AppHaptics.segmentChanged()
                                 pageSlideForward = idx > safeIndex
                                 withAnimation(.easeInOut(duration: 0.28)) {
                                     currentPageIndex = idx
@@ -433,13 +433,13 @@ public struct MediaDetailView: View {
                         let dy = value.translation.height
                         guard abs(dx) > abs(dy) * 1.4, abs(dx) > 44 else { return }
                         if dx < 0, safeIndex + 1 < pageList.count {
-                            AppHaptics.selectionChanged()
+                            AppHaptics.segmentChanged()
                             pageSlideForward = true
                             withAnimation(.easeInOut(duration: 0.28)) {
                                 currentPageIndex = safeIndex + 1
                             }
                         } else if dx > 0, safeIndex > 0 {
-                            AppHaptics.selectionChanged()
+                            AppHaptics.segmentChanged()
                             pageSlideForward = false
                             withAnimation(.easeInOut(duration: 0.28)) {
                                 currentPageIndex = safeIndex - 1

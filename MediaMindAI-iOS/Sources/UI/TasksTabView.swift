@@ -102,21 +102,19 @@ public struct TasksTabView: View {
 
     private var taskPageContent: some View {
         let pendingChecks = JournalReconciler.pendingTasks(journal: journal.uncertainRows(), wal: ReversibleWalStore.shared.uncertainRecords())
+        let availableHeight = max(1, viewportHeight - pickerHeight)
         return ScrollView {
-            LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
-                Section {
-                    InlineSegmentedPager(pages: TaskFilterTab.allCases, selection: $selectedTab,
-                                         initialHeight: max(1, viewportHeight - pickerHeight), motion: taskMotion) { tab in
-                        taskPageRows(for: tab, pendingChecks: pendingChecks)
-                    }
-                    .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-                } header: {
-                    taskStatusPicker
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pickerHeight = $0 }
-                }
+            InlineSegmentedPager(pages: TaskFilterTab.allCases, selection: $selectedTab,
+                                 initialHeight: availableHeight, motion: taskMotion,
+                                 shortPageViewport: availableHeight) { tab in
+                taskPageRows(for: tab, pendingChecks: pendingChecks)
             }
         }
         .scrollBounceBehavior(.always, axes: .vertical)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            taskStatusPicker
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pickerHeight = $0 }
+        }
         .onGeometryChange(for: CGFloat.self) { geometry in
             max(0, geometry.size.height - geometry.safeAreaInsets.top - geometry.safeAreaInsets.bottom)
         } action: { viewportHeight = $0 }

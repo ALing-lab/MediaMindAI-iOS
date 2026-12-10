@@ -50,8 +50,6 @@ public struct PreviewTabView: View {
     @State private var batchScrapeEdit: BatchScrapeEdit?
     @State private var batchScrapeNotice: String?
     @State private var showingNamingConflicts = false
-    @State private var changeReviewError: String?
-    @State private var changeSummary: ExecutionChangeSummary?
     @State private var showRenameScope = false
     @State private var renameScopeError: String?
     @State private var batchSelectedManualIds: Set<String> = []
@@ -77,7 +75,7 @@ public struct PreviewTabView: View {
                 let actionsByGroup = Dictionary(grouping: plan.actions.filter { !submitted.contains($0.id) }, by: \.groupId)
                 let moviePreviews = PreviewVersions.moviePreviews(plan: plan, actionsByGroup: actionsByGroup)
                 let categories = manualTab ? [] : readyGroups.map(\.title)
-                let visibleIds = Set((manualTab ? manualSections : readySections).flatMap { $0.groups.map(\.id) })
+                let visibleReadyIds = Set(readySections.flatMap { $0.groups.map(\.id) })
                 let settings = AppSettings.shared
                 let archiveCleared = plan.archiveTargetWasCleared(settings.archiveTargets[plan.accountId])
                 let archiveConfigured = settings.policies(for: plan.accountId).hasArchiveTarget(for: plan.accountId)
@@ -87,8 +85,11 @@ public struct PreviewTabView: View {
                             previewHeader
                                 .id(PreviewScrollAnchor.top)
                                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { resultHeaderHeight = $0 }
-                            InlineSegmentedPager(pages: [false, true], selection: $manualTab, initialHeight: 300, motion: resultMotion, didSettle: { settledManualTab = $0 },
-                                didMeasure: { resultHeights[$0] = $1 }) { isManual in
+                            InlineSegmentedPager(pages: [false, true], selection: $manualTab,
+                                                 initialHeight: 300, motion: resultMotion,
+                                                 shortPageViewport: max(1, resultViewport - resultHeaderHeight - 12),
+                                                 didSettle: { settledManualTab = $0 },
+                                                 didMeasure: { resultHeights[$0] = $1 }) { isManual in
                                 let sections = isManual ? manualSections : readySections
                                 LazyVStack(alignment: .leading, spacing: 12) {
                                     if !isManual, let categoryFilter {
@@ -138,7 +139,7 @@ public struct PreviewTabView: View {
                                 ) { requested in
                                     guard requested != manualTab else { return }
                                     capsuleReturnProgress = requested == settledManualTab ? nil : layout.progress
-                                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) { manualTab = requested }
+                                    manualTab = requested
                                 }
                                 .frame(width: layout.width)
                                 .position(x: geometry.size.width / 2, y: layout.centerY)
@@ -149,16 +150,18 @@ public struct PreviewTabView: View {
                     }
                     .onChange(of: categoryFilter) { _, _ in scroll.scrollTo(PreviewScrollAnchor.top, anchor: .top) }
                     .onChange(of: settledManualTab) { _, selected in
-                        guard let height = resultHeights[selected], height + resultHeaderHeight + 12 <= resultViewport + 1 else {
+                        guard let progress = capsuleReturnProgress, progress > 0,
+                              let height = resultHeights[selected], height + resultHeaderHeight + 12 <= resultViewport + 1 else {
                             capsuleReturnProgress = nil
                             return
                         }
-                        scroll.scrollTo(PreviewScrollAnchor.top, anchor: .top)
-                        guard let progress = capsuleReturnProgress, progress > 0, !reduceMotion else {
+                        guard !reduceMotion else {
+                            scroll.scrollTo(PreviewScrollAnchor.top, anchor: .top)
                             capsuleReturnProgress = nil
                             return
                         }
                         withAnimation(tabReturnAnimation, completionCriteria: .removed) {
+                            scroll.scrollTo(PreviewScrollAnchor.top, anchor: .top)
                             capsuleReturnProgress = 0
                         } completion: {
                             if manualTab == selected && capsuleReturnProgress == 0 {
@@ -173,7 +176,9 @@ public struct PreviewTabView: View {
                             searchKeyboardBar(categories: categories)
                         }
                         if !searchFocused {
-                            bottomActions(plan: plan, manual: manual, visibleIds: visibleIds)
+                            bottomActions(plan: plan, manual: manual, visibleIds: visibleReadyIds)
+                                .allowsHitTesting(manualTab == settledManualTab)
+                                .accessibilityHidden(manualTab != settledManualTab)
                         }
                     }
                 }
@@ -235,9 +240,6 @@ public struct PreviewTabView: View {
             }
             .sheet(isPresented: $showingNamingConflicts) {
                 if let plan = activePlan { NamingConflictDetails(plan: plan) }
-            }
-            .sheet(item: $changeSummary) { summary in
-                ExecutionChangeSheet(summary: summary)
             }
             .sheet(isPresented: $showRenameScope, onDismiss: { renameScopeError = nil }) {
                 renameScopeReview
@@ -432,6 +434,7 @@ public struct PreviewTabView: View {
     @ViewBuilder
     private func categoryFilterOptions(_ categories: [String]) -> some View {
         Button {
+            if categoryFilter != nil { AppHaptics.selectionChanged() }
             categoryFilter = nil
             endSearchEditing()
         } label: {
@@ -439,6 +442,7 @@ public struct PreviewTabView: View {
         }
         ForEach(categories, id: \.self) { category in
             Button {
+                if categoryFilter != category { AppHaptics.selectionChanged() }
                 categoryFilter = category
                 endSearchEditing()
             } label: {
@@ -622,7 +626,7 @@ public struct PreviewTabView: View {
 
     @ViewBuilder
     private func bottomActions(plan: ScrapePlan, manual: [PlanGroup], visibleIds: Set<String>) -> some View {
-        if manualTab && !batchSelectedManualIds.isEmpty {
+        if settledManualTab && !batchSelectedManualIds.isEmpty {
             HStack {
                 Text("已选 \(batchSelectedManualIds.count) 组待确认项").font(.subheadline).foregroundStyle(.secondary)
                 Spacer()
@@ -639,7 +643,7 @@ public struct PreviewTabView: View {
             }
             .padding()
             .background(.bar)
-        } else if !manualTab {
+        } else if !settledManualTab {
             let ids = Set(ExecutionEngine.executableActionIds(plan: plan)).subtracting(planStore.reservedActionIds(planId: plan.id))
             let selectedGroups = Set(plan.actions.filter { ids.contains($0.id) }.map(\.groupId))
                 .intersection(plan.groups.map(\.id))
@@ -652,36 +656,22 @@ public struct PreviewTabView: View {
             let isRunning = ExecutionEngine.shared.isRunning
             let actionTitle = isRunning ? "加入队列" : "立即执行"
             VStack(spacing: 5) {
-                if !ids.isEmpty {
+                if hiddenCount > 0 {
                     Button {
-                        do {
-                            changeSummary = try ExecutionEngine.shared.previewChanges(in: plan)
-                        } catch {
-                            changeReviewError = error.localizedDescription
-                        }
+                        categoryFilter = nil
+                        searchQuery = ""
                     } label: {
                         HStack {
-                            Label("本次变更", systemImage: "list.bullet.rectangle")
+                            Label("有 \(hiddenCount) 部已选作品被筛选隐藏", systemImage: "eye.slash")
                             Spacer()
-                            VStack(alignment: .trailing, spacing: 2) {
-                                Text("已选 \(ids.count) 项")
-                                if hiddenCount > 0 {
-                                    Text("含筛选隐藏的 \(hiddenCount) 部作品").font(.caption2)
-                                }
-                            }
-                            .foregroundStyle(.secondary)
-                            Image(systemName: "chevron.up").accessibilityHidden(true)
+                            Text("显示全部").foregroundStyle(MMTheme.accent)
                         }
                         .font(.footnote)
+                        .multilineTextAlignment(.leading)
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .alert("暂时无法列出本次变更", isPresented: Binding(
-                        get: { changeReviewError != nil }, set: { if !$0 { changeReviewError = nil } }
-                    )) {
-                        Button("好", role: .cancel) {}
-                    } message: { Text(changeReviewError ?? "") }
                 }
                 HStack(spacing: 10) {
                     AppActionMenu {
@@ -1349,7 +1339,7 @@ private struct PreviewStatusCapsule: View {
     private func tabButton(manual: Bool, title: String, shortTitle: String, count: Int) -> some View {
         let selected = manualSelected == manual
         return Button {
-            if !selected { AppHaptics.selectionChanged() }
+            if !selected { AppHaptics.segmentChanged() }
             onSelect(manual)
         } label: {
             ViewThatFits(in: .horizontal) {
@@ -1834,7 +1824,7 @@ private struct MediaGroupCardRow: View {
                             .foregroundStyle(MMTheme.accent)
                             .rotationEffect(.degrees(expanded ? 180 : 0))
                     }
-                    .frame(minHeight: 44)
+                    .frame(minHeight: group.kind == "tv" && !isManualMode ? 34 : 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -2048,6 +2038,8 @@ private struct MediaGroupCardRow: View {
                         : (version.items.count > 1 ? "\(version.label) · \(version.items.count) 个文件" : version.label)
                     let selected = version.id == current.id
                     Button {
+                        guard !selected else { return }
+                        AppHaptics.selectionChanged()
                         withAnimation(reduceMotion ? nil : .smooth(duration: 0.18)) { onSelect(version.id) }
                     } label: {
                         if selected { Label(optionTitle, systemImage: "checkmark") } else { Text(optionTitle) }
@@ -2109,99 +2101,6 @@ private struct MediaGroupCardRow: View {
             content
         }
     }
-}
-
-private struct ExecutionChangeSheet: View {
-    let summary: ExecutionChangeSummary
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var expandedWorks = Set<String?>()
-
-    init(summary: ExecutionChangeSummary) { self.summary = summary }
-
-    var body: some View {
-        NavigationStack {
-            List {
-                if !summary.conflicts.isEmpty {
-                    Section("需要检查的命名冲突") {
-                        ForEach(summary.conflicts) { conflict in
-                            Label(conflict.targetName, systemImage: "exclamationmark.triangle")
-                                .foregroundStyle(.orange)
-                        }
-                    }
-                }
-                ForEach(summary.works) { work in
-                    Section {
-                        if summary.works.count == 1 {
-                            workRows(work)
-                        } else {
-                            DisclosureGroup(isExpanded: Binding(
-                                get: { expandedWorks.contains(work.id) },
-                                set: { open in
-                                    if open {
-                                        expandedWorks.insert(work.id)
-                                    } else {
-                                        expandedWorks.remove(work.id)
-                                    }
-                                }
-                            )) {
-                                workRows(work)
-                            } label: {
-                                Text("\(work.title) · \(work.actions.count) 项")
-                            }
-                        }
-                    } header: {
-                        if summary.works.count == 1 { Text(work.title) }
-                    }
-                }
-            }
-            .navigationTitle("本次变更 · \(summary.operationCount) 项")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
-            }
-        }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-    }
-
-    @ViewBuilder
-    private func workRows(_ work: ExecutionChangeSummary.Work) -> some View {
-        ForEach(work.archivePaths, id: \.self) { path in
-            VStack(alignment: .leading, spacing: 4) {
-                Label("归档目录", systemImage: "folder").font(.caption).foregroundStyle(.secondary)
-                Text(verbatim: path).appCopyable(path)
-            }
-        }
-        ForEach(work.actions) { action in
-            VStack(alignment: .leading, spacing: 4) {
-                if summary.conflictingIds.contains(action.id) {
-                    Label("命名冲突", systemImage: "exclamationmark.triangle")
-                        .font(.caption).foregroundStyle(.orange)
-                }
-                if action.op == "rename" {
-                    Label(action.oldName, systemImage: "minus").foregroundStyle(.secondary)
-                        .accessibilityLabel("原名，\(action.oldName)")
-                    Label(action.newName, systemImage: "arrow.right").accessibilityLabel("新名，\(action.newName)")
-                } else if action.op == "move" {
-                    Text("移动 \(action.oldName.isEmpty ? action.newName : action.oldName)")
-                    if let target = action.destLabel ?? action.destParentId ?? action.destRef.flatMap({ summary.directoryNames[$0] }) {
-                        Label(target, systemImage: "arrow.turn.down.right").foregroundStyle(.secondary)
-                    }
-                } else if action.op == "delete" || action.op == "trash" {
-                    Text("清理 \(action.oldName)")
-                    Text("移入可恢复暂存目录").font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Text(ExecutionEngine.labelOf(action))
-                }
-                if action.op == "artwork" {
-                    Text(action.replaceExisting ? "允许更新已有素材" : "只补缺失素材")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-
 }
 
 private struct NamingConflictDetails: View {

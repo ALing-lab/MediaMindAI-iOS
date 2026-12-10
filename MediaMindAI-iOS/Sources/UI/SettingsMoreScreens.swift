@@ -5,6 +5,11 @@ import UIKit
 
 /// 1:1 复刻自 Android `TmdbNetScreen.kt`：完整 TMDB API Key (v3/v4)、双官方地址预设、明文 HTTP 安全提示、图片备用镜像、代理配置与 API/图片双连通测试。
 public struct TmdbSettingsView: View {
+    private enum Input: Hashable {
+        case apiKey, apiBase, language, imageBase, imageFallback, proxyHost, proxyPort
+    }
+
+    @FocusState private var activeInput: Input?
     @State private var settings = AppSettings.shared
     @State private var apiKey = KeychainStore.tmdbApiKey
     @State private var savedHint = false
@@ -21,9 +26,11 @@ public struct TmdbSettingsView: View {
         Form {
             Section {
                 SecureField("粘贴 TMDB API Key（v3 密钥或 v4 Bearer 令牌）", text: $apiKey)
+                    .focused($activeInput, equals: .apiKey)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                 Button("保存密钥") {
+                    AppHaptics.selectionChanged()
                     KeychainStore.tmdbApiKey = apiKey
                     savedHint = true
                 }
@@ -40,18 +47,21 @@ public struct TmdbSettingsView: View {
 
             Section {
                 TextField("API Base", text: $settings.tmdbApiBase)
+                    .focused($activeInput, equals: .apiBase)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
 
                 HStack(spacing: 8) {
                     Button("api.tmdb.org（推荐）") {
+                        AppHaptics.selectionChanged()
                         settings.tmdbApiBase = TmdbNetConfig.altApi
                     }
                     .buttonStyle(.bordered)
                     .font(.caption)
 
                     Button("api.themoviedb.org") {
+                        AppHaptics.selectionChanged()
                         settings.tmdbApiBase = TmdbNetConfig.defaultApi
                     }
                     .buttonStyle(.bordered)
@@ -65,6 +75,7 @@ public struct TmdbSettingsView: View {
                 }
 
                 TextField("语言（如 zh-CN）", text: $settings.tmdbLanguage)
+                    .focused($activeInput, equals: .language)
                     .textInputAutocapitalization(.never)
             } header: {
                 Text("API 接口地址")
@@ -74,10 +85,12 @@ public struct TmdbSettingsView: View {
 
             Section {
                 TextField("图片主地址（默认 image.tmdb.org）", text: $settings.tmdbImageBase)
+                    .focused($activeInput, equals: .imageBase)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                 TextField("图片备用镜像（可选，如 https://wsrv.nl/?url=）", text: $settings.tmdbImageFallback)
+                    .focused($activeInput, equals: .imageFallback)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -100,9 +113,11 @@ public struct TmdbSettingsView: View {
                 )
                 if settings.tmdbProxyType != "none" {
                     TextField("代理主机（如 127.0.0.1）", text: $settings.tmdbProxyHost)
+                        .focused($activeInput, equals: .proxyHost)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     TextField("代理端口（如 7890）", value: $settings.tmdbProxyPort, format: .number)
+                        .focused($activeInput, equals: .proxyPort)
                         .keyboardType(.numberPad)
                         .onChange(of: settings.tmdbProxyPort) { _, newVal in
                             if newVal < 0 { settings.tmdbProxyPort = 0 }
@@ -113,6 +128,7 @@ public struct TmdbSettingsView: View {
 
             Section("连通性测试") {
                 Button {
+                    AppHaptics.selectionChanged()
                     Task { await runApiTest() }
                 } label: {
                     HStack {
@@ -129,6 +145,7 @@ public struct TmdbSettingsView: View {
                 }
 
                 Button {
+                    AppHaptics.selectionChanged()
                     Task { await runImageTest() }
                 } label: {
                     HStack {
@@ -144,6 +161,9 @@ public struct TmdbSettingsView: View {
                         .foregroundStyle(imgTestOk ? MMTheme.greenOk : MMTheme.redErr)
                 }
             }
+        }
+        .onChange(of: activeInput) { _, field in
+            if field != nil { AppHaptics.navigationRowOpened() }
         }
         .softTopScrollEdge()
         .navigationTitle("TMDB 网络")

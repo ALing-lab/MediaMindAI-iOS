@@ -141,6 +141,7 @@ public struct CompletedTaskDetailScreen: View {
         AppActionMenu {
             ForEach(attempts) { attempt in
                 Button {
+                    if attempt.id != run.id { AppHaptics.selectionChanged() }
                     selectedAttemptId = attempt.id
                     logRequest = nil; retryHint = nil; rollbackHint = nil
                 } label: {
@@ -903,7 +904,7 @@ private struct TaskExecutionLogSheet: View {
                         let isOn = selectedTab == tab
                         Button {
                             guard !isOn else { return }
-                            AppHaptics.selectionChanged()
+                            AppHaptics.segmentChanged()
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 selectedTab = tab
                             }

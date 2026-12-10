@@ -11,7 +11,10 @@ private struct SettingsNavigationRow: View {
     let open: () -> Void
 
     var body: some View {
-        Button(action: open) {
+        Button {
+            AppHaptics.navigationRowOpened()
+            open()
+        } label: {
             HStack(spacing: 8) {
                 Text(title)
                     .foregroundStyle(.primary)
@@ -134,9 +137,12 @@ public struct SettingsTabView: View {
                 }
             }
 
-            Section {
-                Toggle("触感回馈", isOn: $settings.hapticsEnabled)
+            Section("交互") {
+                Toggle("触感回馈", isOn: $settings.hapticsEnabled.withSelectionFeedback(AppHaptics.selectionChanged))
                     .toggleStyle(QuietSwitchStyle())
+            }
+
+            Section {
                 settingsRow(.about, "关于")
             }
         }
@@ -650,7 +656,7 @@ private struct AiSettingsView: View {
                 Toggle("自动蒸馏本地规则（0ms 零消耗复用）", isOn: $settings.aiEnableRuleDistillation)
                 let budgetLabel = "单次扫盘 AI 预算上限：\(settings.aiMaxCallsPerScan) 次"
                 if settings.hapticsEnabled {
-                    Stepper(budgetLabel, value: $settings.aiMaxCallsPerScan, in: 1...200, step: 5)
+                    Stepper(budgetLabel, value: $settings.aiMaxCallsPerScan.withSelectionFeedback(AppHaptics.selectionChanged), in: 1...200, step: 5)
                 } else {
                     HStack {
                         Text(budgetLabel)
