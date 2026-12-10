@@ -25,12 +25,18 @@ public struct TasksTabView: View {
     @State private var viewportHeight: CGFloat = 0
     @State private var pickerHeight: CGFloat = 0
     @State private var pageHeights: [TaskFilterTab: CGFloat] = [:]
+    @State private var settledTab: TaskFilterTab = .active
+    @State private var taskMotion = PageMotion()
     @State private var selectedTab: TaskFilterTab = .active
     @State private var engine = ExecutionEngine.shared
     @State private var store = PlanAndTaskStore.shared
     @State private var queue = TaskQueue.shared
     @State private var journal = OperationJournal.shared
-    @State private var reconcileHint: String?
+    @State private var reconciliationNotice: (text: String, symbol: String)?
+    private var reconcileHint: String? {
+        get { reconciliationNotice?.text }
+        nonmutating set { reconciliationNotice = newValue.map { ($0, "info.circle.fill") } }
+    }
     @State private var reconcilingTaskIds: Set<String> = []
     @State private var pendingReconcileReasons: [String: String] = [:]
     @State private var keepUploadChoice: ReversibleWalRecord?
@@ -95,19 +101,16 @@ public struct TasksTabView: View {
     }
 
     private var taskStatusPicker: some View {
-        Picker("任务状态", selection: $selectedTab.withHapticFeedback().animation(reduceMotion ? nil : .smooth(duration: 0.28))) {
-            Text(activeCount > 0 ? "进行中 (\(activeCount))" : "进行中").tag(TaskFilterTab.active)
-            Text("已完成").tag(TaskFilterTab.completed)
+        MotionSegments(pages: TaskFilterTab.allCases, selection: $selectedTab, motion: taskMotion) { tab in
+            tab == .completed ? "已完成" : (activeCount > 0 ? "进行中 (\(activeCount))" : "进行中")
         }
-        .pickerStyle(.segmented)
-        .background(.regularMaterial, in: Capsule())
         .padding(.horizontal, 16)
         .padding(.top, 8)
         .padding(.bottom, 10)
     }
 
     private var measuredPage: PageMeasurement? {
-        pageHeights[selectedTab].map { PageMeasurement(tab: selectedTab, height: $0 + pickerHeight) }
+        pageHeights[settledTab].map { PageMeasurement(tab: settledTab, height: $0 + pickerHeight) }
     }
 
     private var pageFits: Bool {
@@ -127,7 +130,7 @@ public struct TasksTabView: View {
                         Section {
                             InlineSegmentedPager(pages: TaskFilterTab.allCases, selection: $selectedTab,
                                 initialHeight: max(1, viewportHeight - pickerHeight),
-                                didMeasure: { pageHeights[$0] = $1 }) { tab in
+                                motion: taskMotion, didSettle: { settledTab = $0 }, didMeasure: { pageHeights[$0] = $1 }) { tab in
                                 taskPageRows(for: tab, pendingChecks: pendingChecks)
                             }
                         } header: {
@@ -196,7 +199,8 @@ public struct TasksTabView: View {
 
                 if let reconcileHint {
                     HStack(spacing: 8) {
-                        Image(systemName: "info.circle.fill").foregroundStyle(MMTheme.accent)
+                        Image(systemName: reconciliationNotice?.symbol ?? "info.circle.fill")
+                            .foregroundStyle(MMTheme.accent)
                         Text(reconcileHint).font(.footnote)
                         Spacer()
                         Button("关闭") { self.reconcileHint = nil }
@@ -214,7 +218,7 @@ public struct TasksTabView: View {
                 if tab == .active {
                     activeTabContent
                 } else {
-                    completedTabContent
+                    completedTabContent(pendingChecks: pendingChecks)
                 }
             }
             .padding(.horizontal, 16)
@@ -268,8 +272,17 @@ public struct TasksTabView: View {
             Task { await runReconcile(taskId: taskId) }
         } label: {
             HStack(spacing: 6) {
-                if busy { ProgressView().controlSize(.small) }
-                Text(busy ? busyTitle : title).font(.caption.weight(.semibold))
+                ZStack {
+                    if busy { ProgressView().controlSize(.small) }
+                    else { Image(systemName: pendingReconcileReasons[taskId] == nil ? "arrow.clockwise" : "clock") }
+                }
+                .frame(width: 16)
+                ZStack {
+                    Text(title).hidden()
+                    Text(busyTitle).hidden()
+                    Text(busy ? busyTitle : title)
+                }
+                .font(.caption.weight(.semibold))
             }
             .padding(.horizontal, 14).padding(.vertical, 8)
             .foregroundStyle(.white)
@@ -518,7 +531,7 @@ public struct TasksTabView: View {
     // MARK: - 已完成标签页
 
     @ViewBuilder
-    private var completedTabContent: some View {
+    private func completedTabContent(pendingChecks: [JournalReconciler.PendingTask]) -> some View {
         if completedRuns.isEmpty {
             ContentUnavailableView(
                 "暂无已完成任务",
@@ -527,8 +540,9 @@ public struct TasksTabView: View {
             )
             .padding(.top, 48)
         } else {
+            let counts = Dictionary(uniqueKeysWithValues: pendingChecks.map { ($0.id, $0.actionCount) })
             ForEach(completedRuns) { run in
-                completedTaskCard(run)
+                completedTaskCard(run, pendingCount: counts[run.id] ?? 0)
             }
         }
     }
@@ -633,11 +647,14 @@ public struct TasksTabView: View {
                         .lineLimit(1)
                     Spacer()
                     Text("\(run.completed)/\(run.total)")
+                        .contentTransition(reduceMotion ? .identity : .numericText(value: Double(run.completed)))
+                        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: run.completed)
                         .font(.caption.monospacedDigit().weight(.semibold))
                         .foregroundStyle(MMTheme.accent)
                 }
                 ProgressView(value: Double(run.completed), total: Double(max(1, run.total)))
                     .tint(MMTheme.accent)
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: run.completed)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -906,7 +923,7 @@ public struct TasksTabView: View {
 
     // MARK: - 4. 已完成 / 已取消历史卡片（对应参考图 2）
 
-    private func completedTaskCard(_ run: TaskRun) -> some View {
+    private func completedTaskCard(_ run: TaskRun, pendingCount: Int) -> some View {
         let linkedPlan = run.executionSnapshot
         let rows = journal.rows(forRunId: run.id)
         let walRows = ReversibleWalStore.shared.rows(taskId: run.id)
@@ -937,10 +954,14 @@ public struct TasksTabView: View {
                     badgeColor: .blue
                 )
 
-                pipelineStepRow(steps: steps)
+                if pendingCount == 0 { pipelineStepRow(steps: steps) }
 
                 HStack(spacing: 6) {
-                    if isDone && run.failed == 0 {
+                    if pendingCount > 0 {
+                        let outcome = isStopped ? "已取消" : (run.failed > 0 || run.status == "failed" ? "执行有失败项" : "执行已结束")
+                        Label("\(outcome) · \(pendingCount) 项待核实", systemImage: "clock")
+                            .font(.caption.weight(.medium)).foregroundStyle(.orange)
+                    } else if isDone && run.failed == 0 {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(MMTheme.greenOk)
                             .font(.subheadline)
@@ -1138,14 +1159,14 @@ public struct TasksTabView: View {
         guard !Task.isCancelled else { return }
         let title = "任务 \(taskId)"
         guard !engine.isRollingBack else {
-            reconcileHint = "\(title) · 撤销结束后可核实"
+            reconciliationNotice = ("\(title) · 撤销结束后可核实", "clock")
             return
         }
         let transactions = ReversibleWalStore.shared.uncertainRecords().filter { $0.taskId == taskId }
         let display = JournalReconciler.uncertainRows(runId: taskId, journal: journal)
         guard !transactions.isEmpty || !display.isEmpty else {
             pendingReconcileReasons.removeValue(forKey: taskId)
-            reconcileHint = "\(title) · 云盘操作已收口"
+            reconciliationNotice = ("\(title) · 云盘操作已收口", "checkmark.circle")
             return
         }
 
@@ -1155,7 +1176,7 @@ public struct TasksTabView: View {
         guard accountIds.count == 1, let accountId = accountIds.first,
               let account = AccountStore.shared.get(id: accountId) else {
             pendingReconcileReasons[taskId] = "无法确认此任务所属的网盘账号"
-            reconcileHint = "\(title) · 无法确认所属网盘账号"
+            reconciliationNotice = ("\(title) · 无法确认所属网盘账号", "clock")
             return
         }
 
@@ -1179,10 +1200,10 @@ public struct TasksTabView: View {
                 }
             }
             let retained = report.confirmedRetained > 0 ? " / 保留现有 \(report.confirmedRetained)" : ""
-            reconcileHint = "\(title) · 已生效 \(report.confirmedApplied) / 未生效 \(report.confirmedNotApplied) / 已回滚 \(report.confirmedReverted)\(retained) / 待定 \(report.stillUncertain)"
+            reconciliationNotice = ("\(title) · 已生效 \(report.confirmedApplied) / 未生效 \(report.confirmedNotApplied) / 已回滚 \(report.confirmedReverted)\(retained) / 待定 \(report.stillUncertain)", report.stillUncertain == 0 ? "checkmark.circle" : "clock")
         } catch {
             pendingReconcileReasons[taskId] = error.localizedDescription
-            reconcileHint = "\(title) · \(error.localizedDescription)"
+            reconciliationNotice = ("\(title) · \(error.localizedDescription)", "exclamationmark.circle")
         }
     }
 

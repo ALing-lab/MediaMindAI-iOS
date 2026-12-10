@@ -9,6 +9,46 @@ import XCTest
 /// 覆盖 NfoXml、ImageBytes、JournalReconciler（正向与 undo_prepared 逆向核实）与 TaskCancellation。
 final class Batch2ExecTests: XCTestCase {
 
+    private func changeAction(_ id: String, _ op: String, old: String = "", target: String,
+                              selected: Bool = true, dependency: String? = nil) -> PlanAction {
+        PlanAction(id: id, op: op, groupId: "work", fileId: id, parentId: "source",
+            oldName: old, newName: target, destParentId: nil, destRef: dependency,
+            kind: op == "mkdir" ? "folder" : "file", mediaKind: "movie", tmdbId: nil, season: nil, episode: nil,
+            artworkUrl: nil, selected: selected, done: false, error: nil, note: nil)
+    }
+
+    @MainActor
+    func testPreviewChangesIncludesDirectoryDependencyAndExcludesSubmittedAndUnselected() throws {
+        let folder = changeAction("folder", "mkdir", target: "Season 01", selected: false)
+        let move = changeAction("move", "move", old: "01.mkv", target: "01.mkv", dependency: folder.id)
+        let earlier = changeAction("earlier", "rename", old: "02", target: "02.mkv")
+        let off = changeAction("off", "rename", old: "03", target: "03.mkv", selected: false)
+        var plan = ScrapePlan(id: UUID().uuidString, accountId: "test", provider: "webdav", createdAt: Date(),
+            roots: [], groups: [], actions: [move, earlier, off, folder], flags: [])
+        plan.submittedActionIds = [earlier.id]
+        let summary = try ExecutionEngine.shared.previewChanges(in: plan)
+        XCTAssertEqual(summary.works.flatMap(\.actions).map(\.id), [folder.id, move.id])
+        XCTAssertEqual(summary.operationCount, 2)
+        XCTAssertEqual(summary.directoryNames[folder.id], "Season 01")
+        XCTAssertFalse(plan.actions.last!.selected)
+        plan.actions.removeLast()
+        XCTAssertThrowsError(try ExecutionEngine.shared.previewChanges(in: plan))
+    }
+
+    @MainActor
+    func testPreviewChangesCountsOccupiedNameOnlyWhenSelectedOperationClaimsIt() throws {
+        let occupied = changeAction("existing", "skip", old: "A.mkv", target: "A.mkv")
+        let rename = changeAction("new", "rename", old: "B.mkv", target: "A.mkv")
+        let off = changeAction("off", "rename", old: "C.mkv", target: "A.mkv", selected: false)
+        let plan = ScrapePlan(id: UUID().uuidString, accountId: "test", provider: "webdav", createdAt: Date(),
+            roots: [], groups: [], actions: [occupied, rename, off], flags: [])
+        let summary = try ExecutionEngine.shared.previewChanges(in: plan)
+        XCTAssertEqual(summary.operationCount, 1)
+        XCTAssertEqual(summary.conflicts.count, 1)
+        XCTAssertEqual(Set(summary.conflicts.first?.actionIds ?? []), Set([occupied.id, rename.id]))
+        XCTAssertTrue(ExecutionChangeSummary(plan: plan, writeIds: []).conflicts.isEmpty)
+    }
+
     private func historyRun(_ id: String, date: TimeInterval, parent: String? = nil, root: String? = nil,
                             account: String = "history-account", plan: String = "history-plan", status: String = "failed") -> TaskRun {
         var run = TaskRun(id: id, planId: plan, accountId: account, provider: "webdav", sourceLabel: "same source",

@@ -27,6 +27,9 @@ public enum PolicyCategory: String, CaseIterable, Identifiable, Sendable {
 public struct DefaultPolicyScreen: View {
     @State private var settings = AppSettings.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var categoryMotion = PageMotion()
+    @State private var namingMotion = PageMotion()
+    @State private var artworkMotion = PageMotion()
     @State private var category: PolicyCategory
     @State private var organizeIsTv: Bool = false
     @State private var scrapeIsTv: Bool = true
@@ -71,21 +74,15 @@ public struct DefaultPolicyScreen: View {
         organizeIsTv ? policiesBinding.tvNaming : policiesBinding.movieNaming
     }
 
-    private var activeMediaDefaultsBinding: Binding<MediaDefaults> {
-        scrapeIsTv ? policiesBinding.tv : policiesBinding.movie
-    }
-
     public var body: some View {
         VStack(spacing: 0) {
-            Picker("策略分类", selection: $category.withHapticFeedback().animation(reduceMotion ? nil : .smooth(duration: 0.28))) {
-                ForEach(PolicyCategory.allCases) { cat in Text(cat.title).tag(cat) }
-            }
-            .pickerStyle(.segmented)
+            MotionSegments(pages: PolicyCategory.allCases, selection: $category, motion: categoryMotion) { $0.title }
             .padding(.horizontal, 20)
             .padding(.vertical, 8)
 
-            TabView(selection: $category.withHapticFeedback()) {
-                ForEach(PolicyCategory.allCases) { page in
+            GeometryReader { geometry in
+                InlineSegmentedPager(pages: PolicyCategory.allCases, selection: $category,
+                    initialHeight: geometry.size.height, motion: categoryMotion, fixedHeight: geometry.size.height) { page in
                     Form {
                         Section {
                             Text("新扫描使用当前默认规则。已有预览的整理和刮削选项沿用原计划规则。")
@@ -107,10 +104,8 @@ public struct DefaultPolicyScreen: View {
                                 .frame(maxWidth: .infinity, alignment: .center)
                         }
                     }
-                    .tag(page)
                 }
             }
-            .tabViewStyle(.page(indexDisplayMode: .never))
         }
         .background(Color(uiColor: .systemGroupedBackground))
         .softTopScrollEdge()
@@ -148,13 +143,9 @@ public struct DefaultPolicyScreen: View {
         }
 
         Section("实时命名预览") {
-            Picker("预览类型", selection: $organizeIsTv.withHapticFeedback().animation(reduceMotion ? nil : .smooth(duration: 0.28))) {
-                Text("电影").tag(false)
-                Text("剧集").tag(true)
-            }
-            .pickerStyle(.segmented)
+            MotionSegments(pages: [false, true], selection: $organizeIsTv, motion: namingMotion) { $0 ? "剧集" : "电影" }
 
-            InlineSegmentedPager(pages: [false, true], selection: $organizeIsTv, initialHeight: 220) { isTv in
+            InlineSegmentedPager(pages: [false, true], selection: $organizeIsTv, initialHeight: 220, motion: namingMotion) { isTv in
                 let prefs = isTv ? currentPolicies.tvNaming : currentPolicies.movieNaming
                 VStack(spacing: 12) {
                     NamingPreviewShowcaseCard(
@@ -327,74 +318,65 @@ public struct DefaultPolicyScreen: View {
             }
 
             Section {
-                Picker("素材类型", selection: $scrapeIsTv.withHapticFeedback()) {
-                    Text("剧集").tag(true)
-                    Text("电影").tag(false)
+                MotionSegments(pages: [true, false], selection: $scrapeIsTv, motion: artworkMotion) {
+                    $0 ? "剧集" : "电影"
                 }
-                .pickerStyle(.segmented)
-
-                Toggle(scrapeIsTv ? "剧 NFO" : "电影 NFO", isOn: activeMediaDefaultsBinding.nfo.withHapticFeedback())
-                if activeMediaDefaultsBinding.wrappedValue.nfo {
-                    Button {
-                        AppHaptics.play()
-                        nfoSheetTitle = scrapeIsTv ? "剧 NFO 基础信息设置" : "电影 NFO 基础信息设置"
-                        nfoSheetIsEpisode = false
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("基础信息字段").foregroundStyle(.primary)
-                                Text(selectedBasicFieldSummary)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
+                InlineSegmentedPager(pages: [true, false], selection: $scrapeIsTv,
+                                     initialHeight: 280, motion: artworkMotion) { isTv in
+                    artworkOptions(isTv: isTv)
                 }
-                Toggle("海报 · poster.jpg", isOn: activeMediaDefaultsBinding.poster.withHapticFeedback())
-                Toggle("背景图 · fanart.jpg", isOn: activeMediaDefaultsBinding.fanart.withHapticFeedback())
-                Toggle("Logo 图片 · clearlogo.png", isOn: activeMediaDefaultsBinding.logo.withHapticFeedback())
             } header: {
-                Text(scrapeIsTv ? "剧素材设置" : "电影素材设置")
+                Text("素材设置")
             } footer: {
                 Text("已有同名文件会保留，不覆盖；只补充缺失素材。")
             }
+        }
+    }
 
-            if scrapeIsTv {
-                Section("季素材设置") {
-                    Toggle("季海报", isOn: policiesBinding.seasonPoster.withHapticFeedback())
-                }
-                Section("集素材设置") {
-                    Toggle("集 NFO", isOn: policiesBinding.episodeNfo.withHapticFeedback())
-                    if currentPolicies.episodeNfo {
-                        Button {
-                            AppHaptics.play()
-                            nfoSheetTitle = "集 NFO 基础信息设置"
-                            nfoSheetIsEpisode = true
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("集基础信息字段").foregroundStyle(.primary)
-                                    Text(selectedEpisodeFieldSummary)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(2)
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption)
-                                    .foregroundStyle(.tertiary)
-                            }
-                        }
-                    }
-                    Toggle("集缩略图", isOn: policiesBinding.episodeThumb.withHapticFeedback())
-                }
+    private func artworkOptions(isTv: Bool) -> some View {
+        let media = isTv ? policiesBinding.tv : policiesBinding.movie
+        return VStack(alignment: .leading, spacing: 10) {
+            Toggle(isTv ? "剧 NFO" : "电影 NFO", isOn: media.nfo.withHapticFeedback())
+            if media.wrappedValue.nfo {
+                nfoFieldsButton(isEpisode: false, isTv: isTv)
+            }
+            Divider()
+            Toggle("海报 · poster.jpg", isOn: media.poster.withHapticFeedback())
+            Toggle("背景图 · fanart.jpg", isOn: media.fanart.withHapticFeedback())
+            Toggle("Logo 图片 · clearlogo.png", isOn: media.logo.withHapticFeedback())
+            if isTv {
+                Divider()
+                Text("季素材设置").font(.subheadline).foregroundStyle(.secondary)
+                Toggle("季海报", isOn: policiesBinding.seasonPoster.withHapticFeedback())
+                Divider()
+                Text("集素材设置").font(.subheadline).foregroundStyle(.secondary)
+                Toggle("集 NFO", isOn: policiesBinding.episodeNfo.withHapticFeedback())
+                if currentPolicies.episodeNfo { nfoFieldsButton(isEpisode: true, isTv: true) }
+                Toggle("集缩略图", isOn: policiesBinding.episodeThumb.withHapticFeedback())
             }
         }
+        .padding(.vertical, 6)
+    }
+
+    private func nfoFieldsButton(isEpisode: Bool, isTv: Bool) -> some View {
+        Button {
+            AppHaptics.play()
+            nfoSheetIsEpisode = isEpisode
+            nfoSheetTitle = (isEpisode ? "集" : (isTv ? "剧" : "电影")) + " NFO 基础信息设置"
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isEpisode ? "集基础信息字段" : "基础信息字段")
+                    Text(isEpisode ? selectedEpisodeFieldSummary : selectedBasicFieldSummary)
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - 3. 剧集策略（编号策略 + 同系列归并）

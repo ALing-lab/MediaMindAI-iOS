@@ -438,6 +438,11 @@ public final class ExecutionEngine {
             renameOnlyGroupIds: renameOnlyGroups)
     }
 
+    func previewChanges(in plan: ScrapePlan) throws -> ExecutionChangeSummary {
+        let submission = try prepareSubmission(plan: plan, requested: nil, retryOfRunId: nil)
+        return ExecutionChangeSummary(plan: submission.plan, writeIds: submission.requestedIds)
+    }
+
     @discardableResult
     public func enqueueOrStart(plan: ScrapePlan, drive: any CloudDrive, actionIds: [String]? = nil, retryOfRunId: String? = nil) -> Bool {
         guard !isRollingBack else {
@@ -1770,5 +1775,48 @@ public final class ExecutionEngine {
         default:
             return (nil, "跳过")
         }
+    }
+}
+
+struct ExecutionChangeSummary: Identifiable {
+    struct Work: Identifiable {
+        let id: String?
+        let title: String
+        let archivePaths: [String]
+        let actions: [PlanAction]
+    }
+
+    let id = UUID()
+    let works: [Work]
+    let conflicts: [ConflictDetector.Conflict]
+    let conflictingIds: Set<String>
+    let operationCount: Int
+    let directoryNames: [String: String]
+
+    init(plan: ScrapePlan, writeIds: [String]) {
+        let byId = Dictionary(plan.actions.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        let actions = writeIds.compactMap { byId[$0] }
+        directoryNames = byId.filter { $0.value.op == "mkdir" }.mapValues(\.newName)
+        operationCount = actions.count
+        let byGroup = Dictionary(plan.groups.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        func workId(_ action: PlanAction) -> String? {
+            action.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir || byGroup[action.groupId] == nil ? nil : action.groupId
+        }
+        let buckets = Dictionary(grouping: actions, by: workId)
+        var seen = Set<String?>()
+        works = actions.compactMap { action in
+            let key = workId(action)
+            guard seen.insert(key).inserted, let rows = buckets[key] else { return nil }
+            guard let key, let group = byGroup[key] else {
+                return Work(id: nil, title: "其他计划操作", archivePaths: [], actions: rows)
+            }
+            let paths = LibraryDestination.verifiedPreviewDestinations(for: group, actions: rows, accountId: plan.accountId)
+            return Work(id: key, title: group.title, archivePaths: paths.filter(\.selected).map(\.path), actions: rows)
+        }
+        let occupied = plan.actions.filter { $0.op == "skip" }
+        conflicts = ConflictDetector.detect(in: actions + occupied).sorted {
+            ($0.targetName, $0.parentId) < ($1.targetName, $1.parentId)
+        }
+        conflictingIds = Set(conflicts.flatMap(\.actionIds))
     }
 }

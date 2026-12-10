@@ -148,6 +148,39 @@ extension ScrapePlan {
     }
 }
 
+enum ManualExternalID: Equatable {
+    case imdb(String)
+    case tvdb(Int)
+
+    init?(query: String) {
+        let input = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var token = input
+        if let url = URLComponents(string: input), let host = url.host {
+            let parts = url.path.split(separator: "/")
+            guard ["https", "http"].contains(url.scheme ?? ""),
+                  ["imdb.com", "www.imdb.com", "m.imdb.com"].contains(host),
+                  parts.count == 2, parts[0] == "title" else { return nil }
+            token = String(parts[1])
+        }
+        if token.range(of: #"^tt[0-9]{7,10}$"#, options: .regularExpression) != nil {
+            self = .imdb(token)
+        } else if token == input,
+                  token.range(of: #"^tvdb(?:id)?[-:= ]+[0-9]{1,9}$"#, options: .regularExpression) != nil,
+                  let id = Int(token.drop(while: { !$0.isNumber })), id > 0 {
+            self = .tvdb(id)
+        } else {
+            return nil
+        }
+    }
+
+    func match(kind: String, client: TmdbClient) async -> MatchInfo? {
+        switch self {
+        case let .imdb(id): return await client.findByImdbId(id, preferKind: kind)
+        case let .tvdb(id): return await client.findByExternalId(String(id), source: "tvdb_id", preferKind: kind)
+        }
+    }
+}
+
 /// 原名称中的线索仅用于人工核对，不参与候选排序或执行门禁。
 public struct ManualMatchSource: Identifiable {
     public let id: String
@@ -174,8 +207,15 @@ public struct ManualMatchSource: Identifiable {
         let episodeLabel: String?
         let tmdb: (kind: String?, id: Int)?
 
+        let externalReferences: [Comparison]
+
         init(_ name: String) {
-            tmdb = MediaParser.tmdbHint(name)
+            let ids = ExternalIdExtractor.fromName(name)
+            tmdb = ids.tmdbId.map { (ids.tmdbKind, $0) }
+            externalReferences = [
+                ids.imdbId.map { "来源 IMDb · \($0)" },
+                ids.tvdbId.map { "来源 TVDB · tvdb-\($0)" }
+            ].compactMap { $0 }.map { Comparison(text: $0, differs: false) }
             let title = ManualConfirmation.removingIDTags(from: name)
             let media = MediaParser.parse(title)
             parsed = media
@@ -193,7 +233,7 @@ public struct ManualMatchSource: Identifiable {
                 if let kind = tmdb?.kind { clues.append("来源类型 · " + (kind == "tv" ? "剧集" : "电影")) }
                 if let id = tmdb?.id { clues.append("来源 TMDB · \(id)") }
                 if let episodeLabel { clues.append("来源集号 · \(episodeLabel)") }
-                return clues.map { Comparison(text: $0, differs: false) }
+                return clues.map { Comparison(text: $0, differs: false) } + externalReferences
             }
             var rows: [Comparison] = []
             let candidateType = candidate.kind == "tv" ? "剧集" : "电影"
@@ -218,7 +258,7 @@ public struct ManualMatchSource: Identifiable {
                 let differs = candidate.kind == "movie"
                 rows.append(.init(text: differs ? "来源含集号 \(number)，候选为电影" : "来源集号 · \(number)", differs: differs))
             }
-            return rows
+            return rows + externalReferences
         }
     }
 }

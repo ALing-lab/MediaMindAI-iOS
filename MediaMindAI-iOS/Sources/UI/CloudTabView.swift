@@ -862,7 +862,18 @@ private struct CloudDirectoryBrowserView: View {
         HStack(spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    ForEach(Array(pathStack.enumerated()), id: \.offset) { idx, segment in
+                    if pathStack.count > 3 {
+                        Menu {
+                            ForEach(0..<(pathStack.count - 2), id: \.self) { index in
+                                Button(pathStack[index].name) { browse(Array(pathStack.prefix(index + 1))) }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis").frame(minWidth: 44, minHeight: 44)
+                        }
+                        .accessibilityLabel("返回上级目录")
+                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                    }
+                    ForEach(Array(pathStack.enumerated().suffix(pathStack.count > 3 ? 2 : pathStack.count)), id: \.offset) { idx, segment in
                         if idx == pathStack.count - 1 {
                             Text(segment.name)
                                 .font(.caption.weight(.semibold))
@@ -1152,15 +1163,24 @@ private struct CloudDirectoryBrowserView: View {
             }
             .fill(isOpen ? MMTheme.accent.opacity(0.70) : MMTheme.accent)
 
-            if isOpen {
+            Group {
                 Image(systemName: "film")
                     .font(.system(size: 13, weight: .semibold))
                     .rotationEffect(.degrees(-19))
                     .position(x: 15, y: 12)
+                    .offset(y: isOpen ? 0 : 9)
+                    .opacity(isOpen ? 1 : 0)
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isOpen)
                 Image(systemName: "film")
                     .font(.system(size: 14, weight: .semibold))
                     .rotationEffect(.degrees(12))
                     .position(x: 28, y: 10)
+                    .offset(y: isOpen ? 0 : 9)
+                    .opacity(isOpen ? 1 : 0)
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.22).delay(isOpen ? 0.04 : 0), value: isOpen)
+            }
+
+            if isOpen {
 
                 Path { path in
                     path.move(to: CGPoint(x: 4, y: 28))
@@ -1175,6 +1195,7 @@ private struct CloudDirectoryBrowserView: View {
                     path.closeSubpath()
                 }
                 .fill(MMTheme.accent)
+                .transition(reduceMotion ? .identity : .scale(scale: 0.88, anchor: .bottom).combined(with: .opacity))
             } else {
                 Path { seam in
                     seam.move(to: CGPoint(x: 5, y: 12))
@@ -1183,6 +1204,7 @@ private struct CloudDirectoryBrowserView: View {
                 .stroke(Color.white.opacity(0.38), lineWidth: 1.2)
             }
         }
+        .animation(rowAnimation, value: isOpen)
         .frame(width: drawingSize.width, height: drawingSize.height)
         .scaleEffect(scale)
         .frame(width: width, height: drawingSize.height * scale)
@@ -1209,13 +1231,15 @@ private struct CloudDirectoryBrowserView: View {
                 ZStack {
                     if restricted {
                         Image(systemName: "lock").foregroundStyle(.secondary)
-                    } else if isSelected {
+                    } else {
+                        Circle().strokeBorder(Color(uiColor: .secondaryLabel), lineWidth: 1.5)
                         Circle().fill(colorScheme == .dark ? Color.white : .black)
+                            .opacity(isSelected ? 1 : 0)
                         Image(systemName: "checkmark")
                             .font(.system(size: 11, weight: .bold))
                             .foregroundStyle(colorScheme == .dark ? Color.black : .white)
-                    } else {
-                        Circle().strokeBorder(Color(uiColor: .secondaryLabel), lineWidth: 1.5)
+                            .scaleEffect(isSelected || reduceMotion ? 1 : 0.62)
+                            .opacity(isSelected ? 1 : 0)
                     }
                 }
                 .frame(width: 18, height: 18)
@@ -1226,6 +1250,9 @@ private struct CloudDirectoryBrowserView: View {
             .accessibilityLabel(isSelected ? "取消勾选 \(entry.fileName)" : "勾选 \(entry.fileName)")
             .accessibilityAddTraits(isSelected ? [.isSelected] : [])
         }
+        .background(Color.primary.opacity(isSelected ? (colorScheme == .dark ? 0.12 : 0.055) : 0),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .animation(reduceMotion ? nil : .smooth(duration: 0.18), value: isSelected)
         .disabled(isOpeningArchive || restricted)
         .accessibilityHint(restricted ? ArchiveTargetDirectory.duplicateRetentionRestriction : "")
     }

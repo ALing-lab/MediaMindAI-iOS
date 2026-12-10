@@ -119,6 +119,30 @@ final class Batch1ScrapeTests: XCTestCase {
         XCTAssertTrue(ManualMatchSource.NameClues("影片").compared(with: candidate).isEmpty)
     }
 
+    func testManualExternalLookupRecognizesOnlyWholeIdentifiers() {
+        XCTAssertEqual(ManualExternalID(query: "  TT0133093  "), .imdb("tt0133093"))
+        XCTAssertEqual(ManualExternalID(query: "https://www.imdb.com/title/tt0133093/?ref_=abc"), .imdb("tt0133093"))
+        XCTAssertEqual(ManualExternalID(query: "TVDB: 278868"), .tvdb(278868))
+        XCTAssertEqual(ManualExternalID(query: "tvdb-12"), .tvdb(12))
+        for input in ["278868", "1917", "tmdb-278868", "星际穿越", "影片 tt0133093",
+                      "tvdb-0", "tvdb-123abc", "https://other.example/title/tt0133093/",
+                      "https://www.imdb.com/name/tt0133093/"] {
+            XCTAssertNil(ManualExternalID(query: input), input)
+        }
+    }
+
+    func testManualEvidenceRetainsOriginalExternalIDsWithoutTreatingThemAsTMDB() {
+        let clues = ManualMatchSource.NameClues("示例 (1998) [tvdb-2020] [imdb-tt0133093].mkv")
+        let candidate = MatchInfo(kind: "movie", id: 123, title: "示例", year: "1998")
+        for match in [nil, candidate] {
+            let rows = clues.compared(with: match)
+            XCTAssertTrue(rows.contains { $0.text == "来源 IMDb · tt0133093" && !$0.differs })
+            XCTAssertTrue(rows.contains { $0.text == "来源 TVDB · tvdb-2020" && !$0.differs })
+        }
+        XCTAssertEqual(clues.parsed.year, 1998)
+        XCTAssertNil(clues.tmdb)
+    }
+
     func testReviewCardSeparatesUnmatchedCluesFromCandidateDifferences() {
         var group = PlanGroup(id: "g1", kind: "unmatched", tmdbId: nil, title: "示例", year: "",
             posterPath: nil, folderId: "d", folderName: "示例", folderNewName: nil, rating: nil,

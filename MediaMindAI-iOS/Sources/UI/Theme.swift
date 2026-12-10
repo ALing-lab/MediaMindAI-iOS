@@ -1,4 +1,6 @@
 import SwiftUI
+import Observation
+import Combine
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -49,7 +51,9 @@ enum AppHaptics {
 
 extension NavigationLink {
     func navigationTapFeedback() -> some View {
-        simultaneousGesture(TapGesture().onEnded { _ in AppHaptics.play() })
+        simultaneousGesture(TapGesture().onEnded { _ in
+            Task { @MainActor in AppHaptics.play() }
+        })
     }
 }
 
@@ -65,61 +69,246 @@ extension Binding where Value: Equatable {
     }
 }
 
+enum PageTrackGeometry {
+    static func index(at x: CGFloat, width: CGFloat, count: Int, rightToLeft: Bool) -> CGFloat {
+        guard width > 0, count > 1 else { return 0 }
+        let fraction = rightToLeft ? 1 - x / width : x / width
+        return min(CGFloat(count - 1), max(0, fraction * CGFloat(count) - 0.5))
+    }
+
+    static func center(for index: CGFloat, width: CGFloat, count: Int, rightToLeft: Bool) -> CGFloat {
+        let cell = width / CGFloat(max(1, count))
+        let x = (index + 0.5) * cell
+        return rightToLeft ? width - x : x
+    }
+}
+
+/// Fractional index of the native pager. Only the indicator observes frame-by-frame updates.
+@Observable
+final class PageMotion {
+    var index: CGFloat?
+    enum Command { case scrub(CGFloat), snap(Int) }
+    let commands = PassthroughSubject<Command, Never>()
+}
+
+/// Dragging the control drives the same scroll view as dragging the page.
+struct PageTrackDrag: ViewModifier {
+    let motion: PageMotion
+    let count: Int
+    @Environment(\.layoutDirection) private var direction
+    @State private var width: CGFloat = 0
+    @GestureState private var dragging = false
+    @State private var lastIndex: CGFloat?
+
+    init(motion: PageMotion, count: Int) {
+        self.motion = motion
+        self.count = count
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+            .simultaneousGesture(DragGesture(minimumDistance: 9)
+                .updating($dragging) { _, state, _ in state = true }
+                .onChanged { drag in
+                    guard width > 0, count > 1, abs(drag.translation.width) > abs(drag.translation.height) else { return }
+                    let index = PageTrackGeometry.index(at: drag.location.x, width: width, count: count, rightToLeft: direction == .rightToLeft)
+                    lastIndex = index
+                    motion.commands.send(.scrub(index))
+                }
+                .onEnded { _ in finish() }, including: count > 1 ? .all : .subviews)
+            .onChange(of: dragging) { _, active in if !active { finish() } }
+    }
+
+    private func finish() {
+        guard let lastIndex else { return }
+        self.lastIndex = nil
+        motion.commands.send(.snap(Int(lastIndex.rounded())))
+    }
+}
+
+struct MotionSegments<Page: Hashable>: View {
+    let pages: [Page]
+    @Binding var selection: Page
+    let motion: PageMotion
+    var tint: Color? = nil
+    let scrollableTrack: Bool
+    let title: (Page) -> String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.layoutDirection) private var direction
+    @Environment(\.colorScheme) private var scheme
+
+    init(pages: [Page], selection: Binding<Page>, motion: PageMotion, tint: Color? = nil, scrollableTrack: Bool = false,
+         title: @escaping (Page) -> String) {
+        self.pages = pages
+        self._selection = selection
+        self.motion = motion
+        self.tint = tint
+        self.scrollableTrack = scrollableTrack
+        self.title = title
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(pages, id: \.self) { page in
+                Button {
+                    guard selection != page else { return }
+                    AppHaptics.play(.selection)
+                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) { selection = page }
+                } label: {
+                    Text(title(page))
+                        .font(.subheadline.weight(selection == page ? .semibold : .regular))
+                        .lineLimit(1).minimumScaleFactor(0.75)
+                        .frame(maxWidth: .infinity, minHeight: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(tint != nil && selection == page ? Color.white : Color.primary)
+                .id(page)
+                .accessibilityAddTraits(page == selection ? .isSelected : [])
+            }
+        }
+        .background {
+            GeometryReader { geo in
+                let count = CGFloat(max(1, pages.count))
+                let width = geo.size.width / count
+                let index = motion.index ?? CGFloat(pages.firstIndex(of: selection) ?? 0)
+                Capsule()
+                    .fill(tint ?? (scheme == .dark ? Color(uiColor: .systemGray2) : .white))
+                    .frame(width: max(0, width - 4), height: max(0, geo.size.height - 4))
+                    .position(x: PageTrackGeometry.center(for: index, width: geo.size.width, count: pages.count, rightToLeft: direction == .rightToLeft),
+                              y: geo.size.height / 2)
+            }
+        }
+        .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+        .modifier(PageTrackDrag(motion: motion, count: scrollableTrack ? 0 : pages.count))
+    }
+}
+
 /// An inline horizontal pager whose selected page determines the enclosing vertical scroll range.
 struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
     let pages: [Page]
     @Binding var selection: Page
     let initialHeight: CGFloat
+    let motion: PageMotion
+    var fixedHeight: CGFloat? = nil
+    @Environment(\.layoutDirection) private var direction
+    var didSettle: ((Page) -> Void)? = nil
     var didMeasure: ((Page, CGFloat) -> Void)? = nil
     @ViewBuilder let content: (Page) -> Content
     @State private var heights: [Page: CGFloat] = [:]
     @Namespace private var viewport
-    @State private var alignedPage: Page?
-    @State private var swipeOrigin: Page?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var scrollPage: Page?
+    @State private var settledPage: Page?
+    @State private var requestedPage: Page?
 
-    private func finishSwipe(at page: Page) {
-        guard let origin = swipeOrigin, alignedPage == page, selection == page else { return }
-        swipeOrigin = nil
-        if origin != page { AppHaptics.play(.selection) }
+    @State private var scrubbing = false
+    @Namespace private var fullTrack
+    @State private var alignedPage: Page?
+
+    init(pages: [Page], selection: Binding<Page>, initialHeight: CGFloat, motion: PageMotion,
+         fixedHeight: CGFloat? = nil, didSettle: ((Page) -> Void)? = nil,
+         didMeasure: ((Page, CGFloat) -> Void)? = nil, @ViewBuilder content: @escaping (Page) -> Content) {
+        self.pages = pages
+        self._selection = selection
+        self.initialHeight = initialHeight
+        self.motion = motion
+        self.fixedHeight = fixedHeight
+        self.didSettle = didSettle
+        self.didMeasure = didMeasure
+        self.content = content
+    }
+
+    private func settle(_ page: Page) {
+        guard !scrubbing, (settledPage != nil || selection == page), requestedPage == nil || requestedPage == page else { return }
+        requestedPage = nil
+        if selection != page {
+            selection = page
+            AppHaptics.play(.selection)
+        }
+        guard settledPage != page else { return }
+        settledPage = page
+        didSettle?(page)
     }
 
     var body: some View {
-        ScrollView(.horizontal) {
-            HStack(alignment: .top, spacing: 0) {
-                ForEach(pages, id: \.self) { page in
-                    content(page)
-                        .containerRelativeFrame(.horizontal)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                            guard height > 0, heights[page] != height else { return }
-                            heights[page] = height
-                            didMeasure?(page, height)
-                        }
-                        .onGeometryChange(for: Bool.self) { proxy in
-                            abs(proxy.frame(in: .named(viewport)).minX) < 0.5 && proxy.size.width > 0
-                        } action: { aligned in
-                            if aligned {
-                                alignedPage = page
-                                finishSwipe(at: page)
-                            } else if alignedPage == page {
-                                alignedPage = nil
+        ScrollViewReader { reader in
+            ScrollView(.horizontal) {
+                HStack(alignment: .top, spacing: 0) {
+                    ForEach(pages, id: \.self) { page in
+                        content(page)
+                            .containerRelativeFrame(.horizontal)
+                            .frame(height: fixedHeight)
+                            .fixedSize(horizontal: false, vertical: fixedHeight == nil)
+                            .onGeometryChange(for: CGFloat?.self) { proxy in
+                                guard page == pages.first, proxy.size.width > 0 else { return nil }
+                                let rect = proxy.frame(in: .named(viewport))
+                                let offset = direction == .rightToLeft ? rect.maxX - rect.width : -rect.minX
+                                return min(CGFloat(pages.count - 1), max(0, offset / rect.width))
+                            } action: { index in if let index { motion.index = index } }
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                                guard height > 0, heights[page] != height else { return }
+                                heights[page] = height
+                                didMeasure?(page, height)
                             }
-                        }
-                        .id(page)
+                            .onGeometryChange(for: Bool.self) { proxy in
+                                abs(proxy.frame(in: .named(viewport)).minX) < 0.5 && proxy.size.width > 0
+                            } action: { aligned in
+                                if aligned {
+                                    alignedPage = page
+                                    if scrollPage == page { settle(page) }
+                                } else if alignedPage == page { alignedPage = nil }
+                            }
+                            .accessibilityHidden(selection != page)
+                            .id(page)
+                    }
+                }
+                .scrollTargetLayout()
+                .id(fullTrack)
+            }
+            .scrollIndicators(.hidden)
+            .scrollTargetBehavior(.paging)
+            .coordinateSpace(name: viewport)
+            .scrollPosition(id: $scrollPage, anchor: .leading)
+            .onChange(of: scrollPage) { _, page in
+                if let page, alignedPage == page { settle(page) }
+            }
+            .onChange(of: selection, initial: true) { _, page in
+                if scrollPage == page, requestedPage == nil || requestedPage == page { return }
+                requestedPage = page
+                withAnimation(scrollPage == nil || reduceMotion ? nil : .smooth(duration: 0.28)) {
+                    if scrollPage == page {
+                        reader.scrollTo(page, anchor: .leading)
+                    } else {
+                        scrollPage = page
+                    }
                 }
             }
-            .scrollTargetLayout()
+            .simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { drag in
+                if abs(drag.translation.width) > abs(drag.translation.height) { requestedPage = nil }
+            })
+            .frame(height: fixedHeight ?? heights[settledPage ?? selection] ?? initialHeight)
+            .onReceive(motion.commands) { command in
+                switch command {
+                case let .scrub(index):
+                    guard pages.count > 1 else { return }
+                    scrubbing = true
+                    requestedPage = nil
+                    let fraction = index / CGFloat(pages.count - 1)
+                    reader.scrollTo(fullTrack, anchor: UnitPoint(x: direction == .rightToLeft ? 1 - fraction : fraction, y: 0))
+                case let .snap(index):
+                    scrubbing = false
+                    guard pages.indices.contains(index) else { return }
+                    let page = pages[index]
+                    requestedPage = page
+                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) {
+                        reader.scrollTo(page, anchor: .leading)
+                    }
+                    if alignedPage == page { settle(page) }
+                }
+            }
         }
-        .scrollIndicators(.hidden)
-        .scrollTargetBehavior(.paging)
-        .coordinateSpace(name: viewport)
-        .scrollPosition(id: Binding<Page?>(get: { selection }, set: { page in
-            guard let page, page != selection else { return }
-            if swipeOrigin == nil { swipeOrigin = selection }
-            selection = page
-            finishSwipe(at: page)
-        }), anchor: .leading)
-        .frame(height: heights[selection] ?? initialHeight)
     }
 }
 
@@ -150,6 +339,8 @@ public struct TmdbImageView: View {
     public var placeholderSystemName: String
     public var allowRetry: Bool
     public var hidePlaceholderOnFailure: Bool
+    public var fadeOnLoad: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     #if canImport(UIKit)
     @State private var decodedImage: UIImage? = nil
@@ -162,12 +353,14 @@ public struct TmdbImageView: View {
         url: URL?,
         placeholderSystemName: String = "film",
         allowRetry: Bool = true,
-        hidePlaceholderOnFailure: Bool = false
+        hidePlaceholderOnFailure: Bool = false,
+        fadeOnLoad: Bool = false
     ) {
         self.url = url
         self.placeholderSystemName = placeholderSystemName
         self.allowRetry = allowRetry
         self.hidePlaceholderOnFailure = hidePlaceholderOnFailure
+        self.fadeOnLoad = fadeOnLoad
     }
 
     public var body: some View {
@@ -244,7 +437,11 @@ public struct TmdbImageView: View {
             guard !Task.isCancelled else { return }
             #if canImport(UIKit)
             if let data, let img = UIImage(data: data) {
-                decodedImage = img
+                if fadeOnLoad && !reduceMotion {
+                    withAnimation(.easeOut(duration: 0.18)) { decodedImage = img }
+                } else {
+                    decodedImage = img
+                }
                 loadedUrl = targetUrl
                 failed = false
             } else {

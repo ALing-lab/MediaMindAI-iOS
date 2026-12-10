@@ -81,6 +81,8 @@ public struct ManualMatchSheet: View {
     @State private var kind: String = "movie"
     @State private var year: String = ""
     @State private var busy: Bool = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var lookupMessage: String?
     @State private var searched: Bool = false
     @State private var results: [MatchInfo] = []
     @State private var selected: MatchInfo?
@@ -183,14 +185,10 @@ public struct ManualMatchSheet: View {
                     }
                     .pickerStyle(.segmented)
                     .disabled(busy || applying)
-                    .onChange(of: kind) { _, _ in
-                        selected = nil
-                        results = []
-                        searched = false
-                    }
+                    .onChange(of: kind) { _, _ in clearSearchResults() }
 
                     HStack(spacing: 8) {
-                        TextField(kind == "tv" ? "剧名 / 综艺名或 TMDB ID" : "电影名 / 系列名或 TMDB ID", text: $query)
+                        TextField("片名或作品编号", text: $query)
                             .textFieldStyle(.roundedBorder)
                             .disabled(busy || applying)
                             .onSubmit { Task { await runSearch() } }
@@ -269,7 +267,7 @@ public struct ManualMatchSheet: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 16)
                         } else if results.isEmpty {
-                            Text(searched ? "没有找到匹配结果，请调整片名、类型或年份，也可直接输入 TMDB 数字 ID。" : "搜索后选择正确的影视条目。")
+                            Text(lookupMessage ?? (searched ? "没有找到匹配结果，请核对片名、类型或编号。" : "可输入片名、TMDB 数字编号、IMDb 的 tt 编号或 tvdb-编号。"))
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                                 .padding(.vertical, 8)
@@ -297,16 +295,30 @@ public struct ManualMatchSheet: View {
                             .foregroundStyle(.red)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    Button {
-                        confirmSelection()
-                    } label: {
-                        Text(applying ? "重新规划中…" : "确认修正匹配结果")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
+                    HStack(spacing: 10) {
+                        if let selected {
+                            ZStack {
+                                TmdbImageView(url: selected.posterPath.flatMap { AppSettings.shared.imageUrl(path: $0, size: "w185") },
+                                              placeholderSystemName: selected.kind == "tv" ? "tv" : "film", allowRetry: false, fadeOnLoad: true)
+                                    .id(selected.posterPath ?? "\(selected.kind)-\(selected.id)")
+                                    .transition(reduceMotion ? .identity : .opacity)
+                            }
+                            .frame(width: 32, height: 46)
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: selected.id)
+                            .accessibilityHidden(true)
+                        }
+                        Button {
+                            confirmSelection()
+                        } label: {
+                            Text(applying ? "重新规划中…" : "确认修正匹配结果")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(selected == nil || applying || busy || !validInputs)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(selected == nil || applying || busy || !validInputs)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
@@ -322,6 +334,8 @@ public struct ManualMatchSheet: View {
                 }
             }
             .onAppear { setupInitialState() }
+            .onChange(of: query) { _, _ in clearSearchResults() }
+            .onChange(of: year) { _, _ in clearSearchResults() }
         }
     }
 
@@ -530,13 +544,38 @@ public struct ManualMatchSheet: View {
         }
     }
 
+    private func clearSearchResults() {
+        selected = nil
+        results = []
+        lookupMessage = nil
+        searched = false
+    }
+
+    @MainActor
     private func runSearch() async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, !busy, !applying else { return }
+        lookupMessage = nil
         busy = true
         selected = nil
         errorText = nil
         defer { busy = false; searched = true }
+
+        if let externalID = ManualExternalID(query: trimmed) {
+            results = []
+            guard let hit = await externalID.match(kind: kind, client: .shared) else {
+                lookupMessage = "未查到此编号对应的作品，请核对编号或稍后重试。"
+                return
+            }
+            guard hit.kind == kind else {
+                let category = hit.kind == "tv" ? "剧集 / 综艺" : "电影"
+                lookupMessage = "此编号对应《\(hit.title)》，请切换到「\(category)」后搜索。"
+                return
+            }
+            results = [hit]
+            selected = hit
+            return
+        }
 
         // 支持直接输入纯数字或 tmdb-12345 精确反查
         let lower = trimmed.lowercased()
