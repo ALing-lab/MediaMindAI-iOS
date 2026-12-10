@@ -11,6 +11,92 @@ public enum LibraryDestination {
         var id: String { path }
     }
 
+    struct CardPreview {
+        let paths: [String]
+        let status: String?
+    }
+
+    static func cardPreview(for group: PlanGroup, actions: [PlanAction], plan: ScrapePlan,
+                            showManagedArchive: Bool, currentArchiveConfigured: Bool) -> CardPreview {
+        guard group.kind != "unmatched", group.policyOverride?.renameOnly != true else {
+            return CardPreview(paths: [], status: nil)
+        }
+        let destinations = verifiedPreviewDestinations(for: group, actions: actions, accountId: plan.accountId,
+                                                       showManagedArchive: showManagedArchive)
+        let selected = destinations.filter(\.selected).map(\.path)
+        if !selected.isEmpty { return CardPreview(paths: selected, status: nil) }
+        guard showManagedArchive else { return CardPreview(paths: [], status: nil) }
+        if let existing = existingArchivePath(for: group, actions: actions, plan: plan) {
+            return CardPreview(paths: [existing], status: nil)
+        }
+
+        let status: String?
+        if !destinations.isEmpty {
+            status = "归档未勾选"
+        } else if plan.hasConfiguredArchiveTarget {
+            if case .skipped(let reason) = group.archiveScanStatus {
+                status = reason
+            } else {
+                status = "本次未安排归档"
+            }
+        } else if currentArchiveConfigured && plan.taskPolicy?.adaptiveDirectory != false
+                    && plan.policySnapshot?.defaults.applying(plan.taskPolicy).organizeEnabled != false {
+            status = "归档目录待重扫"
+        } else {
+            status = nil
+        }
+        return CardPreview(paths: [], status: status)
+    }
+
+    static func cardSummaryPath(_ paths: [String]) -> String? {
+        guard let first = paths.first else { return nil }
+        guard paths.count > 1 else { return first }
+        var shared = DrivePaths.parentOf(first).split(separator: "/")
+        for path in paths.dropFirst() {
+            let parent = DrivePaths.parentOf(path).split(separator: "/")
+            shared = zip(shared, parent).prefix { $0.0 == $0.1 }.map(\.0)
+            if shared.isEmpty { return first }
+        }
+        return shared.isEmpty ? first : "/" + shared.joined(separator: "/")
+    }
+
+    static func existingArchivePath(for group: PlanGroup, actions: [PlanAction], plan: ScrapePlan) -> String? {
+        guard group.kind == "movie" || group.kind == "tv", let folderId = group.folderId,
+              let defaults = plan.policySnapshot?.defaults.applying(plan.taskPolicy),
+              defaults.hasArchiveTarget(for: plan.accountId) else { return nil }
+        let parentPath: String
+        if case .alreadyInLibrary(let path) = group.archiveScanStatus {
+            parentPath = path
+        } else {
+            // Older plans can prove placement from scanned directory IDs or actual WebDAV paths.
+            guard group.archiveScanStatus == nil, !defaults.adaptiveTargetDirPath.isEmpty else { return nil }
+            let category = AdaptiveDirectoryPlanner.categoryDir(for: group)
+            let rootId = defaults.adaptiveTargetDirId
+            if ProviderKind(rawValue: plan.provider)?.idsArePaths == true {
+                guard DrivePaths.parentOf(folderId) == DrivePaths.join(parent: rootId, name: category) else { return nil }
+            } else {
+                let matches = plan.scanListings?[rootId]?.filter {
+                    $0.fileName.caseInsensitiveCompare(category) == .orderedSame
+                } ?? []
+                let parentId = plan.scanParents?[folderId]
+                    ?? actions.first { $0.fileId == folderId && ($0.parentId?.isEmpty == false) }?.parentId
+                guard matches.count == 1, matches[0].isDir, matches[0].fileId == parentId else { return nil }
+            }
+            parentPath = DrivePaths.join(parent: defaults.adaptiveTargetDirPath, name: category)
+        }
+        let rename = selectedFolderRename(for: group, actions: actions)
+        let name = rename?.newName ?? group.folderName
+        return name.isEmpty ? nil : DrivePaths.join(parent: parentPath, name: name)
+    }
+
+    private static func selectedFolderRename(for group: PlanGroup, actions: [PlanAction]) -> PlanAction? {
+        guard let folderId = group.folderId else { return nil }
+        return actions.first {
+            $0.groupId == group.id && $0.op == "rename" && $0.kind == "folder" && $0.selected
+                && $0.fileId == folderId && PlanSelection.executable($0)
+        }
+    }
+
     static func verifiedPreviewDestinations(for group: PlanGroup, actions: [PlanAction],
                                             accountId: String?, showManagedArchive: Bool = true) -> [PreviewDestination] {
         let verified = actions.filter {
@@ -22,9 +108,7 @@ public enum LibraryDestination {
 
     static func previewDestinations(for group: PlanGroup, actions: [PlanAction]) -> [PreviewDestination] {
         let pending = actions.filter { $0.groupId == group.id && PlanSelection.executable($0) }
-        let folderRename = pending.first {
-            $0.op == "rename" && $0.kind == "folder" && $0.selected && $0.fileId == group.folderId
-        }
+        let folderRename = selectedFolderRename(for: group, actions: pending)
         var paths: [PreviewDestination] = []
         for action in pending {
             let name: String

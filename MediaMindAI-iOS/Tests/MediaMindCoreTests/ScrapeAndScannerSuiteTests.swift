@@ -1147,6 +1147,45 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             accountId: plan.accountId).isEmpty)
     }
 
+    func testArchiveCardShowsVerifiedExistingLocationWithoutPlanningAMove() async throws {
+        var plan = makeSamplePlan()
+        plan.groups[0].kind = "tv"
+        let rootId = "library"
+        let defaults = DefaultPolicies().withArchiveTarget(.init(folderId: rootId, displayPath: "/A1"), accountId: plan.accountId)
+        plan.policySnapshot = PlanPolicySnapshot(defaults: defaults, nfoFields: NfoFieldSelection())
+        let category = CloudEntry(fileId: "shows", fileName: "剧集", isDir: true)
+        let existing = CloudEntry(fileId: "f1", fileName: "Inception.2010", isDir: true)
+        let drive = MockScrapeDrive(tree: [rootId: [category], category.fileId: [existing]], accountId: plan.accountId)
+        // Opaque directory IDs can be identified in the target listing even without a known parent.
+        let applied = await AdaptiveDirectoryPlanner.apply(plan: plan, policies: defaults, drive: drive)
+        XCTAssertFalse(applied.actions.contains { $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove })
+        let reloaded = try JSONDecoder().decode(ScrapePlan.self, from: JSONEncoder().encode(applied))
+        let preview = LibraryDestination.cardPreview(for: reloaded.groups[0], actions: reloaded.actions, plan: reloaded,
+                                                     showManagedArchive: true, currentArchiveConfigured: true)
+        XCTAssertEqual(preview.paths, ["/A1/剧集/Inception.2010"])
+        XCTAssertNil(preview.status)
+        XCTAssertTrue(LibraryDestination.cardPreview(for: reloaded.groups[0], actions: reloaded.actions, plan: reloaded,
+                                                    showManagedArchive: false, currentArchiveConfigured: false).paths.isEmpty)
+
+        let differentID = CloudEntry(fileId: "other-show", fileName: "Inception.2010", isDir: true)
+        let conflictingDrive = MockScrapeDrive(tree: [rootId: [category], category.fileId: [differentID]], accountId: plan.accountId)
+        plan.groups[0].folderNewName = nil
+        plan.scanParents = ["f1": "source"]
+        let blocked = await AdaptiveDirectoryPlanner.apply(plan: plan, policies: defaults, drive: conflictingDrive)
+        let blockedPreview = LibraryDestination.cardPreview(for: blocked.groups[0], actions: blocked.actions, plan: blocked,
+                                                            showManagedArchive: true, currentArchiveConfigured: true)
+        XCTAssertTrue(blockedPreview.paths.isEmpty)
+        XCTAssertEqual(blockedPreview.status, "归档目录已有同名作品")
+    }
+
+    func testCollectionArchiveCardShowsSharedParentAndKeepsIndividualPaths() {
+        let paths = (1...6).map { "/A1/电影/系列电影 \($0)" }
+        XCTAssertEqual(LibraryDestination.cardSummaryPath(paths), "/A1/电影")
+        XCTAssertEqual(LibraryDestination.cardSummaryPath(Array(paths.prefix(1))), paths[0])
+        XCTAssertNil(LibraryDestination.cardSummaryPath([]))
+        XCTAssertEqual(LibraryDestination.cardSummaryPath(["/A/剧集/作品", "/B/电影/作品"]), "/A/剧集/作品")
+    }
+
     @MainActor
     func testOverlappingPausedExecutionBlocksScanCommit() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -1517,7 +1556,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
     }
 
     @MainActor
-    func testClearedArchiveTargetStopsShowingAndUsingPendingDestinationAndRescanDropsIt() async throws {
+    func testRescanAddsNewArchiveTargetAndDropsItAfterClearingTheSetting() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = PlanAndTaskStore(storageURL: dir)
@@ -1533,13 +1572,22 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             AppSettings.shared.policies = savedPolicies
         }
         let target = ArchiveTargetDirectory(folderId: "library", displayPath: "/A1")
-        AppSettings.shared.setArchiveTarget(target, for: drive.accountId)
+        AppSettings.shared.setArchiveTarget(nil, for: drive.accountId)
         let provider = MockScannerTmdb(movies: [
             "inception": MatchInfo(kind: "movie", id: 27205, title: "盗梦空间", year: "2010"),
         ], shows: [:], seasonCounts: [:])
         let roots = [PlanRoot(folderId: "source", name: "电影", parentId: "0")]
+        let noArchive = try await ScanPlanUpdater.scan(roots: roots, drive: drive, store: store,
+                                                        tmdbProvider: provider, preflightTmdb: false)
+        XCTAssertFalse(noArchive.hasConfiguredArchiveTarget)
+        AppSettings.shared.setArchiveTarget(target, for: drive.accountId)
+        let oldPreview = LibraryDestination.cardPreview(for: try XCTUnwrap(noArchive.groups.first),
+            actions: noArchive.actions, plan: noArchive, showManagedArchive: true, currentArchiveConfigured: true)
+        XCTAssertEqual(oldPreview.status, "归档目录待重扫")
+        XCTAssertTrue(oldPreview.paths.isEmpty)
         let scanned = try await ScanPlanUpdater.scan(roots: roots, drive: drive, store: store,
                                                      tmdbProvider: provider, preflightTmdb: false)
+        XCTAssertEqual(scanned.id, noArchive.id)
         let group = try XCTUnwrap(scanned.groups.first)
         let archiveMove = try XCTUnwrap(scanned.actions.first { $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove })
         let scope = try ExecutionEngine.preparedExecution(plan: scanned, actionIds: [archiveMove.id],

@@ -192,6 +192,7 @@ public enum AdaptiveDirectoryPlanner {
         for i in stripped.groups.indices where replacingGroupId == nil || stripped.groups[i].id == replacingGroupId {
             let gid = stripped.groups[i].id
             stripped.groups[i].actionIds = baseActions.filter { $0.groupId == gid }.map(\.id)
+            stripped.groups[i].archiveScanStatus = nil
         }
 
         let targetRootId = policies.adaptiveTargetDirId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -202,6 +203,9 @@ public enum AdaptiveDirectoryPlanner {
 
         let targetRootPath = policies.adaptiveTargetDirPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let rootLabel = targetRootPath.isEmpty ? "目标影视库" : targetRootPath
+        func categoryPath(_ name: String) -> String {
+            policies.adaptiveTargetDirPath == "/" ? name : "\(rootLabel)/\(name)"
+        }
         let rootEntries: [CloudEntry]
         do {
             rootEntries = try await drive.list(folderId: targetRootId)
@@ -209,8 +213,13 @@ public enum AdaptiveDirectoryPlanner {
             stripped.flags.append("自适应目录：无法读取目标媒体库「\(rootLabel)」")
             return stripped
         }
-        let existingCatDirs = Dictionary(rootEntries.filter(\.isDir).map { ($0.fileName.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
+        let entriesByName = Dictionary(grouping: rootEntries) { $0.fileName.lowercased() }
+        let existingCatDirs = entriesByName.compactMapValues { entries in
+            entries.count == 1 && entries[0].isDir ? entries[0] : nil
+        }
+        let rootDirectoryIds = Set(rootEntries.filter(\.isDir).map(\.fileId))
         var catChildrenCache: [String: Set<String>] = [:]
+        var catDirectoryIds: [String: Set<String>] = [:]
 
         var newActions = baseActions
         var prependedCatMkdirs: [PlanAction] = []
@@ -229,7 +238,8 @@ public enum AdaptiveDirectoryPlanner {
         func reservedNames(_ category: String) -> Set<String> {
             guard let replacingGroupId else { return [] }
             return Set(baseActions.filter {
-                $0.groupId != replacingGroupId && $0.destLabel == "\(rootLabel)/\(category)"
+                $0.groupId != replacingGroupId
+                    && ($0.destLabel == categoryPath(category) || $0.destLabel == "\(rootLabel)/\(category)")
                     && ($0.op == "move" || $0.op == "mkdir")
             }.map { $0.newName.lowercased() })
         }
@@ -239,7 +249,7 @@ public enum AdaptiveDirectoryPlanner {
             let key = name.lowercased()
             if unavailableCategories.contains(key) { return false }
             if catChildrenCache[key] != nil { return true }
-            let matches = rootEntries.filter { $0.fileName.lowercased() == key }
+            let matches = entriesByName[key] ?? []
             if matches.isEmpty {
                 catChildrenCache[key] = reservedNames(name)
                 return true
@@ -252,6 +262,7 @@ public enum AdaptiveDirectoryPlanner {
             do {
                 let children = try await drive.list(folderId: category.fileId)
                 catChildrenCache[key] = Set(children.map { $0.fileName.lowercased() }).union(reservedNames(name))
+                catDirectoryIds[key] = Set(children.filter(\.isDir).map(\.fileId))
                 return true
             } catch {
                 unavailableCategories.insert(key)
@@ -260,7 +271,8 @@ public enum AdaptiveDirectoryPlanner {
             }
         }
 
-        for g in stripped.groups where replacingGroupId == nil || g.id == replacingGroupId {
+        for groupIndex in stripped.groups.indices where replacingGroupId == nil || stripped.groups[groupIndex].id == replacingGroupId {
+            let g = stripped.groups[groupIndex]
             let actions = newActions.filter { $0.groupId == g.id }
             guard !actions.contains(where: { $0.kind == kindManualDestination || $0.done || submitted.contains($0.id) }) else { continue }
             // Collections and loose movies already plan their own folders. Redirect those
@@ -274,19 +286,27 @@ public enum AdaptiveDirectoryPlanner {
                         && a.note?.hasPrefix("自适应目录：") != true
                         && (splitMovies || (a.season == nil && a.destRef == nil && a.destLabel == nil))
                 }
-                guard !perMovieMkIndices.isEmpty else { continue }
+                guard !perMovieMkIndices.isEmpty else {
+                    stripped.groups[groupIndex].archiveScanStatus = .skipped("未规划独立归档目录")
+                    continue
+                }
                 let catName = "电影"
                 let catKey = catName.lowercased()
-                let catPath = "\(rootLabel)/\(catName)"
+                let catPath = categoryPath(catName)
                 let existingCat = existingCatDirs[catKey]
-                guard await canArchive(in: catName) else { continue }
+                guard await canArchive(in: catName) else {
+                    stripped.groups[groupIndex].archiveScanStatus = .skipped("归档分类目录不可用")
+                    continue
+                }
                 var redirectedCount = 0
+                var hadNameConflict = false
                 var catMkdirId: String? = nil
                 for idx in perMovieMkIndices {
                     let mk = newActions[idx]
                     let targetName = mk.newName
                     guard !targetName.isEmpty else { continue }
                     if catChildrenCache[catKey]?.contains(targetName.lowercased()) == true {
+                        hadNameConflict = true
                         newFlags.append("自适应目录：目标「\(catPath)」已存在同名目录「\(targetName)」，已留在原地")
                         continue
                     }
@@ -332,43 +352,67 @@ public enum AdaptiveDirectoryPlanner {
                             a.groupId == g.id && a.op == "rename" && a.kind == "folder" && a.fileId == outerFid && !a.done
                         }
                     }
-                    if let gIdx = stripped.groups.firstIndex(where: { $0.id == g.id }) {
-                        stripped.groups[gIdx].folderNewName = nil
-                    }
+                    stripped.groups[groupIndex].folderNewName = nil
                     newFlags.append("自适应目录：已将「\(g.title)」内 \(redirectedCount) 部电影拆开独立建文件夹归档至「\(catPath)」")
+                }
+                if redirectedCount == 0 && hadNameConflict {
+                    stripped.groups[groupIndex].archiveScanStatus = .skipped("归档目录已有同名作品")
                 }
                 continue
             }
 
-            guard (g.kind == "movie" || g.kind == "tv"), g.tmdbId != nil, let folderId = g.folderId,
-                  folderId != drive.rootId else { continue }
+            guard (g.kind == "movie" || g.kind == "tv"), g.tmdbId != nil else { continue }
+            guard let folderId = g.folderId, folderId != drive.rootId else {
+                stripped.groups[groupIndex].archiveScanStatus = .skipped("缺少独立作品目录")
+                continue
+            }
+            let catName = categoryDir(for: g)
+            let catKey = catName.lowercased()
+            let catPath = categoryPath(catName)
+            let existingCat = existingCatDirs[catKey]
             var sourceParent = actions.first {
                 $0.fileId == folderId && $0.kind == "folder" && !($0.parentId ?? "").isEmpty
             }?.parentId ?? stripped.scanParents?[folderId]
                 ?? stripped.roots.first(where: { $0.folderId == folderId })?.parentId
                 ?? (drive.kind.idsArePaths ? DrivePaths.parentOf(folderId) : nil)
+            if sourceParent?.isEmpty == true { sourceParent = nil }
+            if sourceParent == nil, rootDirectoryIds.contains(folderId) {
+                sourceParent = targetRootId
+            }
             if sourceParent == nil {
                 sourceParent = (try? await drive.parentIdOf(fileId: folderId)) ?? previousSourceParent
             }
-            guard let parent = sourceParent, !parent.isEmpty, parent != folderId else { continue }
+            if sourceParent == nil, let existingCat, await canArchive(in: catName),
+               catDirectoryIds[catKey]?.contains(folderId) == true {
+                sourceParent = existingCat.fileId
+            }
+            guard let parent = sourceParent, !parent.isEmpty, parent != folderId else {
+                stripped.groups[groupIndex].archiveScanStatus = .skipped("无法确认源目录位置")
+                continue
+            }
 
             // 防止移入自身或子目录
             if ScanPlanUpdater.contains(targetRootId, root: folderId, parents: stripped.scanParents ?? [:], paths: drive.kind.idsArePaths) {
+                stripped.groups[groupIndex].archiveScanStatus = .skipped("源目录与归档目录重叠")
                 newFlags.append("自适应目录：「\(g.folderName)」与目标目录存在包含关系，已留在原地")
                 continue
             }
 
-            let catName = categoryDir(for: g)
-            let catKey = catName.lowercased()
-            let catPath = "\(rootLabel)/\(catName)"
-            let existingCat = existingCatDirs[catKey]
-            if let existingCat, parent == existingCat.fileId || folderId == existingCat.fileId { continue }
+            if let existingCat, parent == existingCat.fileId {
+                stripped.groups[groupIndex].archiveScanStatus = .alreadyInLibrary(parentPath: catPath)
+                continue
+            }
+            if folderId == existingCat?.fileId { continue }
 
             let folderFinalName = (g.folderNewName ?? g.folderName).isEmpty ? g.title : (g.folderNewName ?? g.folderName)
             guard !folderFinalName.isEmpty else { continue }
 
-            guard await canArchive(in: catName) else { continue }
+            guard await canArchive(in: catName) else {
+                stripped.groups[groupIndex].archiveScanStatus = .skipped("归档分类目录不可用")
+                continue
+            }
             if catChildrenCache[catKey]?.contains(folderFinalName.lowercased()) == true {
+                stripped.groups[groupIndex].archiveScanStatus = .skipped("归档目录已有同名作品")
                 newFlags.append("自适应目录：目标「\(catPath)」已存在同名目录「\(folderFinalName)」，已留在原地")
                 continue
             }

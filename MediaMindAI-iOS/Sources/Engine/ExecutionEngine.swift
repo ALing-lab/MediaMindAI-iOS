@@ -421,7 +421,7 @@ public final class ExecutionEngine {
             renameOnlyGroupIds: renameOnlyGroups, alreadyApprovedRenames: approvedRenames)
         if retryOfRunId == nil,
            source.usesClearedArchiveTarget(AppSettings.shared.archiveTargets[source.accountId], scope: prepared.scopeIds) {
-            throw DriveError.invalidInput("此账号的归档目标已清除，请重新扫描后执行归档相关操作")
+            throw DriveError.invalidInput("此账号的归档目录设置已清除，请重新扫描后执行归档相关操作")
         }
         guard !prepared.actionIds.isEmpty else { throw DriveError.invalidInput("所选操作已完成，没有新的可执行操作") }
         var frozen = prepared.plan

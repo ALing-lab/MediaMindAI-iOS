@@ -562,10 +562,10 @@ private struct CloudDirectoryBrowserView: View {
 
         var title: String {
             switch self {
-            case .set: return "设置归档目标"
-            case .clear: return "清除归档目标"
-            case .openFailed: return "无法打开归档目标"
-            case .restricted: return "无法设为归档目标"
+            case .set: return "设置归档目录"
+            case .clear: return "清除归档目录设置"
+            case .openFailed: return "无法打开归档目录"
+            case .restricted: return "无法设为归档目录"
             }
         }
     }
@@ -598,133 +598,31 @@ private struct CloudDirectoryBrowserView: View {
     }
 
     var body: some View {
-        ZStack {
-            VStack(spacing: 0) {
-                // 面包屑导航条
-                if pathStack.count > 1 {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(Array(pathStack.enumerated()), id: \.offset) { idx, seg in
-                                Button(seg.name) {
-                                    browse(Array(pathStack.prefix(idx + 1)))
-                                }
-                                .font(.caption.weight(idx == pathStack.count - 1 ? .semibold : .medium))
-                                .foregroundStyle(idx == pathStack.count - 1 ? Color(.label) : MMTheme.accent)
-                                if idx < pathStack.count - 1 {
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption2)
-                                        .foregroundStyle(Color(.tertiaryLabel))
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                    }
-                    .background(Color(.secondarySystemGroupedBackground))
-                }
-
-                if let errorMsg {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(MMTheme.redErr)
-                        Text(errorMsg).font(.footnote).foregroundStyle(MMTheme.redErr)
-                        Spacer()
-                        Button("重试") { Task { await loadCurrent() } }
-                            .font(.caption.weight(.medium))
-                    }
-                    .padding(12)
-                    .background(MMTheme.redErr.opacity(0.1))
-                }
-
-                if !isAccountRoot, usableArchiveTarget?.folderId == currentFolder.id {
-                    Label("当前为归档目标目录", systemImage: "archivebox.fill")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(MMTheme.accent)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 5)
-                        .background(MMTheme.accent.opacity(0.08))
-                }
-
-                if isAccountRoot {
-                    archiveTargetCard
-                        .padding(.leading, 12)
-                        .padding(.trailing, 8)
-                        .padding(.vertical, 4)
-                        .background(MMTheme.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
-                        .padding(.horizontal, 16)
-                        .padding(.top, 8)
-                }
-
-                List {
-                    Section {
-                        if pathStack.count > 1 {
-                            Button {
-                                navigateUp()
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Label("返回上一级", systemImage: "arrow.turn.up.left")
-                                        .font(.subheadline.weight(.medium))
-                                    Spacer()
-                                    Text(pathStack[pathStack.count - 2].name)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                            }
-                        }
-                        if loading && entries.isEmpty {
-                            ProgressView("正在读取目录…")
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 16)
-                        } else if entries.isEmpty && errorMsg == nil {
-                            ContentUnavailableView("空目录", systemImage: "folder",
-                                                   description: Text("当前目录下没有文件或子文件夹。"))
-                        } else {
-                            ForEach(entries) { entry in
-                                if entry.isDir {
-                                    folderRow(entry)
-                                } else {
-                                    entryLabel(entry, isArchive: false)
-                                }
-                            }
-                        }
-                    }
-                }
-                .listStyle(.insetGrouped)
-                .refreshable {
-                    if !isOpeningArchive { await loadCurrent() }
-                }
-
-                HStack(spacing: 12) {
-                    if !selectedIds.isEmpty {
-                        Button("清空勾选") { selectedIds.removeAll() }
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text(currentPathLabel)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+        VStack(spacing: 0) {
+            if isAccountRoot {
+                archiveShortcut
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+                    .padding(.bottom, 8)
+            } else if pathStack.count > 1 {
+                breadcrumbs
+            }
+            if let errorMsg {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(MMTheme.redErr)
+                    Text(errorMsg).font(.footnote).foregroundStyle(MMTheme.redErr)
                     Spacer()
-                    Button {
-                        startScan()
-                    } label: {
-                        Text(selectedIds.isEmpty ? "扫描当前目录" : "扫描已选 (\(selectedIds.count))")
-                            .fontWeight(.semibold)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 10)
-                            .background(MMTheme.accent, in: Capsule())
-                            .foregroundStyle(.white)
-                    }
-                    .disabled(BackgroundScanManager.shared.isScanning || isOpeningArchive || loading || errorMsg != nil)
+                    Button("重试") { Task { await loadCurrent() } }
+                        .font(.caption.weight(.medium))
+                        .frame(minWidth: 44, minHeight: 44)
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .background(.bar)
             }
-
-
+            directoryList
+        }
+        .background(Color(uiColor: .systemBackground))
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            scanBar
         }
         .softTopScrollEdge()
         .navigationTitle(currentFolder.name)
@@ -735,13 +633,13 @@ private struct CloudDirectoryBrowserView: View {
                 saveArchiveTarget(.init(folderId: folderId, displayPath: displayPath))
             }
         }
-        .alert(archivePrompt?.title ?? "归档目标", isPresented: Binding(
+        .alert(archivePrompt?.title ?? "归档目录", isPresented: Binding(
             get: { archivePrompt != nil },
             set: { if !$0 { archivePrompt = nil } }
         ), presenting: archivePrompt) { prompt in
             switch prompt {
             case .set(let target):
-                Button("设为归档目标") { saveArchiveTarget(target) }
+                Button("设为归档目录") { saveArchiveTarget(target) }
             case .clear(let target):
                 Button("清除", role: .destructive) {
                     if archiveTarget == target { saveArchiveTarget(nil) }
@@ -785,11 +683,13 @@ private struct CloudDirectoryBrowserView: View {
                     Image(systemName: isCurrentFavorited ? "star.fill" : "star")
                         .foregroundStyle(isCurrentFavorited ? MMTheme.accent : .primary)
                 }
+                .accessibilityLabel(isCurrentFavorited ? "取消收藏当前目录" : "收藏当前目录")
                 Button {
                     Task { await loadCurrent() }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
+                .accessibilityLabel("刷新当前目录")
                 .disabled(isOpeningArchive)
 
             }
@@ -814,8 +714,124 @@ private struct CloudDirectoryBrowserView: View {
         .onDisappear { archiveOpenRequest = nil }
     }
 
-    private var archiveTargetCard: some View {
-        HStack(spacing: 4) {
+    private var breadcrumbs: some View {
+        HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Array(pathStack.enumerated()), id: \.offset) { idx, segment in
+                        if idx == pathStack.count - 1 {
+                            Text(segment.name)
+                                .font(.caption.weight(.semibold))
+                        } else {
+                            Button {
+                                browse(Array(pathStack.prefix(idx + 1)))
+                            } label: {
+                                Text(segment.name)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                }
+            }
+            if usableArchiveTarget?.folderId == currentFolder.id {
+                HStack(spacing: 4) {
+                    archiveFolderIcon(isOpen: true, width: 20)
+                    Text("归档目录")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private var directoryList: some View {
+        List {
+            if loading && entries.isEmpty {
+                ProgressView("正在读取目录…")
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 20)
+                    .listRowSeparator(.hidden)
+            } else if entries.isEmpty && errorMsg == nil {
+                ContentUnavailableView("空目录", systemImage: "folder")
+                    .listRowSeparator(.hidden)
+            } else {
+                ForEach(entries) { entry in
+                    if entry.isDir {
+                        folderRow(entry)
+                            .modifier(DirectoryRowLayout())
+                    } else {
+                        entryLabel(entry, isArchive: false)
+                            .padding(.leading, 44)
+                            .modifier(DirectoryRowLayout())
+                    }
+                }
+            }
+        }
+        .listStyle(.plain)
+        .contentMargins(.top, 0, for: .scrollContent)
+        .scrollContentBackground(.hidden)
+        .refreshable {
+            if !isOpeningArchive { await loadCurrent() }
+        }
+    }
+
+    private struct DirectoryRowLayout: ViewModifier {
+        func body(content: Content) -> some View {
+            content
+                .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 16))
+                .listRowBackground(Color(uiColor: .systemBackground))
+                .listRowSeparatorTint(Color(uiColor: .separator).opacity(0.55))
+        }
+    }
+
+    private var scanBar: some View {
+        let disabled = BackgroundScanManager.shared.isScanning || isOpeningArchive || loading || errorMsg != nil
+        return HStack(spacing: 8) {
+            if !selectedIds.isEmpty {
+                Button {
+                    selectedIds.removeAll()
+                } label: {
+                    Text("清空勾选")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .frame(minHeight: 44)
+                        .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            Button {
+                startScan()
+            } label: {
+                Label(selectedIds.isEmpty ? "扫描当前目录" : "扫描已选（\(selectedIds.count)）", systemImage: "viewfinder")
+                    .font(.subheadline.weight(.semibold))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .foregroundStyle(disabled ? Color(uiColor: .secondaryLabel) : Color.black)
+                    .background(disabled ? Color(uiColor: .tertiarySystemFill) : MMTheme.accent, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(disabled)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 7)
+        .background(.bar)
+    }
+
+    private var archiveShortcut: some View {
+        HStack(spacing: 0) {
             Button {
                 if let target = usableArchiveTarget {
                     archiveOpenRequest = target
@@ -823,80 +839,131 @@ private struct CloudDirectoryBrowserView: View {
                     showingArchivePicker = true
                 }
             } label: {
-                HStack(spacing: 12) {
-                    archiveFolderIcon
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("归档目标")
+                HStack(spacing: 10) {
+                    archiveFolderIcon(isOpen: usableArchiveTarget != nil, width: 42)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(archiveTarget == nil ? "归档目录 · 未设置" : "归档目录")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Text(usableArchiveTarget?.displayPath ?? (archiveTarget == nil ? "选择目录" : "重新选择目录"))
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
-                        Text(archiveTarget?.isInDuplicateRetentionZone == true
-                             ? "重复保留区 · 请重新选择" : (archiveTarget?.displayPath ?? "未设置"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                             .lineLimit(2)
                             .truncationMode(.middle)
                     }
-                    Spacer(minLength: 4)
+                    Spacer(minLength: 8)
                     if isOpeningArchive {
                         ProgressView().controlSize(.small)
                     } else {
-                        if archiveTarget == nil {
-                            Text("选择目录")
-                                .font(.subheadline)
-                                .foregroundStyle(MMTheme.accent)
-                                .lineLimit(1)
-                        }
                         Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(MMTheme.accent)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
                     }
                 }
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .padding(.leading, 12)
+                .padding(.trailing, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(.plain)
             .disabled(isOpeningArchive)
 
             if let target = archiveTarget {
+                Divider().frame(height: 20)
                 Menu {
-                    Button("更换归档目标", systemImage: "folder.badge.plus") {
+                    Button("更换归档目录", systemImage: "folder.badge.plus") {
                         showingArchivePicker = true
                     }
                     Button(role: .destructive) {
                         archivePrompt = .clear(target)
                     } label: {
-                        Label("清除此账号的归档目标", systemImage: "folder.badge.minus")
+                        Label("清除归档目录设置", systemImage: "folder.badge.minus")
                     }
                 } label: {
                     Image(systemName: "ellipsis")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
                         .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("管理归档目标")
+                .buttonStyle(.plain)
+                .accessibilityLabel("管理归档目录")
                 .disabled(isOpeningArchive)
             }
         }
     }
 
-    private var archiveFolderIcon: some View {
-        Image(systemName: "archivebox.fill")
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: 26, height: 26)
-            .background(MMTheme.accent, in: RoundedRectangle(cornerRadius: 7))
+    private func archiveFolderIcon(isOpen: Bool, width: CGFloat) -> some View {
+        let drawingSize = CGSize(width: 42, height: 36)
+        let scale = width / drawingSize.width
+        return ZStack {
+            if isOpen {
+                openArchiveFolderIcon
+            } else {
+                Image(systemName: "folder.fill")
+                    .font(.system(size: 30))
+                    .foregroundStyle(MMTheme.accent)
+            }
+        }
+        .frame(width: drawingSize.width, height: drawingSize.height)
+        .scaleEffect(scale)
+        .frame(width: width, height: drawingSize.height * scale)
+        .accessibilityHidden(true)
+    }
+
+    private var openArchiveFolderIcon: some View {
+        ZStack {
+            Path { path in
+                path.move(to: CGPoint(x: 3, y: 28))
+                path.addLine(to: CGPoint(x: 3, y: 9))
+                path.addQuadCurve(to: CGPoint(x: 7, y: 5), control: CGPoint(x: 3, y: 5))
+                path.addLine(to: CGPoint(x: 13, y: 5))
+                path.addQuadCurve(to: CGPoint(x: 16, y: 6.5), control: CGPoint(x: 15, y: 5))
+                path.addLine(to: CGPoint(x: 18.5, y: 9))
+                path.addLine(to: CGPoint(x: 33.5, y: 9))
+                path.addQuadCurve(to: CGPoint(x: 37, y: 12.5), control: CGPoint(x: 37, y: 9))
+                path.addLine(to: CGPoint(x: 35, y: 29))
+                path.addQuadCurve(to: CGPoint(x: 32, y: 32), control: CGPoint(x: 34.5, y: 32))
+                path.addLine(to: CGPoint(x: 7, y: 32))
+                path.addQuadCurve(to: CGPoint(x: 3, y: 28), control: CGPoint(x: 3, y: 32))
+                path.closeSubpath()
+            }
+            .fill(MMTheme.accent.opacity(0.70))
+
+            Image(systemName: "film")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.primary)
+                .rotationEffect(.degrees(-12))
+                .position(x: 26, y: 11.5)
+
+            Path { path in
+                path.move(to: CGPoint(x: 4, y: 28))
+                path.addLine(to: CGPoint(x: 8, y: 17.5))
+                path.addQuadCurve(to: CGPoint(x: 11.5, y: 15), control: CGPoint(x: 9, y: 15))
+                path.addLine(to: CGPoint(x: 37.5, y: 15))
+                path.addQuadCurve(to: CGPoint(x: 39.5, y: 18), control: CGPoint(x: 40.5, y: 15))
+                path.addLine(to: CGPoint(x: 35.5, y: 29.5))
+                path.addQuadCurve(to: CGPoint(x: 32, y: 32), control: CGPoint(x: 34.5, y: 32))
+                path.addLine(to: CGPoint(x: 7, y: 32))
+                path.addQuadCurve(to: CGPoint(x: 4, y: 28), control: CGPoint(x: 2.5, y: 32))
+                path.closeSubpath()
+            }
+            .fill(MMTheme.accent)
+        }
     }
 
     private func folderRow(_ entry: CloudEntry) -> some View {
         let isArchive = usableArchiveTarget?.folderId == entry.fileId
         let isSelected = selectedIds.contains(entry.fileId)
-        return HStack(spacing: 8) {
+        return HStack(spacing: 0) {
             Button {
                 if isSelected { selectedIds.remove(entry.fileId) }
                 else { selectedIds.insert(entry.fileId) }
             } label: {
                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(.title3)
-                    .foregroundStyle(isSelected ? MMTheme.accent : .secondary)
+                    .font(.system(size: 18))
+                    .foregroundStyle(isSelected ? MMTheme.accent : Color(uiColor: .secondaryLabel))
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
@@ -909,25 +976,29 @@ private struct CloudDirectoryBrowserView: View {
                 browse(pathStack + [(entry.fileId, entry.fileName)])
             } label: {
                 entryLabel(entry, isArchive: isArchive)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
         .disabled(isOpeningArchive)
-        .listRowBackground(isArchive ? MMTheme.accent.opacity(0.06) : Color(uiColor: .secondarySystemGroupedBackground))
-        .swipeActions(allowsFullSwipe: false) { archiveActions(for: entry) }
         .contextMenu { archiveActions(for: entry) }
     }
 
     private func entryLabel(_ entry: CloudEntry, isArchive: Bool) -> some View {
-        HStack(spacing: 10) {
+        let symbol = if entry.isDir {
+            "folder"
+        } else {
+            MediaParser.isVideo(entry.fileName) ? "film" : "doc"
+        }
+        return HStack(spacing: 9) {
             if isArchive {
-                archiveFolderIcon
+                archiveFolderIcon(isOpen: true, width: 24)
             } else {
-                Image(systemName: entry.isDir ? "folder.fill" : (MediaParser.isVideo(entry.fileName) ? "film" : "doc"))
-                    .foregroundStyle(entry.isDir ? MMTheme.accent : .secondary)
-                    .frame(width: 26)
+                Image(systemName: symbol)
+                    .font(.system(size: 16))
+                    .foregroundStyle(Color(uiColor: .secondaryLabel))
+                    .frame(width: 24)
+                    .accessibilityHidden(true)
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(entry.fileName)
@@ -941,20 +1012,20 @@ private struct CloudDirectoryBrowserView: View {
             }
             Spacer(minLength: 4)
             if isArchive {
-                Text("归档目标")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(MMTheme.accent)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(MMTheme.accent.opacity(0.14), in: Capsule())
+                Text("归档目录")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
                     .fixedSize()
             }
             if entry.isDir {
                 Image(systemName: "chevron.right")
-                    .font(.caption)
+                    .font(.caption2.weight(.semibold))
                     .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
             }
         }
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
     }
 
     @ViewBuilder
@@ -967,15 +1038,15 @@ private struct CloudDirectoryBrowserView: View {
             Button(role: .destructive) {
                 archivePrompt = .clear(target)
             } label: {
-                Label("清除此账号的归档目标", systemImage: "folder.badge.minus")
+                Label("清除归档目录设置", systemImage: "folder.badge.minus")
             }
             .disabled(isOpeningArchive || loading || errorMsg != nil)
         } else if inRetention {
-            Button("不可设为归档目标", systemImage: "lock") {
+            Button("不可设为归档目录", systemImage: "lock") {
                 archivePrompt = .restricted
             }
         } else {
-            Button("设为归档目标", systemImage: "archivebox") {
+            Button("设为归档目录", systemImage: "archivebox") {
                 // A favorite's display path may omit parent directories in older records.
                 guard !usesFavoriteShortcut, let candidate else {
                     showingArchivePicker = true

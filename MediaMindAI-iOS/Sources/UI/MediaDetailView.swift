@@ -263,7 +263,8 @@ public struct MediaDetailView: View {
 
                 PlannedArchivePathsView(group: g, actions: actions,
                     hasArchiveTarget: plan?.hasConfiguredArchiveTarget ?? false, accountId: plan?.accountId,
-                    showManagedArchive: plan.map { !$0.archiveTargetWasCleared(settings.archiveTargets[$0.accountId]) } ?? false)
+                    showManagedArchive: plan.map { !$0.archiveTargetWasCleared(settings.archiveTargets[$0.accountId]) } ?? false,
+                    existingArchivePath: plan.flatMap { LibraryDestination.existingArchivePath(for: g, actions: actions, plan: $0) })
 
                 // 真实海报 / 背景图 / Logo 横向展示
                 if !showImages.isEmpty {

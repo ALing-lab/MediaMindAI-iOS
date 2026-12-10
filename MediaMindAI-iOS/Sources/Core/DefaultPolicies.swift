@@ -270,7 +270,7 @@ public struct ArchiveTargetDirectory: Codable, Hashable, Sendable {
     public let folderId: String
     public let displayPath: String
 
-    static let duplicateRetentionRestriction = "「重复保留区」及其子目录不能设为归档目标。"
+    static let duplicateRetentionRestriction = "「重复保留区」及其子目录不能设为归档目录。"
 
     var isInDuplicateRetentionZone: Bool {
         Self.isDuplicateRetentionPath(displayPath)

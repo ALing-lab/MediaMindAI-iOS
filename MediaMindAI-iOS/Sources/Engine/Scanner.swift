@@ -781,8 +781,11 @@ public enum ScanPlanUpdater {
             var snapshot = (plan.policySnapshot ?? currentDefaults).applying(plan.taskPolicy)
             let previous = snapshot.defaults
             let defaults = currentDefaults.defaults
-            if previous.adaptiveDirectory,
-               !defaults.adaptiveDirectory || previous.adaptiveTargetAccountId != drive.accountId {
+            let targetWasClearedOrNeedsOwnership = previous.adaptiveDirectory
+                && (!defaults.adaptiveDirectory || previous.adaptiveTargetAccountId != drive.accountId)
+            let targetWasAdded = defaults.adaptiveDirectory && !previous.adaptiveDirectory
+                && plan.taskPolicy?.adaptiveDirectory != false
+            if targetWasClearedOrNeedsOwnership || targetWasAdded {
                 let verifiedTarget = defaults.adaptiveDirectory
                     ? ArchiveTargetDirectory(folderId: defaults.adaptiveTargetDirId, displayPath: defaults.adaptiveTargetDirPath)
                     : nil

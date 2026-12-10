@@ -223,7 +223,7 @@ public struct DefaultPolicyScreen: View {
                     destinationAccount = account
                 } label: {
                     HStack {
-                        Text("目标媒体库目录").foregroundStyle(.primary)
+                        Text("归档目录").foregroundStyle(.primary)
                         Spacer()
                         Text(target?.displayPath ?? "未设置")
                             .foregroundStyle(.secondary)
@@ -235,12 +235,12 @@ public struct DefaultPolicyScreen: View {
                     }
                 }
                 if target?.isInDuplicateRetentionZone == true {
-                    Label("重复保留区不能用于归档，请重新选择目标目录。", systemImage: "exclamationmark.triangle")
+                    Label("重复保留区不能用于归档，请重新选择归档目录。", systemImage: "exclamationmark.triangle")
                         .font(.footnote)
                         .foregroundStyle(.orange)
                 }
                 if target != nil {
-                    Button("清除此账号的目标目录", role: .destructive) {
+                    Button("清除归档目录设置", role: .destructive) {
                         settings.setArchiveTarget(nil, for: account.id)
                     }
                 }
@@ -249,12 +249,12 @@ public struct DefaultPolicyScreen: View {
             Text("目标媒体库归档（按账号）")
         } footer: {
             if AccountStore.shared.accounts.isEmpty {
-                Text("登录网盘账号后即可设置目标目录。")
+                Text("登录网盘账号后即可设置归档目录。")
             } else {
-                Text("每个账号仅向自己的目标目录归档。也可在云盘根目录的归档卡片中设置，或左滑、长按文件夹设置。")
+                Text("每个账号使用自己的归档目录。可在云盘根目录的归档入口设置，也可长按文件夹设置。")
                 if currentPolicies.adaptiveDirectory && !currentPolicies.adaptiveTargetDirId.isEmpty
                     && AccountStore.shared.accounts.contains(where: { settings.archiveTargets[$0.id] == nil }) {
-                    Text("旧版保存的全局目标目录需要按账号重新选择。")
+                    Text("旧版保存的全局归档目录需要按账号重新选择。")
                 }
             }
         }
@@ -794,7 +794,7 @@ public struct LibraryDestinationSheet: View {
                             Label {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(folder.fileName)
-                                    Text("不可设为归档目标")
+                                    Text("不可设为归档目录")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -823,7 +823,7 @@ public struct LibraryDestinationSheet: View {
                 }
             }
             .softTopScrollEdge()
-            .navigationTitle("选择目标目录")
+            .navigationTitle("选择归档目录")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

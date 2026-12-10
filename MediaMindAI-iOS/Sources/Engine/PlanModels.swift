@@ -50,6 +50,11 @@ public struct PlanStats: Codable, Hashable, Sendable {
     }
 }
 
+enum ArchiveScanStatus: Codable, Hashable, Sendable {
+    case alreadyInLibrary(parentPath: String)
+    case skipped(String)
+}
+
 public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
     public let id: String
     public var kind: String // "movie" | "tv" | "collection" | "unmatched"
@@ -78,6 +83,7 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
     public var genreIds: [Int]
     public var originalTitle: String?
     public var originalLanguage: String?
+    var archiveScanStatus: ArchiveScanStatus? = nil
 
     public init(
         id: String,
@@ -141,6 +147,7 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
         case folderId, folderName, folderNewName, rating, confidence, note, warn, actionIds
         case policyOverride, sourceRootId, confirmRequired, confirmReasons
         case episodeStrategy, episodeGroupId, episodeGroupName, folderPath, genreIds, originalTitle, originalLanguage
+        case archiveScanStatus
     }
 
     public init(from decoder: Decoder) throws {
@@ -172,6 +179,7 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
         self.genreIds = try c.decodeIfPresent([Int].self, forKey: .genreIds) ?? []
         self.originalTitle = try c.decodeIfPresent(String.self, forKey: .originalTitle)
         self.originalLanguage = try c.decodeIfPresent(String.self, forKey: .originalLanguage)
+        self.archiveScanStatus = try c.decodeIfPresent(ArchiveScanStatus.self, forKey: .archiveScanStatus)
     }
 
 }
