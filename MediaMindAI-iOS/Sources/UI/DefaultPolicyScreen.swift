@@ -1127,7 +1127,7 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
 /// Keep a single displayed fraction for the thumb and both preview cards through release.
 @MainActor
 @Observable
-private final class MediaPageMovement {
+final class MediaPageMovement {
     private(set) var position: CGFloat?
     @ObservationIgnored private var link: CADisplayLink?
     enum Timing {
@@ -1159,6 +1159,7 @@ private final class MediaPageMovement {
     @ObservationIgnored private var startTime: CFTimeInterval?
     @ObservationIgnored private var start: CGFloat = 0
     @ObservationIgnored private var target: CGFloat = 0
+    @ObservationIgnored private var onFrame: ((CGFloat) -> Void)?
     @ObservationIgnored private var completion: (() -> Void)?
 
     func track(_ value: CGFloat) {
@@ -1166,7 +1167,7 @@ private final class MediaPageMovement {
         position = value
     }
 
-    func settle(from value: CGFloat, to target: CGFloat, animated: Bool, timing: Timing = .snap, completion: (() -> Void)?) {
+    func settle(from value: CGFloat, to target: CGFloat, animated: Bool, timing: Timing = .snap, onFrame: ((CGFloat) -> Void)? = nil, completion: (() -> Void)?) {
         stop()
         guard animated, abs(value - target) > 0.001 else {
             position = nil
@@ -1176,10 +1177,11 @@ private final class MediaPageMovement {
         position = value
         start = value
         self.target = target
+        self.onFrame = onFrame
         self.timing = timing
         self.completion = completion
         // Material layout can occupy the tap frame. Start the spring on its first displayed frame.
-        startTime = timing == .segmentTap ? nil : CACurrentMediaTime()
+        startTime = timing == .segmentTap || onFrame != nil ? nil : CACurrentMediaTime()
         let link = CADisplayLink(target: self, selector: #selector(advance(_:)))
         self.link = link
         link.add(to: .main, forMode: .common)
@@ -1194,7 +1196,9 @@ private final class MediaPageMovement {
             reset()
             finished?()
         } else {
-            position = start + (target - start) * timing.fraction(after: elapsed)
+            let next = start + (target - start) * timing.fraction(after: elapsed)
+            position = next
+            onFrame?(next)
         }
     }
 
@@ -1206,6 +1210,7 @@ private final class MediaPageMovement {
     private func stop() {
         link?.invalidate()
         link = nil
+        onFrame = nil
         completion = nil
     }
 }

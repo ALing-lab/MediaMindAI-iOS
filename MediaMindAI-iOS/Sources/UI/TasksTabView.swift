@@ -1,8 +1,8 @@
 import SwiftUI
 import UIKit
 
-/// Continue horizontal paging below short content without adding blank rows to the vertical scroll range.
-private struct TaskBlankAreaPan: UIViewRepresentable {
+/// The enclosing list handles vertical movement. One horizontal pan covers its content and blank space.
+private struct TaskContentPan: UIViewRepresentable {
     let motion: PageMotion
     let selectedIndex: Int
 
@@ -16,7 +16,7 @@ private struct TaskBlankAreaPan: UIViewRepresentable {
             super.init(frame: frame)
             isUserInteractionEnabled = false
             pan.maximumNumberOfTouches = 1
-            pan.cancelsTouchesInView = false
+            pan.cancelsTouchesInView = true
             pan.delegate = self
             pan.addTarget(self, action: #selector(dragged(_:)))
         }
@@ -44,8 +44,8 @@ private struct TaskBlankAreaPan: UIViewRepresentable {
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            // This marker sits at the bottom edge of the real task content.
-            touch.location(in: self).y >= bounds.maxY
+            // The marker has the exact bounds of the segmented control, which tracks its own touches.
+            !bounds.contains(touch.location(in: self))
         }
 
         override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -62,7 +62,7 @@ private struct TaskBlankAreaPan: UIViewRepresentable {
         @objc private func dragged(_ pan: UIPanGestureRecognizer) {
             guard let list = pan.view, list.bounds.width > 0, let motion else { return }
             let scale = (list.effectiveUserInterfaceLayoutDirection == .rightToLeft ? CGFloat(1) : -1) / list.bounds.width
-            if pan.state == .began { origin = motion.index ?? CGFloat(selectedIndex) }
+            if pan.state == .began { origin = motion.indicatorIndex ?? CGFloat(selectedIndex) }
             guard let start = origin else { return }
             let position = min(1, max(0, start + pan.translation(in: list).x * scale))
             switch pan.state {
@@ -108,7 +108,7 @@ public struct TasksTabView: View {
     @State private var taskViewportHeight: CGFloat = 0
     @State private var pickerHeight: CGFloat = 0
     @State private var measuredPages: [TaskFilterTab: CGFloat] = [:]
-    @State private var taskMotion = PageMotion()
+    @State private var taskMotion = PageMotion(interpolatesRelease: true)
     @State private var selectedTab: TaskFilterTab = .active
     @State private var engine = ExecutionEngine.shared
     @State private var store = PlanAndTaskStore.shared
@@ -186,6 +186,11 @@ public struct TasksTabView: View {
         MotionSegments(pages: TaskFilterTab.allCases, selection: $selectedTab, motion: taskMotion, nativeLabel: "任务状态") { tab in
             tab == .completed ? "已完成" : (activeCount > 0 ? "进行中 (\(activeCount))" : "进行中")
         }
+        .background {
+            TaskContentPan(motion: taskMotion, selectedIndex: selectedTab.rawValue)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityHidden(true)
+        }
         .padding(.horizontal, 16)
         .padding(.top, 8)
         .padding(.bottom, 10)
@@ -204,7 +209,7 @@ public struct TasksTabView: View {
                 // Match the selected page's content height. Blank space belongs to the outer viewport.
                 InlineSegmentedPager(pages: TaskFilterTab.allCases, selection: $selectedTab,
                                      initialHeight: 1, motion: taskMotion,
-                                     shortPageViewport: 0, handOffVerticalDrags: true) { tab in
+                                     shortPageViewport: 0) { tab in
                     taskPageRows(for: tab, pendingChecks: pendingChecks, emptyHeight: pageHeight)
                         .frame(maxWidth: .infinity, alignment: .top)
                         .transaction(value: selectedTab) {
@@ -212,11 +217,6 @@ public struct TasksTabView: View {
                         }
                 }
                 .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-            }
-            .background(alignment: .bottom) {
-                TaskBlankAreaPan(motion: taskMotion, selectedIndex: selectedTab.rawValue)
-                    .frame(height: 1)
-                    .accessibilityHidden(true)
             }
             .background(alignment: .top) {
                 // Read the outer ScrollView's safe-area-adjusted viewport without adding a scroll row.
@@ -237,21 +237,28 @@ public struct TasksTabView: View {
         }
     }
 
+    private func emptyTaskHint(for tab: TaskFilterTab) -> some View {
+        ContentUnavailableView(
+            tab == .active ? "暂无进行中的任务" : "暂无已完成任务",
+            systemImage: tab == .active ? "bolt.circle" : "checkmark.circle",
+            description: Text(tab == .active
+                              ? "在「云盘」扫描完成后，待执行任务会显示在这里。"
+                              : "执行完成或已取消的任务记录会归档在这里，可随时查看日志与一键回滚。")
+        )
+        .textSelection(.disabled)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
     @ViewBuilder
     private func taskPageRows(for tab: TaskFilterTab, pendingChecks: [JournalReconciler.PendingTask], emptyHeight: CGFloat) -> some View {
         let hasBanners = !missingBackupControls.isEmpty || !unverifiedAssetControls.isEmpty || !interruptedUndoControls.isEmpty || reconcileHint != nil || !pendingChecks.isEmpty
         let isTabEmpty = (tab == .active && activeCount == 0) || (tab == .completed && completedRuns.isEmpty)
         if isTabEmpty && !hasBanners {
-            ContentUnavailableView(
-                tab == .active ? "暂无进行中的任务" : "暂无已完成任务",
-                systemImage: tab == .active ? "bolt.circle" : "checkmark.circle",
-                description: Text(tab == .active
-                                  ? "在「云盘」扫描完成后，待执行任务会显示在这里。"
-                                  : "执行完成或已取消的任务记录会归档在这里，可随时查看日志与一键回滚。")
-            )
-            .fixedSize(horizontal: false, vertical: true)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measuredPages[tab] = $0 }
-            .padding(.top, max(0, (emptyHeight - (measuredPages[tab] ?? emptyHeight)) / 2))
+            emptyTaskHint(for: tab)
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measuredPages[tab] = $0 }
+                .padding(.top, max(0, (emptyHeight - (measuredPages[tab] ?? emptyHeight)) / 2))
         } else {
             LazyVStack(spacing: 12) {
                 ForEach(interruptedUndoControls) { control in
@@ -294,7 +301,10 @@ public struct TasksTabView: View {
                     reconciliationBanner(pendingChecks)
                 }
 
-                if tab == .active {
+                if isTabEmpty {
+                    emptyTaskHint(for: tab)
+                        .padding(.top, 48)
+                } else if tab == .active {
                     activeTabContent
                 } else {
                     completedTabContent(pendingChecks: pendingChecks)
@@ -579,26 +589,17 @@ public struct TasksTabView: View {
 
     @ViewBuilder
     private var activeTabContent: some View {
-        if activeCount == 0 {
-            ContentUnavailableView(
-                "暂无进行中的任务",
-                systemImage: "bolt.circle",
-                description: Text("在「云盘」扫描完成后，待执行任务会显示在这里。")
-            )
-            .padding(.top, 48)
-        } else {
-            ForEach(pendingPlans) { plan in pendingPlanCard(plan) }
-            if let run = activeRun {
-                runningTaskCard(run)
-            }
+        ForEach(pendingPlans) { plan in pendingPlanCard(plan) }
+        if let run = activeRun {
+            runningTaskCard(run)
+        }
 
-            ForEach(pausedRuns) { run in
-                pausedTaskCard(run)
-            }
+        ForEach(pausedRuns) { run in
+            pausedTaskCard(run)
+        }
 
-            ForEach(queue.items) { item in
-                queuedTaskCard(item)
-            }
+        ForEach(queue.items) { item in
+            queuedTaskCard(item)
         }
     }
 
@@ -606,18 +607,9 @@ public struct TasksTabView: View {
 
     @ViewBuilder
     private func completedTabContent(pendingChecks: [JournalReconciler.PendingTask]) -> some View {
-        if completedRuns.isEmpty {
-            ContentUnavailableView(
-                "暂无已完成任务",
-                systemImage: "checkmark.circle",
-                description: Text("执行完成或已取消的任务记录会归档在这里，可随时查看日志与一键回滚。")
-            )
-            .padding(.top, 48)
-        } else {
-            let counts = Dictionary(uniqueKeysWithValues: pendingChecks.map { ($0.id, $0.actionCount) })
-            ForEach(completedRuns) { run in
-                completedTaskCard(run, pendingCount: counts[run.id] ?? 0)
-            }
+        let counts = Dictionary(uniqueKeysWithValues: pendingChecks.map { ($0.id, $0.actionCount) })
+        ForEach(completedRuns) { run in
+            completedTaskCard(run, pendingCount: counts[run.id] ?? 0)
         }
     }
 

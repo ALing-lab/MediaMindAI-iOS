@@ -442,7 +442,11 @@ final class PageMotion {
     var index: CGFloat?
     var fingerIndex: CGFloat?
     var pressedIndex: Int?
-    var indicatorIndex: CGFloat? { fingerIndex ?? index }
+    let interpolatesRelease: Bool
+    var releaseIndex: CGFloat?
+    var indicatorIndex: CGFloat? { fingerIndex ?? releaseIndex ?? index }
+
+    init(interpolatesRelease: Bool = false) { self.interpolatesRelease = interpolatesRelease }
     enum Command { case scrub(CGFloat), snap(Int) }
     let commands = PassthroughSubject<Command, Never>()
 }
@@ -608,6 +612,7 @@ struct PageTrackDrag: ViewModifier {
         if !AppSettings.shared.hapticsEnabled && count > 1 {
             content.overlay {
                 QuietTrackInput(count: count, scrollable: scrollable,
+                                thumbPosition: motion.interpolatesRelease ? { motion.indicatorIndex ?? CGFloat(selectedIndex) } : nil,
                                 press: { motion.pressedIndex = $0 },
                                 tap: tap, move: scrub, end: finish,
                                 cancel: { finish(at: CGFloat(selectedIndex)) })
@@ -658,6 +663,11 @@ struct PageTrackDrag: ViewModifier {
 
     private func finish(at index: CGFloat) {
         guard motion.fingerIndex != nil else { return }
+        if motion.interpolatesRelease {
+            motion.fingerIndex = nil
+            motion.commands.send(.snap(Int(index.rounded())))
+            return
+        }
         withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) {
             motion.fingerIndex = nil
             motion.commands.send(.snap(Int(index.rounded())))
@@ -742,6 +752,10 @@ struct MotionSegments<Page: Hashable>: View {
     }
 
     private func select(_ page: Page) {
+        if motion.releaseIndex != nil, let target = pages.firstIndex(of: page) {
+            motion.commands.send(.snap(target))
+            return
+        }
         guard selection != page else { return }
         AppHaptics.segmentChanged()
         withAnimation(reduceMotion ? nil : QuietSegmentMotion.tapAnimation) { selection = page }
@@ -814,6 +828,15 @@ struct SegmentLabelWeight: AnimatableModifier {
 @MainActor
 private final class PageScrubDriver {
     weak var scroll: UIScrollView?
+    lazy var release = MediaPageMovement()
+
+    var displayedFraction: CGFloat? {
+        guard let scroll else { return nil }
+        let insets = scroll.adjustedContentInset
+        let travel = scroll.contentSize.width + insets.left + insets.right - scroll.bounds.width
+        guard travel > 0 else { return nil }
+        return min(1, max(0, (scroll.contentOffset.x + insets.left) / travel))
+    }
 
     func move(to fraction: CGFloat) -> Bool {
         guard let scroll else { return false }
@@ -828,73 +851,47 @@ private final class PageScrubDriver {
 
 private struct PageScrollMarker: UIViewRepresentable {
     let driver: PageScrubDriver
-    var onHorizontalDrag: (() -> Void)?
+    let usesOuterPan: Bool
 
-    final class Marker: UIView, UIGestureRecognizerDelegate {
+    final class Marker: UIView {
         weak var driver: PageScrubDriver?
-        var onHorizontalDrag: (() -> Void)?
-        private let verticalPan = UIPanGestureRecognizer()
+        var usesOuterPan = false
+        private weak var disabledPan: UIPanGestureRecognizer?
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            verticalPan.view?.removeGestureRecognizer(verticalPan)
+            restorePan()
             guard window != nil else { return }
             var ancestor = superview
             while let view = ancestor {
                 if let scroll = view as? UIScrollView {
                     driver?.scroll = scroll
-                    if onHorizontalDrag != nil {
-                        // Only the task pager nests this recognizer inside a vertical task list.
-                        // A vertical start yields to that list before the horizontal pager can claim it.
-                        verticalPan.delegate = self
-                        verticalPan.cancelsTouchesInView = false
-                        scroll.addGestureRecognizer(verticalPan)
+                    if usesOuterPan, scroll.panGestureRecognizer.isEnabled {
+                        disabledPan = scroll.panGestureRecognizer
+                        scroll.panGestureRecognizer.isEnabled = false
                     }
-                    return
+                    break
                 }
                 ancestor = view.superview
             }
         }
 
-        override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard gestureRecognizer === verticalPan else { return super.gestureRecognizerShouldBegin(gestureRecognizer) }
-            let velocity = verticalPan.velocity(in: verticalPan.view)
-            if abs(velocity.x) > abs(velocity.y) {
-                onHorizontalDrag?()
-                return false
-            }
-            return true
-        }
-
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
-                               shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
-            other === driver?.scroll?.panGestureRecognizer
-        }
-
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
-                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-            guard let outer = other.view as? UIScrollView, let pager = driver?.scroll else { return false }
-            return other === outer.panGestureRecognizer && outer !== pager && pager.isDescendant(of: outer)
+        func restorePan() {
+            disabledPan?.isEnabled = true
+            disabledPan = nil
         }
     }
 
     func makeUIView(context: Context) -> Marker {
         let marker = Marker()
         marker.driver = driver
-        marker.onHorizontalDrag = onHorizontalDrag
-        // In the task pager this backing view also receives touches in the blank part
-        // of the viewport. Its ancestor scroll views handle the actual pan.
-        marker.isUserInteractionEnabled = onHorizontalDrag != nil
-        marker.accessibilityElementsHidden = true
+        marker.usesOuterPan = usesOuterPan
+        marker.isUserInteractionEnabled = false
         return marker
     }
 
-    func updateUIView(_ marker: Marker, context: Context) { marker.onHorizontalDrag = onHorizontalDrag }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: Marker, context: Context) -> CGSize? {
-        guard onHorizontalDrag != nil, let width = proposal.width, let height = proposal.height else { return nil }
-        return CGSize(width: width, height: height)
-    }
+    func updateUIView(_ marker: Marker, context: Context) {}
+    static func dismantleUIView(_ marker: Marker, coordinator: ()) { marker.restorePan() }
 }
 
 /// An inline horizontal pager whose selected page determines the enclosing vertical scroll range.
@@ -904,7 +901,6 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
     let initialHeight: CGFloat
     let motion: PageMotion
     let shortPageViewport: CGFloat?
-    let handOffVerticalDrags: Bool
     var fixedHeight: CGFloat? = nil
     @Environment(\.layoutDirection) private var direction
     var didSettle: ((Page) -> Void)? = nil
@@ -923,14 +919,13 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
     @State private var alignedPage: Page?
 
     init(pages: [Page], selection: Binding<Page>, initialHeight: CGFloat, motion: PageMotion,
-         fixedHeight: CGFloat? = nil, shortPageViewport: CGFloat? = nil, handOffVerticalDrags: Bool = false, didSettle: ((Page) -> Void)? = nil,
+         fixedHeight: CGFloat? = nil, shortPageViewport: CGFloat? = nil, didSettle: ((Page) -> Void)? = nil,
          didMeasure: ((Page, CGFloat) -> Void)? = nil, @ViewBuilder content: @escaping (Page) -> Content) {
         self.pages = pages
         self._selection = selection
         self.initialHeight = initialHeight
         self.motion = motion
         self.shortPageViewport = shortPageViewport
-        self.handOffVerticalDrags = handOffVerticalDrags
         self.fixedHeight = fixedHeight
         self.didSettle = didSettle
         self.didMeasure = didMeasure
@@ -938,7 +933,8 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
     }
 
     private func settle(_ page: Page) {
-        guard !scrubbing, (settledPage != nil || selection == page), requestedPage == nil || requestedPage == page else { return }
+        guard !scrubbing, settledPage != nil || selection == page || requestedPage == page,
+              requestedPage == nil || requestedPage == page else { return }
         requestedPage = nil
         if selection != page {
             AppHaptics.segmentChanged()
@@ -949,11 +945,24 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
         didSettle?(page)
     }
 
+    private func moveDuringDrag(_ index: CGFloat) {
+        motion.releaseIndex = index
+        let fraction = index / CGFloat(pages.count - 1)
+        _ = scrollDriver.move(to: direction == .rightToLeft ? 1 - fraction : fraction)
+    }
+
+    private func endInteractiveMove() {
+        guard motion.releaseIndex != nil else { return }
+        scrollDriver.release.reset()
+        motion.releaseIndex = nil
+        scrubbing = false
+        requestedPage = nil
+    }
+
     private var pagerHeight: CGFloat {
         if let fixedHeight { return fixedHeight }
         let current = heights[settledPage ?? selection] ?? initialHeight
         guard let shortPageViewport else { return current }
-        if handOffVerticalDrags { return max(shortPageViewport, current) }
         // Short pages share a viewport so sliding to an empty page cannot move its message vertically.
         let tallestShortPage = pages.compactMap { heights[$0] }.filter { $0 <= shortPageViewport }.max() ?? 0
         return max(current, tallestShortPage)
@@ -973,7 +982,14 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
                                 let rect = proxy.frame(in: .named(viewport))
                                 let offset = direction == .rightToLeft ? rect.maxX - rect.width : -rect.minX
                                 return min(CGFloat(pages.count - 1), max(0, offset / rect.width))
-                            } action: { index in if let index { motion.index = index } }
+                            } action: { index in
+                                guard let index, motion.releaseIndex == nil else { return }
+                                if motion.interpolatesRelease, let fraction = scrollDriver.displayedFraction {
+                                    motion.index = (direction == .rightToLeft ? 1 - fraction : fraction) * CGFloat(pages.count - 1)
+                                } else {
+                                    motion.index = index
+                                }
+                            }
                             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                                 guard height > 0, heights[page] != height else { return }
                                 heights[page] = height
@@ -995,8 +1011,8 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
                 }
                 .scrollTargetLayout()
                 .background {
-                    PageScrollMarker(driver: scrollDriver, onHorizontalDrag: handOffVerticalDrags ? { requestedPage = nil } : nil)
-                        .allowsHitTesting(handOffVerticalDrags)
+                    PageScrollMarker(driver: scrollDriver, usesOuterPan: motion.interpolatesRelease)
+                        .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
                 .id(fullTrack)
@@ -1009,6 +1025,7 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
                 if let page, alignedPage == page { settle(page) }
             }
             .onChange(of: selection, initial: true) { _, page in
+                endInteractiveMove()
                 if scrollPage == page, requestedPage == nil || requestedPage == page { return }
                 requestedPage = page
                 withAnimation(scrollPage == nil || reduceMotion ? nil : .smooth(duration: 0.28)) {
@@ -1021,23 +1038,44 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
             }
             .simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { drag in
                 if abs(drag.translation.width) > abs(drag.translation.height) { requestedPage = nil }
-            }, including: handOffVerticalDrags ? .subviews : .all)
+            }, including: motion.interpolatesRelease ? .subviews : .all)
             .frame(height: pagerHeight, alignment: .top)
+            .onDisappear { endInteractiveMove() }
             .onReceive(motion.commands) { command in
                 switch command {
                 case let .scrub(index):
                     guard pages.count > 1 else { return }
                     scrubbing = true
                     requestedPage = nil
+                    if motion.interpolatesRelease, scrollDriver.displayedFraction != nil {
+                        scrollDriver.release.reset()
+                        moveDuringDrag(index)
+                        return
+                    }
                     let fraction = index / CGFloat(pages.count - 1)
                     let physicalFraction = direction == .rightToLeft ? 1 - fraction : fraction
                     if !scrollDriver.move(to: physicalFraction) {
                         reader.scrollTo(fullTrack, anchor: UnitPoint(x: physicalFraction, y: 0))
                     }
                 case let .snap(index):
-                    scrubbing = false
                     guard pages.indices.contains(index) else { return }
                     let page = pages[index]
+                    if let displayed = motion.releaseIndex {
+                        scrubbing = true
+                        requestedPage = page
+                        let end = CGFloat(index)
+                        scrollDriver.release.settle(from: displayed, to: end, animated: !reduceMotion,
+                                                    onFrame: moveDuringDrag) {
+                            moveDuringDrag(end)
+                            motion.index = end
+                            motion.releaseIndex = nil
+                            scrubbing = false
+                            scrollPage = page
+                            settle(page)
+                        }
+                        return
+                    }
+                    scrubbing = false
                     requestedPage = page
                     withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) {
                         reader.scrollTo(page, anchor: shortPageViewport == nil ? .leading : .topLeading)
