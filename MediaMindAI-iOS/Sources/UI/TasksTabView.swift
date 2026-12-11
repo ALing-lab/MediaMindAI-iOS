@@ -1,17 +1,27 @@
 import SwiftUI
 import UIKit
 
-/// Observe only the task list's existing vertical pan. UIKit owns its delegates and bounce.
-private struct TaskListRestPosition: UIViewRepresentable {
-    let shortPage: Bool
+/// Continue horizontal paging below short content without adding blank rows to the vertical scroll range.
+private struct TaskBlankAreaPan: UIViewRepresentable {
+    let motion: PageMotion
+    let selectedIndex: Int
 
-    final class Marker: UIView {
-        weak var scroll: UIScrollView?
-        var shortPage = false
-        private var expandedInset: CGFloat = 0
-        private var shortAtDragStart = false
-        private var windowSize: CGSize = .zero
-        private var settling: CADisplayLink?
+    final class Marker: UIView, UIGestureRecognizerDelegate {
+        var motion: PageMotion?
+        var selectedIndex = 0
+        private var origin: CGFloat?
+        private let pan = UIPanGestureRecognizer()
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            pan.maximumNumberOfTouches = 1
+            pan.cancelsTouchesInView = false
+            pan.delegate = self
+            pan.addTarget(self, action: #selector(dragged(_:)))
+        }
+
+        required init?(coder: NSCoder) { nil }
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
@@ -20,83 +30,63 @@ private struct TaskListRestPosition: UIViewRepresentable {
             var ancestor = superview
             while let view = ancestor {
                 if let list = view as? UIScrollView {
-                    scroll = list
-                    list.panGestureRecognizer.addTarget(self, action: #selector(panned(_:)))
-                    rememberTop()
-                    break
+                    list.addGestureRecognizer(pan)
+                    return
                 }
                 ancestor = view.superview
             }
         }
 
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            if let list = scroll, !list.isTracking, !list.isDecelerating, settling == nil {
-                rememberTop()
-            }
+        func detach() {
+            pan.view?.removeGestureRecognizer(pan)
+            if origin != nil { motion?.commands.send(.snap(selectedIndex)) }
+            origin = nil
         }
 
-        private func rememberTop() {
-            guard let list = scroll, let window else { return }
-            let inset = list.adjustedContentInset.top
-            if windowSize != window.bounds.size {
-                windowSize = window.bounds.size
-                expandedInset = inset
-            } else if list.contentOffset.y >= -inset - 1 {
-                // A pull-down can stretch the large title beyond its normal resting height.
-                expandedInset = max(expandedInset, inset)
-            }
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            // This marker sits at the bottom edge of the real task content.
+            touch.location(in: self).y >= bounds.maxY
         }
 
-        @objc private func panned(_ pan: UIPanGestureRecognizer) {
+        override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard gestureRecognizer === pan else { return super.gestureRecognizerShouldBegin(gestureRecognizer) }
+            let v = pan.velocity(in: pan.view)
+            return abs(v.x) > abs(v.y)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            other === (pan.view as? UIScrollView)?.panGestureRecognizer
+        }
+
+        @objc private func dragged(_ pan: UIPanGestureRecognizer) {
+            guard let list = pan.view, list.bounds.width > 0, let motion else { return }
+            let scale = (list.effectiveUserInterfaceLayoutDirection == .rightToLeft ? CGFloat(1) : -1) / list.bounds.width
+            if pan.state == .began { origin = motion.index ?? CGFloat(selectedIndex) }
+            guard let start = origin else { return }
+            let position = min(1, max(0, start + pan.translation(in: list).x * scale))
             switch pan.state {
-            case .began:
-                stop()
-                shortAtDragStart = shortPage
-                rememberTop()
-            case .ended, .cancelled:
-                guard shortAtDragStart, shortPage, settling == nil else { return }
-                let link = CADisplayLink(target: self, selector: #selector(settle(_:)))
-                settling = link
-                link.add(to: .main, forMode: .common)
+            case .began, .changed:
+                motion.commands.send(.scrub(position))
+            case .ended:
+                origin = nil
+                let projected = position + pan.velocity(in: list).x * scale * 0.15
+                motion.commands.send(.snap(Int(min(1, max(0, projected)).rounded())))
+            case .cancelled, .failed:
+                origin = nil
+                motion.commands.send(.snap(selectedIndex))
             default:
                 break
             }
         }
-
-        @objc private func settle(_ link: CADisplayLink) {
-            guard let list = scroll, window != nil, shortPage else { stop(); return }
-            guard !list.isTracking, !list.isDragging else { return }
-            let top = -max(expandedInset, list.adjustedContentInset.top)
-            if list.contentOffset.y > top + 0.5 {
-                stop()
-                list.setContentOffset(CGPoint(x: list.contentOffset.x, y: top),
-                                      animated: !UIAccessibility.isReduceMotionEnabled)
-            } else if !list.isDecelerating {
-                stop()
-            }
-        }
-
-        private func stop() {
-            settling?.invalidate()
-            settling = nil
-        }
-
-        func detach() {
-            stop()
-            scroll?.panGestureRecognizer.removeTarget(self, action: #selector(panned(_:)))
-            scroll = nil
-            windowSize = .zero
-        }
     }
 
-    func makeUIView(context: Context) -> Marker {
-        let marker = Marker()
-        marker.isUserInteractionEnabled = false
-        return marker
-    }
+    func makeUIView(context: Context) -> Marker { Marker(frame: .zero) }
 
-    func updateUIView(_ marker: Marker, context: Context) { marker.shortPage = shortPage }
+    func updateUIView(_ marker: Marker, context: Context) {
+        marker.motion = motion
+        marker.selectedIndex = selectedIndex
+    }
 
     static func dismantleUIView(_ marker: Marker, coordinator: ()) { marker.detach() }
 }
@@ -211,9 +201,10 @@ public struct TasksTabView: View {
                     .background(Color(.systemGroupedBackground))
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pickerHeight = $0 }
 
+                // Match the selected page's content height. Blank space belongs to the outer viewport.
                 InlineSegmentedPager(pages: TaskFilterTab.allCases, selection: $selectedTab,
-                                     initialHeight: pageHeight, motion: taskMotion,
-                                     shortPageViewport: pageHeight, handOffVerticalDrags: true) { tab in
+                                     initialHeight: 1, motion: taskMotion,
+                                     shortPageViewport: 0, handOffVerticalDrags: true) { tab in
                     taskPageRows(for: tab, pendingChecks: pendingChecks, emptyHeight: pageHeight)
                         .frame(maxWidth: .infinity, alignment: .top)
                         .transaction(value: selectedTab) {
@@ -222,9 +213,14 @@ public struct TasksTabView: View {
                 }
                 .scrollBounceBehavior(.basedOnSize, axes: .vertical)
             }
+            .background(alignment: .bottom) {
+                TaskBlankAreaPan(motion: taskMotion, selectedIndex: selectedTab.rawValue)
+                    .frame(height: 1)
+                    .accessibilityHidden(true)
+            }
             .background(alignment: .top) {
                 // Read the outer ScrollView's safe-area-adjusted viewport without adding a scroll row.
-                TaskListRestPosition(shortPage: shortPage)
+                Color.clear
                     .containerRelativeFrame(.vertical)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { taskViewportHeight = $0 }
                     .allowsHitTesting(false)
@@ -255,7 +251,7 @@ public struct TasksTabView: View {
             )
             .fixedSize(horizontal: false, vertical: true)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measuredPages[tab] = $0 }
-            .frame(minHeight: emptyHeight)
+            .padding(.top, max(0, (emptyHeight - (measuredPages[tab] ?? emptyHeight)) / 2))
         } else {
             LazyVStack(spacing: 12) {
                 ForEach(interruptedUndoControls) { control in
