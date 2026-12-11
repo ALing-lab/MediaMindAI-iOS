@@ -296,49 +296,66 @@ public struct DefaultPolicyScreen: View {
 
         if currentPolicies.scrapeEnabled {
             Section {
-                OptionSheetPickerRow(
-                    "图片清晰度",
-                    selection: policiesBinding.imageQuality,
-                    options: ImageQualityOption.allCases.map { ($0, $0.label) }
-                )
-            } header: {
-                Text("海报下载设置")
-            } footer: {
-                Text(qualityDescription(currentPolicies.imageQuality))
-            }
-
-            Section {
-                PolicyMediaPager(isTV: $scrapeIsTv, tvFirst: true, reservesTallestPage: true) { isTV in
-                    VStack(alignment: .leading, spacing: 10) {
-                        artworkOptions(isTv: isTV)
+                PolicyMediaPager(isTV: $scrapeIsTv, tvFirst: true) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("素材设置")
+                            .font(.subheadline.weight(.semibold))
+                            .accessibilityAddTraits(.isHeader)
+                            .padding(.horizontal, 20)
+                        OptionSheetPickerRow(
+                            "图片清晰度",
+                            selection: policiesBinding.imageQuality,
+                            options: ImageQualityOption.allCases.map { ($0, $0.label) }
+                        )
+                        Text(qualityDescription(currentPolicies.imageQuality))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 20)
+                    }
+                } page: { isTV in
+                    VStack(spacing: 16) {
+                        materialCard(isTV ? "剧素材" : "电影素材") {
+                            artworkOptions(isTv: isTV)
+                        }
                         if isTV {
-                            Divider()
-                            artworkSubheading("季素材设置")
-                            Toggle("季海报", isOn: policiesBinding.seasonPoster)
-                            Divider()
-                            artworkSubheading("集素材设置")
-                            Toggle("集 NFO", isOn: policiesBinding.episodeNfo)
-                            if currentPolicies.episodeNfo {
-                                nfoFieldsButton(isEpisode: true, isTv: true)
+                            materialCard("分季素材") {
+                                Toggle("分季海报", isOn: policiesBinding.seasonPoster)
                             }
-                            Toggle("集缩略图", isOn: policiesBinding.episodeThumb)
+                            materialCard("分集素材") {
+                                Toggle("分集 NFO", isOn: policiesBinding.episodeNfo)
+                                if currentPolicies.episodeNfo {
+                                    Divider()
+                                    nfoFieldsButton(isEpisode: true, isTv: true)
+                                }
+                                Divider()
+                                Toggle("分集缩略图", isOn: policiesBinding.episodeThumb)
+                            }
                         }
                     }
                 }
                 .listRowInsets(EdgeInsets())
-            } header: {
-                Text("素材设置")
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
             } footer: {
                 artworkPolicyNote
             }
         }
     }
 
-    private func artworkSubheading(_ title: String) -> some View {
-        Text(title)
-            .font(.subheadline)
-            .foregroundStyle(.secondary)
-            .accessibilityAddTraits(.isHeader)
+    private func materialCard<Rows: View>(_ title: String, @ViewBuilder rows: () -> Rows) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .accessibilityAddTraits(.isHeader)
+                .padding(.leading, 16)
+            VStack(alignment: .leading, spacing: 6, content: rows)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color(uiColor: .secondarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: 18))
+        }
     }
 
     private var artworkPolicyNote: some View {
@@ -352,10 +369,14 @@ public struct DefaultPolicyScreen: View {
         let media = isTv ? policiesBinding.tv : policiesBinding.movie
         Toggle(isTv ? "剧 NFO" : "电影 NFO", isOn: media.nfo)
         if media.wrappedValue.nfo {
+            Divider()
             nfoFieldsButton(isEpisode: false, isTv: isTv)
         }
+        Divider()
         Toggle("海报 · poster.jpg", isOn: media.poster)
+        Divider()
         Toggle("背景图 · fanart.jpg", isOn: media.fanart)
+        Divider()
         Toggle("Logo 图片 · clearlogo.png", isOn: media.logo)
     }
 
@@ -367,7 +388,7 @@ public struct DefaultPolicyScreen: View {
         } label: {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(isEpisode ? "集基础信息字段" : "基础信息字段")
+                    Text(isEpisode ? "分集信息字段" : "基础信息字段")
                     Text(isEpisode ? selectedEpisodeFieldSummary : selectedBasicFieldSummary)
                         .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 }
@@ -814,94 +835,122 @@ public struct NfoFieldsSheet: View {
     }
 }
 
-/// One visible media page; forms can reserve the height of the larger option set.
-private struct PolicyMediaPager<Page: View>: View {
+/// Shares segment tracking and gesture routing between naming previews and material cards.
+private struct PolicyMediaPager<Header: View, Page: View>: View {
     @Binding var isTV: Bool
     let tvFirst: Bool
-    let reservesTallestPage: Bool
+    @ViewBuilder let header: () -> Header
     @ViewBuilder let page: (Bool) -> Page
     @Environment(\.layoutDirection) private var direction
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var card
-    @State private var trackBottom: CGFloat = 0
-    @State private var width: CGFloat = 0
+    @State private var trackFrame = CGRect.zero
     @State private var dragProgress: CGFloat?
 
-    init(isTV: Binding<Bool>, tvFirst: Bool, reservesTallestPage: Bool = false,
+    init(isTV: Binding<Bool>, tvFirst: Bool, @ViewBuilder header: @escaping () -> Header,
          @ViewBuilder page: @escaping (Bool) -> Page) {
-        self.reservesTallestPage = reservesTallestPage
-        self.tvFirst = tvFirst
         _isTV = isTV
+        self.tvFirst = tvFirst
+        self.header = header
         self.page = page
     }
+
+    init(isTV: Binding<Bool>, tvFirst: Bool, @ViewBuilder page: @escaping (Bool) -> Page) where Header == EmptyView {
+        self.init(isTV: isTV, tvFirst: tvFirst, header: { EmptyView() }, page: page)
+    }
+
+    private var hasMaterialCards: Bool { Header.self != EmptyView.self }
 
     private var pageOrder: [Bool] { [tvFirst, !tvFirst] }
     private func index(for tv: Bool) -> CGFloat { tv == tvFirst ? 0 : 1 }
     private func tv(at position: CGFloat) -> Bool { position < 0.5 ? tvFirst : !tvFirst }
     private var progress: CGFloat { dragProgress ?? index(for: isTV) }
-    private var sign: CGFloat { direction == .leftToRight ? 1 : -1 }
-
-    // Keep the interactive movement within the card's horizontal inset.
-    private var dragOffset: CGFloat {
-        guard !reduceMotion, let dragProgress else { return 0 }
-        return (index(for: isTV) - dragProgress) * 16 * sign
-    }
 
     var body: some View {
-        VStack(spacing: 12) {
-            typeControl
-                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(card)).maxY } action: { trackBottom = $0 }
-            Divider()
-            ZStack(alignment: .topLeading) {
-                if reservesTallestPage {
-                    // This layout-only copy holds space at the same width and Dynamic Type size.
-                    page(!isTV)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .hidden()
-                        .accessibilityHidden(true)
-                        .allowsHitTesting(false)
+        VStack(spacing: hasMaterialCards ? 16 : 12) {
+            if hasMaterialCards {
+                VStack(alignment: .leading, spacing: 10) {
+                    header()
+                    Divider().padding(.horizontal, 16)
+                    trackedControl.padding(.horizontal, 16)
                 }
-                VStack(spacing: 0) {
-                    page(isTV)
-                        .id(isTV)
-                        .transition(.identity)
+                .padding(.vertical, 12)
+                .background(Color(uiColor: .secondarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: 18))
+
+                let position = reduceMotion ? index(for: isTV) : progress
+                MaterialPageLayout(progress: position) {
+                    materialPage(tvFirst, position: position)
+                    materialPage(!tvFirst, position: position)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .keyframeAnimator(initialValue: CGFloat(1), trigger: isTV) { content, reveal in
-                    let edge: CGFloat = isTV == tvFirst ? -1 : 1
-                    content
-                        .opacity(reduceMotion ? 1 : 0.65 + 0.35 * Double(reveal))
-                        .offset(x: dragOffset + (reduceMotion ? 0 : (1 - reveal) * 16 * edge * sign))
-                } keyframes: { _ in
-                    MoveKeyframe(CGFloat.zero)
-                    CubicKeyframe(CGFloat(1), duration: 0.24)
-                }
-                .fixedSize(horizontal: false, vertical: true)
+                .clipped()
+            } else {
+                trackedControl
+                Divider()
+                previewPages
             }
-            .allowsHitTesting(dragProgress == nil)
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, hasMaterialCards ? 0 : 16)
+        .padding(.vertical, hasMaterialCards ? 0 : 12)
         .coordinateSpace(name: card)
         .onDisappear { dragProgress = nil }
         .background {
-            PolicyMediaCardPan(nativeTrackBottom: AppSettings.shared.hapticsEnabled ? trackBottom : 0) { translation, velocity, startY, state in
-                guard width > 0 else { dragProgress = nil; return }
-                let track = startY <= trackBottom
-                let factor = (track ? 2 : -1) * sign / width
-                let position = index(for: isTV) + translation * factor
+            PolicyMediaCardPan(minimumY: hasMaterialCards ? trackFrame.minY : 0) { start, location, velocity, state in
+                guard trackFrame.width > 0 else { return }
+                let rtl = direction == .rightToLeft
+                let onTrack = trackFrame.contains(start)
+                let position: CGFloat
+                if onTrack {
+                    position = PageTrackGeometry.index(at: location.x - trackFrame.minX,
+                                                       width: trackFrame.width, count: 2, rightToLeft: rtl)
+                } else {
+                    let travel = location.x - start.x + (state == .ended ? velocity * 0.12 : 0)
+                    position = index(for: isTV) + travel * (rtl ? 1 : -1) / trackFrame.width
+                }
                 switch state {
                 case .began, .changed:
                     dragProgress = min(1, max(0, position))
                 case .ended:
-                    settle(onTV: tv(at: position + velocity * factor * 0.12))
+                    settle(onTV: tv(at: position))
                 default:
                     settle(onTV: isTV)
                 }
             }
         }
+    }
+
+    private var trackedControl: some View {
+        typeControl
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(card)) } action: { trackFrame = $0 }
+    }
+
+    private func materialPage(_ tv: Bool, position: CGFloat) -> some View {
+        let distance = index(for: tv) - position
+        return page(tv)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .offset(x: reduceMotion ? 0 : distance * (direction == .rightToLeft ? -20 : 20))
+            .opacity(Double(1 - abs(distance)))
+            .allowsHitTesting(tv == isTV && dragProgress == nil)
+            .accessibilityHidden(tv != isTV)
+    }
+
+    private var previewPages: some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(pageOrder, id: \.self) { tv in
+                let position = reduceMotion ? index(for: isTV) : progress
+                let distance = (index(for: tv) - position) * (direction == .rightToLeft ? -1 : 1)
+                VStack(spacing: 0) { page(tv) }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .visualEffect { content, geometry in
+                        content.offset(x: distance * geometry.size.width)
+                    }
+                    .allowsHitTesting(tv == isTV && dragProgress == nil)
+                    .accessibilityHidden(tv != isTV)
+            }
+        }
+        .clipped()
     }
 
     @ViewBuilder private var typeControl: some View {
@@ -946,31 +995,59 @@ private struct PolicyMediaPager<Page: View>: View {
     }
 }
 
+/// Size the form row from both pages at the current width. Keep their top edges
+/// aligned as the season and episode cards enter or leave the available space.
+private struct MaterialPageLayout: Layout {
+    var progress: CGFloat
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let first = subviews.first, let last = subviews.last else { return .zero }
+        let pageProposal = ProposedViewSize(width: proposal.width, height: nil)
+        let firstSize = first.sizeThatFits(pageProposal)
+        let lastSize = last.sizeThatFits(pageProposal)
+        let fraction = min(1, max(0, progress))
+        return CGSize(width: proposal.width ?? max(firstSize.width, lastSize.width),
+                      height: firstSize.height + (lastSize.height - firstSize.height) * fraction)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for page in subviews {
+            page.place(at: CGPoint(x: bounds.midX, y: bounds.minY), anchor: .top,
+                       proposal: ProposedViewSize(width: bounds.width, height: nil))
+        }
+    }
+}
+
 /// The form gets vertical pans. Its ancestor policy pager waits for a horizontal
 /// pan that began inside this card, including an outward swipe on the end page.
 private struct PolicyMediaCardPan: UIViewRepresentable {
-    typealias Handler = (CGFloat, CGFloat, CGFloat, UIGestureRecognizer.State) -> Void
-    let nativeTrackBottom: CGFloat
+    typealias Handler = (CGPoint, CGPoint, CGFloat, UIGestureRecognizer.State) -> Void
+    var minimumY: CGFloat
     let update: Handler
 
     func makeUIView(context: Context) -> Marker {
         let marker = Marker()
         marker.isUserInteractionEnabled = false
-        marker.nativeTrackBottom = nativeTrackBottom
+        marker.minimumY = minimumY
         marker.update = update
         return marker
     }
 
     func updateUIView(_ marker: Marker, context: Context) {
-        marker.nativeTrackBottom = nativeTrackBottom
+        marker.minimumY = minimumY
         marker.update = update
     }
     static func dismantleUIView(_ marker: Marker, coordinator: ()) { marker.detach() }
 
     final class Marker: UIView, UIGestureRecognizerDelegate {
-        var nativeTrackBottom: CGFloat = 0
+        var minimumY: CGFloat = 0
         var update: Handler?
-        private var startY: CGFloat = 0
+        private var start = CGPoint.zero
+        private weak var segmentedControl: UISegmentedControl?
         private lazy var pan: UIPanGestureRecognizer = {
             let pan = UIPanGestureRecognizer(target: self, action: #selector(moved(_:)))
             pan.maximumNumberOfTouches = 1
@@ -996,8 +1073,12 @@ private struct PolicyMediaCardPan: UIViewRepresentable {
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             let point = touch.location(in: self)
-            guard bounds.contains(point), point.y >= nativeTrackBottom else { return false }
-            startY = point.y
+            guard bounds.contains(point), point.y >= minimumY else { return false }
+            start = point
+            var view = touch.view
+            while let candidate = view, !(candidate is UISegmentedControl) { view = candidate.superview }
+            segmentedControl = view as? UISegmentedControl
+            pan.cancelsTouchesInView = segmentedControl == nil
             return true
         }
 
@@ -1007,13 +1088,19 @@ private struct PolicyMediaCardPan: UIViewRepresentable {
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            guard let segmentedControl, let view = other.view else { return false }
+            return view === segmentedControl || view.isDescendant(of: segmentedControl)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
             guard let scroll = other.view as? UIScrollView, other === scroll.panGestureRecognizer else { return false }
             return isDescendant(of: scroll)
         }
 
         @objc private func moved(_ sender: UIPanGestureRecognizer) {
-            update?(sender.translation(in: self).x, sender.velocity(in: self).x, startY, sender.state)
+            update?(start, sender.location(in: self), sender.velocity(in: self).x, sender.state)
         }
     }
 }

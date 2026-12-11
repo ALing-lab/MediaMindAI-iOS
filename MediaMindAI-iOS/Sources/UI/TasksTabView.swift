@@ -104,17 +104,22 @@ public struct TasksTabView: View {
         let pendingChecks = JournalReconciler.pendingTasks(journal: journal.uncertainRows(), wal: ReversibleWalStore.shared.uncertainRecords())
         let availableHeight = max(1, viewportHeight - pickerHeight)
         return ScrollView {
-            InlineSegmentedPager(pages: TaskFilterTab.allCases, selection: $selectedTab,
-                                 initialHeight: availableHeight, motion: taskMotion,
-                                 shortPageViewport: availableHeight) { tab in
-                taskPageRows(for: tab, pendingChecks: pendingChecks)
+            LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
+                Section {
+                    InlineSegmentedPager(pages: TaskFilterTab.allCases, selection: $selectedTab,
+                                         initialHeight: availableHeight, motion: taskMotion,
+                                         shortPageViewport: availableHeight) { tab in
+                        taskPageRows(for: tab, pendingChecks: pendingChecks)
+                    }
+                } header: {
+                    taskStatusPicker
+                        .background(Color(.systemGroupedBackground))
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pickerHeight = $0 }
+                }
             }
+            .background { TaskScrollTopBoundary().allowsHitTesting(false) }
         }
         .scrollBounceBehavior(.always, axes: .vertical)
-        .safeAreaInset(edge: .top, spacing: 0) {
-            taskStatusPicker
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pickerHeight = $0 }
-        }
         .onGeometryChange(for: CGFloat.self) { geometry in
             max(0, geometry.size.height - geometry.safeAreaInsets.top - geometry.safeAreaInsets.bottom)
         } action: { viewportHeight = $0 }
@@ -1175,6 +1180,48 @@ private struct TaskStepIcon: View {
     }
 }
 
+
+/// Limit only a finger-driven pull past the resting top. Leave the pan recognizer,
+/// navigation-bar collapse, and the bounce after an upward swipe to UIKit.
+private struct TaskScrollTopBoundary: UIViewRepresentable {
+    func makeUIView(context: Context) -> Marker { Marker() }
+    func updateUIView(_ marker: Marker, context: Context) {}
+    static func dismantleUIView(_ marker: Marker, coordinator: ()) { marker.detach() }
+
+    final class Marker: UIView {
+        private var observation: NSKeyValueObservation?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            detach()
+            guard window != nil else { return }
+            var ancestor = superview
+            while let view = ancestor {
+                if let scroll = view as? UIScrollView {
+                    observation = scroll.observe(\.contentOffset, options: [.new]) { scroll, _ in
+                        // UIKit delivers changes synchronously on the main thread, including
+                        // a change of direction within the same pan.
+                        MainActor.assumeIsolated {
+                            guard scroll.isDragging else { return }
+                            let offset = scroll.contentOffset
+                            let top = -scroll.adjustedContentInset.top
+                            if offset.y < top {
+                                scroll.contentOffset = CGPoint(x: offset.x, y: top)
+                            }
+                        }
+                    }
+                    return
+                }
+                ancestor = view.superview
+            }
+        }
+
+        func detach() {
+            observation?.invalidate()
+            observation = nil
+        }
+    }
+}
 
 /// Center the message without adding trailing content that could keep the large title collapsed.
 private struct TaskEmptyLayout: Layout {

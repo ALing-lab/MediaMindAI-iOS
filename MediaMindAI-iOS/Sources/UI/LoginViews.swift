@@ -13,6 +13,7 @@ public struct AddAccountSheet: View {
                 Section("选择网盘提供方") {
                     ForEach(ProviderKind.allCases) { kind in
                         Button {
+                            AppHaptics.navigationRowOpened()
                             selectedProvider = kind
                         } label: {
                             HStack(spacing: 12) {

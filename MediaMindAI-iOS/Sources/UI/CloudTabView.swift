@@ -242,6 +242,60 @@ struct CloudFolderNavigation: View {
     }
 }
 
+private struct CloudAccountAction {
+    let title: String
+    let symbol: String
+    let destructive: Bool
+    let perform: @MainActor () -> Void
+
+    init(_ title: String, _ symbol: String, destructive: Bool = false, perform: @escaping @MainActor () -> Void) {
+        self.title = title
+        self.symbol = symbol
+        self.destructive = destructive
+        self.perform = perform
+    }
+}
+
+private struct CloudAccountMenuButton: UIViewRepresentable {
+    let actions: [CloudAccountAction]
+
+    final class MenuButton: UIButton {
+        var actions: [CloudAccountAction] = []
+
+        override func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                             willDisplayMenuFor configuration: UIContextMenuConfiguration,
+                                             animator: UIContextMenuInteractionAnimating?) {
+            super.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: animator)
+            AppHaptics.navigationRowOpened()
+        }
+    }
+
+    func makeUIView(context: Context) -> MenuButton {
+        let button = MenuButton(type: .system)
+        button.accessibilityLabel = "更多账号操作"
+        button.tintColor = .secondaryLabel
+        button.setImage(UIImage(systemName: "ellipsis"), for: .normal)
+        button.imageView?.transform = CGAffineTransform(rotationAngle: .pi / 2)
+        button.showsMenuAsPrimaryAction = true
+        button.preferredMenuElementOrder = .fixed
+        let items = UIDeferredMenuElement.uncached { [weak button] complete in
+            let elements: [UIMenuElement] = (button?.actions ?? []).map { item in
+                let action = UIAction(title: item.title, image: UIImage(systemName: item.symbol),
+                                      attributes: item.destructive ? .destructive : []) { _ in item.perform() }
+                if item.destructive { return UIMenu(options: .displayInline, children: [action]) }
+                return action
+            }
+            complete(elements)
+        }
+        button.menu = UIMenu(children: [items])
+        return button
+    }
+
+    func updateUIView(_ button: MenuButton, context: Context) {
+        button.actions = actions
+    }
+}
+
 /// 全新「文件来源」页（参考文件来源卡片 Hub 风格）：
 /// - 顶部「我的设备 / 我的收藏」下划线切换 + 右上角「帮助」
 /// - 已登录网盘以独立圆角卡片展示，点击直接浏览目录并扫描，右侧 ⋮ 菜单支持重新登录、检测连接、删除账号
@@ -325,6 +379,9 @@ public struct CloudTabView: View {
                     }
                     .foregroundStyle(MMTheme.accent)
                 }
+            }
+            .sensoryFeedback(.impact(weight: .light, intensity: 0.55), trigger: showAddAccount) { _, opened in
+                opened && AppSettings.shared.hapticsEnabled
             }
             .sheet(isPresented: $showAddAccount) {
                 AddAccountSheet()
@@ -474,37 +531,7 @@ public struct CloudTabView: View {
                     }
                     .buttonStyle(.plain)
 
-                    AppActionMenu {
-                        Button {
-                            renameDraft = acct.label
-                            renameTarget = acct
-                        } label: {
-                            Label("重命名", systemImage: "pencil")
-                        }
-                        Button {
-                            Task { await testConnection(for: acct) }
-                        } label: {
-                            Label("检测连接", systemImage: "antenna.radiowaves.left.and.right")
-                        }
-                        Button {
-                            reloginTarget = acct
-                        } label: {
-                            Label("重新登录", systemImage: "arrow.triangle.2.circlepath")
-                        }
-                        Divider()
-                        Button(role: .destructive) {
-                            deleteTarget = acct
-                        } label: {
-                            Label("删除账号", systemImage: "trash")
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .rotationEffect(.degrees(90))
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 30, height: 36)
-                            .contentShape(Rectangle())
-                    }
+                    accountMenu(for: acct)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 16)
@@ -516,7 +543,6 @@ public struct CloudTabView: View {
 
             // 添加文件来源卡片
             Button {
-                AppHaptics.navigationRowOpened()
                 showAddAccount = true
             } label: {
                 HStack(spacing: 14) {
@@ -541,6 +567,42 @@ public struct CloudTabView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+        }
+    }
+
+    @ViewBuilder
+    private func accountMenu(for account: DriveAccount) -> some View {
+        let actions = [
+            CloudAccountAction("重命名", "pencil") {
+                renameDraft = account.label
+                renameTarget = account
+            },
+            CloudAccountAction("检测连接", "antenna.radiowaves.left.and.right") {
+                Task { await testConnection(for: account) }
+            },
+            CloudAccountAction("重新登录", "arrow.triangle.2.circlepath") { reloginTarget = account },
+            CloudAccountAction("删除账号", "trash", destructive: true) { deleteTarget = account }
+        ]
+        if AppSettings.shared.hapticsEnabled {
+            CloudAccountMenuButton(actions: actions)
+                .frame(width: 44, height: 44)
+        } else {
+            AppActionMenu {
+                ForEach(actions, id: \.title) { item in
+                    if item.destructive { Divider() }
+                    Button(role: item.destructive ? .destructive : nil, action: item.perform) {
+                        Label(item.title, systemImage: item.symbol)
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .rotationEffect(.degrees(90))
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("更多账号操作")
         }
     }
 
@@ -654,29 +716,30 @@ public struct CloudTabView: View {
 
 // MARK: - 网盘目录浏览与扫描页（推入二级页）
 
-private struct DirectoryActionLabel: View, Animatable {
-    let idleTitle: String
-    let selectedTitle: String
-    let symbol: String
-    var progress: Double
+/// Keep both captions in adjacent rows under a single clip, like a number wheel.
+private struct DirectoryCaptionRoll: Layout {
+    var progress: CGFloat
 
-    var animatableData: Double {
+    var animatableData: CGFloat {
         get { progress }
         set { progress = newValue }
     }
 
-    var body: some View {
-        // 同一份标签在接近透明时换字，连续反向勾选也沿当前伸缩进度返回。
-        let phase = min(1, max(0, progress))
-        let opacity = max(0, (abs(2 * phase - 1) - 0.08) / 0.92)
-        Label {
-            Text(verbatim: phase < 0.5 ? idleTitle : selectedTitle)
-        } icon: {
-            Image(systemName: symbol)
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let captionProposal = ProposedViewSize(width: proposal.width, height: nil)
+        return subviews.reduce(CGSize.zero) { size, caption in
+            let measured = caption.sizeThatFits(captionProposal)
+            return CGSize(width: max(size.width, measured.width), height: max(size.height, measured.height))
         }
-        .contentTransition(.identity)
-        .transaction { $0.animation = nil }
-        .opacity(opacity)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let fraction = min(1, max(0, progress))
+        for (index, caption) in subviews.enumerated() {
+            let centerY = bounds.midY + (CGFloat(index) - fraction) * bounds.height
+            caption.place(at: CGPoint(x: bounds.minX, y: centerY), anchor: .leading,
+                          proposal: ProposedViewSize(width: bounds.width, height: nil))
+        }
     }
 }
 
@@ -890,7 +953,6 @@ private struct CloudDirectoryBrowserView: View {
                         AppActionMenu {
                             ForEach(0..<(pathStack.count - 2), id: \.self) { index in
                                 Button(pathStack[index].name) {
-                                    AppHaptics.navigationRowOpened()
                                     browse(Array(pathStack.prefix(index + 1)))
                                 }
                             }
@@ -1049,8 +1111,9 @@ private struct CloudDirectoryBrowserView: View {
         let disabled = isOpeningArchive || loading || errorMsg != nil || !canPerformAction
         let hasSelection = !selectedIds.isEmpty
         let count = hasSelection ? selectedIds.count : lastNonemptySelectionCount
-        let idleTitle = picking ? "选择当前目录" : "扫描当前目录"
-        let selectedTitle = picking ? "设为归档目录" : "扫描已选（\(count)）"
+        let prefix = picking ? "" : "扫描"
+        let idleCaption = picking ? "选择当前目录" : "当前目录"
+        let selectedCaption = picking ? "设为归档目录" : "已选（\(count)）"
         return HStack(spacing: 8) {
             if !selectedIds.isEmpty {
                 Button {
@@ -1082,11 +1145,24 @@ private struct CloudDirectoryBrowserView: View {
                     startScan()
                 }
             } label: {
-                DirectoryActionLabel(idleTitle: idleTitle, selectedTitle: selectedTitle,
-                                     symbol: picking ? "folder" : "viewfinder",
-                                     progress: hasSelection ? 1 : 0)
+                HStack(spacing: 6) {
+                    Image(systemName: picking ? "folder" : "viewfinder")
+                    HStack(alignment: .center, spacing: 0) {
+                        if !prefix.isEmpty { Text(verbatim: prefix).fixedSize() }
+                        DirectoryCaptionRoll(progress: hasSelection ? 1 : 0) {
+                            Text(verbatim: idleCaption)
+                            Text(verbatim: selectedCaption)
+                                .monospacedDigit()
+                                .contentTransition(reduceMotion || picking ? .identity : .numericText(value: Double(count)))
+                                // The surrounding caption already rolls on the first selection and on clear.
+                                .transaction(value: hasSelection) { $0.animation = nil }
+                                .animation(rowAnimation, value: count)
+                        }
+                        .clipped()
+                        .contentTransition(.identity)
+                    }
+                }
                     .font(.subheadline.weight(.semibold))
-                    .multilineTextAlignment(.center)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .frame(maxWidth: .infinity, minHeight: 44)
@@ -1094,7 +1170,7 @@ private struct CloudDirectoryBrowserView: View {
                     .background(disabled ? Color(uiColor: .tertiarySystemFill) : MMTheme.accent, in: Capsule())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(Text(verbatim: hasSelection ? selectedTitle : idleTitle))
+            .accessibilityLabel(Text(verbatim: prefix + (hasSelection ? selectedCaption : idleCaption)))
             .disabled(disabled)
         }
         .onChange(of: selectedIds.count) { _, count in

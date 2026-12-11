@@ -141,7 +141,6 @@ public struct CompletedTaskDetailScreen: View {
         AppActionMenu {
             ForEach(attempts) { attempt in
                 Button {
-                    if attempt.id != run.id { AppHaptics.selectionChanged() }
                     selectedAttemptId = attempt.id
                     logRequest = nil; retryHint = nil; rollbackHint = nil
                 } label: {

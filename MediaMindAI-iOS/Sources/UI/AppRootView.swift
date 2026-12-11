@@ -23,9 +23,6 @@ public enum MainTab: String, CaseIterable, Identifiable {
 /// 预览从任务卡片以全屏方式打开，不再作为底栏入口。
 public struct AppRootView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Namespace private var tabHighlight
     @State private var cloudDirectory: CloudDirectoryRequest?
     @State private var selectedTab: MainTab = .cloud
     @State private var scanManager = BackgroundScanManager.shared
@@ -93,63 +90,10 @@ public struct AppRootView: View {
             TabView(selection: Binding(get: { selectedTab }, set: selectMainTab)) {
                 ForEach(MainTab.allCases) { tab in
                     tabContent(tab)
-                        .toolbar(AppSettings.shared.hapticsEnabled ? .automatic : .hidden, for: .tabBar)
                         .tabItem { Label(tab.label, systemImage: tab.icon) }
                         .tag(tab)
                 }
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if !AppSettings.shared.hapticsEnabled { quietTabBar }
-            }
-        }
-    }
-
-    private var quietTabBar: some View {
-        HStack(spacing: 1) {
-            ForEach(MainTab.primaryTabs) { tab in
-                Button {
-                    selectMainTab(tab)
-                } label: {
-                    VStack(spacing: 2) {
-                        Image(systemName: tab.icon).font(.title3)
-                        Text(tab.label).font(.caption2)
-                    }
-                    .foregroundStyle(tab == selectedTab ? MMTheme.accent : Color.primary)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .background {
-                        if tab == selectedTab {
-                            Capsule().fill(Color.primary.opacity(0.08))
-                                .matchedGeometryEffect(id: "selected", in: tabHighlight)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(tab == selectedTab ? .isSelected : [])
-            }
-        }
-        .animation(reduceMotion ? nil : .smooth(duration: 0.26), value: selectedTab)
-        .padding(4)
-        .frame(maxWidth: 280)
-        .background { quietTabSurface }
-        .padding(.horizontal)
-        .padding(.bottom, 4)
-    }
-
-    @ViewBuilder
-    private var quietTabSurface: some View {
-        if reduceTransparency {
-            Capsule().fill(Color(uiColor: .secondarySystemBackground))
-        } else {
-            #if compiler(>=6.2)
-            if #available(iOS 26, *) {
-                Capsule().fill(.clear).glassEffect(.regular, in: Capsule())
-            } else {
-                Capsule().fill(.regularMaterial)
-            }
-            #else
-            Capsule().fill(.regularMaterial)
-            #endif
         }
     }
 

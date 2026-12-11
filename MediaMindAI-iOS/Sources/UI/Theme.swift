@@ -152,6 +152,7 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
     @MainActor
     final class Coordinator {
         var picker: NativeSegments
+        var lastModelIndex: Int?
 
         init(_ picker: NativeSegments) { self.picker = picker }
 
@@ -191,7 +192,12 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
             }
         }
         let index = values.firstIndex(of: selection) ?? UISegmentedControl.noSegment
-        if control.selectedSegmentIndex != index { control.selectedSegmentIndex = index }
+        // A page can redraw on every drag sample. Let UIKit track the pressed
+        // thumb until the bound selection actually changes.
+        if !control.isTracking || context.coordinator.lastModelIndex != index {
+            if control.selectedSegmentIndex != index { control.selectedSegmentIndex = index }
+        }
+        context.coordinator.lastModelIndex = index
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UISegmentedControl, context: Context) -> CGSize? {
@@ -1029,7 +1035,6 @@ struct AppContextActions<Actions: View>: ViewModifier {
 /// 从行尾的当前值与箭头打开菜单。
 public struct OptionSheetPickerRow<Value: Hashable>: View {
     @State private var quietOptionsOpen = false
-    @State private var pendingQuietCommit: (() -> Void)?
     public let title: String
     @Binding public var selection: Value
     public let options: [(value: Value, label: String)]
@@ -1048,12 +1053,10 @@ public struct OptionSheetPickerRow<Value: Hashable>: View {
                 .accessibilityHidden(true)
             Spacer(minLength: 12)
             if AppSettings.shared.hapticsEnabled {
-                NativeOptionMenu(title: title, currentLabel: currentLabel) { button in
+                NativeOptionMenu(title: title, currentLabel: currentLabel) {
                     options.map { option in
-                        UIAction(title: option.label, state: option.value == selection ? .on : .off) { [weak button] _ in
-                            guard selection != option.value else { return }
-                            AppHaptics.selectionChanged()
-                            button?.commitAfterDismissal { selection = option.value }
+                        UIAction(title: option.label, state: option.value == selection ? .on : .off) { _ in
+                            select(option.value)
                         }
                     }
                 }
@@ -1072,15 +1075,10 @@ public struct OptionSheetPickerRow<Value: Hashable>: View {
                 .accessibilityValue(currentLabel)
                 .popover(isPresented: $quietOptionsOpen, attachmentAnchor: .point(.trailing)) {
                     QuietOptions(title: title, options: options, selected: selection) { value in
-                        if value != selection { pendingQuietCommit = { selection = value } }
+                        select(value)
                         quietOptionsOpen = false
                     }
                     .presentationCompactAdaptation(.popover)
-                    .onDisappear {
-                        let commit = pendingQuietCommit
-                        pendingQuietCommit = nil
-                        commit?()
-                    }
                 }
             }
         }
@@ -1089,6 +1087,12 @@ public struct OptionSheetPickerRow<Value: Hashable>: View {
         .listRowInsets(EdgeInsets())
     }
 
+    private func select(_ value: Value) {
+        guard selection != value else { return }
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { selection = value }
+    }
 }
 
 /// Short lists support sliding inside the open menu. Long lists keep native scrolling.
@@ -1174,36 +1178,10 @@ extension View {
 private struct NativeOptionMenu: UIViewRepresentable {
     let title: String
     let currentLabel: String
-    let items: (MenuButton) -> [UIAction]
+    let items: () -> [UIAction]
 
     final class MenuButton: UIButton, UIGestureRecognizerDelegate {
-        var menuItems: ((MenuButton) -> [UIAction])?
-        private var menuIsVisible = false
-        private var pendingCommit: (() -> Void)?
-
-        func commitAfterDismissal(_ commit: @escaping () -> Void) {
-            if menuIsVisible { pendingCommit = commit } else { commit() }
-        }
-
-        override func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
-                                             willDisplayMenuFor configuration: UIContextMenuConfiguration,
-                                             animator: UIContextMenuInteractionAnimating?) {
-            super.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: animator)
-            menuIsVisible = true
-        }
-
-        override func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
-                                             willEndFor configuration: UIContextMenuConfiguration,
-                                             animator: UIContextMenuInteractionAnimating?) {
-            super.contextMenuInteraction(interaction, willEndFor: configuration, animator: animator)
-            let finish: () -> Void = {
-                self.menuIsVisible = false
-                let commit = self.pendingCommit
-                self.pendingCommit = nil
-                commit?()
-            }
-            if let animator { animator.addCompletion(finish) } else { finish() }
-        }
+        var menuItems: (() -> [UIAction])?
 
         func observeMenuTap() {
             let tap = UITapGestureRecognizer(target: self, action: #selector(didTapRow))
@@ -1257,12 +1235,15 @@ private struct NativeOptionMenu: UIViewRepresentable {
     func updateUIView(_ button: MenuButton, context: Context) {
         button.menuItems = items
         if button.configuration?.title != currentLabel {
-            button.configuration?.title = currentLabel
+            UIView.performWithoutAnimation {
+                button.configuration?.title = currentLabel
+                button.layoutIfNeeded()
+            }
         }
         if button.menu?.title != title {
             let options = UIDeferredMenuElement.uncached { [weak button] complete in
                 guard let button else { complete([]); return }
-                complete(button.menuItems?(button) ?? [])
+                complete(button.menuItems?() ?? [])
             }
             button.menu = UIMenu(title: title, children: [options])
         }

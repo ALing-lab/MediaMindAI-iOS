@@ -434,7 +434,6 @@ public struct PreviewTabView: View {
     @ViewBuilder
     private func categoryFilterOptions(_ categories: [String]) -> some View {
         Button {
-            if categoryFilter != nil { AppHaptics.selectionChanged() }
             categoryFilter = nil
             endSearchEditing()
         } label: {
@@ -442,7 +441,6 @@ public struct PreviewTabView: View {
         }
         ForEach(categories, id: \.self) { category in
             Button {
-                if categoryFilter != category { AppHaptics.selectionChanged() }
                 categoryFilter = category
                 endSearchEditing()
             } label: {
@@ -703,6 +701,10 @@ public struct PreviewTabView: View {
                         HStack(spacing: 6) {
                             Image(systemName: isRunning ? "text.badge.plus" : "play.fill")
                             Text(selectedGroups.isEmpty ? actionTitle : "\(actionTitle) · \(selectedGroups.count) 部")
+                                .monospacedDigit()
+                                .contentTransition(reduceMotion ? .identity : .numericText(value: Double(selectedGroups.count)))
+                                .transaction(value: selectedGroups.isEmpty) { $0.animation = nil }
+                                .animation(reduceMotion ? nil : .smooth(duration: 0.26), value: selectedGroups.count)
                         }
                         .font(.footnote.weight(.semibold))
                         .multilineTextAlignment(.center)
@@ -2039,7 +2041,6 @@ private struct MediaGroupCardRow: View {
                     let selected = version.id == current.id
                     Button {
                         guard !selected else { return }
-                        AppHaptics.selectionChanged()
                         withAnimation(reduceMotion ? nil : .smooth(duration: 0.18)) { onSelect(version.id) }
                     } label: {
                         if selected { Label(optionTitle, systemImage: "checkmark") } else { Text(optionTitle) }
