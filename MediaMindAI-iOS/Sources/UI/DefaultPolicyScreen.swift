@@ -207,13 +207,13 @@ public struct DefaultPolicyScreen: View {
             }
         }
 
-        Section {
-            let accounts = AccountStore.shared.accounts
-            if let account = archiveAccountId.flatMap({ AccountStore.shared.get(id: $0) }) ?? AccountStore.shared.activeAccount {
+        let accountStore = AccountStore.shared
+        if let account = archiveAccountId.flatMap({ accountStore.get(id: $0) }) ?? accountStore.activeAccount {
+            Section {
                 OptionSheetPickerRow(
                     "网盘账号",
                     selection: Binding(get: { account.id }, set: { archiveAccountId = $0 }),
-                    options: accounts.map { ($0.id, "\($0.provider.label) · \($0.label)") }
+                    options: accountStore.accounts.map { ($0.id, "\($0.provider.label) · \($0.label)") }
                 )
                 let target = settings.archiveTargets[account.id]
                 Button {
@@ -249,16 +249,12 @@ public struct DefaultPolicyScreen: View {
                         settings.setArchiveTarget(nil, for: account.id)
                     }
                 }
-            }
-        } header: {
-            Text("目标媒体库归档（按账号）")
-        } footer: {
-            if AccountStore.shared.accounts.isEmpty {
-                Text("登录网盘账号后即可设置归档目录。")
-            } else {
+            } header: {
+                Text("目标媒体库归档（按账号）")
+            } footer: {
                 Text("每个账号使用自己的归档目录。可在云盘页勾选文件夹，再点顶部的「归档目录」设置。")
                 if currentPolicies.adaptiveDirectory && !currentPolicies.adaptiveTargetDirId.isEmpty
-                    && AccountStore.shared.accounts.contains(where: { settings.archiveTargets[$0.id] == nil }) {
+                    && accountStore.accounts.contains(where: { settings.archiveTargets[$0.id] == nil }) {
                     Text("旧版保存的全局归档目录需要按账号重新选择。")
                 }
             }
@@ -298,10 +294,6 @@ public struct DefaultPolicyScreen: View {
             Section {
                 PolicyMediaPager(isTV: $scrapeIsTv, tvFirst: true) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("素材设置")
-                            .font(.subheadline.weight(.semibold))
-                            .accessibilityAddTraits(.isHeader)
-                            .padding(.horizontal, 20)
                         OptionSheetPickerRow(
                             "图片清晰度",
                             selection: policiesBinding.imageQuality,
@@ -319,16 +311,16 @@ public struct DefaultPolicyScreen: View {
                         }
                         if isTV {
                             materialCard("分季素材") {
-                                Toggle("分季海报", isOn: policiesBinding.seasonPoster)
+                                materialToggle("分季海报", isOn: policiesBinding.seasonPoster)
                             }
                             materialCard("分集素材") {
-                                Toggle("分集 NFO", isOn: policiesBinding.episodeNfo)
+                                materialToggle("分集 NFO", isOn: policiesBinding.episodeNfo)
                                 if currentPolicies.episodeNfo {
                                     Divider()
                                     nfoFieldsButton(isEpisode: true, isTv: true)
                                 }
                                 Divider()
-                                Toggle("分集缩略图", isOn: policiesBinding.episodeThumb)
+                                materialToggle("分集缩略图", isOn: policiesBinding.episodeThumb)
                             }
                         }
                     }
@@ -336,6 +328,8 @@ public struct DefaultPolicyScreen: View {
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
+            } header: {
+                Text("素材设置")
             } footer: {
                 artworkPolicyNote
             }
@@ -348,11 +342,10 @@ public struct DefaultPolicyScreen: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .accessibilityAddTraits(.isHeader)
-                .padding(.leading, 16)
-            VStack(alignment: .leading, spacing: 6, content: rows)
+                .padding(.leading, 20)
+            VStack(alignment: .leading, spacing: 0, content: rows)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+                .padding(.horizontal, 20)
                 .background(Color(uiColor: .secondarySystemGroupedBackground),
                             in: RoundedRectangle(cornerRadius: 18))
         }
@@ -367,17 +360,23 @@ public struct DefaultPolicyScreen: View {
     @ViewBuilder
     private func artworkOptions(isTv: Bool) -> some View {
         let media = isTv ? policiesBinding.tv : policiesBinding.movie
-        Toggle(isTv ? "剧 NFO" : "电影 NFO", isOn: media.nfo)
+        materialToggle(isTv ? "剧 NFO" : "电影 NFO", isOn: media.nfo)
         if media.wrappedValue.nfo {
             Divider()
             nfoFieldsButton(isEpisode: false, isTv: isTv)
         }
         Divider()
-        Toggle("海报 · poster.jpg", isOn: media.poster)
+        materialToggle("海报 · poster.jpg", isOn: media.poster)
         Divider()
-        Toggle("背景图 · fanart.jpg", isOn: media.fanart)
+        materialToggle("背景图 · fanart.jpg", isOn: media.fanart)
         Divider()
-        Toggle("Logo 图片 · clearlogo.png", isOn: media.logo)
+        materialToggle("Logo 图片 · clearlogo.png", isOn: media.logo)
+    }
+
+    private func materialToggle(_ title: String, isOn: Binding<Bool>) -> some View {
+        Toggle(title, isOn: isOn)
+            .padding(.vertical, 8)
+            .frame(minHeight: 52)
     }
 
     private func nfoFieldsButton(isEpisode: Bool, isTv: Bool) -> some View {
@@ -387,7 +386,7 @@ public struct DefaultPolicyScreen: View {
             nfoSheetTitle = (isEpisode ? "集" : (isTv ? "剧" : "电影")) + " NFO 基础信息设置"
         } label: {
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(isEpisode ? "分集信息字段" : "基础信息字段")
                     Text(isEpisode ? selectedEpisodeFieldSummary : selectedBasicFieldSummary)
                         .font(.caption).foregroundStyle(.secondary).lineLimit(2)
@@ -395,7 +394,8 @@ public struct DefaultPolicyScreen: View {
                 Spacer()
                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
             }
-            .frame(minHeight: 44)
+            .padding(.vertical, 10)
+            .frame(minHeight: 52)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -871,8 +871,8 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
             if hasMaterialCards {
                 VStack(alignment: .leading, spacing: 10) {
                     header()
-                    Divider().padding(.horizontal, 16)
-                    trackedControl.padding(.horizontal, 16)
+                    Divider().padding(.horizontal, 20)
+                    trackedControl.padding(.horizontal, 20)
                 }
                 .padding(.vertical, 12)
                 .background(Color(uiColor: .secondarySystemGroupedBackground),
@@ -895,7 +895,8 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
         .coordinateSpace(name: card)
         .onDisappear { dragProgress = nil }
         .background {
-            PolicyMediaCardPan(minimumY: hasMaterialCards ? trackFrame.minY : 0) { start, location, velocity, state in
+            PolicyMediaCardPan(minimumY: hasMaterialCards ? trackFrame.minY : 0,
+                               excludedTrack: AppSettings.shared.hapticsEnabled ? .null : trackFrame) { start, location, velocity, state in
                 guard trackFrame.width > 0 else { return }
                 let rtl = direction == .rightToLeft
                 let onTrack = trackFrame.contains(start)
@@ -909,7 +910,7 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
                 }
                 switch state {
                 case .began, .changed:
-                    dragProgress = min(1, max(0, position))
+                    track(position)
                 case .ended:
                     settle(onTV: tv(at: position))
                 default:
@@ -979,7 +980,20 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
                     .accessibilityHidden(true)
             }
             .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+            .overlay {
+                QuietTrackInput(count: 2, tap: { settle(onTV: pageOrder[$0]) }, move: track,
+                                end: { settle(onTV: tv(at: $0)) }, cancel: { applySelection(isTV) })
+                    .accessibilityHidden(true)
+            }
         }
+    }
+
+    private func track(_ position: CGFloat) {
+        let next = min(1, max(0, position))
+        guard dragProgress != next else { return }
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { dragProgress = next }
     }
 
     private func settle(onTV tv: Bool) {
@@ -1027,23 +1041,27 @@ private struct MaterialPageLayout: Layout {
 private struct PolicyMediaCardPan: UIViewRepresentable {
     typealias Handler = (CGPoint, CGPoint, CGFloat, UIGestureRecognizer.State) -> Void
     var minimumY: CGFloat
+    var excludedTrack: CGRect
     let update: Handler
 
     func makeUIView(context: Context) -> Marker {
         let marker = Marker()
         marker.isUserInteractionEnabled = false
+        marker.excludedTrack = excludedTrack
         marker.minimumY = minimumY
         marker.update = update
         return marker
     }
 
     func updateUIView(_ marker: Marker, context: Context) {
+        marker.excludedTrack = excludedTrack
         marker.minimumY = minimumY
         marker.update = update
     }
     static func dismantleUIView(_ marker: Marker, coordinator: ()) { marker.detach() }
 
     final class Marker: UIView, UIGestureRecognizerDelegate {
+        var excludedTrack = CGRect.null
         var minimumY: CGFloat = 0
         var update: Handler?
         private var start = CGPoint.zero
@@ -1073,7 +1091,7 @@ private struct PolicyMediaCardPan: UIViewRepresentable {
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             let point = touch.location(in: self)
-            guard bounds.contains(point), point.y >= minimumY else { return false }
+            guard bounds.contains(point), point.y >= minimumY, !excludedTrack.contains(point) else { return false }
             start = point
             var view = touch.view
             while let candidate = view, !(candidate is UISegmentedControl) { view = candidate.superview }

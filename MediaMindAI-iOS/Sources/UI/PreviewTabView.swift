@@ -1313,7 +1313,7 @@ private struct PreviewStatusCapsule: View {
                     .fill(colorScheme == .dark ? Color(uiColor: .secondarySystemGroupedBackground) : Color.white)
                     .shadow(color: .black.opacity(0.07), radius: 1.5, y: 1)
                     .frame(width: half, height: max(0, trackHeight - 4))
-                    .position(x: PageTrackGeometry.center(for: motion.index ?? (manualSelected ? 1 : 0), width: geometry.size.width, count: 2, rightToLeft: direction == .rightToLeft), y: geometry.size.height / 2)
+                    .position(x: PageTrackGeometry.center(for: motion.indicatorIndex ?? (manualSelected ? 1 : 0), width: geometry.size.width, count: 2, rightToLeft: direction == .rightToLeft), y: geometry.size.height / 2)
 
             }
             .allowsHitTesting(false)
@@ -1327,7 +1327,7 @@ private struct PreviewStatusCapsule: View {
         .frame(height: max(44, trackHeight))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("识别状态")
-        .modifier(PageTrackDrag(motion: motion, count: 2))
+        .modifier(PageTrackDrag(motion: motion, count: 2, selectedIndex: manualSelected ? 1 : 0) { onSelect($0 == 1) })
         .onChange(of: alignedTab) { _, page in onPageMovement(page) }
     }
 
