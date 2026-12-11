@@ -359,6 +359,33 @@ final class Batch1ScrapeTests: XCTestCase {
         XCTAssertTrue(previews[split.id]?.versions.isEmpty == true)
     }
 
+    func testEpisodeRowsKeepEveryFileOfTheSameEpisodeTogether() {
+        let actions = [
+            makeAction(id: "move1", op: "move", fileId: "f1", season: 1, episode: 1),
+            makeAction(id: "single", op: "rename", fileId: "f2", season: 1, episode: 2),
+            makeAction(id: "otherVersion", op: "rename", fileId: "f3", season: 1, episode: 1, selected: false),
+            makeAction(id: "rename1", op: "rename", fileId: "f1", season: 1, episode: 1)
+        ]
+        let rows = PreviewVersions.rowsByEpisode(PreviewVersions.videoActions(actions)) {
+            String(format: "S%02dE%02d", $0.season!, $0.episode!)
+        }
+        XCTAssertEqual(rows.map(\.id), ["S01E01", "S01E02"])
+        XCTAssertEqual(rows.map { $0.files.map(\.id) }, [["rename1", "otherVersion"], ["single"]])
+        XCTAssertFalse(rows[0].files[1].selected)
+    }
+
+    func testEpisodeRowsUseTheSameSeasonLabelsAsTheVersionSelector() {
+        let files = [
+            makeAction(id: "h1", op: "rename", oldName: "Show.S01E01.2160p.HDR.mkv", newName: "E01.mkv", episode: 1),
+            makeAction(id: "s1", op: "rename", oldName: "Show.S01E01.2160p.mkv", newName: "E01.mkv", episode: 1),
+            makeAction(id: "h2", op: "rename", oldName: "Show.S01E02.2160p.HDR.mkv", newName: "E02.mkv", episode: 2)
+        ]
+        let versions = PreviewVersions.episodeVersions(for: files, releaseDirName: "Show", expectedEpisodes: 1...2) {
+            String($0.episode!)
+        }
+        XCTAssertEqual(PreviewVersions.compactLabelsByActionID(in: versions), ["h1": "HDR", "s1": "SDR", "h2": "HDR"])
+    }
+
     func testMovieButtonLeadsWithDiscFormatEvenWhenResolutionWouldIdentifyIt() {
         let group = PlanGroup(id: "film", kind: "movie", tmdbId: 500, title: "Film", year: "2025", posterPath: nil,
                               folderId: "root", folderName: "Film", folderNewName: nil, rating: nil,

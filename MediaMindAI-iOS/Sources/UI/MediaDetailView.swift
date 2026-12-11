@@ -418,6 +418,8 @@ public struct MediaDetailView: View {
                 }
                 .padding(14)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                // 海报可能在翻页途中载入，让整张卡片共用同一段位移。
+                .geometryGroup()
                 .id(page.id)
                 .transition(.asymmetric(
                     insertion: .move(edge: pageSlideForward ? .trailing : .leading).combined(with: .opacity),
@@ -477,6 +479,7 @@ public struct MediaDetailView: View {
                         url: posterURL,
                         placeholderSystemName: g.kind == "tv" ? "tv" : "film"
                     )
+                    .transaction { $0.animation = nil }
                 }
                 .frame(width: 72, height: 106)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))

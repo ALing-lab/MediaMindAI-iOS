@@ -125,6 +125,7 @@ public struct TasksTabView: View {
     @State private var showStopConfirm = false
     @State private var stoppingRun: TaskRun? = nil
     @State private var pendingDeleteRun: TaskRun? = nil
+    @State private var detailRunID: String?
     @State private var cancellation = TaskCancellation.shared
     @State private var backupChoice: TaskControl? = nil
     @State private var applyingBackupChoice = false
@@ -387,6 +388,11 @@ public struct TasksTabView: View {
             taskPageContent
             .softTopScrollEdge()
             .navigationTitle("任务中心")
+            .navigationDestination(item: $detailRunID) { id in
+                if let run = store.tasks.first(where: { $0.id == id }) {
+                    CompletedTaskDetailScreen(run: run)
+                }
+            }
             .navigationBarTitleDisplayMode(.large)
             .fullScreenCover(item: $previewPlan) { plan in
                 PreviewTabView(planId: plan.id, onStartExecution: {
@@ -1001,9 +1007,7 @@ public struct TasksTabView: View {
                 ("刮削", hasScrape ? .done : .none)
             ]
 
-        return NavigationLink {
-            CompletedTaskDetailScreen(run: run)
-        } label: {
+        return TaskHistoryCardLink(run: run, allowsMenu: !hasUncertain, openDetail: { detailRunID = run.id }) {
             VStack(alignment: .leading, spacing: 10) {
                 cardHeaderRow(
                     taskId: run.id,
@@ -1079,10 +1083,7 @@ public struct TasksTabView: View {
             .padding(14)
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .contentShape(Rectangle())
-        }
-
-        .buttonStyle(.plain)
-        .modifier(AppContextActions(enabled: !hasUncertain) {
+        } actions: {
             if run.status == "paused",
                let pausedPlan = linkedPlan,
                let acct = AccountStore.shared.get(id: run.accountId),
@@ -1098,7 +1099,7 @@ public struct TasksTabView: View {
             } label: {
                 Label("删除本次尝试记录", systemImage: "trash")
             }
-        })
+        }
     }
 
     // MARK: - 共享卡片子组件
@@ -1277,5 +1278,39 @@ private struct TaskStepIcon: View {
             .onChange(of: rotating) { _, value in spinning = value && !reduceMotion }
             .onChange(of: reduceMotion) { _, value in spinning = rotating && !value }
             .onDisappear { spinning = false }
+    }
+}
+
+private struct TaskHistoryCardLink<Card: View, Actions: View>: View {
+    let run: TaskRun
+    let allowsMenu: Bool
+    let openDetail: () -> Void
+    @ViewBuilder let card: () -> Card
+    @ViewBuilder let actions: () -> Actions
+    @State private var menuOpen = false
+
+    var body: some View {
+        if allowsMenu && !AppSettings.shared.hapticsEnabled {
+            card()
+                .gesture(LongPressGesture().exclusively(before: TapGesture()).onEnded { result in
+                    switch result {
+                    case .first: menuOpen = true
+                    case .second: openDetail()
+                    }
+                })
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { openDetail() }
+                .accessibilityAction(named: Text("更多操作")) { menuOpen = true }
+                .modifier(QuietMenuPresentation(open: $menuOpen, presentsBelow: true, actions: actions))
+        } else {
+            let link = NavigationLink { CompletedTaskDetailScreen(run: run) } label: { card() }
+                .buttonStyle(.plain)
+            if allowsMenu {
+                link.contextMenu(menuItems: actions)
+            } else {
+                link
+            }
+        }
     }
 }

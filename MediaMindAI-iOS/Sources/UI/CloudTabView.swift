@@ -186,7 +186,6 @@ struct CloudFolderNavigation: View {
     let request: CloudDirectoryRequest
     let close: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var backCenterX: CGFloat?
     @State private var path: [CloudFolderLocation]
     @State private var preloaded: [String: [CloudEntry]] = [:]
 
@@ -209,7 +208,6 @@ struct CloudFolderNavigation: View {
                         Button(action: close) {
                             Image(systemName: "chevron.left")
                                 .foregroundStyle(Color(uiColor: .label))
-                                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midX } action: { backCenterX = $0 }
                         }
                             .accessibilityLabel(request.archiveSelection == nil ? "返回文件来源" : "返回整理策略")
                     }
@@ -224,7 +222,7 @@ struct CloudFolderNavigation: View {
     }
 
     private func page(_ trail: [CloudFolderLocation]) -> some View {
-        CloudDirectoryBrowserView(account: request.account, pathStack: trail, backCenterX: backCenterX,
+        CloudDirectoryBrowserView(account: request.account, pathStack: trail,
             archiveSelection: request.archiveSelection, close: close,
             onFavoritesChanged: request.onFavoritesChanged,
             browse: { next in
@@ -766,7 +764,6 @@ private struct DirectoryCaptionRoll: Layout {
 private struct CloudDirectoryBrowserView: View {
     let account: DriveAccount
     let pathStack: [CloudFolderLocation]
-    let backCenterX: CGFloat?
     let archiveSelection: ArchiveDirectorySelection?
     let close: () -> Void
     let onFavoritesChanged: () -> Void
@@ -790,9 +787,6 @@ private struct CloudDirectoryBrowserView: View {
     @State private var archiveChoices: [ArchiveTargetDirectory] = []
     @State private var checkingFavorite = false
     @State private var favoriteCheck: Task<Void, Never>?
-    @State private var refreshCenterX: CGFloat?
-    @State private var pageBounds: CGRect = .zero
-    @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.colorScheme) private var colorScheme
     @State private var archiveOpenRequest: ArchiveTargetDirectory?
     private var initialFavorite: FavoriteCloudFolder? { pathStack.dropFirst().first?.favorite }
@@ -852,8 +846,8 @@ private struct CloudDirectoryBrowserView: View {
                     archiveShortcut
                 }
             }
-                .padding(.leading, leadingIconAxis - DirectoryRowLayout.archiveIconWidth / 2)
-                .padding(.trailing, iconAxis - 22)
+                .padding(.leading, DirectoryRowLayout.iconAxis - DirectoryRowLayout.archiveIconWidth / 2)
+                .padding(.trailing, DirectoryRowLayout.iconAxis - 22)
                 .padding(.vertical, 4)
             if pathStack.count > 1 {
                 breadcrumbs
@@ -917,7 +911,7 @@ private struct CloudDirectoryBrowserView: View {
             case .clear(let target):
                 Text("「\(account.label)」的新计划将不再归档到 \(target.displayPath)。")
             case .current(let target):
-                Text(target.isInDuplicateRetentionZone ? ArchiveTargetDirectory.duplicateRetentionRestriction : "请先选择一个目标文件夹")
+                Text(target.isInDuplicateRetentionZone ? ArchiveTargetDirectory.duplicateRetentionRestriction : "请先选择一个目标文件夹，或者")
             case .openFailed(let message), .unavailable(let message):
                 Text(message)
             case .restricted:
@@ -940,7 +934,6 @@ private struct CloudDirectoryBrowserView: View {
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .foregroundStyle(MMTheme.accent)
-                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midX } action: { refreshCenterX = $0 }
                 }
                 .accessibilityLabel("刷新当前目录")
                 .disabled(isOpeningArchive)
@@ -956,7 +949,6 @@ private struct CloudDirectoryBrowserView: View {
             guard let target = archiveOpenRequest else { return }
             await openArchiveTarget(target)
         }
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { pageBounds = $0 }
         .onDisappear {
             favoriteCheck?.cancel()
             checkingFavorite = false
@@ -1069,7 +1061,7 @@ private struct CloudDirectoryBrowserView: View {
                     refreshMarker(Group {
                         if entry.isDir { folderRow(entry) } else { entryLabel(entry) }
                     }, first: entry.id == visibleEntries.first?.id)
-                    .modifier(DirectoryRowLayout(leadingAxis: leadingIconAxis, trailingAxis: iconAxis))
+                    .modifier(DirectoryRowLayout(isSelected: entry.isDir && selectedIds.contains(entry.fileId)))
                 }
             }
         }
@@ -1079,29 +1071,30 @@ private struct CloudDirectoryBrowserView: View {
         .scrollContentBackground(.hidden)
     }
 
-    // 以系统工具栏最外侧按钮为基准，在两侧对称排列内容列。
-    private var iconAxis: CGFloat {
-        guard let x = refreshCenterX, pageBounds.width > 0 else { return 38 }
-        let margin = layoutDirection == .rightToLeft ? x - pageBounds.minX : pageBounds.maxX - x
-        return (24...80).contains(margin) ? margin : 38
-    }
-
-    private var leadingIconAxis: CGFloat {
-        guard let x = backCenterX, pageBounds.width > 0 else { return iconAxis }
-        let margin = layoutDirection == .rightToLeft ? pageBounds.maxX - x : x - pageBounds.minX
-        return (24...80).contains(margin) ? margin : iconAxis
-    }
-
     private struct DirectoryRowLayout: ViewModifier {
-        let leadingAxis: CGFloat
-        let trailingAxis: CGFloat
+        // 使用页面自身的安全区边缘定位，导航转场不会改变列间距。
+        static let iconAxis: CGFloat = 42
+        let isSelected: Bool
+        @Environment(\.colorScheme) private var colorScheme
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
         static let archiveIconWidth: CGFloat = 48
+        static let iconToTextSpacing: CGFloat = 10
 
         func body(content: Content) -> some View {
+            let iconTrailingEdge = Self.iconAxis + Self.archiveIconWidth / 2
             content
-                .listRowInsets(EdgeInsets(top: 0, leading: leadingAxis - DirectoryFolderIcon.width / 2,
-                                          bottom: 0, trailing: trailingAxis - 22))
-                .listRowBackground(Color(uiColor: .systemBackground))
+                .listRowInsets(EdgeInsets(top: 0, leading: iconTrailingEdge - DirectoryFolderIcon.width,
+                                          bottom: 0, trailing: Self.iconAxis - 22))
+                .listRowBackground(
+                    Color(uiColor: .systemBackground).overlay {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.055))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .opacity(isSelected ? 1 : 0)
+                            .animation(reduceMotion ? nil : .smooth(duration: 0.18), value: isSelected)
+                    }
+                )
                 .listRowSeparatorTint(Color(uiColor: .separator).opacity(0.55))
         }
     }
@@ -1201,7 +1194,7 @@ private struct CloudDirectoryBrowserView: View {
     }
 
     private func archiveLabel(text: String, title: String) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: DirectoryRowLayout.iconToTextSpacing) {
             ArchiveFolderIcon(isOpen: usableArchiveTarget != nil, width: DirectoryRowLayout.archiveIconWidth)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -1334,15 +1327,13 @@ private struct CloudDirectoryBrowserView: View {
             .accessibilityLabel(isSelected ? "取消勾选 \(entry.fileName)" : "勾选 \(entry.fileName)")
             .accessibilityAddTraits(isSelected ? [.isSelected] : [])
         }
-        .background(Color.primary.opacity(isSelected ? (colorScheme == .dark ? 0.12 : 0.055) : 0),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .animation(reduceMotion ? nil : .smooth(duration: 0.18), value: isSelected)
         .disabled(isOpeningArchive || restricted)
         .accessibilityHint(restricted ? ArchiveTargetDirectory.duplicateRetentionRestriction : "")
     }
 
     private func entryLabel(_ entry: CloudEntry) -> some View {
-        HStack(spacing: 9) {
+        HStack(spacing: DirectoryRowLayout.iconToTextSpacing) {
             if entry.isDir {
                 DirectoryFolderIcon()
             } else {

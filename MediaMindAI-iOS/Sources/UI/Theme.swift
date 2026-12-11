@@ -1501,31 +1501,40 @@ struct AppActionMenu<Actions: View, Title: View>: View {
     }
 }
 
-private struct QuietMenuPresentation<Actions: View>: ViewModifier {
+struct QuietMenuPresentation<Actions: View>: ViewModifier {
     @Binding var open: Bool
+    let presentsBelow: Bool
     let animatesSelectionDismissal: Bool
     @ViewBuilder let actions: () -> Actions
     @State private var pending: (() -> Void)?
 
-    init(open: Binding<Bool>, animatesSelectionDismissal: Bool = true, @ViewBuilder actions: @escaping () -> Actions) {
+    init(open: Binding<Bool>, presentsBelow: Bool = false, animatesSelectionDismissal: Bool = true,
+         @ViewBuilder actions: @escaping () -> Actions) {
         _open = open
+        self.presentsBelow = presentsBelow
         self.animatesSelectionDismissal = animatesSelectionDismissal
         self.actions = actions
     }
 
     func body(content: Content) -> some View {
-        content.popover(isPresented: $open, attachmentAnchor: .point(.trailing)) {
-            ViewThatFits(in: .vertical) {
-                menuItems
-                ScrollView { menuItems }
-            }
-            .frame(idealWidth: 260)
-            .presentationCompactAdaptation(.popover)
-            .onDisappear {
-                let action = pending
-                pending = nil
-                action?()
-            }
+        if presentsBelow {
+            content.popover(isPresented: $open, attachmentAnchor: .point(.bottom), arrowEdge: .top) { menu }
+        } else {
+            content.popover(isPresented: $open, attachmentAnchor: .point(.trailing)) { menu }
+        }
+    }
+
+    private var menu: some View {
+        ViewThatFits(in: .vertical) {
+            menuItems
+            ScrollView { menuItems }
+        }
+        .frame(idealWidth: 260)
+        .presentationCompactAdaptation(.popover)
+        .onDisappear {
+            let action = pending
+            pending = nil
+            action?()
         }
     }
 
@@ -1649,17 +1658,20 @@ struct PopoverOptions<Value: Hashable>: View {
     let options: [(value: Value, label: String)]
     let selected: Value
     let selectedTitleColor: Color?
+    let rowVerticalPadding: CGFloat
     let choose: (Value) -> Void
     @Namespace private var list
     @State private var frames: [Value: CGRect] = [:]
     @GestureState private var highlighted: Value?
 
     init(title: String, options: [(value: Value, label: String)], selected: Value,
-         selectedTitleColor: Color? = nil, choose: @escaping (Value) -> Void) {
+         selectedTitleColor: Color? = nil, rowVerticalPadding: CGFloat = 0,
+         choose: @escaping (Value) -> Void) {
         self.title = title
         self.options = options
         self.selected = selected
         self.selectedTitleColor = selectedTitleColor
+        self.rowVerticalPadding = rowVerticalPadding
         self.choose = choose
     }
 
@@ -1703,6 +1715,7 @@ struct PopoverOptions<Value: Hashable>: View {
                         }
                     }
                     .padding(.horizontal, 12)
+                    .padding(.vertical, rowVerticalPadding)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .background(highlighted == option.value ? Color.primary.opacity(0.12) : .clear,
                                 in: RoundedRectangle(cornerRadius: 10))

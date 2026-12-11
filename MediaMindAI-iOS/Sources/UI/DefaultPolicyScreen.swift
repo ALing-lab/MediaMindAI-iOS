@@ -458,6 +458,14 @@ public struct DefaultPolicyScreen: View {
 
     @ViewBuilder
     private var episodeSections: some View {
+        Section {
+            Toggle("多版本分组", isOn: $settings.episodeVersionGrouping)
+        } header: {
+            Text("剧集预览")
+        } footer: {
+            Text("开启后可按版本查看整季。关闭后，同一集的所有版本一起显示。")
+        }
+
         Section("季集处理（默认策略）") {
             ForEach(EpisodeStrategy.allCases, id: \.self) { option in
                 let isSelected = currentPolicies.episodeStrategy == option.rawValue
@@ -537,6 +545,7 @@ public struct DefaultPolicyScreen: View {
         let initial = DefaultPolicies()
         switch category {
         case .episode:
+            settings.episodeVersionGrouping = true
             settings.policies.episodeStrategy = initial.episodeStrategy
             settings.policies.mergeSeries = initial.mergeSeries
             settings.policies.mergeMovieSeries = initial.mergeMovieSeries

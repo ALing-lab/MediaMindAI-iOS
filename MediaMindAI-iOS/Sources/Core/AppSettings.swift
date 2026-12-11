@@ -91,6 +91,17 @@ public final class AppSettings: @unchecked Sendable {
         }
     }
 
+    @ObservationIgnored private var storedEpisodeVersionGrouping = true
+    public var episodeVersionGrouping: Bool {
+        get { read(\.episodeVersionGrouping) { storedEpisodeVersionGrouping } }
+        set {
+            update(\.episodeVersionGrouping) {
+                storedEpisodeVersionGrouping = newValue
+                defaults.set(newValue, forKey: "preview_episode_version_grouping")
+            }
+        }
+    }
+
     // 扫描限流
     @ObservationIgnored private var stored_scanAutomatic: Bool = false
     public var scanAutomatic: Bool {
@@ -452,6 +463,7 @@ public final class AppSettings: @unchecked Sendable {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.stored_themeMode = AppThemeMode(rawValue: defaults.string(forKey: "app_theme_mode") ?? "") ?? .system
+        self.storedEpisodeVersionGrouping = defaults.object(forKey: "preview_episode_version_grouping") as? Bool ?? true
         self.storedHapticsEnabled = defaults.bool(forKey: "interaction_haptics_enabled")
         self.stored_scanAutomatic = defaults.object(forKey: "scan_auto") as? Bool ?? true
         if let d = defaults.data(forKey: "global_default_policies_v2"),

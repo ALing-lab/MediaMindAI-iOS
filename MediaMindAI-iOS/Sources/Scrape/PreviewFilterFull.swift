@@ -562,6 +562,37 @@ enum PreviewVersions {
         return String(text[matched])
     }
 
+    struct EpisodeRow: Identifiable {
+        let id: String
+        var files: [PlanAction]
+    }
+
+    static func compactLabelsByActionID(in versions: [Version]) -> [String: String] {
+        var labels: [String: String] = [:]
+        for version in versions {
+            for file in version.items {
+                labels[file.id] = version.compactLabel
+            }
+        }
+        return labels
+    }
+
+    // 输入沿用季内文件的排列顺序，同一集的不同文件跟随该集第一次出现的位置。
+    static func rowsByEpisode(_ items: [PlanAction], episodeKey: (PlanAction) -> String) -> [EpisodeRow] {
+        var rows: [EpisodeRow] = []
+        var indexByEpisode: [String: Int] = [:]
+        for item in items {
+            let key = episodeKey(item)
+            if let index = indexByEpisode[key] {
+                rows[index].files.append(item)
+            } else {
+                indexByEpisode[key] = rows.count
+                rows.append(EpisodeRow(id: key, files: [item]))
+            }
+        }
+        return rows
+    }
+
     static func episodeVersions(
         for items: [PlanAction],
         releaseDirName: String,

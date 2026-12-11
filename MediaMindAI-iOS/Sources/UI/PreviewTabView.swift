@@ -1615,7 +1615,8 @@ private struct MediaGroupCardRow: View {
     private struct SeasonBucket: Identifiable {
         let season: Int
         let items: [PlanAction]
-        let uniqueEpisodes: Int
+        let rows: [PreviewVersions.EpisodeRow]
+        var uniqueEpisodes: Int { rows.count }
         let versions: [PreviewVersions.Version]
         var id: Int { season }
         var label: String { season == 0 ? "特别篇" : "第 \(season) 季" }
@@ -1651,18 +1652,23 @@ private struct MediaGroupCardRow: View {
         }
         return map.keys.sorted().map { s in
             let bucketItems = map[s] ?? []
-            let uniq = Set(bucketItems.map { episodeGroupKey(for: $0) }).count
-            let versions = PreviewVersions.episodeVersions(for: bucketItems, releaseDirName: group.folderName,
-                                                          expectedEpisodes: expectedEpisodeRange(for: s),
-                                                          episodeKey: episodeGroupKey(for:))
-            return SeasonBucket(season: s, items: bucketItems, uniqueEpisodes: uniq, versions: versions)
+            let rows = PreviewVersions.rowsByEpisode(bucketItems, episodeKey: episodeGroupKey(for:))
+            let needsVersionLabels = AppSettings.shared.episodeVersionGrouping || rows.contains { $0.files.count > 1 }
+            let versions = needsVersionLabels
+                ? PreviewVersions.episodeVersions(for: bucketItems, releaseDirName: group.folderName,
+                                                 expectedEpisodes: expectedEpisodeRange(for: s),
+                                                 episodeKey: episodeGroupKey(for:))
+                : []
+            return SeasonBucket(season: s, items: bucketItems, rows: rows, versions: versions)
         }
     }
 
     var body: some View {
         let buckets = seasonBuckets
         let uniqueEpisodeCount = buckets.reduce(0) { $0 + $1.uniqueEpisodes }
-        let hasMultiVersion = buckets.contains { $0.versions.count > 1 } || (moviePreview?.versions.count ?? 0) > 1
+        let hasMultiVersion = buckets.contains {
+            AppSettings.shared.episodeVersionGrouping ? $0.versions.count > 1 : $0.items.count > $0.uniqueEpisodes
+        } || (moviePreview?.versions.count ?? 0) > 1
         let archivePaths = archivePreview.paths
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .top, spacing: 12) {
@@ -1992,11 +1998,8 @@ private struct MediaGroupCardRow: View {
                 ManualMatchSourceView(source: reviewSource(), candidate: group.reviewCandidate)
             }
             if let currentSeason = activeSeason {
-                let versions = currentSeason.versions
+                let versions = AppSettings.shared.episodeVersionGrouping ? currentSeason.versions : []
                 let currentVersion = versions.first { $0.id == previewVersionBySeason[currentSeason.season] } ?? versions.first
-                let activeItems = currentVersion?.items ?? currentSeason.items.map {
-                    PreviewVersions.File(action: $0, releaseDirectory: group.folderName)
-                }
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
                         seasonSelector(buckets, current: currentSeason)
@@ -2021,16 +2024,12 @@ private struct MediaGroupCardRow: View {
                     InlineSegmentedPager(pages: buckets.map(\.season),
                         selection: Binding(get: { currentSeason.season }, set: { selectedSeason = $0 }),
                         initialHeight: 160, motion: seasonMotion) { season in
-                        if season == currentSeason.season {
-                            previewFileRows(activeItems)
-                        } else if let bucket = buckets.first(where: { $0.season == season }) {
-                            let variants = bucket.versions
-                            let variant = variants.first { $0.id == previewVersionBySeason[season] } ?? variants.first
-                            previewFileRows(variant?.items ?? bucket.items.map { PreviewVersions.File(action: $0, releaseDirectory: group.folderName) })
+                        if let bucket = buckets.first(where: { $0.season == season }) {
+                            seasonFileRows(bucket)
                         }
                     }
                 } else {
-                    previewFileRows(activeItems)
+                    seasonFileRows(currentSeason)
                 }
             } else if let moviePreview, !moviePreview.files.isEmpty {
                 moviePreviewContent(moviePreview)
@@ -2061,6 +2060,52 @@ private struct MediaGroupCardRow: View {
             }
             .buttonStyle(.plain)
             .padding(.top, 4)
+        }
+    }
+
+    @ViewBuilder
+    private func seasonFileRows(_ season: SeasonBucket) -> some View {
+        if AppSettings.shared.episodeVersionGrouping {
+            let version = season.versions.first { $0.id == previewVersionBySeason[season.season] } ?? season.versions.first
+            previewFileRows(version?.items ?? season.items.map { PreviewVersions.File(action: $0, releaseDirectory: group.folderName) })
+        } else {
+            let labels = PreviewVersions.compactLabelsByActionID(in: season.versions)
+            previewList(season.rows) { row in
+                if row.files.count == 1, let action = row.files.first {
+                    previewFileLabel(PreviewVersions.File(action: action, releaseDirectory: group.folderName))
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text(row.id).font(.caption.weight(.semibold))
+                            Text("\(row.files.count) 个版本")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(MMTheme.purpleBadge)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(MMTheme.purpleBadge.opacity(0.14), in: Capsule())
+                        }
+                        ForEach(row.files) { action in
+                            let file = PreviewVersions.File(action: action, releaseDirectory: group.folderName)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(labels[action.id] ?? "规格未识别")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(MMTheme.accent)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(MMTheme.accent.opacity(0.12), in: Capsule())
+                                        .lineLimit(1)
+                                    Text(file.targetName).font(.caption).lineLimit(1).truncationMode(.middle)
+                                }
+                                if file.sourceName != file.targetName {
+                                    Text(file.sourceName).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                            }
+                            .padding(.leading, 4)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2118,25 +2163,34 @@ private struct MediaGroupCardRow: View {
         }
     }
 
-    @ViewBuilder
+    private func previewFileLabel(_ file: PreviewVersions.File) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(file.targetName)
+                .font(.caption.weight(.medium))
+                .lineLimit(2)
+                .truncationMode(.middle)
+            if file.sourceName != file.targetName {
+                Text(file.sourceName)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+    }
+
     private func previewFileRows(_ items: [PreviewVersions.File]) -> some View {
+        previewList(items, label: previewFileLabel)
+    }
+
+    @ViewBuilder
+    private func previewList<Item: Identifiable, Row: View>(_ items: [Item],
+                                                             @ViewBuilder label: @escaping (Item) -> Row) -> some View {
         let content = LazyVStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(items.enumerated()), id: \.element.id) { index, file in
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(file.targetName)
-                        .font(.caption.weight(.medium))
-                        .lineLimit(2)
-                        .truncationMode(.middle)
-                    if file.sourceName != file.targetName {
-                        Text(file.sourceName)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                }
-                .padding(.vertical, 8)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                label(item)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 if index < items.count - 1 {
                     Divider().opacity(0.4)
@@ -2194,7 +2248,8 @@ private struct PreviewVersionSelector: View {
         .popover(isPresented: $open, attachmentAnchor: .point(.trailing)) {
             PopoverOptions(title: "切换仅影响预览，执行按已勾选操作",
                            options: versions.map { ($0.id, $0.menuTitle(isEpisode: isEpisode)) },
-                           selected: current.id, selectedTitleColor: MMTheme.purpleBadge) { id in
+                           selected: current.id, selectedTitleColor: MMTheme.accent,
+                           rowVerticalPadding: 9) { id in
                 open = false
                 guard id != current.id else { return }
                 AppHaptics.selectionChanged()
