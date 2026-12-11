@@ -1,6 +1,19 @@
 import SwiftUI
 import UIKit
 
+private struct TaskVerticalScrollTarget: ScrollTargetBehavior {
+    let viewportHeight: CGFloat
+
+    func updateTarget(_ target: inout ScrollTarget, context: TargetContext) {
+        let availableHeight = viewportHeight > 0 ? viewportHeight : context.containerSize.height
+        // The pager fills the viewport for horizontal swipes, even when there are no task cards.
+        // Keep short pages at the top when UIKit can otherwise settle with the large title collapsed.
+        guard context.axes.contains(.vertical), context.contentSize.height <= availableHeight + 0.5 else { return }
+        target.rect.origin.y = 0
+        target.anchor = .top
+    }
+}
+
 /// 任务中心页（参考任务中心双标签卡片流：进行中 / 已完成 + 4 步流水线状态 + 队列与实时进度 + WAL 崩溃核实）。
 public struct TasksTabView: View {
     public init() {}
@@ -15,6 +28,7 @@ public struct TasksTabView: View {
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var taskViewportHeight: CGFloat = 0
     @State private var pickerHeight: CGFloat = 0
     @State private var taskMotion = PageMotion()
     @State private var selectedTab: TaskFilterTab = .active
@@ -101,29 +115,35 @@ public struct TasksTabView: View {
 
     private var taskPageContent: some View {
         let pendingChecks = JournalReconciler.pendingTasks(journal: journal.uncertainRows(), wal: ReversibleWalStore.shared.uncertainRecords())
-        return GeometryReader { viewport in
-            // The picker is the first scrolling row. Only the remaining height belongs to the pager.
-            let pageHeight = max(0, viewport.size.height - pickerHeight)
-            ScrollView {
-                VStack(spacing: 0) {
-                    taskStatusPicker
-                        .background(Color(.systemGroupedBackground))
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pickerHeight = $0 }
+        let pageHeight = max(0, taskViewportHeight - pickerHeight)
+        return ScrollView {
+            VStack(spacing: 0) {
+                taskStatusPicker
+                    .background(Color(.systemGroupedBackground))
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pickerHeight = $0 }
 
-                    InlineSegmentedPager(pages: TaskFilterTab.allCases, selection: $selectedTab,
-                                         initialHeight: pageHeight, motion: taskMotion,
-                                         shortPageViewport: pageHeight, handOffVerticalDrags: true) { tab in
-                        taskPageRows(for: tab, pendingChecks: pendingChecks, emptyHeight: pageHeight)
-                            .frame(maxWidth: .infinity, alignment: .top)
-                            .transaction(value: selectedTab) {
-                                if !AppSettings.shared.hapticsEnabled { $0.animation = nil }
-                            }
-                    }
-                    .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+                InlineSegmentedPager(pages: TaskFilterTab.allCases, selection: $selectedTab,
+                                     initialHeight: pageHeight, motion: taskMotion,
+                                     shortPageViewport: pageHeight, handOffVerticalDrags: true) { tab in
+                    taskPageRows(for: tab, pendingChecks: pendingChecks, emptyHeight: pageHeight)
+                        .frame(maxWidth: .infinity, alignment: .top)
+                        .transaction(value: selectedTab) {
+                            if !AppSettings.shared.hapticsEnabled { $0.animation = nil }
+                        }
                 }
+                .scrollBounceBehavior(.basedOnSize, axes: .vertical)
             }
-            .scrollBounceBehavior(.always, axes: .vertical)
+            .background(alignment: .top) {
+                // Read the outer ScrollView's safe-area-adjusted viewport without adding a scroll row.
+                Color.clear
+                    .containerRelativeFrame(.vertical)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { taskViewportHeight = $0 }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
         }
+        .scrollBounceBehavior(.always, axes: .vertical)
+        .scrollTargetBehavior(TaskVerticalScrollTarget(viewportHeight: taskViewportHeight))
         .background {
             ZStack(alignment: .top) {
                 Color(.systemGroupedBackground).ignoresSafeArea()
