@@ -1622,7 +1622,7 @@ public struct OptionSheetPickerRow<Value: Hashable>: View {
                 .accessibilityLabel(title)
                 .accessibilityValue(currentLabel)
                 .popover(isPresented: $quietOptionsOpen, attachmentAnchor: .point(.trailing)) {
-                    QuietOptions(title: title, options: options, selected: selection) { value in
+                    PopoverOptions(title: title, options: options, selected: selection) { value in
                         select(value)
                         quietOptionsOpen = false
                     }
@@ -1644,20 +1644,22 @@ public struct OptionSheetPickerRow<Value: Hashable>: View {
 }
 
 /// Short lists support sliding inside the open menu. Long lists keep native scrolling.
-private struct QuietOptions<Value: Hashable>: View {
+struct PopoverOptions<Value: Hashable>: View {
     let title: String
     let options: [(value: Value, label: String)]
     let selected: Value
+    let selectedTitleColor: Color?
     let choose: (Value) -> Void
     @Namespace private var list
     @State private var frames: [Value: CGRect] = [:]
     @GestureState private var highlighted: Value?
 
     init(title: String, options: [(value: Value, label: String)], selected: Value,
-         choose: @escaping (Value) -> Void) {
+         selectedTitleColor: Color? = nil, choose: @escaping (Value) -> Void) {
         self.title = title
         self.options = options
         self.selected = selected
+        self.selectedTitleColor = selectedTitleColor
         self.choose = choose
     }
 
@@ -1689,9 +1691,16 @@ private struct QuietOptions<Value: Hashable>: View {
             ForEach(options, id: \.value) { option in
                 Button { choose(option.value) } label: {
                     HStack {
-                        Text(option.label)
-                        Spacer(minLength: 12)
-                        if selected == option.value { Image(systemName: "checkmark").foregroundStyle(MMTheme.accent) }
+                        if let selectedTitleColor {
+                            Text(option.label)
+                                .foregroundStyle(selected == option.value ? selectedTitleColor : Color.primary)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text(option.label)
+                            Spacer(minLength: 12)
+                            if selected == option.value { Image(systemName: "checkmark").foregroundStyle(MMTheme.accent) }
+                        }
                     }
                     .padding(.horizontal, 12)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)

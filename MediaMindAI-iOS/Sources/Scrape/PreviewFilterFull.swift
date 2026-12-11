@@ -451,6 +451,12 @@ enum PreviewVersions {
         let label: String
         let compactLabel: String
         let items: [File]
+        let partCount: Int
+
+        func menuTitle(isEpisode: Bool) -> String {
+            if isEpisode { return "\(label) - \(partCount) 集" }
+            return items.count > 1 ? "\(label) - \(items.count) 个文件" : label
+        }
     }
 
     struct MoviePreview {
@@ -460,6 +466,8 @@ enum PreviewVersions {
 
     private enum Feature: Int, CaseIterable {
         case resolution, dynamicRange, container, source, framing, frameRate, audio, edition
+
+        static let displayOrder: [Feature] = [.resolution, .dynamicRange, .source, .framing, .frameRate, .audio, .container, .edition]
 
         var unmarkedLabel: String {
             switch self {
@@ -479,13 +487,25 @@ enum PreviewVersions {
         let values: [String]
 
         subscript(_ feature: Feature) -> String { values[feature.rawValue] }
-        var label: String { values.filter { !$0.isEmpty }.joined(separator: " · ") }
-        var isEmpty: Bool { values.allSatisfy(\.isEmpty) }
+        func label(formats: [String]) -> String {
+            Feature.displayOrder.map { feature in
+                feature == .container && !formats.isEmpty ? formats.joined(separator: " / ") : self[feature]
+            }.filter { !$0.isEmpty }.joined(separator: " · ")
+        }
     }
 
     private struct Entry {
         let file: File
         let part: String
+        var format = ""
+        var episodes: [Int] = []
+
+        struct CopySlot: Hashable {
+            let part: String
+            let format: String
+        }
+
+        var copySlot: CopySlot { CopySlot(part: part, format: format) }
     }
 
     private struct Candidate {
@@ -493,11 +513,13 @@ enum PreviewVersions {
         let sourceFolder: String?
         let copy: Int
         let files: [File]
+        let partCount: Int
+        var formats: [String] = []
+        var menuSpecification: Specification?
     }
 
     private static let sourceRules = rules([
         ("非蓝光", #"NON[ ._-]*BLU[ ._-]*RAY|非蓝光"#),
-        ("WEB-DL", #"WEB[ ._-]*DL"#),
         ("WEBRip", #"WEB[ ._-]*RIP"#),
         ("BluRay", #"BLU[ ._-]*RAY|BD[ ._-]*(?:RIP|REMUX)|BRRIP|蓝光"#),
         ("HDTV", #"HDTV"#),
@@ -543,21 +565,59 @@ enum PreviewVersions {
     static func episodeVersions(
         for items: [PlanAction],
         releaseDirName: String,
+        expectedEpisodes: ClosedRange<Int>? = nil,
         episodeKey: (PlanAction) -> String
     ) -> [Version] {
-        let entries = items.map {
-            Entry(file: File(action: $0, releaseDirectory: releaseDirName), part: episodeKey($0))
+        guard items.count > 1 else { return [] }
+        let fields: [Feature] = [.dynamicRange, .frameRate, .resolution, .audio]
+        var entriesBySpec: [Specification: [Entry]] = [:]
+        var detailsByFile: [String: Specification] = [:]
+        for action in items {
+            let file = File(action: action, releaseDirectory: releaseDirName)
+            let ext = (file.sourceName as NSString).pathExtension.lowercased()
+            let details = specification(for: file, ignoreExtension: true)
+            let spec = Specification(values: Feature.allCases.map { feature in
+                if feature == .dynamicRange && details[feature].isEmpty { return "SDR" }
+                return fields.contains(feature) ? details[feature] : ""
+            })
+            let primary = action.episode ?? MediaParser.parse(file.sourceName, folderHint: releaseDirName).episode
+            let range = [file.targetName, file.sourceName].lazy.compactMap { EpisodeRangeParser.parse($0) }
+                .first { $0.primaryEpisode == primary }
+            let numbers = range?.episodes ?? primary.map { [$0] } ?? []
+            let entry = Entry(file: file, part: episodeKey(action), format: MediaParser.videoExts.contains(ext) ? ext.uppercased() : "", episodes: numbers)
+            entriesBySpec[spec, default: []].append(entry)
+            detailsByFile[file.id] = details
         }
-        guard Set(entries.map(\.part)).count < entries.count else { return [] }
-        return labeledVersions(Dictionary(grouping: entries, by: { specification(for: $0.file) }).flatMap { spec, entries in
-            // 同规格的分集保留各来源自己的分集覆盖范围。
-            let splitByFolder = Dictionary(grouping: entries, by: \.part).values.contains {
-                Set($0.compactMap { $0.file.sourceFolder }).count > 1
+        var candidates: [Candidate] = []
+        for (spec, entries) in entriesBySpec {
+            let formats = Dictionary(grouping: entries, by: \.format)
+            let canCombine: Bool
+            if formats.count > 1, let expectedEpisodes {
+                let numbers = entries.flatMap(\.episodes)
+                canCombine = entries.allSatisfy { !$0.episodes.isEmpty }
+                    && numbers.count == expectedEpisodes.count && Set(numbers).count == numbers.count
+                    && numbers.allSatisfy(expectedEpisodes.contains)
+            } else {
+                canCombine = false
             }
-            return Dictionary(grouping: entries, by: { splitByFolder ? $0.file.sourceFolder : nil }).flatMap { folder, files in
-                partition(files, spec: spec, source: folder)
+            let sets = canCombine ? [entries] : Array(formats.values)
+            for set in sets {
+                let splitByFolder = Dictionary(grouping: set, by: \.copySlot).values.contains {
+                    Set($0.compactMap { $0.file.sourceFolder }).count > 1
+                }
+                for (folder, files) in Dictionary(grouping: set, by: { splitByFolder ? $0.file.sourceFolder : nil }) {
+                    for var candidate in partition(files, spec: spec, source: folder) {
+                        let details = candidate.files.compactMap { detailsByFile[$0.id] }
+                        candidate.menuSpecification = Specification(values: Feature.allCases.map { feature in
+                            let values = Set(details.map { $0[feature] })
+                            return values.count == 1 ? values.first ?? "" : ""
+                        })
+                        candidates.append(candidate)
+                    }
+                }
             }
-        })
+        }
+        return candidates.count > 1 ? labeledVersions(candidates) : []
     }
 
     static func moviePreviews(plan: ScrapePlan, actionsByGroup: [String: [PlanAction]]) -> [String: MoviePreview] {
@@ -614,17 +674,17 @@ enum PreviewVersions {
                     }
                     let ordered = entries.sorted { (Int($0.part) ?? 0) < (Int($1.part) ?? 0) }
                     return [Candidate(specification: Specification(values: commonValues), sourceFolder: source,
-                                      copy: 0, files: ordered.map(\.file))]
+                                      copy: 0, files: ordered.map(\.file), partCount: ordered.count)]
                 }
                 return Dictionary(grouping: entries, by: { specification(for: $0.file) }).flatMap { spec, entries in
                     partition(entries, spec: spec, source: source)
                 }
             }
         }
-        return candidates.count > 1 ? labeledVersions(candidates) : []
+        return candidates.count > 1 ? labeledVersions(candidates, prioritizeDiscFormat: true) : []
     }
 
-    private static func specification(for file: File) -> Specification {
+    private static func specification(for file: File, ignoreExtension: Bool = false) -> Specification {
         let stem = file.stem
         let directory = file.releaseDirectory
         let fileInfo = StandardNaming.parseVersion(fileStem: stem)
@@ -647,7 +707,7 @@ enum PreviewVersions {
         let ext = (file.sourceName as NSString).pathExtension.lowercased()
         let hasFormat = MediaParser.videoExts.contains(ext)
         let taggedBdmv = !hasFormat && (stem.range(of: #"(?i)(?<![a-z0-9])BDMV(?![a-z0-9])"#, options: .regularExpression) != nil)
-        let container = file.isBdmvDirectory || taggedBdmv ? "BDMV" : (hasFormat ? ext.uppercased() : "")
+        let container = file.isBdmvDirectory || taggedBdmv ? "BDMV" : (hasFormat && !ignoreExtension ? ext.uppercased() : "")
         let fileLanguage = labels(languageRules, in: stem)
         let language = fileLanguage.isEmpty ? labels(languageRules, in: directory) : fileLanguage
         let trackCount = firstMatch(audioCountRules, in: stem) ?? firstMatch(audioCountRules, in: directory) ?? ""
@@ -667,24 +727,41 @@ enum PreviewVersions {
 
     private static func partition(_ entries: [Entry], spec: Specification, source: String?) -> [Candidate] {
         var copyByFile: [String: Int] = [:]
-        for samePart in Dictionary(grouping: entries, by: \.part).values {
-            let sorted = samePart.sorted {
-                if $0.file.sourceName != $1.file.sourceName { return $0.file.sourceName < $1.file.sourceName }
-                return $0.file.fileId < $1.file.fileId
-            }
-            for (copy, entry) in sorted.enumerated() { copyByFile[entry.file.id] = copy }
+        var occupied: [Set<String>] = []
+        func parts(_ entry: Entry) -> [String] {
+            entry.episodes.isEmpty ? [entry.part] : entry.episodes.map { "episode:\($0)" }
+        }
+        let sorted = entries.sorted {
+            if $0.file.sourceName != $1.file.sourceName { return $0.file.sourceName < $1.file.sourceName }
+            return $0.file.fileId < $1.file.fileId
+        }
+        for entry in sorted {
+            let keys = parts(entry)
+            let copy = occupied.firstIndex { $0.isDisjoint(with: keys) } ?? occupied.count
+            if copy == occupied.count { occupied.append([]) }
+            occupied[copy].formUnion(keys)
+            copyByFile[entry.file.id] = copy
         }
         return Dictionary(grouping: entries, by: { copyByFile[$0.file.id] ?? 0 }).map { copy, entries in
-            Candidate(specification: spec, sourceFolder: source, copy: copy, files: entries.map(\.file))
+            Candidate(specification: spec, sourceFolder: source, copy: copy, files: entries.map(\.file),
+                      partCount: Set(entries.flatMap(parts)).count, formats: Set(entries.map(\.format).filter { !$0.isEmpty }).sorted())
         }
     }
 
-    private static func labeledVersions(_ candidates: [Candidate]) -> [Version] {
+    private static func labeledVersions(_ candidates: [Candidate], prioritizeDiscFormat: Bool = false) -> [Version] {
         let grouped = Dictionary(grouping: candidates, by: \.specification)
         var compactLabels: [Specification: String] = [:]
-        func distinguish(_ specs: [Specification], features: [Feature], prefix: [String]) {
+        func distinguish(_ specs: [Specification], features: [Feature], prefix: [Feature]) {
             guard specs.count > 1 else {
-                if let spec = specs.first { compactLabels[spec] = prefix.joined(separator: " · ") }
+                if let spec = specs.first {
+                    let containerFirst = prioritizeDiscFormat && ["BDMV", "ISO"].contains(spec[.container])
+                    let fields = containerFirst ? [.container] + Feature.displayOrder.filter { $0 != .container } : Feature.displayOrder
+                    compactLabels[spec] = fields.filter(prefix.contains).compactMap { feature -> String? in
+                        let value = spec[feature]
+                        if feature == .source && value.isEmpty { return nil }
+                        return value.isEmpty ? feature.unmarkedLabel : value
+                    }.joined(separator: " · ")
+                }
                 return
             }
             let varying = features.filter { feature in Set(specs.map { $0[feature] }).count > 1 }
@@ -693,32 +770,189 @@ enum PreviewVersions {
                 ?? varying.first
             guard let feature else { return }
             let remaining = features.filter { $0 != feature }
-            for (value, matching) in Dictionary(grouping: specs, by: { $0[feature] }) {
-                distinguish(matching, features: remaining, prefix: prefix + [value.isEmpty ? feature.unmarkedLabel : value])
+            for matching in Dictionary(grouping: specs, by: { $0[feature] }).values {
+                distinguish(matching, features: remaining, prefix: prefix + [feature])
             }
         }
-        distinguish(Array(grouped.keys), features: Feature.allCases, prefix: [])
+        if prioritizeDiscFormat {
+            distinguish(Array(grouped.keys), features: Feature.allCases, prefix: [])
+            for format in ["BDMV", "ISO"] {
+                let discs = grouped.keys.filter { $0[.container] == format }
+                distinguish(discs, features: Feature.allCases.filter { $0 != .container }, prefix: [.container])
+            }
+        } else {
+            for spec in grouped.keys {
+                let hdr = spec[.dynamicRange]
+                if grouped.count > 1, grouped.keys.allSatisfy({
+                    $0[.frameRate] == spec[.frameRate] && $0[.resolution] == spec[.resolution] && $0[.audio] == spec[.audio]
+                }) {
+                    compactLabels[spec] = hdr
+                    continue
+                }
+                let needsSDR = hdr == "SDR" && grouped.keys.contains {
+                    $0[.dynamicRange] != hdr && $0[.frameRate] == spec[.frameRate]
+                        && $0[.resolution] == spec[.resolution] && $0[.audio] == spec[.audio]
+                }
+                let signature = [hdr == "SDR" && !needsSDR ? "" : hdr, spec[.frameRate]].filter { !$0.isEmpty }
+                let peers = grouped.keys.filter { $0[.dynamicRange] == hdr && $0[.frameRate] == spec[.frameRate] }
+                var labels = peers.count < grouped.count ? signature : []
+                let sameResolution = peers.filter { $0[.resolution] == spec[.resolution] }
+                if sameResolution.count < peers.count, !spec[.resolution].isEmpty { labels.append(spec[.resolution]) }
+                if sameResolution.count > 1, !spec[.audio].isEmpty { labels.append(spec[.audio]) }
+                if labels.isEmpty {
+                    if !signature.isEmpty { labels = signature }
+                    else if !spec[.resolution].isEmpty { labels = [spec[.resolution]] }
+                    else if !spec[.audio].isEmpty { labels = [spec[.audio]] }
+                }
+                compactLabels[spec] = labels.joined(separator: " · ")
+            }
+        }
         return grouped.flatMap { spec, copies in
             let ordered = copies.sorted {
                 if $0.sourceFolder != $1.sourceFolder { return ($0.sourceFolder ?? "") < ($1.sourceFolder ?? "") }
+                if $0.formats != $1.formats { return $0.formats.lexicographicallyPrecedes($1.formats) }
                 return $0.copy < $1.copy
             }
             return ordered.enumerated().map { index, candidate in
-                let full = spec.isEmpty ? "规格未识别" : spec.label
+                let label = (candidate.menuSpecification ?? spec).label(formats: candidate.formats)
+                let full = label.isEmpty ? "规格未识别" : label
                 let extra = ordered.count > 1 ? "副本 \(index + 1)" : ""
                 let compact = compactLabels[spec] ?? ""
                 let short = [compact, extra].filter { !$0.isEmpty }.joined(separator: " · ")
+                // Episode suffixes are menu details. Movie formats already belong to the specification.
+                let buttonFallback = prioritizeDiscFormat ? spec.label(formats: []) : ""
+                let buttonTitle = buttonFallback.isEmpty ? "规格未识别" : buttonFallback
                 return Version(
-                    id: Version.ID(specification: spec.values, sourceFolder: candidate.sourceFolder, copy: candidate.copy),
+                    id: Version.ID(specification: spec.values + candidate.formats, sourceFolder: candidate.sourceFolder, copy: candidate.copy),
                     label: extra.isEmpty ? full : "\(full) · \(extra)",
-                    compactLabel: short.isEmpty ? full : short,
-                    items: candidate.files
+                    compactLabel: short.isEmpty ? buttonTitle : short,
+                    items: candidate.files, partCount: candidate.partCount
                 )
             }
         }.sorted { lhs, rhs in
-            if lhs.items.count != rhs.items.count { return lhs.items.count > rhs.items.count }
+            if lhs.partCount != rhs.partCount { return lhs.partCount > rhs.partCount }
             if lhs.label != rhs.label { return lhs.label < rhs.label }
             return (lhs.items.first?.id ?? "") < (rhs.items.first?.id ?? "")
+        }
+    }
+}
+
+/// Resolves names for the conflict sheet from the plan that produced the warning.
+struct ConflictLocations {
+    let actions: [String: PlanAction]
+    let groups: [String: PlanGroup]
+    private let provider: ProviderKind?
+    private let listings: [String: [CloudEntry]]
+    private var folders: [String: (name: String, parent: String)] = [:]
+    private var paths: [String: String] = [:]
+
+    init(plan: ScrapePlan) {
+        provider = ProviderKind(rawValue: plan.provider)
+        actions = Dictionary(plan.actions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        groups = Dictionary(plan.groups.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        listings = plan.scanListings ?? [:]
+        for (parent, entries) in listings {
+            for folder in entries where folder.isDir {
+                folders[folder.fileId] = (folder.fileName, parent)
+            }
+        }
+        // Old plans may still have a folder rename or work directory even without its listing.
+        for action in plan.actions where action.op == "rename" && action.kind == "folder" && !action.oldName.isEmpty {
+            if let id = action.fileId, let parent = action.parentId, folders[id] == nil {
+                folders[id] = (action.oldName, parent)
+            }
+        }
+        for group in plan.groups {
+            guard let id = group.folderId else { continue }
+            if let path = group.folderPath, !path.isEmpty {
+                paths[id] = path
+            } else if folders[id] == nil, !group.folderName.isEmpty {
+                if let parent = plan.scanParents?[id] {
+                    folders[id] = (group.folderName, parent)
+                } else {
+                    paths[id] = group.folderName
+                }
+            }
+        }
+        for root in plan.roots where !root.name.isEmpty {
+            if let parent = root.parentId, !root.name.contains("/"), folders[root.folderId] == nil {
+                folders[root.folderId] = (root.name, parent)
+            }
+            if root.name.hasPrefix("/") { paths[root.folderId] = root.name }
+            else if folders[root.folderId] == nil, paths[root.folderId] == nil {
+                paths[root.folderId] = root.name
+            }
+        }
+    }
+
+    private func directory(_ id: String?) -> String? {
+        guard var current = id else { return nil }
+        var names: [String] = []
+        var seen = Set<String>()
+        var base: String?
+        while seen.insert(current).inserted {
+            if current == provider?.rootId {
+                base = "/"
+                break
+            }
+            if provider?.idsArePaths == true, current.hasPrefix("/") { base = current; break }
+            if let path = paths[current] { base = path; break }
+            guard let folder = folders[current] else { break }
+            names.append(folder.name)
+            current = folder.parent
+        }
+        return Self.join(base, children: names.reversed())
+    }
+
+    private static func join(_ base: String?, children: [String]) -> String? {
+        guard !children.isEmpty else { return base }
+        let prefix = base ?? "…"
+        return (prefix.hasSuffix("/") ? prefix : prefix + "/") + children.joined(separator: "/")
+    }
+
+    func source(_ action: PlanAction) -> (name: String, parent: String?, isFolder: Bool) {
+        let entry = action.parentId.flatMap { listings[$0] }?.first { $0.fileId == action.fileId }
+        let isFolder = entry?.isDir ?? (action.kind == "folder" || action.kind == LibraryDestination.kind
+                                        || action.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove)
+        let group = groups[action.groupId]
+        let knownItem = isFolder || provider?.idsArePaths == true ? directory(action.fileId) : nil
+        let name = entry?.fileName ?? knownItem.map(DrivePaths.nameOf) ?? (action.oldName.isEmpty ? action.newName : action.oldName)
+        var parent = directory(action.parentId)
+        if parent == nil, let path = knownItem, path.hasPrefix("/"), path != "/" {
+            parent = DrivePaths.parentOf(path)
+        }
+        // Older actions sometimes stored the work's path as a fallback for a different parent.
+        if parent == nil, let path = action.folderPath, !path.isEmpty,
+           path != group?.folderPath || action.parentId == group?.folderId && action.parentId != nil {
+            parent = path
+        }
+        return (name, parent, isFolder)
+    }
+
+    func destination(_ action: PlanAction) -> String? {
+        var current = action
+        var children: [String] = []
+        var seen = Set<String>()
+        while true {
+            let label = current.destLabel.flatMap { value -> String? in
+                guard !value.isEmpty, value != current.destRef,
+                      provider?.idsArePaths == true || value != current.destParentId else { return nil }
+                return value
+            }
+            if let label, label.hasPrefix("/") { return Self.join(label, children: children.reversed()) }
+            guard let ref = current.destRef else {
+                let id = current.destParentId ?? current.parentId
+                var base = directory(id)
+                if base == nil, id != nil, id == current.parentId, current.op != "mkdir" {
+                    base = source(current).parent
+                }
+                return Self.join(base ?? label, children: children.reversed())
+            }
+            guard seen.insert(ref).inserted, let mkdir = actions[ref], mkdir.op == "mkdir" else {
+                return Self.join(label, children: children.reversed())
+            }
+            children.append(mkdir.newName)
+            current = mkdir
         }
     }
 }

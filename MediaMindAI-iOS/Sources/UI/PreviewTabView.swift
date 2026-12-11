@@ -6,6 +6,7 @@ public struct PreviewTabView: View {
     public let onStartExecution: () -> Void
     private let planId: String
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ScaledMetric(relativeTo: .footnote) private var expandedCapsuleHeight: CGFloat = 32
@@ -20,15 +21,9 @@ public struct PreviewTabView: View {
     }
 
     @State private var planStore = PlanAndTaskStore.shared
-    // Consumed only when paging settles. Measuring a folding card need not invalidate the whole results screen.
-    private final class PageMeasurements {
-        var heights: [Bool: CGFloat] = [:]
-    }
-    @State private var pageMeasurements = PageMeasurements()
-    @State private var resultViewport: CGFloat = 0
-    @State private var resultHeaderHeight: CGFloat = 0
     @State private var settledManualTab = false
     @State private var resultMotion = PageMotion()
+    @State private var resultHeaderOffsets = PreviewHeaderOffsets()
     @State private var manualTab = false
     @State private var detailGroup: PlanGroup?
     private struct RematchRequest: Identifiable {
@@ -47,7 +42,6 @@ public struct PreviewTabView: View {
     @State private var strategyError: String?
     @State private var categoryFilter: String?
     @State private var searchQuery = ""
-    @State private var capsuleReturnProgress: CGFloat?
     @State private var copyReceipt: UUID?
     private var copiedTaskIdentifier: Bool { copyReceipt != nil }
     @State private var filmPolicyRequest: FilmPolicyRequest?
@@ -65,7 +59,6 @@ public struct PreviewTabView: View {
 
     private var compactCapsuleHeight: CGFloat { max(27, expandedCapsuleHeight - 5) }
     private var topBarHeight: CGFloat { max(52, compactCapsuleHeight + 12) }
-    private var tabReturnAnimation: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.34) }
 
     private var previewPageContent: some View {
         Group {
@@ -83,98 +76,69 @@ public struct PreviewTabView: View {
                 let settings = AppSettings.shared
                 let archiveCleared = plan.archiveTargetWasCleared(settings.archiveTargets[plan.accountId])
                 let archiveConfigured = settings.policies(for: plan.accountId).hasArchiveTarget(for: plan.accountId)
-                ScrollViewReader { scroll in
-                    ScrollView {
-                        VStack(spacing: 12) {
-                            previewHeader
-                                .id(PreviewScrollAnchor.top)
-                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { resultHeaderHeight = $0 }
-                            InlineSegmentedPager(pages: [false, true], selection: $manualTab,
-                                                 initialHeight: 300, motion: resultMotion,
-                                                 shortPageViewport: max(1, resultViewport - resultHeaderHeight - 12),
-                                                 didSettle: { settledManualTab = $0 },
-                                                 didMeasure: { pageMeasurements.heights[$0] = $1 }) { isManual in
-                                let sections = isManual ? manualSections : readySections
-                                LazyVStack(alignment: .leading, spacing: 12) {
-                                    if !isManual, let categoryFilter {
-                                        categoryChip(categoryFilter).padding(.horizontal, 20)
-                                    }
-                                    previewWarnings(plan, archiveCleared: archiveCleared, isManual: isManual)
-                                    if sections.isEmpty {
-                                        ContentUnavailableView(
-                                            isManual && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                                ? "没有待手动识别的项目" : "暂无匹配作品",
-                                            systemImage: "magnifyingglass"
-                                        )
-                                    }
-                                    resultCards(plan: plan, sections: sections, isManual: isManual, actionsByGroup: actionsByGroup,
-                                                moviePreviews: moviePreviews, showManagedArchive: !archiveCleared,
-                                                currentArchiveConfigured: archiveConfigured)
-                                    taskIdentifier(plan)
-                                }
-                                .padding(.bottom, 12)
-                            }
-                        }
-                    }
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height - $0.safeAreaInsets.top - $0.safeAreaInsets.bottom } action: { resultViewport = $0 }
-                    .overlayPreferenceValue(PreviewHeaderAnchors.self) { anchors in
-                        GeometryReader { geometry in
-                            if let header = anchors.header, let capsule = anchors.capsule {
-                                let layout = PreviewCapsuleLayout(
-                                    capsuleFrame: geometry[capsule], headerTop: geometry[header].minY,
-                                    viewportWidth: geometry.size.width, topBarHeight: topBarHeight,
-                                    compactHeight: compactCapsuleHeight,
-                                    returnProgress: capsuleReturnProgress
-                                )
-                                previewTopBar(blur: layout.progress)
-                                PreviewStatusCapsule(
-                                    manualSelected: manualTab, motion: resultMotion,
-                                    onPageMovement: { position in
-                                        if position == nil, capsuleReturnProgress == nil {
-                                            capsuleReturnProgress = layout.progress
-                                        } else if position == settledManualTab, manualTab == settledManualTab {
-                                            capsuleReturnProgress = nil
+                VStack(spacing: 0) {
+                    GeometryReader { viewport in
+                        InlineSegmentedPager(pages: [false, true], selection: $manualTab,
+                                             initialHeight: viewport.size.height, motion: resultMotion,
+                                             fixedHeight: viewport.size.height,
+                                             didSettle: { settledManualTab = $0 }) { isManual in
+                            let sections = isManual ? manualSections : readySections
+                            ScrollViewReader { scroll in
+                                ScrollView(.vertical) {
+                                    VStack(spacing: 12) {
+                                        previewHeader(isManual: isManual)
+                                            .id(PreviewScrollAnchor.top)
+                                        LazyVStack(alignment: .leading, spacing: 12) {
+                                            if !isManual, let categoryFilter {
+                                                categoryChip(categoryFilter).padding(.horizontal, 20)
+                                            }
+                                            previewWarnings(plan, archiveCleared: archiveCleared, isManual: isManual)
+                                            if sections.isEmpty {
+                                                ContentUnavailableView(
+                                                    isManual && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                                        ? "没有待手动识别的项目" : "暂无匹配作品",
+                                                    systemImage: "magnifyingglass"
+                                                )
+                                            }
+                                            resultCards(plan: plan, sections: sections, isManual: isManual, actionsByGroup: actionsByGroup,
+                                                        moviePreviews: moviePreviews, showManagedArchive: !archiveCleared,
+                                                        currentArchiveConfigured: archiveConfigured)
+                                            taskIdentifier(plan)
                                         }
-                                    },
-                                    readyCount: ready.count,
-                                    manualCount: manual.count,
-                                    trackHeight: layout.height,
-                                    fontSize: capsuleFontSize - layout.progress
-                                ) { requested in
-                                    guard requested != manualTab else { return }
-                                    capsuleReturnProgress = requested == settledManualTab ? nil : layout.progress
-                                    manualTab = requested
+                                        .padding(.bottom, 12)
+                                    }
                                 }
-                                .frame(width: layout.width)
-                                .position(x: geometry.size.width / 2, y: layout.centerY)
-                            } else {
-                                previewTopBar(blur: 0)
+                                .coordinateSpace(name: PreviewScrollAnchor.viewport(isManual))
+                                .scrollTargetBehavior(ResultListScrollBehavior())
+                                .scrollBounceBehavior(.always, axes: .vertical)
+                                .scrollIndicators(.automatic, axes: .vertical)
+                                .onChange(of: categoryFilter) { _, _ in
+                                    if !isManual { scroll.scrollTo(PreviewScrollAnchor.top, anchor: .top) }
+                                }
+                            }
+                            .anchorPreference(key: PreviewPageBounds.self, value: .bounds) { [isManual: $0] }
+                        }
+                        .overlayPreferenceValue(PreviewPageBounds.self) { anchors in
+                            GeometryReader { geometry in
+                                if let layout = capsuleLayout(anchors, in: geometry) {
+                                    previewTopBar(blur: layout.progress)
+                                    PreviewStatusCapsule(
+                                        manualSelected: manualTab, motion: resultMotion, pageIndex: layout.pageIndex,
+                                        readyCount: ready.count, manualCount: manual.count,
+                                        trackHeight: layout.height, fontSize: capsuleFontSize,
+                                        labelScale: 1 - layout.progress / max(1, capsuleFontSize)
+                                    ) { manualTab = $0 }
+                                    .frame(width: layout.width)
+                                    .geometryGroup()
+                                    .position(x: geometry.size.width / 2, y: layout.centerY)
+                                    // Follow each scroll sample without starting another animation.
+                                    .transaction { $0.animation = nil }
+                                } else {
+                                    previewTopBar(blur: 0)
+                                }
                             }
                         }
                     }
-                    .onChange(of: categoryFilter) { _, _ in scroll.scrollTo(PreviewScrollAnchor.top, anchor: .top) }
-                    .onChange(of: settledManualTab) { _, selected in
-                        guard let progress = capsuleReturnProgress, progress > 0,
-                              let height = pageMeasurements.heights[selected], height + resultHeaderHeight + 12 <= resultViewport + 1 else {
-                            capsuleReturnProgress = nil
-                            return
-                        }
-                        guard !reduceMotion else {
-                            scroll.scrollTo(PreviewScrollAnchor.top, anchor: .top)
-                            capsuleReturnProgress = nil
-                            return
-                        }
-                        withAnimation(tabReturnAnimation, completionCriteria: .removed) {
-                            scroll.scrollTo(PreviewScrollAnchor.top, anchor: .top)
-                            capsuleReturnProgress = 0
-                        } completion: {
-                            if manualTab == selected && capsuleReturnProgress == 0 {
-                                capsuleReturnProgress = nil
-                            }
-                        }
-                    }
-                }
-                .safeAreaInset(edge: .bottom, spacing: 0) {
                     VStack(spacing: 0) {
                         if showSearch {
                             searchKeyboardBar(categories: categories)
@@ -262,23 +226,42 @@ public struct PreviewTabView: View {
         }
     }
 
-    private var previewHeader: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func previewHeader(isManual: Bool) -> some View {
+        let capsuleHeight = expandedCapsuleHeight
+        let dockY = topBarHeight / 2
+        return VStack(alignment: .leading, spacing: 8) {
             Text("识别结果")
                 .font(.largeTitle.bold())
                 .accessibilityAddTraits(.isHeader)
             Color.clear
                 .frame(height: expandedCapsuleHeight)
-                .anchorPreference(key: PreviewHeaderAnchors.self, value: .bounds) { anchor in
-                    PreviewHeaderAnchors.Value(capsule: anchor)
-                }
                 .accessibilityHidden(true)
         }
         .padding(.horizontal, 20)
         .padding(.top, topBarHeight + 6)
-        .transformAnchorPreference(key: PreviewHeaderAnchors.self, value: .bounds) { value, anchor in
-            value.header = anchor
+        .onGeometryChange(for: PreviewHeaderOffsets.Position.self) { proxy in
+            let rest = proxy.size.height - capsuleHeight / 2
+            let offset = proxy.frame(in: .named(PreviewScrollAnchor.viewport(isManual))).minY
+            return .init(rest: rest, center: max(dockY, rest + offset))
+        } action: { position in
+            resultHeaderOffsets.pages[isManual] = position
         }
+    }
+
+    private func capsuleLayout(_ anchors: PreviewPageBounds.Value, in geometry: GeometryProxy) -> PreviewCapsuleLayout? {
+        guard let anchor = anchors[false] ?? anchors[true],
+              let measured = resultHeaderOffsets.pages[false] ?? resultHeaderOffsets.pages[true] else { return nil }
+        let page = geometry[anchor]
+        guard page.width > 0 else { return nil }
+        let pageIndex = PreviewCapsuleLayout.pageIndex(pageMidX: page.midX, width: page.width,
+                                                      viewportMidX: geometry.size.width / 2,
+                                                      isManual: anchors[false] == nil,
+                                                      rtl: layoutDirection == .rightToLeft)
+        return PreviewCapsuleLayout(pageIndex: pageIndex,
+                                    ready: resultHeaderOffsets.pages[false] ?? .init(rest: measured.rest, center: measured.rest),
+                                    manual: resultHeaderOffsets.pages[true] ?? .init(rest: measured.rest, center: measured.rest),
+                                    expandedHeight: expandedCapsuleHeight, viewportWidth: geometry.size.width,
+                                    topBarHeight: topBarHeight, compactHeight: compactCapsuleHeight)
     }
 
     private var previewBackButton: some View {
@@ -1251,21 +1234,30 @@ public struct PreviewTabView: View {
 }
 
 private enum PreviewScrollAnchor: Hashable {
+    case viewport(Bool)
     case top
 }
 
-private struct PreviewHeaderAnchors: PreferenceKey {
-    struct Value {
-        var header: Anchor<CGRect>?
-        var capsule: Anchor<CGRect>?
-    }
+/// Keep the vertical list's proposed stopping point inside the horizontal paging container.
+private struct ResultListScrollBehavior: ScrollTargetBehavior {
+    func updateTarget(_ target: inout ScrollTarget, context: TargetContext) {}
+}
 
-    static var defaultValue: Value { Value() }
+@Observable
+private final class PreviewHeaderOffsets {
+    struct Position: Equatable {
+        let rest: CGFloat
+        let center: CGFloat
+    }
+    var pages: [Bool: Position] = [:]
+}
+
+private struct PreviewPageBounds: PreferenceKey {
+    typealias Value = [Bool: Anchor<CGRect>]
+    static var defaultValue: Value { [:] }
 
     static func reduce(value: inout Value, nextValue: () -> Value) {
-        let next = nextValue()
-        value.header = next.header ?? value.header
-        value.capsule = next.capsule ?? value.capsule
+        value.merge(nextValue()) { _, next in next }
     }
 }
 
@@ -1274,20 +1266,27 @@ private struct PreviewCapsuleLayout {
     let width: CGFloat
     let height: CGFloat
     let progress: CGFloat
+    let pageIndex: CGFloat
 
-    init(capsuleFrame: CGRect, headerTop: CGFloat, viewportWidth: CGFloat, topBarHeight: CGFloat, compactHeight: CGFloat,
-         returnProgress: CGFloat?) {
+    static func pageIndex(pageMidX: CGFloat, width: CGFloat, viewportMidX: CGFloat, isManual: Bool, rtl: Bool) -> CGFloat {
+        let displacement = (viewportMidX - pageMidX) / width
+        return min(1, max(0, (isManual ? 1 : 0) + (rtl ? -displacement : displacement)))
+    }
+
+    init(pageIndex: CGFloat, ready: PreviewHeaderOffsets.Position, manual: PreviewHeaderOffsets.Position,
+         expandedHeight: CGFloat, viewportWidth: CGFloat, topBarHeight: CGFloat, compactHeight: CGFloat) {
+        self.pageIndex = pageIndex
         let dockY = topBarHeight / 2
-        let expandedWidth = min(520, capsuleFrame.width)
-        let restingFrame = CGRect(x: capsuleFrame.midX - expandedWidth / 2, y: capsuleFrame.minY - headerTop,
-                              width: expandedWidth, height: capsuleFrame.height)
-        let distanceToDock = max(1, restingFrame.midY - dockY)
-        let amount = returnProgress ?? min(1, max(0, -headerTop / distanceToDock))
+        let restingCenterY = ready.rest + (manual.rest - ready.rest) * pageIndex
+        let capsuleCenterY = ready.center + (manual.center - ready.center) * pageIndex
+        let expandedWidth = min(520, max(0, viewportWidth - 40))
+        let distanceToDock = max(1, restingCenterY - dockY)
+        let amount = min(1, max(0, (restingCenterY - capsuleCenterY) / distanceToDock))
         let compactWidth = min(expandedWidth, min(188, max(0, viewportWidth - 144)))
         let widthProgress = amount * (2 - amount)
-        centerY = returnProgress == nil ? max(dockY, capsuleFrame.midY) : restingFrame.midY - amount * distanceToDock
+        centerY = max(dockY, capsuleCenterY)
         width = expandedWidth + (compactWidth - expandedWidth) * widthProgress
-        height = capsuleFrame.height + (compactHeight - capsuleFrame.height) * amount
+        height = expandedHeight + (compactHeight - expandedHeight) * amount
         progress = amount
     }
 }
@@ -1295,32 +1294,29 @@ private struct PreviewCapsuleLayout {
 private struct PreviewStatusCapsule: View {
     let manualSelected: Bool
     let motion: PageMotion
-    let onPageMovement: (Bool?) -> Void
+    let pageIndex: CGFloat
     let readyCount: Int
     let manualCount: Int
     let trackHeight: CGFloat
     let fontSize: CGFloat
+    let labelScale: CGFloat
     let onSelect: (Bool) -> Void
     @Environment(\.layoutDirection) private var direction
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var indicatorPosition: CGFloat { motion.indicatorIndex ?? (manualSelected ? 1 : 0) }
 
     var body: some View {
         HStack(spacing: 0) {
-            tabButton(manual: false, title: "可整理", shortTitle: "可整理", count: readyCount)
-            tabButton(manual: true, title: "待手动识别", shortTitle: "待手动", count: manualCount)
+            tabButton(manual: false, title: "可整理", count: readyCount)
+            tabButton(manual: true, title: "待手动识别", count: manualCount)
         }
         .background {
             GeometryReader { geometry in
                 let half = max(0, geometry.size.width / 2 - 2)
                 Capsule()
-                    .fill(colorScheme == .dark ? Color(uiColor: .secondarySystemGroupedBackground) : Color.white)
+                    .fill(colorScheme == .dark ? Color(uiColor: .systemGray3) : Color.white)
                     .shadow(color: .black.opacity(0.07), radius: 1.5, y: 1)
                     .frame(width: half, height: max(0, trackHeight - 4))
-                    .position(x: PageTrackGeometry.center(for: indicatorPosition, width: geometry.size.width, count: 2, rightToLeft: direction == .rightToLeft), y: geometry.size.height / 2)
-
+                    .position(x: PageTrackGeometry.center(for: pageIndex, width: geometry.size.width, count: 2, rightToLeft: direction == .rightToLeft), y: geometry.size.height / 2)
             }
             .allowsHitTesting(false)
         }
@@ -1334,34 +1330,26 @@ private struct PreviewStatusCapsule: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("识别状态")
         .modifier(PageTrackDrag(motion: motion, count: 2, selectedIndex: manualSelected ? 1 : 0) { onSelect($0 == 1) })
-        .onChange(of: alignedTab) { _, page in onPageMovement(page) }
     }
 
-    private var alignedTab: Bool? {
-        guard let index = motion.index else { return manualSelected }
-        if index <= 0.0001 { return false }
-        if index >= 0.9999 { return true }
-        return nil
-    }
-
-    private func tabButton(manual: Bool, title: String, shortTitle: String, count: Int) -> some View {
+    private func tabButton(manual: Bool, title: String, count: Int) -> some View {
         let selected = manualSelected == manual
         return Button {
             if !selected { AppHaptics.segmentChanged() }
             onSelect(manual)
         } label: {
-            ViewThatFits(in: .horizontal) {
-                Text("\(title) (\(count))").fixedSize()
-                Text("\(shortTitle) (\(count))").fixedSize()
-                Text("\(shortTitle) (\(count))").lineLimit(1).minimumScaleFactor(0.72)
-            }
-            .modifier(SegmentLabelWeight(position: indicatorPosition, index: manual ? 1 : 0,
-                                         pressedIndex: motion.pressedIndex, pointSize: fontSize))
-            .font(.system(size: fontSize, weight: selected ? .semibold : .medium))
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 4)
-            .frame(maxWidth: .infinity, minHeight: max(44, trackHeight))
-            .contentShape(Rectangle())
+            Text("\(title) (\(count))")
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
+                .allowsTightening(true)
+                .modifier(SegmentLabelWeight(position: pageIndex, index: manual ? 1 : 0,
+                                             pressedIndex: motion.pressedIndex, pointSize: fontSize))
+                .font(.system(size: fontSize, weight: selected ? .semibold : .medium))
+                .foregroundStyle(.primary)
+                .scaleEffect(labelScale)
+                .padding(.horizontal, 4)
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: max(44, trackHeight))
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(title) (\(count))")
@@ -1397,6 +1385,8 @@ private struct PreviewNavigationButtonSurface: ViewModifier {
 }
 
 struct PlannedArchivePathsView: View {
+    @ScaledMetric(relativeTo: .caption) private var archiveIconWidth: CGFloat = 16
+
     let group: PlanGroup
     let actions: [PlanAction]
     let hasArchiveTarget: Bool
@@ -1415,9 +1405,18 @@ struct PlannedArchivePathsView: View {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(destinations) { destination in
                     VStack(alignment: .leading, spacing: 2) {
-                        Label(destination.selected ? "计划归档至" : "归档未勾选", systemImage: "archivebox.fill")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(destination.selected ? MMTheme.accent : .secondary)
+                        Label {
+                            Text(destination.selected ? "计划归档至" : "归档未勾选")
+                        } icon: {
+                            if destination.selected {
+                                ArchiveFolderIcon(isOpen: true, width: archiveIconWidth)
+                                    .foregroundStyle(.primary)
+                            } else {
+                                Image(systemName: "archivebox.fill")
+                            }
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(destination.selected ? MMTheme.accent : .secondary)
                         Text(destination.path)
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -1513,6 +1512,7 @@ private struct MediaGroupCardRow: View {
     @State private var selectedSeason: Int?
     @State private var previewVersionBySeason: [Int: PreviewVersions.Version.ID] = [:]
     @State private var previewMovieVersion: PreviewVersions.Version.ID?
+    @State private var seasonEpisodeCounts: [Int: Int] = [:]
     @State private var tmdbTotalCounts: (seasons: Int, episodes: Int)? = nil
 
     private var folderPathParts: (srcParent: String, srcName: String, dstParent: String, dstName: String) {
@@ -1610,27 +1610,13 @@ private struct MediaGroupCardRow: View {
         return act.fileId ?? act.id
     }
 
-    private var uniqueEpisodeCount: Int {
-        guard group.kind == "tv" else { return episodeFileActions.count }
-        return Set(episodeFileActions.map { episodeGroupKey(for: $0) }).count
-    }
-
-    private var hasMultiVersion: Bool {
-        if group.kind == "tv" {
-            return episodeFileActions.count > uniqueEpisodeCount
-        }
-        if group.kind == "movie" {
-            return (moviePreview?.versions.count ?? 0) > 1
-        }
-        return false
-    }
-
     private var previewFileCount: Int { moviePreview?.files.count ?? episodeFileActions.count }
 
     private struct SeasonBucket: Identifiable {
         let season: Int
         let items: [PlanAction]
         let uniqueEpisodes: Int
+        let versions: [PreviewVersions.Version]
         var id: Int { season }
         var label: String { season == 0 ? "特别篇" : "第 \(season) 季" }
         var countLabel: String {
@@ -1639,6 +1625,21 @@ private struct MediaGroupCardRow: View {
             }
             return "\(items.count)"
         }
+    }
+
+    private func expectedEpisodeRange(for season: Int) -> ClosedRange<Int>? {
+        let strategy = EpisodeStrategy.fromId(group.episodeStrategy)
+        if group.episodeGroupId == nil, strategy == .merge, season == 1, let total = tmdbTotalCounts?.episodes, total > 0 {
+            return 1...total
+        }
+        guard let count = seasonEpisodeCounts[season], count > 0 else { return nil }
+        var offset = 0
+        if group.episodeGroupId == nil, strategy == .splitAbsolute, season > 1 {
+            let previous = seasonEpisodeCounts.filter { $0.key > 0 && $0.key < season }
+            guard previous.count == season - 1 else { return nil }
+            offset = previous.values.reduce(0, +)
+        }
+        return (offset + 1)...(offset + count)
     }
 
     private var seasonBuckets: [SeasonBucket] {
@@ -1651,11 +1652,17 @@ private struct MediaGroupCardRow: View {
         return map.keys.sorted().map { s in
             let bucketItems = map[s] ?? []
             let uniq = Set(bucketItems.map { episodeGroupKey(for: $0) }).count
-            return SeasonBucket(season: s, items: bucketItems, uniqueEpisodes: uniq)
+            let versions = PreviewVersions.episodeVersions(for: bucketItems, releaseDirName: group.folderName,
+                                                          expectedEpisodes: expectedEpisodeRange(for: s),
+                                                          episodeKey: episodeGroupKey(for:))
+            return SeasonBucket(season: s, items: bucketItems, uniqueEpisodes: uniq, versions: versions)
         }
     }
 
     var body: some View {
+        let buckets = seasonBuckets
+        let uniqueEpisodeCount = buckets.reduce(0) { $0 + $1.uniqueEpisodes }
+        let hasMultiVersion = buckets.contains { $0.versions.count > 1 } || (moviePreview?.versions.count ?? 0) > 1
         let archivePaths = archivePreview.paths
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .top, spacing: 12) {
@@ -1687,8 +1694,8 @@ private struct MediaGroupCardRow: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
-                            if group.kind == "tv", !episodeFileActions.isEmpty {
-                                let recText = "已识别 \(max(1, seasonBuckets.count)) 季 \(uniqueEpisodeCount) 集"
+                            if !buckets.isEmpty {
+                                let recText = "已识别 \(buckets.count) 季 \(uniqueEpisodeCount) 集"
                                 let fullText: String = {
                                     if let c = tmdbTotalCounts {
                                         return "\(recText) | 共 \(c.seasons) 季 \(c.episodes) 集"
@@ -1865,7 +1872,7 @@ private struct MediaGroupCardRow: View {
                 if usesEpisodeReveal {
                     EpisodeDetailReveal(progress: expanded ? 1 : 0) {
                         if episodeDetailMounted {
-                            expandedDetailContent
+                            expandedDetailContent(buckets: buckets)
                                 .padding(.top, 2)
                                 .padding(.bottom, 12)
                                 .transition(.identity)
@@ -1875,7 +1882,7 @@ private struct MediaGroupCardRow: View {
                     .allowsHitTesting(expanded)
                     .accessibilityHidden(!expanded)
                 } else if expanded {
-                    expandedDetailContent
+                    expandedDetailContent(buckets: buckets)
                         .padding(.top, 2)
                         .padding(.bottom, 12)
                         .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: -6)))
@@ -1905,14 +1912,23 @@ private struct MediaGroupCardRow: View {
                 }
             }
         }
-        .task(id: group.tmdbId) {
-            guard group.kind == "tv", let tid = group.tmdbId else {
-                tmdbTotalCounts = nil
-                return
+        .task(id: [group.tmdbId.map { String($0) } ?? "", group.episodeGroupId ?? ""]) {
+            tmdbTotalCounts = nil
+            seasonEpisodeCounts = [:]
+            guard group.kind == "tv", let tid = group.tmdbId else { return }
+            let inventory = await TmdbClient.shared.tvEpisodeInventory(id: tid)
+            var counts = inventory?.counts ?? [:]
+            if let groupId = group.episodeGroupId {
+                let groups = await TmdbClient.shared.tvEpisodeGroupDetails(groupId: groupId)
+                counts = Dictionary(grouping: EpisodeStrategyMapper.groupMap(groups: groups).values, by: \.season).mapValues(\.count)
+            } else if let inventory, inventory.seasons == 1, inventory.episodes > 0, counts[1] == nil {
+                counts[1] = inventory.episodes
             }
-            let counts = await TmdbClient.shared.tvSeasonEpisodeCounts(id: tid)
             guard !Task.isCancelled else { return }
-            tmdbTotalCounts = counts
+            if let inventory, inventory.seasons > 0, inventory.episodes > 0 {
+                tmdbTotalCounts = (inventory.seasons, inventory.episodes)
+            }
+            seasonEpisodeCounts = counts
         }
     }
 
@@ -1964,8 +1980,7 @@ private struct MediaGroupCardRow: View {
     }
 
     @ViewBuilder
-    private var expandedDetailContent: some View {
-        let buckets = seasonBuckets
+    private func expandedDetailContent(buckets: [SeasonBucket]) -> some View {
         let activeSeason = buckets.first(where: { $0.season == selectedSeason }) ?? buckets.first
         VStack(alignment: .leading, spacing: 10) {
             if isManualMode {
@@ -1977,9 +1992,7 @@ private struct MediaGroupCardRow: View {
                 ManualMatchSourceView(source: reviewSource(), candidate: group.reviewCandidate)
             }
             if let currentSeason = activeSeason {
-                let versions = PreviewVersions.episodeVersions(
-                    for: currentSeason.items, releaseDirName: group.folderName, episodeKey: episodeGroupKey(for:)
-                )
+                let versions = currentSeason.versions
                 let currentVersion = versions.first { $0.id == previewVersionBySeason[currentSeason.season] } ?? versions.first
                 let activeItems = currentVersion?.items ?? currentSeason.items.map {
                     PreviewVersions.File(action: $0, releaseDirectory: group.folderName)
@@ -2011,8 +2024,7 @@ private struct MediaGroupCardRow: View {
                         if season == currentSeason.season {
                             previewFileRows(activeItems)
                         } else if let bucket = buckets.first(where: { $0.season == season }) {
-                            let variants = PreviewVersions.episodeVersions(for: bucket.items, releaseDirName: group.folderName,
-                                                                         episodeKey: episodeGroupKey(for:))
+                            let variants = bucket.versions
                             let variant = variants.first { $0.id == previewVersionBySeason[season] } ?? variants.first
                             previewFileRows(variant?.items ?? bucket.items.map { PreviewVersions.File(action: $0, releaseDirectory: group.folderName) })
                         }
@@ -2101,40 +2113,9 @@ private struct MediaGroupCardRow: View {
         isEpisode: Bool,
         onSelect: @escaping (PreviewVersions.Version.ID) -> Void
     ) -> some View {
-        let title = isEpisode ? "\(current.label)，\(current.items.count) 集" : current.label
-        return AppActionMenu {
-            Section("切换仅影响预览，执行按已勾选操作") {
-                ForEach(versions) { version in
-                    let optionTitle = isEpisode ? "\(version.label) · \(version.items.count) 集"
-                        : (version.items.count > 1 ? "\(version.label) · \(version.items.count) 个文件" : version.label)
-                    let selected = version.id == current.id
-                    Button {
-                        guard !selected else { return }
-                        withAnimation(reduceMotion ? nil : .smooth(duration: 0.18)) { onSelect(version.id) }
-                    } label: {
-                        if selected { Label(optionTitle, systemImage: "checkmark") } else { Text(optionTitle) }
-                    }
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                }
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Text(current.compactLabel).lineLimit(2).contentTransition(.opacity)
-                Image(systemName: "chevron.down")
-                    .accessibilityHidden(true)
-            }
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(MMTheme.purpleBadge)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(MMTheme.purpleBadge.opacity(0.14), in: Capsule())
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Rectangle())
+        PreviewVersionSelector(versions: versions, current: current, isEpisode: isEpisode) { id in
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.18)) { onSelect(id) }
         }
-        .accessibilityLabel("预览版本")
-        .accessibilityValue(title)
-        .accessibilityHint("切换仅影响预览，执行按已勾选操作")
-
     }
 
     @ViewBuilder
@@ -2173,50 +2154,104 @@ private struct MediaGroupCardRow: View {
     }
 }
 
+private struct PreviewVersionSelector: View {
+    let versions: [PreviewVersions.Version]
+    let current: PreviewVersions.Version
+    let isEpisode: Bool
+    let onSelect: (PreviewVersions.Version.ID) -> Void
+    @State private var open = false
+
+    init(versions: [PreviewVersions.Version], current: PreviewVersions.Version, isEpisode: Bool,
+         onSelect: @escaping (PreviewVersions.Version.ID) -> Void) {
+        self.versions = versions
+        self.current = current
+        self.isEpisode = isEpisode
+        self.onSelect = onSelect
+    }
+
+    var body: some View {
+        Button {
+            AppHaptics.navigationRowOpened()
+            open = true
+        } label: {
+            HStack(spacing: 4) {
+                Text(current.compactLabel).lineLimit(2).contentTransition(.opacity)
+                Image(systemName: "chevron.down")
+                    .accessibilityHidden(true)
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(MMTheme.purpleBadge)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(MMTheme.purpleBadge.opacity(0.14), in: Capsule())
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("预览版本")
+        .accessibilityValue(current.menuTitle(isEpisode: isEpisode))
+        .accessibilityHint("切换仅影响预览，执行按已勾选操作")
+        .popover(isPresented: $open, attachmentAnchor: .point(.trailing)) {
+            PopoverOptions(title: "切换仅影响预览，执行按已勾选操作",
+                           options: versions.map { ($0.id, $0.menuTitle(isEpisode: isEpisode)) },
+                           selected: current.id, selectedTitleColor: MMTheme.purpleBadge) { id in
+                open = false
+                guard id != current.id else { return }
+                AppHaptics.selectionChanged()
+                onSelect(id)
+            }
+            .presentationCompactAdaptation(.popover)
+        }
+    }
+}
+
 private struct NamingConflictDetails: View {
     let plan: ScrapePlan
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         let conflicts = ConflictDetector.detect(in: plan.actions)
-        let actions = Dictionary(plan.actions.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        let locations = ConflictLocations(plan: plan)
         NavigationStack {
             List {
                 if conflicts.isEmpty { Text("当前没有命名冲突") }
                 ForEach(conflicts, id: \.actionIds) { conflict in
                     Section {
                         ForEach(conflict.actionIds, id: \.self) { id in
-                            if let action = actions[id] {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    if action.op == "artwork" {
-                                        let title = action.newName.lowercased().hasSuffix(".nfo") ? "生成 NFO" : "写入刮削素材"
-                                        Label(title, systemImage: "doc.badge.plus").appCopyable(title)
-                                    } else if action.op == "mkdir" {
-                                        Label("新建目录", systemImage: "folder.badge.plus").appCopyable("新建目录")
-                                    } else {
-                                        let observedName = action.parentId.flatMap { plan.scanListings?[$0] }?
-                                            .first { $0.fileId == action.fileId }?.fileName
-                                        let name = observedName ?? (action.oldName.isEmpty ? action.newName : action.oldName)
-                                        Text(name).appCopyable(name)
-                                        if let parent = action.parentId { Text("来源目录：\(parent)").foregroundStyle(.secondary).appCopyable(parent) }
-                                        if let file = action.fileId, !file.isEmpty {
-                                            Text("文件 ID：\(file)").foregroundStyle(.secondary).appCopyable(file)
-                                        }
-                                    }
-                                }
+                            if let action = locations.actions[id] {
+                                conflictRow(action, locations: locations)
                             }
                         }
                     } header: {
                         Text(conflict.targetName)
                     } footer: {
-                        let firstAction = conflict.actionIds.first.flatMap { actions[$0] }
-                        let target = firstAction?.destLabel ?? firstAction?.destRef.flatMap { actions[$0]?.newName } ?? conflict.parentId
-                        Text("目标目录：\(target)")
+                        let targets = conflict.actionIds.compactMap { locations.actions[$0].flatMap(locations.destination) }
+                        let path = targets.first { $0.hasPrefix("/") } ?? targets.first ?? "路径未记录"
+                        Text("目标目录：\(path)").textCase(nil).appCopyable(path)
                     }
                 }
             }
             .navigationTitle("命名冲突来源").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+        }
+    }
+
+    private func conflictRow(_ action: PlanAction, locations: ConflictLocations) -> some View {
+        let source = locations.source(action)
+        return VStack(alignment: .leading, spacing: 5) {
+            if action.op == "artwork" || action.op == "mkdir" {
+                let operation = action.op == "mkdir" ? "新建目录" : (action.newName.lowercased().hasSuffix(".nfo") ? "生成 NFO" : "写入素材")
+                Label("\(operation) · \(action.newName)", systemImage: action.op == "mkdir" ? "folder.badge.plus" : "doc.badge.plus")
+                    .appCopyable(action.newName)
+            } else {
+                Label(source.name, systemImage: source.isFolder ? "folder" : "doc")
+                    .appCopyable(source.name)
+                let parent = source.parent ?? "路径未记录"
+                Text("来源目录：\(parent)").foregroundStyle(.secondary).appCopyable(parent)
+            }
+            if let title = locations.groups[action.groupId]?.title, !title.isEmpty {
+                Text("所属作品：\(title)").foregroundStyle(.secondary)
+            }
         }
     }
 }

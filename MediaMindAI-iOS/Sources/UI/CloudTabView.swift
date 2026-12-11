@@ -1007,7 +1007,7 @@ private struct CloudDirectoryBrowserView: View {
             }
             if usableArchiveTarget?.folderId == currentFolder.id {
                 HStack(spacing: 4) {
-                    archiveFolderIcon(isOpen: true, width: 20)
+                    ArchiveFolderIcon(isOpen: true, width: 20)
                     Text("归档目录")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
@@ -1202,7 +1202,7 @@ private struct CloudDirectoryBrowserView: View {
 
     private func archiveLabel(text: String, title: String) -> some View {
         HStack(spacing: 10) {
-            archiveFolderIcon(isOpen: usableArchiveTarget != nil, width: DirectoryRowLayout.archiveIconWidth)
+            ArchiveFolderIcon(isOpen: usableArchiveTarget != nil, width: DirectoryRowLayout.archiveIconWidth)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(.caption2.weight(.medium))
@@ -1293,75 +1293,6 @@ private struct CloudDirectoryBrowserView: View {
             .tint(MMTheme.accent)
             .presentationCompactAdaptation(.popover)
         }
-    }
-
-    private func archiveFolderIcon(isOpen: Bool, width: CGFloat) -> some View {
-        let drawingSize = CGSize(width: 42, height: 36)
-        let scale = width / drawingSize.width
-        return ZStack {
-            Path { path in
-                path.move(to: CGPoint(x: 3, y: 28))
-                path.addLine(to: CGPoint(x: 3, y: 9))
-                path.addQuadCurve(to: CGPoint(x: 7, y: 5), control: CGPoint(x: 3, y: 5))
-                path.addLine(to: CGPoint(x: 13, y: 5))
-                path.addQuadCurve(to: CGPoint(x: 16, y: 6.5), control: CGPoint(x: 15, y: 5))
-                path.addLine(to: CGPoint(x: 18.5, y: 9))
-                path.addLine(to: CGPoint(x: 33.5, y: 9))
-                path.addQuadCurve(to: CGPoint(x: 37, y: 12.5), control: CGPoint(x: 37, y: 9))
-                path.addLine(to: CGPoint(x: 35, y: 29))
-                path.addQuadCurve(to: CGPoint(x: 32, y: 32), control: CGPoint(x: 34.5, y: 32))
-                path.addLine(to: CGPoint(x: 7, y: 32))
-                path.addQuadCurve(to: CGPoint(x: 3, y: 28), control: CGPoint(x: 3, y: 32))
-                path.closeSubpath()
-            }
-            .fill(isOpen ? MMTheme.accent.opacity(0.70) : MMTheme.accent)
-
-            Group {
-                Image(systemName: "film")
-                    .font(.system(size: 13, weight: .semibold))
-                    .rotationEffect(.degrees(-19))
-                    .position(x: 15, y: 12)
-                    .offset(y: isOpen ? 0 : 9)
-                    .opacity(isOpen ? 1 : 0)
-                    .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isOpen)
-                Image(systemName: "film")
-                    .font(.system(size: 14, weight: .semibold))
-                    .rotationEffect(.degrees(12))
-                    .position(x: 28, y: 10)
-                    .offset(y: isOpen ? 0 : 9)
-                    .opacity(isOpen ? 1 : 0)
-                    .animation(reduceMotion ? nil : .smooth(duration: 0.22).delay(isOpen ? 0.04 : 0), value: isOpen)
-            }
-
-            if isOpen {
-
-                Path { path in
-                    path.move(to: CGPoint(x: 4, y: 28))
-                    path.addLine(to: CGPoint(x: 8, y: 17.5))
-                    path.addQuadCurve(to: CGPoint(x: 11.5, y: 15), control: CGPoint(x: 9, y: 15))
-                    path.addLine(to: CGPoint(x: 37.5, y: 15))
-                    path.addQuadCurve(to: CGPoint(x: 39.5, y: 18), control: CGPoint(x: 40.5, y: 15))
-                    path.addLine(to: CGPoint(x: 35.5, y: 29.5))
-                    path.addQuadCurve(to: CGPoint(x: 32, y: 32), control: CGPoint(x: 34.5, y: 32))
-                    path.addLine(to: CGPoint(x: 7, y: 32))
-                    path.addQuadCurve(to: CGPoint(x: 4, y: 28), control: CGPoint(x: 2.5, y: 32))
-                    path.closeSubpath()
-                }
-                .fill(MMTheme.accent)
-                .transition(reduceMotion ? .identity : .scale(scale: 0.88, anchor: .bottom).combined(with: .opacity))
-            } else {
-                Path { seam in
-                    seam.move(to: CGPoint(x: 5, y: 12))
-                    seam.addLine(to: CGPoint(x: 35, y: 12))
-                }
-                .stroke(Color.white.opacity(0.38), lineWidth: 1.2)
-            }
-        }
-        .animation(rowAnimation, value: isOpen)
-        .frame(width: drawingSize.width, height: drawingSize.height)
-        .scaleEffect(scale)
-        .frame(width: width, height: drawingSize.height * scale)
-        .accessibilityHidden(true)
     }
 
     private func folderRow(_ entry: CloudEntry) -> some View {
@@ -1745,6 +1676,81 @@ private struct ArchiveDestinationRows: View {
                     .padding(.horizontal, 8)
             }
         }
+    }
+}
+
+struct ArchiveFolderIcon: View {
+    let isOpen: Bool
+    let width: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let drawingSize = CGSize(width: 42, height: 36)
+        let scale = width / drawingSize.width
+        return ZStack {
+            Path { path in
+                path.move(to: CGPoint(x: 3, y: 28))
+                path.addLine(to: CGPoint(x: 3, y: 9))
+                path.addQuadCurve(to: CGPoint(x: 7, y: 5), control: CGPoint(x: 3, y: 5))
+                path.addLine(to: CGPoint(x: 13, y: 5))
+                path.addQuadCurve(to: CGPoint(x: 16, y: 6.5), control: CGPoint(x: 15, y: 5))
+                path.addLine(to: CGPoint(x: 18.5, y: 9))
+                path.addLine(to: CGPoint(x: 33.5, y: 9))
+                path.addQuadCurve(to: CGPoint(x: 37, y: 12.5), control: CGPoint(x: 37, y: 9))
+                path.addLine(to: CGPoint(x: 35, y: 29))
+                path.addQuadCurve(to: CGPoint(x: 32, y: 32), control: CGPoint(x: 34.5, y: 32))
+                path.addLine(to: CGPoint(x: 7, y: 32))
+                path.addQuadCurve(to: CGPoint(x: 3, y: 28), control: CGPoint(x: 3, y: 32))
+                path.closeSubpath()
+            }
+            .fill(isOpen ? MMTheme.accent.opacity(0.70) : MMTheme.accent)
+
+            Group {
+                Image(systemName: "film")
+                    .font(.system(size: 13, weight: .semibold))
+                    .rotationEffect(.degrees(-19))
+                    .position(x: 15, y: 12)
+                    .offset(y: isOpen ? 0 : 9)
+                    .opacity(isOpen ? 1 : 0)
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isOpen)
+                Image(systemName: "film")
+                    .font(.system(size: 14, weight: .semibold))
+                    .rotationEffect(.degrees(12))
+                    .position(x: 28, y: 10)
+                    .offset(y: isOpen ? 0 : 9)
+                    .opacity(isOpen ? 1 : 0)
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.22).delay(isOpen ? 0.04 : 0), value: isOpen)
+            }
+
+            if isOpen {
+
+                Path { path in
+                    path.move(to: CGPoint(x: 4, y: 28))
+                    path.addLine(to: CGPoint(x: 8, y: 17.5))
+                    path.addQuadCurve(to: CGPoint(x: 11.5, y: 15), control: CGPoint(x: 9, y: 15))
+                    path.addLine(to: CGPoint(x: 37.5, y: 15))
+                    path.addQuadCurve(to: CGPoint(x: 39.5, y: 18), control: CGPoint(x: 40.5, y: 15))
+                    path.addLine(to: CGPoint(x: 35.5, y: 29.5))
+                    path.addQuadCurve(to: CGPoint(x: 32, y: 32), control: CGPoint(x: 34.5, y: 32))
+                    path.addLine(to: CGPoint(x: 7, y: 32))
+                    path.addQuadCurve(to: CGPoint(x: 4, y: 28), control: CGPoint(x: 2.5, y: 32))
+                    path.closeSubpath()
+                }
+                .fill(MMTheme.accent)
+                .transition(reduceMotion ? .identity : .scale(scale: 0.88, anchor: .bottom).combined(with: .opacity))
+            } else {
+                Path { seam in
+                    seam.move(to: CGPoint(x: 5, y: 12))
+                    seam.addLine(to: CGPoint(x: 35, y: 12))
+                }
+                .stroke(Color.white.opacity(0.38), lineWidth: 1.2)
+            }
+        }
+        .animation(reduceMotion ? nil : .smooth(duration: 0.26), value: isOpen)
+        .frame(width: drawingSize.width, height: drawingSize.height)
+        .scaleEffect(scale)
+        .frame(width: width, height: drawingSize.height * scale)
+        .accessibilityHidden(true)
     }
 }
 

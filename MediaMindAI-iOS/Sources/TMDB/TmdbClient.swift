@@ -889,12 +889,20 @@ public actor TmdbClient {
     }
 
     public func tvSeasonEpisodeCounts(id: Int) async -> (seasons: Int, episodes: Int)? {
+        guard let inventory = await tvEpisodeInventory(id: id), inventory.seasons > 0, inventory.episodes > 0 else { return nil }
+        return (inventory.seasons, inventory.episodes)
+    }
+
+    func tvEpisodeInventory(id: Int) async -> (seasons: Int, episodes: Int, counts: [Int: Int])? {
         guard let data = await get(path: "/tv/\(id)"),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
-        let seasons = (obj["number_of_seasons"] as? Int) ?? 0
-        let episodes = (obj["number_of_episodes"] as? Int) ?? 0
-        guard seasons > 0, episodes > 0 else { return nil }
-        return (seasons, episodes)
+        var counts: [Int: Int] = [:]
+        for season in obj["seasons"] as? [[String: Any]] ?? [] {
+            if let number = season["season_number"] as? Int, let count = season["episode_count"] as? Int, count > 0 {
+                counts[number] = count
+            }
+        }
+        return (obj["number_of_seasons"] as? Int ?? 0, obj["number_of_episodes"] as? Int ?? 0, counts)
     }
 
     public func seasonMeta(tvId: Int, season: Int) async -> SeasonMeta? {
@@ -1022,18 +1030,7 @@ public actor TmdbClient {
     }
 
     public func tvSeasonCounts(id: Int) async -> [Int: Int] {
-        guard let data = await get(path: "/tv/\(id)", query: [:]),
-              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let seasons = obj["seasons"] as? [[String: Any]] else {
-            return [:]
-        }
-        var out: [Int: Int] = [:]
-        for s in seasons {
-            if let sn = s["season_number"] as? Int, let cnt = s["episode_count"] as? Int, cnt > 0 {
-                out[sn] = cnt
-            }
-        }
-        return out
+        await tvEpisodeInventory(id: id)?.counts ?? [:]
     }
 
     public func tvEpisodeGroups(tvId: Int) async -> [TmdbEpisodeGroupSummary] {
