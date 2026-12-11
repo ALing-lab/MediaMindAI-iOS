@@ -102,8 +102,8 @@ public struct TasksTabView: View {
     private var taskPageContent: some View {
         let pendingChecks = JournalReconciler.pendingTasks(journal: journal.uncertainRows(), wal: ReversibleWalStore.shared.uncertainRecords())
         return GeometryReader { viewport in
-            // Keep a full viewport of pageable content even after the picker scrolls offscreen.
-            let pageHeight = max(1, viewport.size.height)
+            // The picker is the first scrolling row. Only the remaining height belongs to the pager.
+            let pageHeight = max(0, viewport.size.height - pickerHeight)
             ScrollView {
                 VStack(spacing: 0) {
                     taskStatusPicker
@@ -113,7 +113,7 @@ public struct TasksTabView: View {
                     InlineSegmentedPager(pages: TaskFilterTab.allCases, selection: $selectedTab,
                                          initialHeight: pageHeight, motion: taskMotion,
                                          shortPageViewport: pageHeight, handOffVerticalDrags: true) { tab in
-                        taskPageRows(for: tab, pendingChecks: pendingChecks, emptyHeight: max(1, pageHeight - pickerHeight))
+                        taskPageRows(for: tab, pendingChecks: pendingChecks, emptyHeight: pageHeight)
                             .frame(maxWidth: .infinity, alignment: .top)
                             .transaction(value: selectedTab) {
                                 if !AppSettings.shared.hapticsEnabled { $0.animation = nil }

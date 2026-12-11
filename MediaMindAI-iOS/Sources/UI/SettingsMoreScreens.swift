@@ -228,7 +228,10 @@ public struct DiagnosticLogView: View {
         VStack(spacing: 0) {
             List {
             Section {
-                Toggle("开启 2 MB 滚动落盘日志（net.log）", isOn: $settings.netLogFileEnabled)
+                HStack {
+                    Toggle("开启 2 MB 滚动落盘日志（net.log）", isOn: $settings.netLogFileEnabled)
+                        .toggleStyle(AppSwitchStyle())
+                }
                 if let last = activity.last, !last.isEmpty {
                     LabeledContent("最近活动", value: last)
                         .font(.caption)

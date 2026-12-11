@@ -5,6 +5,43 @@ private enum SettingsRoute: Hashable {
     case tmdb, ai, diagnostics, ruleLibrary, organize, scrape, episode, history, retention, storage, library, logs, crashes, about
 }
 
+private struct SwitchTitleBounds: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? { nil }
+
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
+/// Keep the interactive toggle and its title layout, but draw the title outside its pressed appearance.
+private struct SettingsSwitchRow<Style: ToggleStyle>: View {
+    let title: LocalizedStringKey
+    @Binding var isOn: Bool
+    let style: Style
+
+    var body: some View {
+        Toggle(isOn: $isOn) {
+            Text(title)
+                .foregroundStyle(.clear)
+                .anchorPreference(key: SwitchTitleBounds.self, value: .bounds) { $0 }
+        }
+        .toggleStyle(style)
+        .accessibilityLabel(Text(title))
+        .overlayPreferenceValue(SwitchTitleBounds.self) { anchor in
+            if let anchor {
+                GeometryReader { geometry in
+                    let bounds = geometry[anchor]
+                    Text(title)
+                        .frame(width: bounds.width, height: bounds.height, alignment: .leading)
+                        .position(x: bounds.midX, y: bounds.midY)
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+        }
+    }
+}
+
 private struct SettingsNavigationRow: View {
     let title: String
     let value: String?
@@ -134,7 +171,7 @@ public struct SettingsTabView: View {
 
             Section("扫描与全局策略") {
                 HStack {
-                    Toggle("自动防风控限速（AIMD）", isOn: $settings.scanAutomatic)
+                    SettingsSwitchRow(title: "自动防风控限速（AIMD）", isOn: $settings.scanAutomatic, style: AppSwitchStyle())
                         .frame(minHeight: 32)
                 }
                 .padding(.horizontal, 16)
@@ -159,8 +196,7 @@ public struct SettingsTabView: View {
             }
 
             Section("交互") {
-                Toggle("触感回馈", isOn: hapticsPreference)
-                    .toggleStyle(QuietSwitchStyle())
+                SettingsSwitchRow(title: "触感回馈", isOn: hapticsPreference, style: QuietSwitchStyle())
             }
 
             Section {
