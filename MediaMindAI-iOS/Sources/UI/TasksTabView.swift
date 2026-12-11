@@ -1,17 +1,104 @@
 import SwiftUI
 import UIKit
 
-private struct TaskVerticalScrollTarget: ScrollTargetBehavior {
-    let viewportHeight: CGFloat
+/// Observe only the task list's existing vertical pan. UIKit owns its delegates and bounce.
+private struct TaskListRestPosition: UIViewRepresentable {
+    let shortPage: Bool
 
-    func updateTarget(_ target: inout ScrollTarget, context: TargetContext) {
-        let availableHeight = viewportHeight > 0 ? viewportHeight : context.containerSize.height
-        // The pager fills the viewport for horizontal swipes, even when there are no task cards.
-        // Keep short pages at the top when UIKit can otherwise settle with the large title collapsed.
-        guard context.axes.contains(.vertical), context.contentSize.height <= availableHeight + 0.5 else { return }
-        target.rect.origin.y = 0
-        target.anchor = .top
+    final class Marker: UIView {
+        weak var scroll: UIScrollView?
+        var shortPage = false
+        private var expandedInset: CGFloat = 0
+        private var shortAtDragStart = false
+        private var windowSize: CGSize = .zero
+        private var settling: CADisplayLink?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            detach()
+            guard window != nil else { return }
+            var ancestor = superview
+            while let view = ancestor {
+                if let list = view as? UIScrollView {
+                    scroll = list
+                    list.panGestureRecognizer.addTarget(self, action: #selector(panned(_:)))
+                    rememberTop()
+                    break
+                }
+                ancestor = view.superview
+            }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            if let list = scroll, !list.isTracking, !list.isDecelerating, settling == nil {
+                rememberTop()
+            }
+        }
+
+        private func rememberTop() {
+            guard let list = scroll, let window else { return }
+            let inset = list.adjustedContentInset.top
+            if windowSize != window.bounds.size {
+                windowSize = window.bounds.size
+                expandedInset = inset
+            } else if list.contentOffset.y >= -inset - 1 {
+                // A pull-down can stretch the large title beyond its normal resting height.
+                expandedInset = max(expandedInset, inset)
+            }
+        }
+
+        @objc private func panned(_ pan: UIPanGestureRecognizer) {
+            switch pan.state {
+            case .began:
+                stop()
+                shortAtDragStart = shortPage
+                rememberTop()
+            case .ended, .cancelled:
+                guard shortAtDragStart, shortPage, settling == nil else { return }
+                let link = CADisplayLink(target: self, selector: #selector(settle(_:)))
+                settling = link
+                link.add(to: .main, forMode: .common)
+            default:
+                break
+            }
+        }
+
+        @objc private func settle(_ link: CADisplayLink) {
+            guard let list = scroll, window != nil, shortPage else { stop(); return }
+            guard !list.isTracking, !list.isDragging else { return }
+            let top = -max(expandedInset, list.adjustedContentInset.top)
+            if list.contentOffset.y > top + 0.5 {
+                stop()
+                list.setContentOffset(CGPoint(x: list.contentOffset.x, y: top),
+                                      animated: !UIAccessibility.isReduceMotionEnabled)
+            } else if !list.isDecelerating {
+                stop()
+            }
+        }
+
+        private func stop() {
+            settling?.invalidate()
+            settling = nil
+        }
+
+        func detach() {
+            stop()
+            scroll?.panGestureRecognizer.removeTarget(self, action: #selector(panned(_:)))
+            scroll = nil
+            windowSize = .zero
+        }
     }
+
+    func makeUIView(context: Context) -> Marker {
+        let marker = Marker()
+        marker.isUserInteractionEnabled = false
+        return marker
+    }
+
+    func updateUIView(_ marker: Marker, context: Context) { marker.shortPage = shortPage }
+
+    static func dismantleUIView(_ marker: Marker, coordinator: ()) { marker.detach() }
 }
 
 /// 任务中心页（参考任务中心双标签卡片流：进行中 / 已完成 + 4 步流水线状态 + 队列与实时进度 + WAL 崩溃核实）。
@@ -30,6 +117,7 @@ public struct TasksTabView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var taskViewportHeight: CGFloat = 0
     @State private var pickerHeight: CGFloat = 0
+    @State private var measuredPages: [TaskFilterTab: CGFloat] = [:]
     @State private var taskMotion = PageMotion()
     @State private var selectedTab: TaskFilterTab = .active
     @State private var engine = ExecutionEngine.shared
@@ -116,6 +204,7 @@ public struct TasksTabView: View {
     private var taskPageContent: some View {
         let pendingChecks = JournalReconciler.pendingTasks(journal: journal.uncertainRows(), wal: ReversibleWalStore.shared.uncertainRecords())
         let pageHeight = max(0, taskViewportHeight - pickerHeight)
+        let shortPage = measuredPages[selectedTab].map { $0 <= pageHeight + 0.5 } ?? false
         return ScrollView {
             VStack(spacing: 0) {
                 taskStatusPicker
@@ -135,7 +224,7 @@ public struct TasksTabView: View {
             }
             .background(alignment: .top) {
                 // Read the outer ScrollView's safe-area-adjusted viewport without adding a scroll row.
-                Color.clear
+                TaskListRestPosition(shortPage: shortPage)
                     .containerRelativeFrame(.vertical)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { taskViewportHeight = $0 }
                     .allowsHitTesting(false)
@@ -143,7 +232,7 @@ public struct TasksTabView: View {
             }
         }
         .scrollBounceBehavior(.always, axes: .vertical)
-        .scrollTargetBehavior(TaskVerticalScrollTarget(viewportHeight: taskViewportHeight))
+        .scrollIndicators(shortPage || pageHeight == 0 || measuredPages[selectedTab] == nil ? .hidden : .automatic, axes: .vertical)
         .background {
             ZStack(alignment: .top) {
                 Color(.systemGroupedBackground).ignoresSafeArea()
@@ -164,6 +253,8 @@ public struct TasksTabView: View {
                                   ? "在「云盘」扫描完成后，待执行任务会显示在这里。"
                                   : "执行完成或已取消的任务记录会归档在这里，可随时查看日志与一键回滚。")
             )
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measuredPages[tab] = $0 }
             .frame(minHeight: emptyHeight)
         } else {
             LazyVStack(spacing: 12) {
@@ -215,6 +306,7 @@ public struct TasksTabView: View {
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 24)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measuredPages[tab] = $0 }
         }
     }
 
