@@ -386,6 +386,12 @@ enum PageTrackGeometry {
     }
 }
 
+/// Both SwiftUI tracks and the frame-driven policy preview use this tap response.
+enum QuietSegmentMotion {
+    static let tapSpring = Spring.smooth(duration: 0.28)
+    static let tapAnimation = Animation.spring(tapSpring)
+}
+
 struct QuietSegmentIndicator: View, Animatable {
     var progress: CGFloat
     let count: Int
@@ -738,7 +744,7 @@ struct MotionSegments<Page: Hashable>: View {
     private func select(_ page: Page) {
         guard selection != page else { return }
         AppHaptics.segmentChanged()
-        withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) { selection = page }
+        withAnimation(reduceMotion ? nil : QuietSegmentMotion.tapAnimation) { selection = page }
     }
 }
 
@@ -876,11 +882,19 @@ private struct PageScrollMarker: UIViewRepresentable {
         let marker = Marker()
         marker.driver = driver
         marker.onHorizontalDrag = onHorizontalDrag
-        marker.isUserInteractionEnabled = false
+        // In the task pager this backing view also receives touches in the blank part
+        // of the viewport. Its ancestor scroll views handle the actual pan.
+        marker.isUserInteractionEnabled = onHorizontalDrag != nil
+        marker.accessibilityElementsHidden = true
         return marker
     }
 
     func updateUIView(_ marker: Marker, context: Context) { marker.onHorizontalDrag = onHorizontalDrag }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: Marker, context: Context) -> CGSize? {
+        guard onHorizontalDrag != nil, let width = proposal.width, let height = proposal.height else { return nil }
+        return CGSize(width: width, height: height)
+    }
 }
 
 /// An inline horizontal pager whose selected page determines the enclosing vertical scroll range.
@@ -939,6 +953,7 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
         if let fixedHeight { return fixedHeight }
         let current = heights[settledPage ?? selection] ?? initialHeight
         guard let shortPageViewport else { return current }
+        if handOffVerticalDrags { return max(shortPageViewport, current) }
         // Short pages share a viewport so sliding to an empty page cannot move its message vertically.
         let tallestShortPage = pages.compactMap { heights[$0] }.filter { $0 <= shortPageViewport }.max() ?? 0
         return max(current, tallestShortPage)
@@ -981,7 +996,8 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
                 .scrollTargetLayout()
                 .background {
                     PageScrollMarker(driver: scrollDriver, onHorizontalDrag: handOffVerticalDrags ? { requestedPage = nil } : nil)
-                        .allowsHitTesting(false)
+                        .allowsHitTesting(handOffVerticalDrags)
+                        .accessibilityHidden(true)
                 }
                 .id(fullTrack)
             }

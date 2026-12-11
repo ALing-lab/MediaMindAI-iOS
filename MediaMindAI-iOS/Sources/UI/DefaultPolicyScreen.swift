@@ -1030,7 +1030,7 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
             HStack(spacing: 0) {
                 ForEach(pageOrder, id: \.self) { tv in
                     Button {
-                        settle(onTV: tv)
+                        tapSegment(tv)
                     } label: {
                         Text(tv ? "剧集" : "电影")
                             .modifier(SegmentLabelWeight(position: position, index: Int(index(for: tv)), pressedIndex: pressedIndex))
@@ -1051,7 +1051,7 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
             .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
             .overlay {
                 QuietTrackInput(count: 2, thumbPosition: { progress },
-                                press: { pressedIndex = $0 }, tap: { settle(onTV: pageOrder[$0]) }, move: { track($0) },
+                                press: { pressedIndex = $0 }, tap: { tapSegment(pageOrder[$0]) }, move: { track($0) },
                                 end: { settle(onTV: tv(at: $0)) }, cancel: { applySelection(dragOrigin ?? isTV) })
                     .accessibilityHidden(true)
                     .onDisappear { pressedIndex = nil }
@@ -1084,6 +1084,12 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
         }
     }
 
+    private func tapSegment(_ tv: Bool) {
+        guard tv != isTV else { return }
+        AppHaptics.segmentChanged()
+        finishSelection(onTV: tv, timing: .segmentTap)
+    }
+
     private func settle(onTV tv: Bool, fromCard: Bool = false) {
         if tv != (dragOrigin ?? isTV) { AppHaptics.segmentChanged() }
         guard fromCard, heldThumb != nil, !reduceMotion, AppSettings.shared.hapticsEnabled else {
@@ -1091,17 +1097,17 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
             return
         }
 
-        finishDrag(onTV: tv) {
+        finishSelection(onTV: tv) {
             withAnimation(.smooth(duration: 0.20)) { heldThumb = nil }
         }
     }
 
     private func applySelection(_ tv: Bool) {
         heldThumb = nil
-        finishDrag(onTV: tv)
+        finishSelection(onTV: tv)
     }
 
-    private func finishDrag(onTV tv: Bool, completion: (() -> Void)? = nil) {
+    private func finishSelection(onTV tv: Bool, timing: MediaPageMovement.Timing = .snap, completion: (() -> Void)? = nil) {
         let start = progress
         dragOrigin = nil
         if hasMaterialCards && !usesNativeControl && isTV != tv {
@@ -1112,7 +1118,7 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
             }
         }
         isTV = tv
-        movement.settle(from: start, to: index(for: tv), animated: !reduceMotion, completion: completion)
+        movement.settle(from: start, to: index(for: tv), animated: !reduceMotion, timing: timing, completion: completion)
         showNamingPreferences(for: tv)
     }
 }
@@ -1125,19 +1131,32 @@ private final class MediaPageMovement {
     private(set) var position: CGFloat?
     @ObservationIgnored private var link: CADisplayLink?
     enum Timing {
-        case snap, materialCards
+        case segmentTap, snap, materialCards
 
-        var duration: CFTimeInterval { self == .snap ? 0.28 : 0.44 }
+        var duration: CFTimeInterval {
+            switch self {
+            case .segmentTap: return QuietSegmentMotion.tapSpring.settlingDuration
+            case .snap: return 0.28
+            case .materialCards: return 0.44
+            }
+        }
 
-        func fraction(at t: CGFloat) -> CGFloat {
-            if self == .materialCards { return t * t * (3 - 2 * t) }
-            let remaining = 1 - t
-            return 1 - remaining * remaining * remaining
+        func fraction(after elapsed: CFTimeInterval) -> CGFloat {
+            switch self {
+            case .segmentTap:
+                return QuietSegmentMotion.tapSpring.value(target: CGFloat(1), time: elapsed)
+            case .snap:
+                let remaining = 1 - CGFloat(elapsed / duration)
+                return 1 - remaining * remaining * remaining
+            case .materialCards:
+                let t = CGFloat(elapsed / duration)
+                return t * t * (3 - 2 * t)
+            }
         }
     }
 
     @ObservationIgnored private var timing: Timing = .snap
-    @ObservationIgnored private var startTime: CFTimeInterval = 0
+    @ObservationIgnored private var startTime: CFTimeInterval?
     @ObservationIgnored private var start: CGFloat = 0
     @ObservationIgnored private var target: CGFloat = 0
     @ObservationIgnored private var completion: (() -> Void)?
@@ -1159,20 +1178,23 @@ private final class MediaPageMovement {
         self.target = target
         self.timing = timing
         self.completion = completion
-        startTime = CACurrentMediaTime()
+        // Material layout can occupy the tap frame. Start the spring on its first displayed frame.
+        startTime = timing == .segmentTap ? nil : CACurrentMediaTime()
         let link = CADisplayLink(target: self, selector: #selector(advance(_:)))
         self.link = link
         link.add(to: .main, forMode: .common)
     }
 
     @objc private func advance(_ link: CADisplayLink) {
-        let t = CGFloat(min(1, max(0, (link.targetTimestamp - startTime) / timing.duration)))
-        if t == 1 {
+        let origin = startTime ?? link.timestamp
+        startTime = origin
+        let elapsed = max(0, link.targetTimestamp - origin)
+        if elapsed >= timing.duration {
             let finished = completion
             reset()
             finished?()
         } else {
-            position = start + (target - start) * timing.fraction(at: t)
+            position = start + (target - start) * timing.fraction(after: elapsed)
         }
     }
 

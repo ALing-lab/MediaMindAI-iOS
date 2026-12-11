@@ -95,14 +95,32 @@ public enum JournalReconciler {
         }
     }
 
+    /// nil 仅表示名称确实空闲。同名对象的类型、身份或数量不符时不得据此推断另一端已消失。
+    private static func namedEntry(in listing: [CloudEntry], name: String,
+                                   matches: (CloudEntry) -> Bool) throws -> CloudEntry? {
+        let named = listing.filter { $0.fileName.caseInsensitiveCompare(name) == .orderedSame }
+        guard let entry = named.first else { return nil }
+        guard named.count == 1, matches(entry) else {
+            throw DriveError.invalidInput("「\(name)」存在同名冲突或与日志快照不符，保留待核实")
+        }
+        return entry
+    }
+
     public static func reconcile(
         runId: String,
         drive: any CloudDrive,
         journal: OperationJournal? = nil,
         wal: ReversibleWalStore = .shared
     ) async -> ReconcileReport {
+        await reconcileJournal(runId: runId, drive: drive, journal: journal, wal: wal, includeUndo: true)
+    }
+
+    static func reconcileJournal(runId: String, drive: any CloudDrive, journal: OperationJournal?,
+                                 wal: ReversibleWalStore, includeUndo: Bool) async -> ReconcileReport {
         let store = await MainActor.run { journal ?? OperationJournal.shared }
-        let pending = await MainActor.run { uncertainRows(runId: runId, journal: store) }
+        let pending = await MainActor.run {
+            uncertainRows(runId: runId, journal: store).filter { includeUndo || $0.status != .undoPrepared }
+        }
         if await manualCheckBlocked(taskId: runId) {
             return ReconcileReport(confirmedApplied: 0, confirmedNotApplied: 0, confirmedReverted: 0,
                 stillUncertain: pending.count, entries: pending.map { row in
@@ -127,26 +145,34 @@ public enum JournalReconciler {
         var reverted = 0
         var stillUncertain = 0
 
-        let transactionRows = Dictionary(wal.rows(taskId: runId).filter { $0.operation == "upload" }.map { ($0.actionId, $0) },
-                                         uniquingKeysWith: { first, _ in first })
+        @MainActor
+        func commit(_ row: JournalRow, status: JournalRowStatus, createdId: String? = nil,
+                    error: String? = nil, upload: ReversibleWalRecord? = nil) -> Bool {
+            let write = { store.reconcileIfPending(row, status: status, createdId: createdId, error: error) }
+            if (row.op == "artwork" || row.op == "upload") && row.status != .undoPrepared {
+                return wal.withMatchingUploadRecord(taskId: row.runId, actionId: row.actionId, observed: upload, commit: write)
+            }
+            return write()
+        }
+
         for row in pending {
             if (row.op == "artwork" || row.op == "upload"), row.status != .undoPrepared,
-               let transaction = transactionRows[row.actionId] {
+               let transaction = wal.find(taskId: runId, actionId: row.actionId), transaction.operation == "upload" {
                 let state = transaction.accountId == drive.accountId ? transaction.state : ""
                 let report: (outcome: String, detail: String)
                 switch state {
                 case "applied":
                     // Upload undo remains backed solely by the WAL, never by the legacy journal.
-                    await MainActor.run { store.markApplied(rowId: row.id) }
+                    guard await commit(row, status: .applied, upload: transaction) else { continue }
                     applied += 1
                     report = ("applied", "可逆日志已确认生效")
                 case "skipped", "not_applied":
                     let note = transaction.error ?? (state == "skipped" ? "已存在，未覆盖" : "核实确认远端未写入")
-                    await MainActor.run { store.markSkipped(rowId: row.id, error: note) }
+                    guard await commit(row, status: .skipped, error: note, upload: transaction) else { continue }
                     if state == "not_applied" { notApplied += 1 }
                     report = (state, note)
                 case "reverted", "preserved", "substituted":
-                    await MainActor.run { store.markStatus(rowId: row.id, status: .undone, error: nil) }
+                    guard await commit(row, status: .undone, upload: transaction) else { continue }
                     reverted += 1
                     report = ("reverted", "可逆日志已确认撤销收口")
                 default:
@@ -175,31 +201,43 @@ public enum JournalReconciler {
                 || row.kind == LibraryDestination.kind
                 || row.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove
             )
-            let afterMatches = afterList.filter { $0.fileName.caseInsensitiveCompare(row.newName) == .orderedSame && $0.isDir == expectDir }
-            let exactAfter = afterMatches.count == 1 ? afterMatches[0] : nil
-
-            var exactBefore: CloudEntry? = nil
+            let movingObject = row.op == "rename" || row.op == "move"
+            let afterId = row.createdId ?? (movingObject && !drive.kind.idsArePaths ? row.fileId : nil)
             let hasBefore = !row.oldName.isEmpty && row.parentId != nil
-            if hasBefore, let bp = row.parentId {
-                guard let bList = await listCached(bp) else {
-                    stillUncertain += 1
-                    entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.op, outcome: "uncertain", detail: "核实失败：源目录读取失败，请检查网络后重试"))
-                    continue
+            let exactBefore: CloudEntry?
+            let exactAfter: CloudEntry?
+            do {
+                if movingObject && (!hasBefore || (!drive.kind.idsArePaths && row.fileId?.isEmpty != false)) {
+                    throw DriveError.invalidInput("日志缺少原位置或文件 ID，保留待核实")
                 }
-                let bMatches = bList.filter { e in
-                    e.fileName.caseInsensitiveCompare(row.oldName) == .orderedSame && e.isDir == expectDir && (row.fileId == nil || e.fileId == row.fileId)
+                exactAfter = try namedEntry(in: afterList, name: row.newName) {
+                    $0.isDir == expectDir && (afterId == nil || $0.fileId == afterId)
                 }
-                exactBefore = bMatches.count == 1 ? bMatches[0] : nil
+                if hasBefore, let parent = row.parentId {
+                    guard let list = await listCached(parent) else {
+                        throw DriveError.invalidInput("核实失败：源目录读取失败，请检查网络后重试")
+                    }
+                    exactBefore = try namedEntry(in: list, name: row.oldName) {
+                        $0.isDir == expectDir && (row.fileId == nil || $0.fileId == row.fileId)
+                    }
+                } else {
+                    exactBefore = nil
+                }
+            } catch {
+                stillUncertain += 1
+                entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.op,
+                                              outcome: "uncertain", detail: error.localizedDescription))
+                continue
             }
 
             // 1. 撤销中断核实（M-6：undo_prepared 逆向判定）
             if row.status == .undoPrepared {
                 if (hasBefore && exactBefore != nil && exactAfter == nil) || (!hasBefore && exactAfter == nil) {
-                    await MainActor.run { store.markStatus(rowId: row.id, status: .undone, error: nil) }
+                    guard await commit(row, status: .undone, error: nil) else { continue }
                     reverted += 1
                     entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.op, outcome: "reverted", detail: hasBefore ? "已确认撤销生效：对象已回到原位置" : "已确认新建对象已撤销移除"))
                 } else if exactAfter != nil && exactBefore == nil {
-                    await MainActor.run { store.markApplied(rowId: row.id, createdId: exactAfter?.fileId) }
+                    guard await commit(row, status: .applied, createdId: exactAfter?.fileId) else { continue }
                     applied += 1
                     entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.op, outcome: "applied", detail: "已确认撤销未生效：对象仍在新位置，已恢复为 applied 可重试撤销"))
                 } else {
@@ -218,23 +256,31 @@ public enum JournalReconciler {
                 continue
             }
             if let hit = exactAfter, exactBefore == nil {
-                await MainActor.run { store.markApplied(rowId: row.id, createdId: hit.fileId) }
+                guard await commit(row, status: .applied, createdId: hit.fileId) else { continue }
                 applied += 1
                 entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.op, outcome: "applied", detail: "已确认远端生效：\(hit.fileName)"))
-            } else if afterMatches.isEmpty && (!hasBefore || exactBefore != nil) {
-                await MainActor.run { store.markSkipped(rowId: row.id, error: "核实确认远端未写入") }
+            } else if exactAfter == nil && (!hasBefore || exactBefore != nil) {
+                guard await commit(row, status: .skipped, error: "核实确认远端未写入") else { continue }
                 notApplied += 1
                 entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.op, outcome: "not_applied", detail: "已确认远端未生效，可安全重跑"))
             } else {
                 stillUncertain += 1
                 let why: String
-                if afterMatches.count > 1 { why = "目标目录存在多个同名对象，无法自动判定" }
-                else if exactAfter != nil && exactBefore != nil { why = "源对象与目标对象同时存在，需手动核实" }
+                if exactAfter != nil && exactBefore != nil { why = "源对象与目标对象同时存在，需手动核实" }
                 else { why = "远端状态与预期前后快照不完全匹配，保留暂停" }
                 entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.op, outcome: "uncertain", detail: why))
             }
         }
 
+        if entries.count < pending.count {
+            let uncommitted = Set(pending.map(\.id)).subtracting(entries.map(\.id))
+            let current = await MainActor.run { uncertainRows(runId: runId, journal: store) }
+            for row in current where uncommitted.contains(row.id) && (includeUndo || row.status != .undoPrepared) {
+                stillUncertain += 1
+                entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.op,
+                                              outcome: "uncertain", detail: "本次核实结果未写入，请按当前日志重新核实"))
+            }
+        }
         return ReconcileReport(
             confirmedApplied: applied,
             confirmedNotApplied: notApplied,
@@ -337,6 +383,7 @@ public enum JournalReconciler {
         guard !pending.isEmpty else { return preliminary }
         var applied = preliminary.confirmedApplied, notApplied = preliminary.confirmedNotApplied, reverted = 0, still = 0
         var entries = preliminary.entries.filter { $0.outcome != "uncertain" }
+        var superseded = Set<String>()
         let forwardDetails = Dictionary(preliminary.entries.filter { $0.outcome == "uncertain" }.map { ($0.id, $0) },
                                         uniquingKeysWith: { first, _ in first })
         for row in pending {
@@ -355,24 +402,26 @@ public enum JournalReconciler {
                 }
                 continue
             }
-            let beforeList = row.before != nil ? (try? await drive.list(folderId: row.before!.parent)) : nil
-            let afterList = row.after != nil ? (try? await drive.list(folderId: row.after!.parent)) : nil
-            // 任一需核对目录读取失败（断网/权限异常）立即保守维持 uncertain，绝不按空目录误判
-            if (row.before != nil && beforeList == nil) || (row.after != nil && afterList == nil) {
+            guard let after = row.after else {
                 still += 1
-                entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation, outcome: "uncertain", detail: "读取远端目录失败，维持待核实状态"))
+                entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation,
+                                              outcome: "uncertain", detail: "缺少目标快照，保留待核实"))
+                continue
+            }
+            guard let afterList = try? await drive.list(folderId: after.parent) else {
+                still += 1
+                entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation,
+                                              outcome: "uncertain", detail: "目标目录读取失败，保留待核实"))
                 continue
             }
             if row.state != "undo_prepared", lacksUploadCreationProof(operation: row.operation, drive: drive),
-               let after = row.after,
-               afterList?.contains(where: { $0.fileName.caseInsensitiveCompare(after.name) == .orderedSame }) == true {
+               afterList.contains(where: { $0.fileName.caseInsensitiveCompare(after.name) == .orderedSame }) {
                 still += 1
                 entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation,
                     outcome: "uncertain", detail: "缺少本次上传的创建回执，保留待核实"))
                 continue
             }
-            if row.operation == "upload", row.state != "undo_prepared", drive.kind == .p123,
-               let after = row.after, let afterList {
+            if row.operation == "upload", row.state != "undo_prepared", drive.kind == .p123 {
                 let named = afterList.filter { $0.fileName.caseInsensitiveCompare(after.name) == .orderedSame }
                 if named.count == 1, let target = named.first {
                     do {
@@ -398,20 +447,20 @@ public enum JournalReconciler {
                 }
             }
             // 上传后发现同名但大小不同的文件时，不得把它核实为成功或未写入。
-            if row.operation == "upload", let after = row.after,
-               afterList?.contains(where: { !$0.isDir && $0.fileName.caseInsensitiveCompare(after.name) == .orderedSame && $0.size != after.size }) == true {
+            if row.operation == "upload",
+               afterList.contains(where: { !$0.isDir && $0.fileName.caseInsensitiveCompare(after.name) == .orderedSame && $0.size != after.size }) {
                 still += 1
                 entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation, outcome: "uncertain", detail: "上传文件大小与日志不符，请人工核实"))
                 continue
             }
-            if row.operation == "upload", let after = row.after,
+            if row.operation == "upload",
                let expected = ContentDigest.parseMd5OrNull(after.contentMD5)?.digest,
-               afterList?.contains(where: { entry in
+               afterList.contains(where: { entry in
                    guard !entry.isDir, entry.fileName.caseInsensitiveCompare(after.name) == .orderedSame,
                          let actual = ContentDigest.normalize(algorithm: entry.hashAlgorithm, hash: entry.contentHash),
                          actual.algorithm == "MD5" else { return false }
                    return actual.digest != expected
-               }) == true {
+               }) {
                 still += 1
                 entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation, outcome: "uncertain", detail: "上传内容 MD5 与日志不符，请人工核实"))
                 continue
@@ -422,9 +471,7 @@ public enum JournalReconciler {
                 return row.operation == "upload" ? actual.with(contentMD5: intended.contentMD5) : actual
             }
             func matchesSnapshot(_ entry: CloudEntry, _ snap: RemoteSnapshot) -> Bool {
-                guard entry.fileName.caseInsensitiveCompare(snap.name) == .orderedSame && entry.isDir == snap.directory else {
-                    return false
-                }
+                guard entry.isDir == snap.directory else { return false }
                 if !snap.id.isEmpty && !drive.kind.idsArePaths {
                     return entry.fileId == snap.id
                 }
@@ -433,22 +480,17 @@ public enum JournalReconciler {
                 }
                 return true
             }
-            let beforeMatches = (row.before != nil && beforeList != nil)
-                ? beforeList!.filter { matchesSnapshot($0, row.before!) }
-                : []
-            let afterMatches = (row.after != nil && afterList != nil)
-                ? afterList!.filter { matchesSnapshot($0, row.after!) }
-                : []
-
-            if beforeMatches.count > 1 || afterMatches.count > 1 || (!beforeMatches.isEmpty && !afterMatches.isEmpty && row.before?.id != row.after?.id) {
-                still += 1
-                entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation, outcome: "uncertain", detail: "远端存在双态并存或同名歧义，需人工核实"))
-                continue
-            }
-
             do {
+                let exactAfter = try namedEntry(in: afterList, name: after.name) { matchesSnapshot($0, after) }
+                let exactBefore: CloudEntry?
+                if let before = row.before {
+                    let listing = before.parent == after.parent ? afterList : try await drive.list(folderId: before.parent)
+                    exactBefore = try namedEntry(in: listing, name: before.name) { matchesSnapshot($0, before) }
+                } else {
+                    exactBefore = nil
+                }
                 if row.state == "undo_prepared" {
-                    if row.before == nil, let destination = row.undoResult, let after = row.after {
+                    if row.before == nil, let destination = row.undoResult {
                         guard let targetList = try? await drive.list(folderId: destination.parent) else {
                             still += 1
                             entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation, outcome: "uncertain", detail: "无法读取撤销保留区，转存状态仍待核实"))
@@ -468,17 +510,23 @@ public enum JournalReconciler {
                             }
                             return true
                         }
-                        let sourceOccupied = afterList?.contains {
+                        let sourceOccupied = afterList.contains {
                             $0.fileId == after.id || $0.fileName.caseInsensitiveCompare(after.name) == .orderedSame
-                        } == true
+                        }
                         if !sourceOccupied, targetCandidates.count == 1, targetMatches.count == 1 {
                             let restored = RemoteSnapshot.from(targetMatches[0], parent: destination.parent, workLabel: destination.workLabel)
                             let preserved = row.preserveUnverifiedAsset == true
-                            try wal.reverted(row, undoResult: restored, preserved: preserved)
+                            guard try wal.reconcileUndoIfPending(row, outcome: .reverted(restored, preserved: preserved)) else {
+                                superseded.insert(row.actionId)
+                                continue
+                            }
                             reverted += 1
                             entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation, outcome: "reverted", detail: preserved ? "核实确认当前素材已转存保留" : "核实确认新建对象已转存撤销区"))
-                        } else if afterMatches.count == 1, targetCandidates.isEmpty {
-                            try wal.change(row, state: "applied", after: reconciledSnapshot(afterMatches[0], intended: after))
+                        } else if let exactAfter, targetCandidates.isEmpty {
+                            guard try wal.reconcileUndoIfPending(row, outcome: .stillApplied(reconciledSnapshot(exactAfter, intended: after))) else {
+                                superseded.insert(row.actionId)
+                                continue
+                            }
                             applied += 1
                             entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation, outcome: "applied", detail: "转存未落地，已恢复为可重试撤销状态"))
                         } else {
@@ -487,19 +535,28 @@ public enum JournalReconciler {
                         }
                         continue
                     }
-                    if let before = row.before, beforeMatches.count == 1, afterMatches.isEmpty {
-                        try wal.reverted(row, undoResult: RemoteSnapshot.from(beforeMatches[0], parent: before.parent))
+                    if let before = row.before, let exactBefore, exactAfter == nil {
+                        guard try wal.reconcileUndoIfPending(row, outcome: .reverted(RemoteSnapshot.from(exactBefore, parent: before.parent))) else {
+                            superseded.insert(row.actionId)
+                            continue
+                        }
                         if row.operation == "retention_move" {
                             RetentionZoneEngine.shared.markRestored(taskId: row.taskId, actionId: row.actionId)
                         }
                         reverted += 1
                         entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation, outcome: "reverted", detail: "核实确认撤销已生效"))
-                    } else if row.before == nil, afterMatches.isEmpty {
-                        try wal.reverted(row, undoResult: nil)
+                    } else if row.before == nil, exactAfter == nil {
+                        guard try wal.reconcileUndoIfPending(row, outcome: .reverted(nil)) else {
+                            superseded.insert(row.actionId)
+                            continue
+                        }
                         reverted += 1
                         entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation, outcome: "reverted", detail: "核实确认新建对象已撤销移除"))
-                    } else if let after = row.after, afterMatches.count == 1, beforeMatches.isEmpty {
-                        try wal.change(row, state: "applied", after: reconciledSnapshot(afterMatches[0], intended: after))
+                    } else if let exactAfter, exactBefore == nil {
+                        guard try wal.reconcileUndoIfPending(row, outcome: .stillApplied(reconciledSnapshot(exactAfter, intended: after))) else {
+                            superseded.insert(row.actionId)
+                            continue
+                        }
                         applied += 1
                         entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation, outcome: "applied", detail: "撤销尚未落地，已恢复为可重试撤销状态"))
                     } else {
@@ -507,12 +564,18 @@ public enum JournalReconciler {
                         entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation, outcome: "uncertain", detail: "撤销状态仍待人工核实"))
                     }
                 } else {
-                    if let after = row.after, afterMatches.count == 1, beforeMatches.isEmpty {
-                        try wal.change(row, state: "applied", after: reconciledSnapshot(afterMatches[0], intended: after))
+                    if let exactAfter, exactBefore == nil {
+                        guard try wal.reconcileForwardIfPending(row, state: "applied", after: reconciledSnapshot(exactAfter, intended: after)) else {
+                            superseded.insert(row.actionId)
+                            continue
+                        }
                         applied += 1
                         entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation, outcome: "applied", detail: "核实确认远端操作已生效"))
-                    } else if afterMatches.isEmpty && (row.before == nil || beforeMatches.count == 1) && row.mayStillComplete != true {
-                        try wal.change(row, state: "not_applied", error: "核实确认远端未发生变化")
+                    } else if exactAfter == nil && (row.before == nil || exactBefore != nil) && row.mayStillComplete != true {
+                        guard try wal.reconcileForwardIfPending(row, state: "not_applied", error: "核实确认远端未发生变化") else {
+                            superseded.insert(row.actionId)
+                            continue
+                        }
                         notApplied += 1
                         entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation, outcome: "not_applied", detail: "核实确认远端未发生变化"))
                     } else {
@@ -522,7 +585,14 @@ public enum JournalReconciler {
                 }
             } catch {
                 still += 1
-                entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation, outcome: "uncertain", detail: "核实结果写盘失败：\(error.localizedDescription)"))
+                entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation, outcome: "uncertain", detail: "核实未完成：\(error.localizedDescription)"))
+            }
+        }
+        if !superseded.isEmpty {
+            for row in wal.uncertainRecords() where row.taskId == taskId && superseded.contains(row.actionId) {
+                still += 1
+                entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation,
+                                              outcome: "uncertain", detail: "日志已更新，请按当前记录重新核实"))
             }
         }
         return ReconcileReport(confirmedApplied: applied, confirmedNotApplied: notApplied, confirmedReverted: reverted, stillUncertain: still, entries: entries)
@@ -746,7 +816,13 @@ public enum JournalReconciler {
             do {
                 // 读取期间若其他收口已更改该行，绝不覆盖其终态。
                 guard try wal.reconcileForwardIfPending(row, state: outcome, after: confirmed,
-                    error: outcome == "not_applied" ? "自动核实确认未生效" : nil, backgroundTaskFailed: backgroundFailed) else { continue }
+                    error: outcome == "not_applied" ? "自动核实确认未生效" : nil, backgroundTaskFailed: backgroundFailed) else {
+                    if let current = wal.find(taskId: row.taskId, actionId: row.actionId),
+                       ["prepared", "uncertain", "undo_prepared"].contains(current.state) {
+                        unresolved(current, "日志已更新，请按当前记录重新核实")
+                    }
+                    continue
+                }
                 if outcome == "applied" { applied += 1 } else { notApplied += 1 }
                 entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation,
                     outcome: outcome, detail: outcome == "applied" ? "自动核实确认已生效" : "自动核实确认未生效，可安全重试"))

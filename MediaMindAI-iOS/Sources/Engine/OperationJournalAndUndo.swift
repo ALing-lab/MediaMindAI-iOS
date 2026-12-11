@@ -238,6 +238,21 @@ public final class OperationJournal {
         persist()
     }
 
+    /// Called on the main actor after a directory read. The comparison and mutation cannot interleave.
+    func reconcileIfPending(_ observed: JournalRow, status: JournalRowStatus, createdId: String? = nil,
+                            error: String? = nil) -> Bool {
+        guard let idx = rows.firstIndex(of: observed),
+              [.prepared, .uncertain, .undoPrepared].contains(observed.status) else { return false }
+        rows[idx].status = status
+        if let createdId, !createdId.isEmpty { rows[idx].createdId = createdId }
+        rows[idx].error = error
+        guard persist() else {
+            rows[idx] = observed
+            return false
+        }
+        return true
+    }
+
     public func rows(forRunId runId: String) -> [JournalRow] {
         rows.filter { $0.runId == runId }
     }
@@ -255,9 +270,13 @@ public final class OperationJournal {
         try? FileManager.default.removeItem(at: fileUrl)
     }
 
-    private func persist() {
-        if let data = try? JSONEncoder().encode(rows) {
-            try? data.write(to: fileUrl, options: .atomic)
+    @discardableResult
+    private func persist() -> Bool {
+        do {
+            try JSONEncoder().encode(rows).write(to: fileUrl, options: .atomic)
+            return true
+        } catch {
+            return false
         }
     }
 }
@@ -291,21 +310,14 @@ public enum ReversibleOperations {
         journal: OperationJournal? = nil
     ) async -> Int {
         let store = await MainActor.run { journal ?? OperationJournal.shared }
-        let pending = await MainActor.run { store.uncertainRows() }
+        let runIds = await MainActor.run {
+            Set(store.uncertainRows().filter { $0.status != .undoPrepared }.map(\.runId))
+        }
         var resolved = 0
-        for row in pending where row.status != .undoPrepared {
-            guard let parent = row.destParentId ?? row.parentId else { continue }
-            guard let listing = try? await drive.list(folderId: parent) else { continue }
-            let landed = listing.contains { $0.fileName == row.newName || (row.fileId != nil && $0.fileId == row.fileId && $0.fileName == row.newName) }
-            await MainActor.run {
-                if landed {
-                    let hitId = listing.first(where: { $0.fileName == row.newName })?.fileId
-                    store.markApplied(rowId: row.id, createdId: hitId)
-                } else {
-                    store.markSkipped(rowId: row.id, error: "核实未落地")
-                }
-            }
-            resolved += 1
+        for id in runIds {
+            let report = await JournalReconciler.reconcileJournal(runId: id, drive: drive, journal: store,
+                                                                  wal: .shared, includeUndo: false)
+            resolved += report.entries.filter { $0.outcome != "uncertain" }.count
         }
         return resolved
     }

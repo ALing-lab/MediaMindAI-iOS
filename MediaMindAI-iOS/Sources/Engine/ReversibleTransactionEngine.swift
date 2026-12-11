@@ -385,11 +385,8 @@ public final class ReversibleWalStore: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard state == "applied" || state == "not_applied",
               let current = records.first(where: { $0.id == observed.id }),
-              current.taskId == observed.taskId, current.accountId == observed.accountId,
+              current == observed,
               current.state == "prepared" || current.state == "uncertain",
-              current.before == observed.before, current.after == observed.after,
-              current.mayStillComplete == observed.mayStillComplete,
-              current.backgroundTaskId == observed.backgroundTaskId, current.backgroundOperation == observed.backgroundOperation,
               !(state == "not_applied" && current.mayStillComplete == true
                   && !(backgroundTaskFailed && current.backgroundTaskId?.isEmpty == false)) else { return false }
         try update(current) {
@@ -397,6 +394,32 @@ public final class ReversibleWalStore: @unchecked Sendable {
             if let after { $0.after = after }
             $0.error = error
             $0.mayStillComplete = false
+        }
+        return true
+    }
+
+    /// An upload's display log can only adopt the WAL evidence used to make the decision.
+    func withMatchingUploadRecord(taskId: String, actionId: String, observed: ReversibleWalRecord?,
+                                  commit: () -> Bool) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let current = records.last { $0.taskId == taskId && $0.actionId == actionId && $0.operation == "upload" }
+        guard current == observed else { return false }
+        return commit()
+    }
+
+    enum UndoCheck {
+        case stillApplied(RemoteSnapshot)
+        case reverted(RemoteSnapshot?, preserved: Bool = false)
+    }
+
+    func reconcileUndoIfPending(_ observed: ReversibleWalRecord, outcome: UndoCheck) throws -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard observed.state == "undo_prepared", records.contains(observed) else { return false }
+        switch outcome {
+        case .stillApplied(let after):
+            try change(observed, state: "applied", after: after)
+        case .reverted(let restored, let preserved):
+            try reverted(observed, undoResult: restored, preserved: preserved)
         }
         return true
     }

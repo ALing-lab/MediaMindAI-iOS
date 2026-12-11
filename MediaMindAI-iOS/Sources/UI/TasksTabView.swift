@@ -15,7 +15,6 @@ public struct TasksTabView: View {
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var viewportHeight: CGFloat = 0
     @State private var pickerHeight: CGFloat = 0
     @State private var taskMotion = PageMotion()
     @State private var selectedTab: TaskFilterTab = .active
@@ -102,32 +101,29 @@ public struct TasksTabView: View {
 
     private var taskPageContent: some View {
         let pendingChecks = JournalReconciler.pendingTasks(journal: journal.uncertainRows(), wal: ReversibleWalStore.shared.uncertainRecords())
-        let availableHeight = max(1, viewportHeight - pickerHeight)
-        return ScrollView {
-            VStack(spacing: 0) {
-                taskStatusPicker
-                    .background(Color(.systemGroupedBackground))
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pickerHeight = $0 }
+        return GeometryReader { viewport in
+            // Keep a full viewport of pageable content even after the picker scrolls offscreen.
+            let pageHeight = max(1, viewport.size.height)
+            ScrollView {
+                VStack(spacing: 0) {
+                    taskStatusPicker
+                        .background(Color(.systemGroupedBackground))
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pickerHeight = $0 }
 
-                InlineSegmentedPager(pages: TaskFilterTab.allCases, selection: $selectedTab,
-                                     initialHeight: availableHeight, motion: taskMotion,
-                                     shortPageViewport: availableHeight, handOffVerticalDrags: true) { tab in
-                    taskPageRows(for: tab, pendingChecks: pendingChecks)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, minHeight: availableHeight, alignment: .top)
-                        .contentShape(.interaction, Rectangle())
-                        .transaction(value: selectedTab) {
-                            if !AppSettings.shared.hapticsEnabled { $0.animation = nil }
-                        }
+                    InlineSegmentedPager(pages: TaskFilterTab.allCases, selection: $selectedTab,
+                                         initialHeight: pageHeight, motion: taskMotion,
+                                         shortPageViewport: pageHeight, handOffVerticalDrags: true) { tab in
+                        taskPageRows(for: tab, pendingChecks: pendingChecks, emptyHeight: max(1, pageHeight - pickerHeight))
+                            .frame(maxWidth: .infinity, alignment: .top)
+                            .transaction(value: selectedTab) {
+                                if !AppSettings.shared.hapticsEnabled { $0.animation = nil }
+                            }
+                    }
+                    .scrollBounceBehavior(.basedOnSize, axes: .vertical)
                 }
-                // Let the outer scroll view own vertical bounce, including over the pager.
-                .scrollBounceBehavior(.basedOnSize, axes: .vertical)
             }
+            .scrollBounceBehavior(.always, axes: .vertical)
         }
-        .scrollBounceBehavior(.always, axes: .vertical)
-        .onGeometryChange(for: CGFloat.self) { geometry in
-            max(0, geometry.size.height - geometry.safeAreaInsets.top - geometry.safeAreaInsets.bottom)
-        } action: { viewportHeight = $0 }
         .background {
             ZStack(alignment: .top) {
                 Color(.systemGroupedBackground).ignoresSafeArea()
@@ -137,7 +133,7 @@ public struct TasksTabView: View {
     }
 
     @ViewBuilder
-    private func taskPageRows(for tab: TaskFilterTab, pendingChecks: [JournalReconciler.PendingTask]) -> some View {
+    private func taskPageRows(for tab: TaskFilterTab, pendingChecks: [JournalReconciler.PendingTask], emptyHeight: CGFloat) -> some View {
         let hasBanners = !missingBackupControls.isEmpty || !unverifiedAssetControls.isEmpty || !interruptedUndoControls.isEmpty || reconcileHint != nil || !pendingChecks.isEmpty
         let isTabEmpty = (tab == .active && activeCount == 0) || (tab == .completed && completedRuns.isEmpty)
         if isTabEmpty && !hasBanners {
@@ -148,7 +144,7 @@ public struct TasksTabView: View {
                                   ? "在「云盘」扫描完成后，待执行任务会显示在这里。"
                                   : "执行完成或已取消的任务记录会归档在这里，可随时查看日志与一键回滚。")
             )
-            .frame(minHeight: max(0, viewportHeight - pickerHeight))
+            .frame(minHeight: emptyHeight)
         } else {
             LazyVStack(spacing: 12) {
                 ForEach(interruptedUndoControls) { control in

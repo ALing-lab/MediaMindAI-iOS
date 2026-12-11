@@ -59,8 +59,11 @@ final class NamingAndRecognitionSuiteTests: XCTestCase {
         let digestReadFails: Bool
         let counter: AutomaticReadCounter?
         let backgroundState: PendingOperationState
+        let beforeListReturns: (@Sendable () async throws -> Void)?
         init(entries: [CloudEntry] = [], listings: [String: [CloudEntry]]? = nil, kind: ProviderKind = .p123,
-             unreadable: Set<String> = [], assetDigest: String? = nil, digestReadFails: Bool = false, counter: AutomaticReadCounter? = nil, backgroundState: PendingOperationState = .processing) {
+             unreadable: Set<String> = [], assetDigest: String? = nil, digestReadFails: Bool = false, counter: AutomaticReadCounter? = nil, backgroundState: PendingOperationState = .processing,
+             beforeListReturns: (@Sendable () async throws -> Void)? = nil) {
+            self.beforeListReturns = beforeListReturns
             self.entries = entries; self.listings = listings; self.kind = kind
             self.unreadable = unreadable; self.assetDigest = assetDigest; self.digestReadFails = digestReadFails; self.counter = counter
             self.backgroundState = backgroundState
@@ -68,6 +71,7 @@ final class NamingAndRecognitionSuiteTests: XCTestCase {
         func pendingOperationState(taskId: String, operation: String) async throws -> PendingOperationState { backgroundState }
         func list(folderId: String) async throws -> [CloudEntry] {
             counter?.record()
+            try await beforeListReturns?()
             if unreadable.contains(folderId) { throw DriveError.network("read failed") }
             return listings.map { $0[folderId] ?? [] } ?? entries
         }
@@ -82,6 +86,88 @@ final class NamingAndRecognitionSuiteTests: XCTestCase {
         func mkdir(parentId: String, name: String) async throws -> String { throw DriveError.unsupported("test") }
         func move(fileId: String, destParentId: String) async throws -> String { throw DriveError.unsupported("test") }
         func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt { throw DriveError.unsupported("test") }
+    }
+
+    @MainActor
+    func testManualRenameReconciliationDistinguishesConflictsFromAbsence() async throws {
+        let original = CloudEntry(fileId: "owned", fileName: "old.mkv", isDir: false)
+        let renamed = CloudEntry(fileId: "owned", fileName: "new.mkv", isDir: false)
+        let foreign = CloudEntry(fileId: "foreign", fileName: "NEW.mkv", isDir: false)
+        let foreignSource = CloudEntry(fileId: "other", fileName: "OLD.mkv", isDir: false)
+        let directory = CloudEntry(fileId: "folder", fileName: "new.mkv", isDir: true)
+        let cases: [(listing: [CloudEntry], forward: String, undo: String)] = [
+            ([foreign], "uncertain", "uncertain"),
+            ([original, foreign], "uncertain", "uncertain"),
+            ([renamed, foreignSource], "uncertain", "uncertain"),
+            ([original, renamed, foreign], "uncertain", "uncertain"),
+            ([original, directory], "uncertain", "uncertain"),
+            ([original, renamed], "uncertain", "uncertain"),
+            ([renamed], "applied", "applied"),
+            ([original], "not_applied", "reverted")
+        ]
+        for sample in cases {
+            for undo in [false, true] {
+                let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: dir) }
+                let walURL = dir.appendingPathComponent("wal.json")
+                let journalURL = dir.appendingPathComponent("journal.json")
+                let wal = ReversibleWalStore(storageURL: walURL)
+                let journal = OperationJournal(storageURL: journalURL)
+                let before = RemoteSnapshot.from(original, parent: "media")
+                let row = try wal.prepare(taskId: "run", accountId: "asset-test", actionId: "rename",
+                                          operation: "rename", before: before, after: before.with(name: "new.mkv"))
+                let display = journal.prepare(runId: "run", actionId: "rename", op: "rename", fileId: before.id,
+                                              parentId: before.parent, destParentId: before.parent,
+                                              oldName: original.fileName, newName: renamed.fileName)
+                let pendingState = undo ? "undo_prepared" : "uncertain"
+                try wal.change(row, state: pendingState)
+                journal.markStatus(rowId: display.id, status: undo ? .undoPrepared : .uncertain)
+                let report = await JournalReconciler.reconcileTask(taskId: "run", drive: AssetMetadataDrive(entries: sample.listing),
+                                                                  journal: journal, wal: wal)
+                let outcome = undo ? sample.undo : sample.forward
+                XCTAssertEqual(report.entries.map(\.outcome), [outcome])
+                XCTAssertEqual(report.stillUncertain, outcome == "uncertain" ? 1 : 0)
+                let savedState = outcome == "uncertain" ? pendingState : outcome
+                XCTAssertEqual(ReversibleWalStore(storageURL: walURL).find(taskId: "run", actionId: "rename")?.state, savedState)
+                let displayState = ["not_applied": "skipped", "reverted": "undone"][savedState] ?? savedState
+                XCTAssertEqual(OperationJournal(storageURL: journalURL).rows.first?.status.rawValue, displayState)
+            }
+        }
+    }
+
+    @MainActor
+    func testStableIdRenameWithoutOriginalIdStaysPending() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let journal = OperationJournal(storageURL: url)
+        let row = journal.prepare(runId: "legacy", actionId: "rename", op: "rename", fileId: nil,
+                                  parentId: "0", destParentId: "0", oldName: "old.mkv", newName: "new.mkv")
+        let drive = AssetMetadataDrive(entries: [CloudEntry(fileId: "other", fileName: "new.mkv", isDir: false)])
+        let report = await JournalReconciler.reconcile(runId: row.runId, drive: drive, journal: journal)
+        XCTAssertEqual(report.stillUncertain, 1)
+        XCTAssertEqual(OperationJournal(storageURL: url).rows.first?.status, .prepared)
+    }
+
+    @MainActor
+    func testLegacyForwardRecoveryPreservesConflictsAndLeavesUndoPending() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let journal = OperationJournal(storageURL: url)
+        for id in ["landed", "conflict", "undo"] {
+            let row = journal.prepare(runId: "legacy", actionId: id, op: "rename", fileId: "/m/" + id,
+                                      parentId: "/m", destParentId: "/m", oldName: id, newName: id + ".mkv")
+            journal.markStatus(rowId: row.id, status: id == "undo" ? .undoPrepared : .uncertain)
+        }
+        let drive = AssetMetadataDrive(entries: [
+            CloudEntry(fileId: "/m/landed.mkv", fileName: "landed.mkv", isDir: false),
+            CloudEntry(fileId: "/m/conflict.mkv", fileName: "conflict.mkv", isDir: true),
+            CloudEntry(fileId: "/m/undo", fileName: "undo", isDir: false)
+        ], kind: .webdav)
+        let count = await ReversibleOperations.reconcileUncertain(drive: drive, journal: journal)
+        XCTAssertEqual(count, 1)
+        let states = Dictionary(uniqueKeysWithValues: OperationJournal(storageURL: url).rows.map { ($0.actionId, $0.status) })
+        XCTAssertEqual(states, ["landed": .applied, "conflict": .uncertain, "undo": .undoPrepared])
     }
 
     func testAutomaticStableRenameConfirmsAppliedOrUnchangedWithoutWriting() async throws {
@@ -225,6 +311,105 @@ final class NamingAndRecognitionSuiteTests: XCTestCase {
         XCTAssertEqual(wal.find(taskId: "auto", actionId: "undo")?.state, "undo_prepared")
         XCTAssertEqual(wal.find(taskId: "other", actionId: "other")?.state, "prepared")
         XCTAssertEqual(wal.find(taskId: "auto", actionId: "unreadable")?.state, "prepared")
+    }
+
+    func testManualForwardCheckYieldsToAutomaticResultDuringListing() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let wal = ReversibleWalStore(storageURL: url)
+        let before = RemoteSnapshot(id: "item", parent: "0", name: "old", directory: false, size: 3)
+        let row = try wal.prepare(taskId: "run", accountId: "asset-test", actionId: "rename",
+                                  operation: "rename", before: before, after: before.with(name: "new"))
+        let landed = AssetMetadataDrive(entries: [CloudEntry(fileId: "item", fileName: "new", isDir: false, size: 3)])
+        let stale = AssetMetadataDrive(entries: [CloudEntry(fileId: "item", fileName: "old", isDir: false, size: 3)],
+                                      beforeListReturns: {
+            let automatic = await JournalReconciler.reconcileForwardAutomatically(taskId: row.taskId, drive: landed, wal: wal)
+            XCTAssertEqual(automatic.confirmedApplied, 1)
+        })
+        let report = await JournalReconciler.reconcileReversibleWal(taskId: row.taskId, drive: stale, wal: wal)
+        XCTAssertTrue(report.entries.isEmpty)
+        XCTAssertEqual(ReversibleWalStore(storageURL: url).find(taskId: row.taskId, actionId: row.actionId)?.state, "applied")
+    }
+
+    func testManualUndoCheckPreservesNewDestinationDuringListing() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let wal = ReversibleWalStore(storageURL: url)
+        let before = RemoteSnapshot(id: "item", parent: "0", name: "old", directory: false)
+        let row = try wal.prepare(taskId: "run", accountId: "asset-test", actionId: "rename",
+                                  operation: "rename", before: before, after: before.with(name: "new"))
+        try wal.change(row, state: "undo_prepared")
+        let newer = before.with(parent: "recovery")
+        let drive = AssetMetadataDrive(entries: [CloudEntry(fileId: "item", fileName: "old", isDir: false)],
+                                       beforeListReturns: { try wal.prepareUndo(row, destination: newer, preserving: true) })
+        let report = await JournalReconciler.reconcileReversibleWal(taskId: row.taskId, drive: drive, wal: wal)
+        XCTAssertEqual(report.entries.map(\.outcome), ["uncertain"])
+        XCTAssertEqual(report.confirmedReverted, 0)
+        let saved = ReversibleWalStore(storageURL: url).find(taskId: row.taskId, actionId: row.actionId)
+        XCTAssertEqual(saved?.state, "undo_prepared")
+        XCTAssertEqual(saved?.undoResult, newer)
+        XCTAssertEqual(saved?.preserveUnverifiedAsset, true)
+    }
+
+    @MainActor
+    func testLegacyCheckPreservesNewerJournalStateDuringListing() async throws {
+        for next in [JournalRowStatus.undoPrepared, .undone] {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: url) }
+            let journal = OperationJournal(storageURL: url)
+            let row = journal.prepare(runId: "run", actionId: "rename", op: "rename", fileId: "item",
+                                      parentId: "0", destParentId: "0", oldName: "old", newName: "new")
+            let drive = AssetMetadataDrive(entries: [CloudEntry(fileId: "item", fileName: "new", isDir: false)],
+                                           beforeListReturns: { await journal.markStatus(rowId: row.id, status: next) })
+            let report = await JournalReconciler.reconcile(runId: row.runId, drive: drive, journal: journal)
+            XCTAssertEqual(report.confirmedApplied, 0)
+            XCTAssertEqual(report.entries.map(\.outcome), next == .undoPrepared ? ["uncertain"] : [])
+            XCTAssertEqual(OperationJournal(storageURL: url).rows.first?.status, next)
+        }
+    }
+
+    @MainActor
+    func testLegacyUploadCheckSeesWALCreatedDuringListing() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("journal.json")
+        let journal = OperationJournal(storageURL: url)
+        let wal = ReversibleWalStore(storageURL: dir.appendingPathComponent("wal.json"))
+        let row = journal.prepare(runId: "run", actionId: "poster", op: "artwork", fileId: nil,
+                                  parentId: "0", destParentId: "0", oldName: "", newName: "poster.jpg")
+        let drive = AssetMetadataDrive(entries: [], beforeListReturns: {
+            let after = RemoteSnapshot(id: "poster-id", parent: "0", name: "poster.jpg", directory: false)
+            let upload = try wal.prepare(taskId: row.runId, accountId: "asset-test", actionId: row.actionId,
+                                         operation: "upload", before: nil, after: after)
+            try wal.change(upload, state: "applied")
+        })
+        let stale = await JournalReconciler.reconcile(runId: row.runId, drive: drive, journal: journal, wal: wal)
+        XCTAssertEqual(stale.entries.map(\.outcome), ["uncertain"])
+        XCTAssertEqual(OperationJournal(storageURL: url).rows.first?.status, .prepared)
+        let fresh = await JournalReconciler.reconcile(runId: row.runId, drive: drive, journal: journal, wal: wal)
+        XCTAssertEqual(fresh.confirmedApplied, 1)
+        XCTAssertEqual(OperationJournal(storageURL: url).rows.first?.status, .applied)
+    }
+
+    @MainActor
+    func testLegacyCheckKeepsPendingStateWhenJournalCannotBeSaved() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("journal.json")
+        let journal = OperationJournal(storageURL: url)
+        let row = journal.prepare(runId: "run", actionId: "rename", op: "rename", fileId: "item",
+                                  parentId: "0", destParentId: "0", oldName: "old", newName: "new")
+        // Make the file destination unwritable while keeping the last good journal for reload.
+        let backup = folder.appendingPathComponent("original.json")
+        try FileManager.default.moveItem(at: url, to: backup)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        let drive = AssetMetadataDrive(entries: [CloudEntry(fileId: "item", fileName: "new", isDir: false)])
+        let report = await JournalReconciler.reconcile(runId: row.runId, drive: drive, journal: journal)
+        XCTAssertEqual(report.entries.map(\.outcome), ["uncertain"])
+        XCTAssertEqual(journal.rows.first, row)
+        XCTAssertEqual(OperationJournal(storageURL: backup).rows.first?.status, .prepared)
     }
 
     func testAutomaticReconcileCannotOverwriteANewerTerminalOrChangedSnapshot() throws {
