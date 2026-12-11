@@ -47,6 +47,7 @@ private struct SettingsNavigationRow: View {
 /// 设置总页及全部子页面（1:1 对标 Android SettingsScreens + DefaultPolicyScreen + NfoFields + RetentionZone + AiDiagnostics + AiSettingsScreen + TmdbNetScreen + AccountDetailScreen）。
 public struct SettingsTabView: View {
     @State private var path: [SettingsRoute] = []
+    @ScaledMetric(relativeTo: .subheadline) private var themeControlHeight: CGFloat = 32
     public init() {}
     @State private var settings = AppSettings.shared
     @State private var retention = RetentionZoneStore.shared
@@ -104,10 +105,23 @@ public struct SettingsTabView: View {
         SettingsNavigationRow(title: title, value: value) { path.append(route) }
     }
 
+    private var hapticsPreference: Binding<Bool> {
+        Binding(get: { settings.hapticsEnabled }, set: { enabled in
+            guard enabled != settings.hapticsEnabled else { return }
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { settings.hapticsEnabled = enabled }
+            if enabled { AppHaptics.selectionChanged() }
+        })
+    }
+
     private var settingsList: some View {
         List {
             Section("外观主题") {
-                SettingSegments("外观主题", selection: $settings.themeMode, values: AppThemeMode.allCases) { $0.label }
+                HStack {
+                    SettingSegments("外观主题", selection: $settings.themeMode, values: AppThemeMode.allCases) { $0.label }
+                }
+                .frame(height: max(32, themeControlHeight))
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets())
             }
@@ -119,7 +133,14 @@ public struct SettingsTabView: View {
             }
 
             Section("扫描与全局策略") {
-                Toggle("自动防风控限速（AIMD）", isOn: $settings.scanAutomatic)
+                HStack {
+                    Toggle("自动防风控限速（AIMD）", isOn: $settings.scanAutomatic)
+                        .frame(minHeight: 32)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .frame(minHeight: 44)
+                .listRowInsets(EdgeInsets())
                 settingsRow(.organize, "整理与命名策略", value: settings.policies(for: AccountStore.shared.activeAccount?.id ?? "").organizeSummaryLabel)
                 settingsRow(.scrape, "刮削与素材策略", value: settings.policies.fullScrape ? "完整刮削" : "只补缺失")
                 settingsRow(.episode, "剧集与归并策略", value: settings.policies.mergeSeries ? "自动归并" : "不归并")
@@ -138,7 +159,7 @@ public struct SettingsTabView: View {
             }
 
             Section("交互") {
-                Toggle("触感回馈", isOn: $settings.hapticsEnabled.withSelectionFeedback(AppHaptics.selectionChanged))
+                Toggle("触感回馈", isOn: hapticsPreference)
                     .toggleStyle(QuietSwitchStyle())
             }
 

@@ -276,7 +276,7 @@ public struct DefaultPolicyScreen: View {
         Section {
             Toggle("启用海报与 NFO 刮削", isOn: policiesBinding.scrapeEnabled)
             if currentPolicies.scrapeEnabled {
-                SettingSegments("刮削模式", selection: policiesBinding.fullScrape, values: [false, true]) { $0 ? "完整刮削" : "只刮削缺失文件" }
+                SettingSegments("刮削模式", selection: policiesBinding.fullScrape, values: [false, true], tracksLabelWeight: true) { $0 ? "完整刮削" : "只刮削缺失文件" }
             }
         } header: {
             Text("刮削文件策略")
@@ -846,6 +846,9 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
     @Namespace private var card
     @State private var trackFrame = CGRect.zero
     @State private var dragProgress: CGFloat?
+    @State private var dragOrigin: Bool?
+    @State private var heldThumb: CGFloat?
+    @State private var pendingThumbRelease: UUID?
 
     init(isTV: Binding<Bool>, tvFirst: Bool, @ViewBuilder header: @escaping () -> Header,
          @ViewBuilder page: @escaping (Bool) -> Page) {
@@ -872,7 +875,7 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
                 VStack(alignment: .leading, spacing: 10) {
                     header()
                     Divider().padding(.horizontal, 20)
-                    trackedControl.padding(.horizontal, 20)
+                    trackedControl(at: progress).padding(.horizontal, 20)
                 }
                 .padding(.vertical, 12)
                 .background(Color(uiColor: .secondarySystemGroupedBackground),
@@ -885,18 +888,24 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
                 }
                 .clipped()
             } else {
-                trackedControl
+                let position = reduceMotion ? index(for: isTV) : progress
+                trackedControl(at: heldThumb ?? position)
                 Divider()
-                previewPages
+                previewPages(at: position)
             }
         }
         .padding(.horizontal, hasMaterialCards ? 0 : 16)
         .padding(.vertical, hasMaterialCards ? 0 : 12)
         .coordinateSpace(name: card)
-        .onDisappear { dragProgress = nil }
+        .onDisappear {
+            heldThumb = nil
+            pendingThumbRelease = nil
+            dragProgress = nil
+            dragOrigin = nil
+        }
         .background {
-            PolicyMediaCardPan(minimumY: hasMaterialCards ? trackFrame.minY : 0,
-                               excludedTrack: AppSettings.shared.hapticsEnabled ? .null : trackFrame) { start, location, velocity, state in
+            PolicyMediaCardPan(materialTrack: hasMaterialCards ? trackFrame : nil,
+                               excludedTrack: usesNativeControl ? .null : trackFrame) { start, location, velocity, state in
                 guard trackFrame.width > 0 else { return }
                 let rtl = direction == .rightToLeft
                 let onTrack = trackFrame.contains(start)
@@ -906,22 +915,27 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
                                                        width: trackFrame.width, count: 2, rightToLeft: rtl)
                 } else {
                     let travel = location.x - start.x + (state == .ended ? velocity * 0.12 : 0)
-                    position = index(for: isTV) + travel * (rtl ? 1 : -1) / trackFrame.width
+                    position = index(for: dragOrigin ?? isTV) + travel * (rtl ? 1 : -1) / trackFrame.width
                 }
                 switch state {
                 case .began, .changed:
-                    track(position)
+                    track(position, fromCard: !onTrack)
                 case .ended:
-                    settle(onTV: tv(at: position))
+                    if onTrack && usesNativeControl {
+                        // UIKit commits the selection and its haptic via valueChanged.
+                        applySelection(isTV)
+                    } else {
+                        settle(onTV: tv(at: position), fromCard: !onTrack)
+                    }
                 default:
-                    settle(onTV: isTV)
+                    applySelection(dragOrigin ?? isTV)
                 }
             }
         }
     }
 
-    private var trackedControl: some View {
-        typeControl
+    private func trackedControl(at position: CGFloat) -> some View {
+        typeControl(at: position)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(card)) } action: { trackFrame = $0 }
     }
 
@@ -930,23 +944,19 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
         return page(tv)
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
-            .offset(x: reduceMotion ? 0 : distance * (direction == .rightToLeft ? -20 : 20))
             .opacity(Double(1 - abs(distance)))
             .allowsHitTesting(tv == isTV && dragProgress == nil)
             .accessibilityHidden(tv != isTV)
     }
 
-    private var previewPages: some View {
+    private func previewPages(at position: CGFloat) -> some View {
         ZStack(alignment: .topLeading) {
             ForEach(pageOrder, id: \.self) { tv in
-                let position = reduceMotion ? index(for: isTV) : progress
                 let distance = (index(for: tv) - position) * (direction == .rightToLeft ? -1 : 1)
                 VStack(spacing: 0) { page(tv) }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
-                    .visualEffect { content, geometry in
-                        content.offset(x: distance * geometry.size.width)
-                    }
+                    .modifier(PreviewPageOffset(distance: distance))
                     .allowsHitTesting(tv == isTV && dragProgress == nil)
                     .accessibilityHidden(tv != isTV)
             }
@@ -954,9 +964,11 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
         .clipped()
     }
 
-    @ViewBuilder private var typeControl: some View {
-        if AppSettings.shared.hapticsEnabled {
-            NativeSegments(label: "媒体类型", selection: Binding(get: { isTV }, set: applySelection),
+    private var usesNativeControl: Bool { AppSettings.shared.hapticsEnabled }
+
+    @ViewBuilder private func typeControl(at position: CGFloat) -> some View {
+        if usesNativeControl {
+            NativeSegments(label: "媒体类型", selection: Binding(get: { heldThumb.map { tv(at: $0) } ?? isTV }, set: applySelection),
                            values: pageOrder) { $0 ? "剧集" : "电影" }
         } else {
             HStack(spacing: 0) {
@@ -965,7 +977,8 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
                         settle(onTV: tv)
                     } label: {
                         Text(tv ? "剧集" : "电影")
-                            .font(.subheadline.weight(.semibold))
+                            .modifier(SegmentLabelWeight(position: position, index: Int(index(for: tv))))
+                            .lineLimit(1).minimumScaleFactor(0.75)
                             .foregroundStyle(.primary)
                             .frame(maxWidth: .infinity, minHeight: 32)
                             .contentShape(Rectangle())
@@ -975,37 +988,85 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
                 }
             }
             .background {
-                QuietSegmentIndicator(progress: progress, count: 2, rtl: direction == .rightToLeft)
+                QuietSegmentIndicator(progress: position, count: 2, rtl: direction == .rightToLeft)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
             .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
             .overlay {
-                QuietTrackInput(count: 2, tap: { settle(onTV: pageOrder[$0]) }, move: track,
-                                end: { settle(onTV: tv(at: $0)) }, cancel: { applySelection(isTV) })
+                QuietTrackInput(count: 2, tap: { settle(onTV: pageOrder[$0]) }, move: { track($0) },
+                                end: { settle(onTV: tv(at: $0)) }, cancel: { applySelection(dragOrigin ?? isTV) })
                     .accessibilityHidden(true)
             }
         }
     }
 
-    private func track(_ position: CGFloat) {
+    private func track(_ position: CGFloat, fromCard: Bool = false) {
         let next = min(1, max(0, position))
         guard dragProgress != next else { return }
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
-        withTransaction(transaction) { dragProgress = next }
+        withTransaction(transaction) {
+            pendingThumbRelease = nil
+            if fromCard && !hasMaterialCards && AppSettings.shared.hapticsEnabled && !reduceMotion {
+                if heldThumb == nil { heldThumb = index(for: isTV) }
+            } else {
+                heldThumb = nil
+            }
+            if dragOrigin == nil { dragOrigin = isTV }
+            dragProgress = next
+            // Keep the preferences on the dominant preview while the finger is down.
+            if !hasMaterialCards && (fromCard || !usesNativeControl) {
+                let visibleTV = tv(at: next)
+                if isTV != visibleTV { isTV = visibleTV }
+            }
+        }
     }
 
-    private func settle(onTV tv: Bool) {
-        if tv != isTV { AppHaptics.segmentChanged() }
-        applySelection(tv)
+    private func settle(onTV tv: Bool, fromCard: Bool = false) {
+        if tv != (dragOrigin ?? isTV) { AppHaptics.segmentChanged() }
+        guard fromCard, heldThumb != nil, !reduceMotion, AppSettings.shared.hapticsEnabled else {
+            applySelection(tv)
+            return
+        }
+
+        // A content swipe settles the page first. A new gesture supersedes this handoff.
+        let release = UUID()
+        pendingThumbRelease = release
+        withAnimation(.smooth(duration: 0.28), completionCriteria: .logicallyComplete) {
+            finishDrag(onTV: tv)
+        } completion: {
+            guard pendingThumbRelease == release else { return }
+            pendingThumbRelease = nil
+            withAnimation(.smooth(duration: 0.20)) { heldThumb = nil }
+        }
     }
 
     private func applySelection(_ tv: Bool) {
-        withAnimation(reduceMotion ? nil : .smooth(duration: 0.30)) {
-            dragProgress = nil
-            isTV = tv
+        pendingThumbRelease = nil
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) {
+            heldThumb = nil
+            finishDrag(onTV: tv)
         }
+    }
+
+    private func finishDrag(onTV tv: Bool) {
+        dragProgress = nil
+        dragOrigin = nil
+        isTV = tv
+    }
+}
+
+/// Interpolate a page fraction using the preview's actual laid-out width.
+private struct PreviewPageOffset: GeometryEffect {
+    var distance: CGFloat
+    var animatableData: CGFloat {
+        get { distance }
+        set { distance = newValue }
+    }
+
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        ProjectionTransform(CGAffineTransform(translationX: distance * size.width, y: 0))
     }
 }
 
@@ -1040,7 +1101,7 @@ private struct MaterialPageLayout: Layout {
 /// pan that began inside this card, including an outward swipe on the end page.
 private struct PolicyMediaCardPan: UIViewRepresentable {
     typealias Handler = (CGPoint, CGPoint, CGFloat, UIGestureRecognizer.State) -> Void
-    var minimumY: CGFloat
+    var materialTrack: CGRect?
     var excludedTrack: CGRect
     let update: Handler
 
@@ -1048,21 +1109,22 @@ private struct PolicyMediaCardPan: UIViewRepresentable {
         let marker = Marker()
         marker.isUserInteractionEnabled = false
         marker.excludedTrack = excludedTrack
-        marker.minimumY = minimumY
+        marker.materialTrack = materialTrack
         marker.update = update
         return marker
     }
 
     func updateUIView(_ marker: Marker, context: Context) {
         marker.excludedTrack = excludedTrack
-        marker.minimumY = minimumY
+        marker.materialTrack = materialTrack
         marker.update = update
     }
     static func dismantleUIView(_ marker: Marker, coordinator: ()) { marker.detach() }
 
     final class Marker: UIView, UIGestureRecognizerDelegate {
         var excludedTrack = CGRect.null
-        var minimumY: CGFloat = 0
+        var materialTrack: CGRect?
+        private var forwardsPan = true
         var update: Handler?
         private var start = CGPoint.zero
         private weak var segmentedControl: UISegmentedControl?
@@ -1091,12 +1153,20 @@ private struct PolicyMediaCardPan: UIViewRepresentable {
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             let point = touch.location(in: self)
-            guard bounds.contains(point), point.y >= minimumY, !excludedTrack.contains(point) else { return false }
+            guard bounds.contains(point), !excludedTrack.contains(point) else { return false }
+            if let materialTrack {
+                guard !materialTrack.isEmpty, point.y >= materialTrack.minY else { return false }
+                // Own horizontal pans below the track so they cannot page the outer form.
+                // Only a gesture starting on the segments can change the material type.
+                forwardsPan = materialTrack.contains(point)
+            } else {
+                forwardsPan = true
+            }
             start = point
             var view = touch.view
             while let candidate = view, !(candidate is UISegmentedControl) { view = candidate.superview }
             segmentedControl = view as? UISegmentedControl
-            pan.cancelsTouchesInView = segmentedControl == nil
+            pan.cancelsTouchesInView = forwardsPan && segmentedControl == nil
             return true
         }
 
@@ -1118,6 +1188,7 @@ private struct PolicyMediaCardPan: UIViewRepresentable {
         }
 
         @objc private func moved(_ sender: UIPanGestureRecognizer) {
+            guard forwardsPan else { return }
             update?(start, sender.location(in: self), sender.velocity(in: self).x, sender.state)
         }
     }

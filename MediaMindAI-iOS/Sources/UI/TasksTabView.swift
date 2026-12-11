@@ -111,6 +111,8 @@ public struct TasksTabView: View {
                                          shortPageViewport: availableHeight) { tab in
                         taskPageRows(for: tab, pendingChecks: pendingChecks)
                     }
+                    // Let the outer scroll view own vertical bounce, including over the pager.
+                    .scrollBounceBehavior(.basedOnSize, axes: .vertical)
                 } header: {
                     taskStatusPicker
                         .background(Color(.systemGroupedBackground))
@@ -118,7 +120,7 @@ public struct TasksTabView: View {
                 }
             }
         }
-        .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+        .scrollBounceBehavior(.always, axes: .vertical)
         .onGeometryChange(for: CGFloat.self) { geometry in
             max(0, geometry.size.height - geometry.safeAreaInsets.top - geometry.safeAreaInsets.bottom)
         } action: { viewportHeight = $0 }

@@ -716,29 +716,48 @@ public struct CloudTabView: View {
 
 // MARK: - 网盘目录浏览与扫描页（推入二级页）
 
-/// Keep both captions in adjacent rows under a single clip, like a number wheel.
+/// Only the half of the transition nearest this title can make it visible.
+private struct ScanTitleVisibility: AnimatableModifier {
+    var phase: Double
+
+    var animatableData: Double {
+        get { phase }
+        set { phase = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let alpha = min(1, max(0, 2 * phase - 1))
+        return content.opacity(alpha).animation(nil, value: alpha)
+    }
+}
+
+/// Scan titles share a baseline; archive picker captions use adjacent rows.
 private struct DirectoryCaptionRoll: Layout {
     var progress: CGFloat
+    let isScan: Bool
 
     var animatableData: CGFloat {
         get { progress }
         set { progress = newValue }
     }
 
+    private var fraction: CGFloat { min(1, max(0, progress)) }
+
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard subviews.count == 2 else { return .zero }
         let captionProposal = ProposedViewSize(width: proposal.width, height: nil)
-        return subviews.reduce(CGSize.zero) { size, caption in
-            let measured = caption.sizeThatFits(captionProposal)
-            return CGSize(width: max(size.width, measured.width), height: max(size.height, measured.height))
-        }
+        let idle = subviews[0].sizeThatFits(captionProposal)
+        let selected = subviews[1].sizeThatFits(captionProposal)
+        let width = isScan ? idle.width + (selected.width - idle.width) * fraction : max(idle.width, selected.width)
+        return CGSize(width: width, height: max(idle.height, selected.height))
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let fraction = min(1, max(0, progress))
+        let travel = isScan ? 0 : bounds.height
+        let captionProposal = ProposedViewSize(width: isScan ? proposal.width : bounds.width, height: nil)
         for (index, caption) in subviews.enumerated() {
-            let centerY = bounds.midY + (CGFloat(index) - fraction) * bounds.height
-            caption.place(at: CGPoint(x: bounds.minX, y: centerY), anchor: .leading,
-                          proposal: ProposedViewSize(width: bounds.width, height: nil))
+            let centerY = bounds.midY + (CGFloat(index) - fraction) * travel
+            caption.place(at: CGPoint(x: bounds.minX, y: centerY), anchor: .leading, proposal: captionProposal)
         }
     }
 }
@@ -1111,9 +1130,8 @@ private struct CloudDirectoryBrowserView: View {
         let disabled = isOpeningArchive || loading || errorMsg != nil || !canPerformAction
         let hasSelection = !selectedIds.isEmpty
         let count = hasSelection ? selectedIds.count : lastNonemptySelectionCount
-        let prefix = picking ? "" : "扫描"
-        let idleCaption = picking ? "选择当前目录" : "当前目录"
-        let selectedCaption = picking ? "设为归档目录" : "已选（\(count)）"
+        let idleCaption = picking ? "选择当前目录" : "扫描当前目录"
+        let selectedCaption = picking ? "设为归档目录" : "扫描已选（\(count)）"
         return HStack(spacing: 8) {
             if !selectedIds.isEmpty {
                 Button {
@@ -1147,20 +1165,20 @@ private struct CloudDirectoryBrowserView: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: picking ? "folder" : "viewfinder")
-                    HStack(alignment: .center, spacing: 0) {
-                        if !prefix.isEmpty { Text(verbatim: prefix).fixedSize() }
-                        DirectoryCaptionRoll(progress: hasSelection ? 1 : 0) {
-                            Text(verbatim: idleCaption)
-                            Text(verbatim: selectedCaption)
-                                .monospacedDigit()
-                                .contentTransition(reduceMotion || picking ? .identity : .numericText(value: Double(count)))
-                                // The surrounding caption already rolls on the first selection and on clear.
-                                .transaction(value: hasSelection) { $0.animation = nil }
-                                .animation(rowAnimation, value: count)
-                        }
-                        .clipped()
-                        .contentTransition(.identity)
+                    DirectoryCaptionRoll(progress: hasSelection ? 1 : 0, isScan: !picking) {
+                        Text(verbatim: idleCaption)
+                            .modifier(ScanTitleVisibility(phase: !picking && hasSelection ? 0 : 1))
+                        Text(verbatim: selectedCaption)
+                            .monospacedDigit()
+                            .contentTransition(reduceMotion || picking ? .identity : .numericText(value: Double(count)))
+                            // The whole title changes on first selection and clear.
+                            .transaction(value: hasSelection) { $0.animation = nil }
+                            .animation(rowAnimation, value: count)
+                            .modifier(ScanTitleVisibility(phase: !picking && !hasSelection ? 0 : 1))
                     }
+                    .lineLimit(picking ? nil : 1)
+                    .clipped()
+                    .contentTransition(.identity)
                 }
                     .font(.subheadline.weight(.semibold))
                     .padding(.horizontal, 12)
@@ -1170,7 +1188,7 @@ private struct CloudDirectoryBrowserView: View {
                     .background(disabled ? Color(uiColor: .tertiarySystemFill) : MMTheme.accent, in: Capsule())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(Text(verbatim: prefix + (hasSelection ? selectedCaption : idleCaption)))
+            .accessibilityLabel(Text(verbatim: hasSelection ? selectedCaption : idleCaption))
             .disabled(disabled)
         }
         .onChange(of: selectedIds.count) { _, count in

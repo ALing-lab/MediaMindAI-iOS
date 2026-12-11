@@ -210,14 +210,16 @@ struct SettingSegments<Value: Hashable>: View {
     let label: String
     @Binding var selection: Value
     let values: [Value]
+    let tracksLabelWeight: Bool
     let title: (Value) -> String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var motion = PageMotion()
 
-    init(_ label: String, selection: Binding<Value>, values: [Value], title: @escaping (Value) -> String) {
+    init(_ label: String, selection: Binding<Value>, values: [Value], tracksLabelWeight: Bool = false, title: @escaping (Value) -> String) {
         self.label = label
         _selection = selection
         self.values = values
+        self.tracksLabelWeight = tracksLabelWeight
         self.title = title
     }
 
@@ -225,7 +227,7 @@ struct SettingSegments<Value: Hashable>: View {
         if AppSettings.shared.hapticsEnabled {
             NativeSegments(label: label, selection: $selection, values: values, title: title)
         } else {
-            MotionSegments(pages: values, selection: $selection, motion: motion, title: title)
+            MotionSegments(pages: values, selection: $selection, motion: motion, tracksLabelWeight: tracksLabelWeight, title: title)
                 .accessibilityLabel(label)
                 .onReceive(motion.commands) { command in
                     switch command {
@@ -463,12 +465,13 @@ struct MotionSegments<Page: Hashable>: View {
     let motion: PageMotion
     var tint: Color? = nil
     let nativeLabel: String?
+    let tracksLabelWeight: Bool
     let scrollableTrack: Bool
     let title: (Page) -> String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var direction
 
-    init(pages: [Page], selection: Binding<Page>, motion: PageMotion, nativeLabel: String? = nil, tint: Color? = nil, scrollableTrack: Bool = false,
+    init(pages: [Page], selection: Binding<Page>, motion: PageMotion, nativeLabel: String? = nil, tint: Color? = nil, scrollableTrack: Bool = false, tracksLabelWeight: Bool = false,
          title: @escaping (Page) -> String) {
         self.pages = pages
         self._selection = selection
@@ -476,6 +479,7 @@ struct MotionSegments<Page: Hashable>: View {
         self.nativeLabel = nativeLabel
         self.tint = tint
         self.scrollableTrack = scrollableTrack
+        self.tracksLabelWeight = tracksLabelWeight
         self.title = title
     }
 
@@ -487,14 +491,26 @@ struct MotionSegments<Page: Hashable>: View {
         }
     }
 
+    private var indicatorPosition: CGFloat {
+        motion.indicatorIndex ?? CGFloat(pages.firstIndex(of: selection) ?? 0)
+    }
+
+    @ViewBuilder private func segmentTitle(_ page: Page) -> some View {
+        let text = Text(title(page))
+        if tracksLabelWeight, let index = pages.firstIndex(of: page) {
+            text.modifier(SegmentLabelWeight(position: indicatorPosition, index: index))
+        } else {
+            text.font(.subheadline.weight(selection == page ? .semibold : .regular))
+        }
+    }
+
     private var track: some View {
         HStack(spacing: 0) {
             ForEach(pages, id: \.self) { page in
                 Button {
                     select(page)
                 } label: {
-                    Text(title(page))
-                        .font(.subheadline.weight(selection == page ? .semibold : .regular))
+                    segmentTitle(page)
                         .lineLimit(1).minimumScaleFactor(0.75)
                         .frame(maxWidth: .infinity, minHeight: 32)
                         .contentShape(Rectangle())
@@ -509,7 +525,7 @@ struct MotionSegments<Page: Hashable>: View {
             GeometryReader { geo in
                 let count = CGFloat(max(1, pages.count))
                 let width = geo.size.width / count
-                let index = motion.indicatorIndex ?? CGFloat(pages.firstIndex(of: selection) ?? 0)
+                let index = indicatorPosition
                 if let tint {
                     Capsule().fill(tint)
                         .frame(width: max(0, width - 4), height: max(0, geo.size.height - 4))
@@ -531,6 +547,23 @@ struct MotionSegments<Page: Hashable>: View {
         guard selection != page else { return }
         AppHaptics.segmentChanged()
         withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) { selection = page }
+    }
+}
+
+/// Resolve the weight from the same interpolated position as the thumb, including during taps.
+struct SegmentLabelWeight: AnimatableModifier {
+    var position: CGFloat
+    let index: Int
+
+    var animatableData: CGFloat {
+        get { position }
+        set { position = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .font(.subheadline.weight(Int(position.rounded()) == index ? .semibold : .regular))
+            .transaction { $0.animation = nil }
     }
 }
 
