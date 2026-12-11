@@ -1481,9 +1481,11 @@ public extension View {
 struct AppActionMenu<Actions: View, Title: View>: View {
     @ViewBuilder let actions: () -> Actions
     @ViewBuilder let label: () -> Title
+    private let animatesQuietSelectionDismissal: Bool
     @State private var open = false
 
-    init(@ViewBuilder actions: @escaping () -> Actions, @ViewBuilder label: @escaping () -> Title) {
+    init(animatesQuietSelectionDismissal: Bool = true, @ViewBuilder actions: @escaping () -> Actions, @ViewBuilder label: @escaping () -> Title) {
+        self.animatesQuietSelectionDismissal = animatesQuietSelectionDismissal
         self.actions = actions
         self.label = label
     }
@@ -1494,18 +1496,20 @@ struct AppActionMenu<Actions: View, Title: View>: View {
         } else {
             Button { open = true } label: { label() }
                 .buttonStyle(.plain)
-                .modifier(QuietMenuPresentation(open: $open, actions: actions))
+                .modifier(QuietMenuPresentation(open: $open, animatesSelectionDismissal: animatesQuietSelectionDismissal, actions: actions))
         }
     }
 }
 
 private struct QuietMenuPresentation<Actions: View>: ViewModifier {
     @Binding var open: Bool
+    let animatesSelectionDismissal: Bool
     @ViewBuilder let actions: () -> Actions
     @State private var pending: (() -> Void)?
 
-    init(open: Binding<Bool>, @ViewBuilder actions: @escaping () -> Actions) {
+    init(open: Binding<Bool>, animatesSelectionDismissal: Bool = true, @ViewBuilder actions: @escaping () -> Actions) {
         _open = open
+        self.animatesSelectionDismissal = animatesSelectionDismissal
         self.actions = actions
     }
 
@@ -1530,7 +1534,14 @@ private struct QuietMenuPresentation<Actions: View>: ViewModifier {
             .padding(8)
             .buttonStyle(QuietMenuItemStyle { action in
                 pending = action
-                open = false
+                if animatesSelectionDismissal {
+                    open = false
+                } else {
+                    // Release the popover presenter before the selected action presents its dialog.
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) { open = false }
+                }
             })
     }
 }

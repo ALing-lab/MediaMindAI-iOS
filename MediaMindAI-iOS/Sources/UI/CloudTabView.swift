@@ -788,7 +788,6 @@ private struct CloudDirectoryBrowserView: View {
     @State private var settings = AppSettings.shared
     @State private var archivePrompt: ArchivePrompt?
     @State private var archiveChoices: [ArchiveTargetDirectory] = []
-    @ScaledMetric(relativeTo: .body) private var archiveChoiceHeight: CGFloat = 44
     @State private var checkingFavorite = false
     @State private var favoriteCheck: Task<Void, Never>?
     @State private var refreshCenterX: CGFloat?
@@ -1248,7 +1247,7 @@ private struct CloudDirectoryBrowserView: View {
                 .disabled(isOpeningArchive || target.isInDuplicateRetentionZone || target.folderId == currentFolder.id)
 
                 Divider().frame(height: 20)
-                AppActionMenu {
+                AppActionMenu(animatesQuietSelectionDismissal: false) {
                     Button("更换归档目录", systemImage: "folder.badge.plus") {
                         requestArchiveSetup()
                     }
@@ -1281,43 +1280,18 @@ private struct CloudDirectoryBrowserView: View {
         }
         .popover(isPresented: Binding(get: { !archiveChoices.isEmpty }, set: { if !$0 { archiveChoices = [] } })) {
             VStack(alignment: .leading, spacing: 12) {
-                Text("设置归档目录").font(.headline)
-                Text("此后「\(account.label)」的新计划将归档到").font(.subheadline).foregroundStyle(.secondary)
-                if archiveChoices.count > 4 {
-                    ScrollView(.vertical) { archiveChoiceRows }
-                        .frame(height: max(44, archiveChoiceHeight) * 4)
-                } else {
-                    archiveChoiceRows
+                Text("设置归档目录").font(.headline).padding(.horizontal)
+                Text("此后「\(account.label)」的新计划将归档到")
+                    .font(.subheadline).foregroundStyle(.secondary).padding(.horizontal)
+                ArchiveDestinationRows(choices: archiveChoices) { choice in
+                    if let choice { saveArchiveTarget(choice) }
+                    archiveChoices = []
                 }
-                Button("取消", role: .cancel) { archiveChoices = [] }
             }
-            .padding()
+            .padding(.vertical)
             .frame(idealWidth: 300)
             .tint(MMTheme.accent)
             .presentationCompactAdaptation(.popover)
-        }
-    }
-
-    private var archiveChoiceRows: some View {
-        VStack(spacing: 0) {
-            ForEach(archiveChoices, id: \.folderId) { choice in
-                Button {
-                    saveArchiveTarget(choice)
-                    archiveChoices = []
-                } label: {
-                    HStack {
-                        Text(choice.displayPath.split(separator: "/").last.map(String.init) ?? choice.displayPath)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer()
-                        if choice.isInDuplicateRetentionZone { Image(systemName: "lock") }
-                    }
-                    .frame(height: max(44, archiveChoiceHeight))
-                    .contentShape(Rectangle())
-                }
-                .disabled(choice.isInDuplicateRetentionZone)
-                .overlay(alignment: .bottom) { Divider().allowsHitTesting(false) }
-            }
         }
     }
 
@@ -1638,6 +1612,139 @@ private struct CloudDirectoryBrowserView: View {
         selectedIds.removeAll()
         BackgroundScanManager.shared.startScan(account: account, roots: picked)
         AppHaptics.selectionChanged()
+    }
+}
+
+private struct ArchiveDestinationRows: View {
+    let choices: [ArchiveTargetDirectory]
+    let choose: (ArchiveTargetDirectory?) -> Void
+
+    @ScaledMetric(relativeTo: .body) private var scaledRowHeight: CGFloat = 44
+    @Namespace private var menu
+    @State private var listTop: CGFloat = 0
+    @GestureState private var tracking = false
+    @GestureState private var highlighted: Int?
+
+    init(choices: [ArchiveTargetDirectory], choose: @escaping (ArchiveTargetDirectory?) -> Void) {
+        self.choices = choices
+        self.choose = choose
+    }
+
+    private var rowHeight: CGFloat { max(44, scaledRowHeight) }
+    private var visibleRows: Int { min(4, choices.count) }
+    private var listHeight: CGFloat { CGFloat(visibleRows) * rowHeight }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let slide = DragGesture(minimumDistance: 0, coordinateSpace: .named(menu))
+            if choices.count > visibleRows {
+                // A normal vertical swipe scrolls. Holding first starts slide-to-select.
+                rows.highPriorityGesture(
+                    LongPressGesture(minimumDuration: 0.3).sequenced(before: slide)
+                        .updating($tracking) { phase, active, _ in
+                            if case .second(true, _) = phase { active = true }
+                        }
+                        .updating($highlighted) { phase, index, _ in
+                            if case .second(true, let drag?) = phase {
+                                index = row(at: drag.location, width: geometry.size.width)
+                            }
+                        }
+                        .onEnded { phase in
+                            if case .second(true, let drag?) = phase {
+                                select(row(at: drag.location, width: geometry.size.width))
+                            }
+                        }
+                )
+            } else {
+                rows.highPriorityGesture(
+                    slide.updating($tracking) { _, active, _ in active = true }
+                    .updating($highlighted) { drag, index, _ in
+                        index = row(at: drag.location, width: geometry.size.width)
+                    }
+                    .onEnded { drag in
+                        select(row(at: drag.location, width: geometry.size.width))
+                    }
+                )
+            }
+        }
+        .frame(height: listHeight + rowHeight)
+        .coordinateSpace(name: menu)
+    }
+
+    private var rows: some View {
+        VStack(spacing: 0) {
+            if choices.count > visibleRows {
+                ScrollView {
+                    folders.onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(menu)).minY } action: { listTop = $0 }
+                }
+                .frame(height: listHeight)
+                .scrollDisabled(tracking)
+            } else {
+                folders
+            }
+            button(index: choices.count, title: "取消", isCancel: true)
+        }
+        .contentShape(Rectangle())
+    }
+
+    private var folders: some View {
+        VStack(spacing: 0) {
+            ForEach(Array(choices.enumerated()), id: \.element.folderId) { index, choice in
+                button(index: index, title: choice.displayPath.split(separator: "/").last.map(String.init) ?? choice.displayPath,
+                       locked: choice.isInDuplicateRetentionZone)
+                    .overlay(alignment: .bottom) { Divider().padding(.horizontal).allowsHitTesting(false) }
+            }
+        }
+    }
+
+    private func button(index: Int, title: String, isCancel: Bool = false, locked: Bool = false) -> some View {
+        Button(role: isCancel ? .cancel : nil) { select(index) } label: {
+            Text(title)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding(.horizontal, 28)
+                .frame(maxWidth: .infinity)
+                .frame(height: rowHeight)
+                .overlay(alignment: .trailing) {
+                    if locked { Image(systemName: "lock").padding(.trailing, 12) }
+                }
+                .foregroundStyle(isCancel ? Color.primary : MMTheme.accent)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(ArchiveChoiceStyle(highlighted: highlighted == index, tracking: tracking))
+        .disabled(locked)
+        .opacity(locked ? 0.4 : 1)
+    }
+
+    private func row(at point: CGPoint, width: CGFloat) -> Int? {
+        guard point.x >= 0, point.x < width, point.y >= 0, point.y < listHeight + rowHeight else { return nil }
+        if point.y >= listHeight { return choices.count }
+        let y = point.y - (choices.count > visibleRows ? listTop : 0)
+        guard y >= 0, y < CGFloat(choices.count) * rowHeight else { return nil }
+        let index = Int(y / rowHeight)
+        return choices[index].isInDuplicateRetentionZone ? nil : index
+    }
+
+    private func select(_ index: Int?) {
+        guard let index else { return }
+        if index == choices.count {
+            choose(nil)
+        } else if choices.indices.contains(index), !choices[index].isInDuplicateRetentionZone {
+            choose(choices[index])
+        }
+    }
+
+    private struct ArchiveChoiceStyle: ButtonStyle {
+        let highlighted: Bool
+        let tracking: Bool
+
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label.background {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(highlighted || (!tracking && configuration.isPressed) ? Color.primary.opacity(0.12) : .clear)
+                    .padding(.horizontal, 8)
+            }
+        }
     }
 }
 
