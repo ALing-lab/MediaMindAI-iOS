@@ -5,24 +5,25 @@ import XCTest
 @testable import MediaMindAI
 #endif
 
-/// 第 5 批：1:1 迁移 Android `naming_fixtures.json` 数据驱动测试与全子系统回归测试。
+/// 第 5 批：iOS 命名样例与全子系统回归测试。
 final class Batch5FixturesAndRegressionTests: XCTestCase {
 
-    // MARK: - 1. Android naming_fixtures.json 数据驱动测试
+    // MARK: - 1. 命名与识别样例
 
-    func testNamingFixturesJsonLoadedAndValidated() throws {
+    private func namingFixtures() throws -> [String: Any] {
         #if SWIFT_PACKAGE
         let resourceBundle = Bundle.module
         #else
         let resourceBundle = Bundle(for: Self.self)
         #endif
-        guard let url = resourceBundle.url(forResource: "naming_fixtures", withExtension: "json") else {
-            XCTFail("缺少 naming_fixtures.json 测试资源")
-            return
-        }
+        let url = try XCTUnwrap(resourceBundle.url(forResource: "naming_fixtures", withExtension: "json"),
+                                "缺少 naming_fixtures.json 测试资源")
         let data = try Data(contentsOf: url)
-        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
 
+    func testNamingFixturesJsonLoadedAndValidated() throws {
+        let root = try namingFixtures()
         // 1.1 hdr 病例
         let hdrCases = try XCTUnwrap(root["hdr"] as? [[String: Any]])
         XCTAssertGreaterThanOrEqual(hdrCases.count, 5)
@@ -30,9 +31,7 @@ final class Batch5FixturesAndRegressionTests: XCTestCase {
             let stem = try XCTUnwrap(item["stem"] as? String)
             let expectedHdr = try XCTUnwrap(item["hdr"] as? String)
             let v = StandardNaming.parseVersion(fileStem: stem)
-            if !expectedHdr.isEmpty {
-                XCTAssertFalse(v.hdr.isEmpty, "HDR 未命中：\(stem)")
-            }
+            XCTAssertEqual(v.hdr, expectedHdr, stem)
         }
 
         // 1.2 season_dir 病例
@@ -52,16 +51,22 @@ final class Batch5FixturesAndRegressionTests: XCTestCase {
         let expectedFolder = try XCTUnwrap(root["folder"] as? String)
         let actualFolder = StandardNaming.folderName(title: "盗梦空间", year: "2010", tmdbId: 27205)
         XCTAssertEqual(actualFolder, expectedFolder)
+        let expectedCollection = try XCTUnwrap(root["collection"] as? String)
+        XCTAssertEqual(MediaParser.buildCollectionName(name: "黑客帝国（系列）", collectionId: 2344, appendTag: true),
+                       expectedCollection)
 
         // 1.4 movie_bases 病例
+        let movieOptions = MediaNamingPrefs.movieDefault().fileOptions()
         let movieBases = try XCTUnwrap(root["movie_bases"] as? [[String: Any]])
         XCTAssertGreaterThanOrEqual(movieBases.count, 5)
         for item in movieBases {
             let stem = try XCTUnwrap(item["stem"] as? String)
             let title = try XCTUnwrap(item["title"] as? String)
-            let year = item["year"] as? String ?? ""
-            let base = StandardNaming.movieFileBase(title: title, year: year, tmdbId: nil, fileStem: stem)
-            XCTAssertTrue(base.contains(title), "电影基名应包含译名：\(base)")
+            let year = try XCTUnwrap(item["year"] as? String)
+            let expected = try XCTUnwrap(item["base"] as? String)
+            let base = StandardNaming.movieFileBase(title: title, year: year, tmdbId: nil,
+                                                    fileStem: stem, options: movieOptions)
+            XCTAssertEqual(base, expected, stem)
         }
 
         // 1.5 episode_bases 病例
@@ -77,9 +82,45 @@ final class Batch5FixturesAndRegressionTests: XCTestCase {
                 episode: episode,
                 tmdbId: nil,
                 fileStem: stem,
+                options: MediaNamingPrefs.tvDefault().fileOptions(),
                 year: "2023"
             )
-            XCTAssertTrue(base.contains(String(format: "S%02dE%02d", season, episode)), "剧集基名应含 SxxExx：\(base)")
+            XCTAssertEqual(base, try XCTUnwrap(item["base"] as? String), stem)
+        }
+
+        let groupCases = try XCTUnwrap(root["group_cases"] as? [[String: String]])
+        XCTAssertGreaterThanOrEqual(groupCases.count, 16)
+        for item in groupCases {
+            let stem = try XCTUnwrap(item["stem"])
+            let expected = try XCTUnwrap(item["expect"])
+            let base = StandardNaming.movieFileBase(title: "T", year: "2020", tmdbId: nil,
+                                                    fileStem: stem, options: movieOptions)
+            XCTAssertEqual(base, expected, stem)
+        }
+    }
+
+    func testSearchQueriesFromFilenames() throws {
+        func check(_ actual: String?, expected: String?, knownIncorrect: String?, stem: String) {
+            let compare = { XCTAssertEqual(actual, expected, stem) }
+            if let knownIncorrect, actual == knownIncorrect || actual == expected {
+                // 修复后严格的预期失败会提示删除标记，其他错误值仍正常报错。
+                XCTExpectFailure("\(stem) 已知错误值：\(knownIncorrect)", failingBlock: compare)
+            } else {
+                compare()
+            }
+        }
+
+        let root = try namingFixtures()
+        let queries = try XCTUnwrap(root["query_from_name"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(queries.count, 4)
+        for item in queries {
+            let stem = try XCTUnwrap(item["stem"] as? String)
+            let title = try XCTUnwrap(item["title"] as? String)
+            let year = try XCTUnwrap(item["year"])
+            XCTAssertTrue(year is String || year is NSNull, stem)
+            let query = TitleDeobfuscator.bestQuery(stem)
+            check(query.title, expected: title, knownIncorrect: item["knownIncorrectTitle"] as? String, stem: stem)
+            check(query.year, expected: year as? String, knownIncorrect: item["knownIncorrectYear"] as? String, stem: stem)
         }
     }
 

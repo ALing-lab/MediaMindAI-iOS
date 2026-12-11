@@ -909,10 +909,12 @@ private struct TaskExecutionLogSheet: View {
                             }
                         } label: {
                             Text(tab.rawValue)
+                                .modifier(DiscreteSegmentTitle(selected: isOn))
                                 .font(isOn ? .headline.bold() : .subheadline)
                                 .foregroundStyle(isOn ? .primary : .secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(isOn ? .isSelected : [])
                     }
                     Spacer()
                     Text("任务 ID：\(run.id)")

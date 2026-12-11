@@ -1,5 +1,8 @@
 import XCTest
 import Foundation
+#if canImport(UIKit) && !SWIFT_PACKAGE
+import UIKit
+#endif
 #if canImport(MediaMindCore)
 @testable import MediaMindCore
 #else
@@ -606,17 +609,33 @@ final class NamingAndRecognitionSuiteTests: XCTestCase {
         prefs.folderLanguage = "chinese"
         XCTAssertEqual(prefs.effectiveFolderLanguage(), "chinese")
 
-        let beforeFolder = prefs.previewFolder(isTv: false, renameFolders: false)
-        let afterFolder = prefs.previewFolder(isTv: false, renameFolders: true)
-        XCTAssertFalse(beforeFolder.isEmpty)
-        XCTAssertFalse(afterFolder.isEmpty)
-        XCTAssertNotEqual(beforeFolder, afterFolder)
+        let movie = MediaNamingPrefs.movieDefault()
+        XCTAssertEqual(movie.previewFolder(isTv: false, renameFolders: false),
+                       "The.Wandering.Earth.2019.2160p.UHD.Blu-ray")
+        XCTAssertEqual(movie.previewFolder(isTv: false, renameFolders: true), "流浪地球 (2019) {tmdb-535167}")
+        XCTAssertEqual(movie.previewFile(isTv: false, renameFiles: false),
+                       "The.Wandering.Earth.2019.2160p.24fps.UHD.Blu-ray.TrueHD.7.1.mkv")
+        XCTAssertEqual(movie.previewFile(isTv: false, renameFiles: true),
+                       "流浪地球 (2019) {tmdb-535167} - 2160p 24fps UHD BluRay TrueHD 7.1.mkv")
 
-        let tvBefore = MediaNamingPrefs.tvDefault().previewFile(isTv: true, renameFiles: false)
-        let tvAfter = MediaNamingPrefs.tvDefault().previewFile(isTv: true, renameFiles: true)
-        XCTAssertFalse(tvBefore.isEmpty)
-        XCTAssertFalse(tvAfter.isEmpty)
+        let tv = MediaNamingPrefs.tvDefault()
+        XCTAssertEqual(tv.previewFolder(isTv: true, renameFolders: false), "The.First.Frost.S01.2160p.HDRVivid")
+        XCTAssertEqual(tv.previewFolder(isTv: true, renameFolders: true), "难哄 (2025) {tmdb-250060}")
+        XCTAssertEqual(tv.previewFile(isTv: true, renameFiles: false),
+                       "The.First.Frost.S01E01.2160p.60fps.HDRVivid.DDP.5.1.mkv")
+        XCTAssertEqual(tv.previewFile(isTv: true, renameFiles: true),
+                       "难哄 - S01E01 {tmdb-250060} - 2160p 60fps HDRVivid DDP5.1.mkv")
     }
+
+    #if canImport(UIKit) && !SWIFT_PACKAGE
+    @MainActor
+    func testNamingPreviewPostersLoadFromAppBundle() throws {
+        for asset in ["NamingPreviewFirstFrost", "NamingPreviewWanderingEarth"] {
+            let poster = try XCTUnwrap(UIImage(named: asset, in: .main, compatibleWith: nil), asset)
+            XCTAssertGreaterThan(poster.size.height, poster.size.width, asset)
+        }
+    }
+    #endif
 
     // MARK: - 3. EditionParser & Disc / Stack Detection
 

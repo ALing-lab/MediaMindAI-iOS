@@ -150,7 +150,7 @@ public enum EditionParser {
 /// - 剧集目录：`剧名 (首播年份) {tmdb-ID}`
 /// - 季目录：`Season 01` / `Season 00`（特别篇）
 /// - 剧集文件：`剧名 - S01E01 {tmdb-ID} - 版本标签`（不重复年份，多集连号支持 `S01E01-E03`）
-/// - 版本顺序：`分辨率 [帧率] [UHD] [画质格式（DV→HDR10+→HDR10→HDRVivid→HDR→HLG / EDR / SDR）] [来源 BluRay] [音轨]`
+/// - 版本顺序：`分辨率 [帧率] [UHD] [画质格式（DV→HDR10+→HDR10→HDRVivid→HDR→HLG / EDR / SDR）] [来源 BluRay] [电影 IMAX 版本] [音轨]`
 public enum StandardNaming {
     private static let b = #"(?<![A-Za-z0-9])"#
     private static let e = #"(?![A-Za-z0-9])"#
@@ -224,9 +224,9 @@ public enum StandardNaming {
             label(separatedBy: " ")
         }
 
-        fileprivate func label(separatedBy separator: String) -> String {
+        fileprivate func label(separatedBy separator: String, imax: String = "") -> String {
             let hdrTokens = hdr.split(separator: " ").map(String.init)
-            return ([resolution, fps, uhd] + hdrTokens + [source, audio])
+            return ([resolution, fps, uhd] + hdrTokens + [source, imax, audio])
                 .filter { !$0.isEmpty }.joined(separator: separator)
         }
 
@@ -535,7 +535,7 @@ public enum StandardNaming {
         return [clean, y, tag].filter { !$0.isEmpty }.joined(separator: sep)
     }
 
-    /// 电影文件名主干：`片名 (年份) {tmdb-ID} - 2160p 24fps UHD DV BluRay TrueHD 7.1 Atmos Extended`
+    /// 电影文件名主干：`片名 (年份) {tmdb-ID} - 2160p 24fps UHD DV BluRay IMAX TrueHD 7.1 Atmos Extended`
     public static func movieFileBase(
         title: String,
         year: String,
@@ -559,12 +559,14 @@ public enum StandardNaming {
         let parsed = parseVersion(fileStem: fileStem, releaseDirName: releaseDirName)
         let versionInfo = effOpts.map { parsed.filteredBy($0) } ?? parsed
         let useCustomSeparator = (fullFileSeparator ?? scopedFullFileSeparator) && sep != " "
-        let version = versionInfo.label(separatedBy: useCustomSeparator ? sep : " ")
-        let editionLabel = (effOpts?.keepExtraInfo ?? true) ? EditionParser.parseEditions(fileStem).displayLabel : "" 
-
-        let edition = !editionLabel.isEmpty && versionInfo.label.localizedCaseInsensitiveContains(editionLabel)
-            ? "" : editionLabel
-        let combinedVersion = [version, edition].filter { !$0.isEmpty }.joined(separator: useCustomSeparator ? sep : " ")
+        let versionSeparator = useCustomSeparator ? sep : " "
+        let editions = (effOpts?.keepExtraInfo ?? true) ? EditionParser.parseEditions(fileStem) : EditionParser.EditionInfo(editions: [])
+        let imax = editions.editions.first { $0 == "IMAX" || $0 == "IMAX Enhanced" }
+        let version = versionInfo.label(separatedBy: versionSeparator, imax: imax ?? "")
+        let otherEditions = EditionParser.EditionInfo(
+            editions: editions.editions.filter { $0 != imax }, threeD: editions.threeD
+        ).displayLabel
+        let combinedVersion = [version, otherEditions].filter { !$0.isEmpty }.joined(separator: versionSeparator)
         return [head, combinedVersion].filter { !$0.isEmpty }.joined(separator: useCustomSeparator ? sep : " - ")
     }
 

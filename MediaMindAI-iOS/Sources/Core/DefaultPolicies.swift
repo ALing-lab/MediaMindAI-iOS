@@ -165,33 +165,33 @@ public struct MediaNamingPrefs: Codable, Hashable, Sendable {
     }
 
     public func previewFolder(isTv: Bool, renameFolders: Bool) -> String {
-        let origFolder = isTv ? "iPartment.5.S05.2160p.HDRVivid" : "The.Wandering.Earth.2019.2160p.UHD.Blu-ray"
+        let origFolder = isTv ? "The.First.Frost.S01.2160p.HDRVivid" : "The.Wandering.Earth.2019.2160p.UHD.Blu-ray"
         guard renameFolders else { return origFolder }
         let title = resolveTitle(
             lang: effectiveFolderLanguage(),
-            zh: isTv ? "爱情公寓5" : "流浪地球",
-            en: isTv ? "iPartment 5" : "The Wandering Earth",
-            orig: isTv ? "iPartment 5" : "The.Wandering.Earth"
+            zh: isTv ? "难哄" : "流浪地球",
+            en: isTv ? "The First Frost" : "The Wandering Earth",
+            orig: isTv ? "The First Frost" : "The.Wandering.Earth"
         )
-        return StandardNaming.folderName(title: title, year: isTv ? "2020" : "2019", tmdbId: isTv ? 68809 : 535167, prefs: self)
+        return StandardNaming.folderName(title: title, year: isTv ? "2025" : "2019", tmdbId: isTv ? 250060 : 535167, prefs: self)
     }
 
     public func previewFile(isTv: Bool, renameFiles: Bool, fullFileSeparator: Bool = true) -> String {
         let origFile = isTv
-            ? "iPartment.5.S05E01.2160p.60fps.HDRVivid.DDP.5.1.mkv"
+            ? "The.First.Frost.S01E01.2160p.60fps.HDRVivid.DDP.5.1.mkv"
             : "The.Wandering.Earth.2019.2160p.24fps.UHD.Blu-ray.TrueHD.7.1.mkv"
         guard renameFiles else { return origFile }
         let (stem, ext) = MediaParser.splitNameExt(origFile)
         let title = resolveTitle(
             lang: fileLanguage,
-            zh: isTv ? "爱情公寓5" : "流浪地球",
-            en: isTv ? "iPartment 5" : "The Wandering Earth",
-            orig: isTv ? "iPartment 5" : "The.Wandering.Earth"
+            zh: isTv ? "难哄" : "流浪地球",
+            en: isTv ? "The First Frost" : "The Wandering Earth",
+            orig: isTv ? "The First Frost" : "The.Wandering.Earth"
         )
         if isTv {
             return StandardNaming.episodeFileBase(
-                title: title, season: 5, episode: 1, tmdbId: 68809,
-                fileStem: stem, options: fileOptions(), year: "2020", fullFileSeparator: fullFileSeparator
+                title: title, season: 1, episode: 1, tmdbId: 250060,
+                fileStem: stem, options: fileOptions(), year: "2025", fullFileSeparator: fullFileSeparator
             ) + ext
         } else {
             return StandardNaming.movieFileBase(

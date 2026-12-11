@@ -104,20 +104,26 @@ public struct TasksTabView: View {
         let pendingChecks = JournalReconciler.pendingTasks(journal: journal.uncertainRows(), wal: ReversibleWalStore.shared.uncertainRecords())
         let availableHeight = max(1, viewportHeight - pickerHeight)
         return ScrollView {
-            LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
-                Section {
-                    InlineSegmentedPager(pages: TaskFilterTab.allCases, selection: $selectedTab,
-                                         initialHeight: availableHeight, motion: taskMotion,
-                                         shortPageViewport: availableHeight) { tab in
-                        taskPageRows(for: tab, pendingChecks: pendingChecks)
+            VStack(spacing: 0) {
+                taskStatusPicker
+                    .background(Color(.systemGroupedBackground))
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pickerHeight = $0 }
+
+                InlineSegmentedPager(pages: TaskFilterTab.allCases, selection: $selectedTab,
+                                     initialHeight: availableHeight, motion: taskMotion,
+                                     shortPageViewport: availableHeight) { tab in
+                    let rows = taskPageRows(for: tab, pendingChecks: pendingChecks)
+                    if AppSettings.shared.hapticsEnabled {
+                        rows
+                    } else {
+                        // The quiet picker commits its selection inside an animation.
+                        rows.fixedSize(horizontal: false, vertical: true)
+                            .frame(minHeight: availableHeight, alignment: .top)
+                            .transaction(value: selectedTab) { $0.animation = nil }
                     }
-                    // Let the outer scroll view own vertical bounce, including over the pager.
-                    .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-                } header: {
-                    taskStatusPicker
-                        .background(Color(.systemGroupedBackground))
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pickerHeight = $0 }
                 }
+                // Let the outer scroll view own vertical bounce, including over the pager.
+                .scrollBounceBehavior(.basedOnSize, axes: .vertical)
             }
         }
         .scrollBounceBehavior(.always, axes: .vertical)

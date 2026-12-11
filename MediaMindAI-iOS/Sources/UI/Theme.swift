@@ -141,23 +141,141 @@ private struct QuietSwitchFace: UIViewRepresentable {
     }
 }
 
+/// Observe horizontal scrubbing on the control itself so UIKit continues tracking the thumb.
+@MainActor
+final class NativeSegmentPan: NSObject, UIGestureRecognizerDelegate {
+    struct Preview {
+        let position: CGFloat
+        let move: (CGFloat) -> Void
+        let finish: () -> Void
+    }
+
+    var preview: Preview?
+    var modelIndex = UISegmentedControl.noSegment
+    private weak var control: UISegmentedControl?
+    private let pan = UIPanGestureRecognizer()
+    private var grabOffset: CGFloat = 0
+    private var generation = 0
+    private var receivedNativeSelection = false
+    private(set) var active = false
+
+    init(control: UISegmentedControl, preview: Preview?) {
+        self.control = control
+        self.preview = preview
+        super.init()
+        pan.addTarget(self, action: #selector(moved(_:)))
+        pan.maximumNumberOfTouches = 1
+        pan.cancelsTouchesInView = false
+        pan.delaysTouchesBegan = false
+        pan.delaysTouchesEnded = false
+        pan.delegate = self
+        control.addGestureRecognizer(pan)
+    }
+
+    func selectionChanged(to index: Int) {
+        receivedNativeSelection = true
+        modelIndex = index
+    }
+
+    func invalidate() {
+        generation += 1
+        preview = nil
+        active = false
+        control = nil
+        pan.removeTarget(self, action: #selector(moved(_:)))
+        pan.view?.removeGestureRecognizer(pan)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard gestureRecognizer.numberOfTouches == 0 else { return false }
+        generation += 1
+        if active {
+            active = false
+            preview?.finish()
+        }
+        // Capture the full touch, including a UIKit action sent before the pan begins.
+        receivedNativeSelection = false
+        return true
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let control, let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
+        let travel = pan.translation(in: control)
+        return control.isEnabled && control.numberOfSegments > 1 && abs(travel.x) > abs(travel.y)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        guard let control, let view = other.view else { return false }
+        return view === control || view.isDescendant(of: control)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+        guard let control, let scroll = other.view as? UIScrollView else { return false }
+        return other === scroll.panGestureRecognizer && control.isDescendant(of: scroll)
+    }
+
+    @objc private func moved(_ pan: UIPanGestureRecognizer) {
+        guard let control, control.bounds.width > 0 else { return }
+        let count = CGFloat(control.numberOfSegments)
+        let rtl = control.effectiveUserInterfaceLayoutDirection == .rightToLeft
+        let point = pan.location(in: control)
+        let units = count / control.bounds.width
+        let index = (rtl ? control.bounds.width - point.x : point.x) * units - 0.5
+        if pan.state == .began {
+            active = true
+            let travel = pan.translation(in: control).x * units * (rtl ? -1 : 1)
+            let offset = (preview?.position ?? CGFloat(modelIndex)) - (index - travel)
+            grabOffset = abs(offset) <= 0.5 ? offset : 0
+        }
+        let position = max(0, min(count - 1, index + grabOffset))
+        switch pan.state {
+        case .began, .changed:
+            preview?.move(position)
+        case .ended, .cancelled:
+            let target = Int(PageTrackGeometry.index(at: point.x, width: control.bounds.width,
+                                                     count: control.numberOfSegments, rightToLeft: rtl).rounded())
+            let releasedInside = pan.state == .ended && control.bounds.contains(point)
+            let ending = generation
+            // UIKit can send valueChanged after the pan's ended action in the same event.
+            DispatchQueue.main.async { [weak self, weak control] in
+                guard let self, let control, self.generation == ending else { return }
+                self.active = false
+                guard control.window != nil, AppSettings.shared.hapticsEnabled else { return }
+                if releasedInside, control.isEnabled, !self.receivedNativeSelection,
+                   target < control.numberOfSegments {
+                    if control.selectedSegmentIndex != target { control.selectedSegmentIndex = target }
+                    if self.modelIndex != target { control.sendActions(for: .valueChanged) }
+                }
+                self.preview?.finish()
+            }
+        default: break
+        }
+    }
+}
+
 /// Handle a committed user selection directly at the native control. Updating
 /// selectedSegmentIndex to follow a page swipe does not send valueChanged.
 struct NativeSegments<Value: Hashable>: UIViewRepresentable {
     let label: String
     @Binding var selection: Value
     let values: [Value]
+    var supportsNativeDrag = false
+    var dragPreview: NativeSegmentPan.Preview? = nil
     let title: (Value) -> String
 
     @MainActor
     final class Coordinator {
         var picker: NativeSegments
         var lastModelIndex: Int?
+        var pan: NativeSegmentPan?
 
         init(_ picker: NativeSegments) { self.picker = picker }
 
         func selected(_ index: Int) {
             guard picker.values.indices.contains(index) else { return }
+            pan?.selectionChanged(to: index)
             let next = picker.values[index]
             guard next != picker.selection else { return }
             AppHaptics.segmentChanged()
@@ -169,6 +287,9 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
 
     func makeUIView(context: Context) -> UISegmentedControl {
         let control = UISegmentedControl(items: values.map(title))
+        if supportsNativeDrag || dragPreview != nil {
+            context.coordinator.pan = NativeSegmentPan(control: control, preview: dragPreview)
+        }
         control.addAction(UIAction { [weak control, coordinator = context.coordinator] _ in
             guard let control else { return }
             coordinator.selected(control.selectedSegmentIndex)
@@ -178,6 +299,7 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
 
     func updateUIView(_ control: UISegmentedControl, context: Context) {
         context.coordinator.picker = self
+        if let dragPreview { context.coordinator.pan?.preview = dragPreview }
         control.accessibilityLabel = label
         control.isEnabled = context.environment.isEnabled
         while control.numberOfSegments > values.count {
@@ -194,10 +316,16 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
         let index = values.firstIndex(of: selection) ?? UISegmentedControl.noSegment
         // A page can redraw on every drag sample. Let UIKit track the pressed
         // thumb until the bound selection actually changes.
-        if !control.isTracking || context.coordinator.lastModelIndex != index {
+        if context.coordinator.pan?.active != true && (!control.isTracking || context.coordinator.lastModelIndex != index) {
             if control.selectedSegmentIndex != index { control.selectedSegmentIndex = index }
         }
         context.coordinator.lastModelIndex = index
+        context.coordinator.pan?.modelIndex = index
+    }
+
+    static func dismantleUIView(_ control: UISegmentedControl, coordinator: Coordinator) {
+        coordinator.pan?.invalidate()
+        coordinator.pan = nil
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UISegmentedControl, context: Context) -> CGSize? {
@@ -210,24 +338,25 @@ struct SettingSegments<Value: Hashable>: View {
     let label: String
     @Binding var selection: Value
     let values: [Value]
-    let tracksLabelWeight: Bool
+    let supportsNativeDrag: Bool
     let title: (Value) -> String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var motion = PageMotion()
 
-    init(_ label: String, selection: Binding<Value>, values: [Value], tracksLabelWeight: Bool = false, title: @escaping (Value) -> String) {
+    init(_ label: String, selection: Binding<Value>, values: [Value], supportsNativeDrag: Bool = false,
+         title: @escaping (Value) -> String) {
         self.label = label
         _selection = selection
         self.values = values
-        self.tracksLabelWeight = tracksLabelWeight
+        self.supportsNativeDrag = supportsNativeDrag
         self.title = title
     }
 
     var body: some View {
         if AppSettings.shared.hapticsEnabled {
-            NativeSegments(label: label, selection: $selection, values: values, title: title)
+            NativeSegments(label: label, selection: $selection, values: values, supportsNativeDrag: supportsNativeDrag, title: title)
         } else {
-            MotionSegments(pages: values, selection: $selection, motion: motion, tracksLabelWeight: tracksLabelWeight, title: title)
+            MotionSegments(pages: values, selection: $selection, motion: motion, title: title)
                 .accessibilityLabel(label)
                 .onReceive(motion.commands) { command in
                     switch command {
@@ -306,6 +435,7 @@ struct QuietSegmentIndicator: View, Animatable {
 final class PageMotion {
     var index: CGFloat?
     var fingerIndex: CGFloat?
+    var pressedIndex: Int?
     var indicatorIndex: CGFloat? { fingerIndex ?? index }
     enum Command { case scrub(CGFloat), snap(Int) }
     let commands = PassthroughSubject<Command, Never>()
@@ -316,6 +446,8 @@ final class PageMotion {
 struct QuietTrackInput: UIViewRepresentable {
     let count: Int
     var scrollable = false
+    var thumbPosition: (() -> CGFloat)? = nil
+    let press: (Int?) -> Void
     let tap: (Int) -> Void
     let move: (CGFloat) -> Void
     let end: (CGFloat) -> Void
@@ -327,12 +459,15 @@ struct QuietTrackInput: UIViewRepresentable {
     final class Surface: UIView, UIGestureRecognizerDelegate {
         var input: QuietTrackInput
         private let pan = UIPanGestureRecognizer()
+        private var holdOrigin = CGPoint.zero
+        private var isScrubbingHold = false
+        private var grabOffset: CGFloat = 0
 
         init(_ input: QuietTrackInput) {
             self.input = input
             super.init(frame: .zero)
             accessibilityElementsHidden = true
-            let hold = UILongPressGestureRecognizer(target: self, action: #selector(track(_:)))
+            let hold = UILongPressGestureRecognizer(target: self, action: #selector(held(_:)))
             hold.minimumPressDuration = 0.20
             hold.allowableMovement = 6
             addGestureRecognizer(hold)
@@ -354,14 +489,74 @@ struct QuietTrackInput: UIViewRepresentable {
                                     rightToLeft: effectiveUserInterfaceLayoutDirection == .rightToLeft)
         }
 
+        private func captureThumb(at x: CGFloat) {
+            grabOffset = 0
+            guard let position = input.thumbPosition?(), bounds.width > 0 else { return }
+            let cellWidth = bounds.width / CGFloat(input.count)
+            let logicalX = effectiveUserInterfaceLayoutDirection == .rightToLeft ? bounds.width - x : x
+            let offset = position - (logicalX / cellWidth - 0.5)
+            if abs(offset) <= 0.5 { grabOffset = offset }
+        }
+
+        private func dragIndex(_ gesture: UIGestureRecognizer) -> CGFloat {
+            guard grabOffset != 0, bounds.width > 0 else { return index(gesture) }
+            let cellWidth = bounds.width / CGFloat(input.count)
+            let rtl = effectiveUserInterfaceLayoutDirection == .rightToLeft
+            let x = gesture.location(in: self).x + grabOffset * cellWidth * (rtl ? -1 : 1)
+            return PageTrackGeometry.index(at: x, width: bounds.width, count: input.count, rightToLeft: rtl)
+        }
+
         @objc private func tapped(_ gesture: UITapGestureRecognizer) {
             input.tap(Int(index(gesture).rounded()))
         }
 
-        @objc private func track(_ gesture: UIGestureRecognizer) {
+        private func pressedIndex(at gesture: UIGestureRecognizer) -> Int? {
+            bounds.contains(gesture.location(in: self)) ? Int(index(gesture).rounded()) : nil
+        }
+
+        @objc private func held(_ gesture: UILongPressGestureRecognizer) {
+            let point = gesture.location(in: self)
             switch gesture.state {
-            case .began, .changed: input.move(index(gesture))
-            case .ended: input.end(index(gesture))
+            case .began:
+                captureThumb(at: point.x)
+                holdOrigin = point
+                isScrubbingHold = false
+                input.press(pressedIndex(at: gesture))
+            case .changed:
+                let dx = abs(point.x - holdOrigin.x)
+                let dy = abs(point.y - holdOrigin.y)
+                if !isScrubbingHold && dx >= 6 && dx > dy {
+                    isScrubbingHold = true
+                    input.press(nil)
+                }
+                if isScrubbingHold {
+                    input.move(dragIndex(gesture))
+                } else {
+                    input.press(pressedIndex(at: gesture))
+                }
+            case .ended:
+                input.press(nil)
+                if isScrubbingHold {
+                    input.end(dragIndex(gesture))
+                } else if let target = pressedIndex(at: gesture) {
+                    input.tap(target)
+                }
+                isScrubbingHold = false
+            case .cancelled:
+                input.press(nil)
+                if isScrubbingHold { input.cancel() }
+                isScrubbingHold = false
+            default: break
+            }
+        }
+
+        @objc private func track(_ gesture: UIPanGestureRecognizer) {
+            switch gesture.state {
+            case .began:
+                captureThumb(at: gesture.location(in: self).x - gesture.translation(in: self).x)
+                input.move(dragIndex(gesture))
+            case .changed: input.move(dragIndex(gesture))
+            case .ended: input.end(dragIndex(gesture))
             case .cancelled: input.cancel()
             default: break
             }
@@ -406,11 +601,16 @@ struct PageTrackDrag: ViewModifier {
     func body(content: Content) -> some View {
         if !AppSettings.shared.hapticsEnabled && count > 1 {
             content.overlay {
-                QuietTrackInput(count: count, scrollable: scrollable, tap: tap, move: scrub, end: finish,
+                QuietTrackInput(count: count, scrollable: scrollable,
+                                press: { motion.pressedIndex = $0 },
+                                tap: tap, move: scrub, end: finish,
                                 cancel: { finish(at: CGFloat(selectedIndex)) })
                     .accessibilityHidden(true)
             }
-            .onDisappear { finish(at: CGFloat(selectedIndex)) }
+            .onDisappear {
+                motion.pressedIndex = nil
+                finish(at: CGFloat(selectedIndex))
+            }
         } else {
             normalTrack(content)
         }
@@ -465,13 +665,12 @@ struct MotionSegments<Page: Hashable>: View {
     let motion: PageMotion
     var tint: Color? = nil
     let nativeLabel: String?
-    let tracksLabelWeight: Bool
     let scrollableTrack: Bool
     let title: (Page) -> String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var direction
 
-    init(pages: [Page], selection: Binding<Page>, motion: PageMotion, nativeLabel: String? = nil, tint: Color? = nil, scrollableTrack: Bool = false, tracksLabelWeight: Bool = false,
+    init(pages: [Page], selection: Binding<Page>, motion: PageMotion, nativeLabel: String? = nil, tint: Color? = nil, scrollableTrack: Bool = false,
          title: @escaping (Page) -> String) {
         self.pages = pages
         self._selection = selection
@@ -479,7 +678,6 @@ struct MotionSegments<Page: Hashable>: View {
         self.nativeLabel = nativeLabel
         self.tint = tint
         self.scrollableTrack = scrollableTrack
-        self.tracksLabelWeight = tracksLabelWeight
         self.title = title
     }
 
@@ -495,22 +693,16 @@ struct MotionSegments<Page: Hashable>: View {
         motion.indicatorIndex ?? CGFloat(pages.firstIndex(of: selection) ?? 0)
     }
 
-    @ViewBuilder private func segmentTitle(_ page: Page) -> some View {
-        let text = Text(title(page))
-        if tracksLabelWeight, let index = pages.firstIndex(of: page) {
-            text.modifier(SegmentLabelWeight(position: indicatorPosition, index: index))
-        } else {
-            text.font(.subheadline.weight(selection == page ? .semibold : .regular))
-        }
-    }
-
     private var track: some View {
         HStack(spacing: 0) {
-            ForEach(pages, id: \.self) { page in
+            ForEach(Array(pages.enumerated()), id: \.element) { index, page in
                 Button {
                     select(page)
                 } label: {
-                    segmentTitle(page)
+                    Text(title(page))
+                        .modifier(SegmentLabelWeight(position: indicatorPosition, index: index,
+                                                     pressedIndex: motion.pressedIndex, highlightsTintedTitle: tint != nil))
+                        .font(.subheadline.weight(selection == page ? .semibold : .regular))
                         .lineLimit(1).minimumScaleFactor(0.75)
                         .frame(maxWidth: .infinity, minHeight: 32)
                         .contentShape(Rectangle())
@@ -550,10 +742,40 @@ struct MotionSegments<Page: Hashable>: View {
     }
 }
 
+/// Underlines and individual tab buttons have a discrete selection rather than a moving thumb.
+struct DiscreteSegmentTitle: ViewModifier {
+    let selected: Bool
+    var style: Font = .subheadline
+
+    func body(content: Content) -> some View {
+        if AppSettings.shared.hapticsEnabled {
+            content
+        } else {
+            content
+                .font(style.weight(selected ? .semibold : .regular))
+                .transaction { $0.animation = nil }
+        }
+    }
+}
+
 /// Resolve the weight from the same interpolated position as the thumb, including during taps.
 struct SegmentLabelWeight: AnimatableModifier {
     var position: CGFloat
     let index: Int
+    let pressedIndex: Int?
+
+    let highlightsTintedTitle: Bool
+    let pointSize: CGFloat?
+    @ScaledMetric(relativeTo: .subheadline) private var defaultSize: CGFloat = 15
+    @Environment(\.legibilityWeight) private var legibilityWeight
+
+    init(position: CGFloat, index: Int, pressedIndex: Int?, pointSize: CGFloat? = nil, highlightsTintedTitle: Bool = false) {
+        self.position = position
+        self.index = index
+        self.pressedIndex = pressedIndex
+        self.highlightsTintedTitle = highlightsTintedTitle
+        self.pointSize = pointSize
+    }
 
     var animatableData: CGFloat {
         get { position }
@@ -561,9 +783,23 @@ struct SegmentLabelWeight: AnimatableModifier {
     }
 
     func body(content: Content) -> some View {
-        content
-            .font(.subheadline.weight(Int(position.rounded()) == index ? .semibold : .regular))
-            .transaction { $0.animation = nil }
+        if AppSettings.shared.hapticsEnabled {
+            content
+        } else {
+            let coverage = max(0, 1 - abs(position - CGFloat(index)))
+            let normal: UIFont.Weight = legibilityWeight == .bold ? .medium : .regular
+            let selected: UIFont.Weight = legibilityWeight == .bold ? .bold : .semibold
+            let weight = UIFont.Weight(rawValue: normal.rawValue + coverage * (selected.rawValue - normal.rawValue))
+            let font = UIFont.systemFont(ofSize: pointSize ?? defaultSize, weight: weight)
+            let label = content.font(Font(font))
+                .opacity(pressedIndex == index ? 0.45 : 1)
+                .transaction { $0.animation = nil }
+            if highlightsTintedTitle {
+                label.foregroundStyle(Int(position.rounded()) == index ? Color.white : Color.primary)
+            } else {
+                label
+            }
+        }
     }
 }
 

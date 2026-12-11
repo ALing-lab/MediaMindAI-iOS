@@ -1,4 +1,5 @@
 import SwiftUI
+import Observation
 import UIKit
 
 /// 全局默认策略分类（1:1 复刻 Android `DefaultPolicyScreen` 三大类：整理策略 / 刮削策略 / 剧集策略）。
@@ -30,6 +31,7 @@ public struct DefaultPolicyScreen: View {
     @State private var categoryMotion = PageMotion()
     @State private var category: PolicyCategory
     @State private var organizeIsTv: Bool = false
+    @State private var namingPreferencesAreTV = false
     @State private var scrapeIsTv: Bool = true
     @State private var archiveAccountId: String?
     @Environment(\.openCloudDirectory) private var openCloudDirectory
@@ -67,10 +69,6 @@ public struct DefaultPolicyScreen: View {
 
     private var currentPolicies: DefaultPolicies { settings.policies }
     private var policiesBinding: Binding<DefaultPolicies> { $settings.policies }
-
-    private var activeNamingBinding: Binding<MediaNamingPrefs> {
-        organizeIsTv ? policiesBinding.tvNaming : policiesBinding.movieNaming
-    }
 
     public var body: some View {
         VStack(spacing: 0) {
@@ -140,21 +138,20 @@ public struct DefaultPolicyScreen: View {
         }
 
         Section("实时命名预览") {
-            PolicyMediaPager(isTV: $organizeIsTv, tvFirst: false) { isTv in
+            PolicyMediaPager(isTV: $organizeIsTv, tvFirst: false, namingPreferences: $namingPreferencesAreTV) { isTv in
                 let prefs = isTv ? currentPolicies.tvNaming : currentPolicies.movieNaming
+                let posterAsset = isTv ? "NamingPreviewFirstFrost" : "NamingPreviewWanderingEarth"
                 VStack(spacing: 12) {
                     NamingPreviewShowcaseCard(
                         categoryLabel: (isTv ? "剧集" : "电影") + "文件夹命名示例",
-                        posterLetter: isTv ? "爱" : "流",
-                        posterPath: isTv ? "/65VjxRnfqguutyL7LdOEQ3UcCUF.jpg" : "/tXuQCgx69DxVgeTsU0TkruR3i9O.jpg",
+                        posterAsset: posterAsset,
                         before: prefs.previewFolder(isTv: isTv, renameFolders: false),
                         after: prefs.previewFolder(isTv: isTv, renameFolders: currentPolicies.renameFolders),
                         isFolder: true
                     )
                     NamingPreviewShowcaseCard(
                         categoryLabel: (isTv ? "剧集" : "电影") + "文件命名示例",
-                        posterLetter: isTv ? "爱" : "流",
-                        posterPath: isTv ? "/65VjxRnfqguutyL7LdOEQ3UcCUF.jpg" : "/tXuQCgx69DxVgeTsU0TkruR3i9O.jpg",
+                        posterAsset: posterAsset,
                         before: prefs.previewFile(isTv: isTv, renameFiles: false),
                         after: prefs.previewFile(isTv: isTv, renameFiles: currentPolicies.renameFiles, fullFileSeparator: true),
                         isFolder: false
@@ -164,47 +161,8 @@ public struct DefaultPolicyScreen: View {
             .listRowInsets(EdgeInsets())
         }
 
-        if currentPolicies.renameFiles {
-            Section(organizeIsTv ? "剧集文件名偏好" : "电影文件名偏好") {
-                Toggle("TMDB 标签", isOn: activeNamingBinding.fileTmdbEnabled)
-                if activeNamingBinding.wrappedValue.fileTmdbEnabled {
-                    OptionSheetPickerRow("TMDB 标签样式", selection: activeNamingBinding.fileTmdbStyle, options: tmdbStyles)
-                }
-                OptionSheetPickerRow("文件名分隔符", selection: activeNamingBinding.fileSeparator, options: separators)
-                Toggle("文件名年份", isOn: activeNamingBinding.fileYearEnabled)
-                if activeNamingBinding.wrappedValue.fileYearEnabled {
-                    OptionSheetPickerRow("年份样式", selection: activeNamingBinding.fileYearStyle, options: yearStyles)
-                }
-                OptionSheetPickerRow("文件名语言偏好", selection: activeNamingBinding.fileLanguage, options: langOptions)
-                Toggle("保留附加信息", isOn: activeNamingBinding.keepExtraInfo)
-                if activeNamingBinding.wrappedValue.keepExtraInfo {
-                    Toggle("分辨率（如 2160p、1080p）", isOn: activeNamingBinding.keepResolution)
-                    Toggle("帧率（如 60fps、120fps）", isOn: activeNamingBinding.keepFps)
-                    Toggle("动态范围（HDR / DV / SDR）", isOn: activeNamingBinding.keepQuality)
-                    if activeNamingBinding.wrappedValue.keepQuality {
-                        Toggle("缺失动态范围时默认补 SDR", isOn: activeNamingBinding.defaultSdrWhenMissing)
-                    }
-                    Toggle("音轨（如 TrueHD 7.1、Atmos）", isOn: activeNamingBinding.keepAudio)
-                }
-            }
-        }
-
-        if currentPolicies.renameFolders {
-            Section(organizeIsTv ? "剧集文件夹命名偏好" : "电影文件夹命名偏好") {
-                Toggle("与文件名保持一致", isOn: activeNamingBinding.folderMatchFileName)
-                Toggle("TMDB 标签", isOn: activeNamingBinding.folderTmdbEnabled)
-                if activeNamingBinding.wrappedValue.folderTmdbEnabled {
-                    OptionSheetPickerRow("TMDB 标签样式", selection: activeNamingBinding.folderTmdbStyle, options: tmdbStyles)
-                }
-                OptionSheetPickerRow("文件夹分隔符", selection: activeNamingBinding.folderSeparator, options: separators)
-                Toggle("文件夹年份", isOn: activeNamingBinding.folderYearEnabled)
-                if activeNamingBinding.wrappedValue.folderYearEnabled {
-                    OptionSheetPickerRow("年份样式", selection: activeNamingBinding.folderYearStyle, options: yearStyles)
-                }
-                if !activeNamingBinding.wrappedValue.folderMatchFileName {
-                    OptionSheetPickerRow("文件夹语言偏好", selection: activeNamingBinding.folderLanguage, options: langOptions)
-                }
-            }
+        NamingPreferenceSections(isTV: $namingPreferencesAreTV) { isTV in
+            namingPreferences(isTV: isTV)
         }
 
         let accountStore = AccountStore.shared
@@ -269,6 +227,53 @@ public struct DefaultPolicyScreen: View {
         }
     }
 
+    @ViewBuilder
+    private func namingPreferences(isTV: Bool) -> some View {
+        let activeNamingBinding = isTV ? policiesBinding.tvNaming : policiesBinding.movieNaming
+        if currentPolicies.renameFiles {
+            Section(isTV ? "剧集文件名偏好" : "电影文件名偏好") {
+                Toggle("TMDB 标签", isOn: activeNamingBinding.fileTmdbEnabled)
+                if activeNamingBinding.wrappedValue.fileTmdbEnabled {
+                    OptionSheetPickerRow("TMDB 标签样式", selection: activeNamingBinding.fileTmdbStyle, options: tmdbStyles)
+                }
+                OptionSheetPickerRow("文件名分隔符", selection: activeNamingBinding.fileSeparator, options: separators)
+                Toggle("文件名年份", isOn: activeNamingBinding.fileYearEnabled)
+                if activeNamingBinding.wrappedValue.fileYearEnabled {
+                    OptionSheetPickerRow("年份样式", selection: activeNamingBinding.fileYearStyle, options: yearStyles)
+                }
+                OptionSheetPickerRow("文件名语言偏好", selection: activeNamingBinding.fileLanguage, options: langOptions)
+                Toggle("保留附加信息", isOn: activeNamingBinding.keepExtraInfo)
+                if activeNamingBinding.wrappedValue.keepExtraInfo {
+                    Toggle("分辨率（如 2160p、1080p）", isOn: activeNamingBinding.keepResolution)
+                    Toggle("帧率（如 60fps、120fps）", isOn: activeNamingBinding.keepFps)
+                    Toggle("动态范围（HDR / DV / SDR）", isOn: activeNamingBinding.keepQuality)
+                    if activeNamingBinding.wrappedValue.keepQuality {
+                        Toggle("缺失动态范围时默认补 SDR", isOn: activeNamingBinding.defaultSdrWhenMissing)
+                    }
+                    Toggle("音轨（如 TrueHD 7.1、Atmos）", isOn: activeNamingBinding.keepAudio)
+                }
+            }
+        }
+
+        if currentPolicies.renameFolders {
+            Section(isTV ? "剧集文件夹命名偏好" : "电影文件夹命名偏好") {
+                Toggle("与文件名保持一致", isOn: activeNamingBinding.folderMatchFileName)
+                Toggle("TMDB 标签", isOn: activeNamingBinding.folderTmdbEnabled)
+                if activeNamingBinding.wrappedValue.folderTmdbEnabled {
+                    OptionSheetPickerRow("TMDB 标签样式", selection: activeNamingBinding.folderTmdbStyle, options: tmdbStyles)
+                }
+                OptionSheetPickerRow("文件夹分隔符", selection: activeNamingBinding.folderSeparator, options: separators)
+                Toggle("文件夹年份", isOn: activeNamingBinding.folderYearEnabled)
+                if activeNamingBinding.wrappedValue.folderYearEnabled {
+                    OptionSheetPickerRow("年份样式", selection: activeNamingBinding.folderYearStyle, options: yearStyles)
+                }
+                if !activeNamingBinding.wrappedValue.folderMatchFileName {
+                    OptionSheetPickerRow("文件夹语言偏好", selection: activeNamingBinding.folderLanguage, options: langOptions)
+                }
+            }
+        }
+    }
+
     // MARK: - 2. 刮削策略（模式 + 清晰度 + 电影/剧集/季/集素材 + NFO 字段）
 
     @ViewBuilder
@@ -276,7 +281,7 @@ public struct DefaultPolicyScreen: View {
         Section {
             Toggle("启用海报与 NFO 刮削", isOn: policiesBinding.scrapeEnabled)
             if currentPolicies.scrapeEnabled {
-                SettingSegments("刮削模式", selection: policiesBinding.fullScrape, values: [false, true], tracksLabelWeight: true) { $0 ? "完整刮削" : "只刮削缺失文件" }
+                SettingSegments("刮削模式", selection: policiesBinding.fullScrape, values: [false, true], supportsNativeDrag: true) { $0 ? "完整刮削" : "只刮削缺失文件" }
             }
         } header: {
             Text("刮削文件策略")
@@ -325,6 +330,12 @@ public struct DefaultPolicyScreen: View {
                         }
                     }
                 }
+                // The hosting cell can briefly propose its previous height while resizing.
+                // Keep the header and the first card at their intrinsic height and top edge.
+                .fixedSize(horizontal: false, vertical: !settings.hapticsEnabled)
+                .frame(maxHeight: settings.hapticsEnabled ? nil : .infinity, alignment: .top)
+                // Include the gaps between material cards in the outer pager's swipe area.
+                .contentShape(.interaction, Rectangle())
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
@@ -658,11 +669,10 @@ extension PlanGroup {
     }
 }
 
-/// 1:1 复刻 Android `NamingPreviewShowcaseCard`：深蓝灰卡片 + 右上角示例标签 + 左侧海报占位 + 灰色「优化前」/橙色「优化后」。
+/// 本地海报旁显示原名称和按当前规则生成的名称。
 private struct NamingPreviewShowcaseCard: View {
     let categoryLabel: String
-    let posterLetter: String
-    let posterPath: String
+    let posterAsset: String
     let before: String
     let after: String
     let isFolder: Bool
@@ -681,54 +691,38 @@ private struct NamingPreviewShowcaseCard: View {
             }
 
             HStack(alignment: .center, spacing: 12) {
-                ZStack {
-                    LinearGradient(
-                        colors: [Color(red: 0.18, green: 0.23, blue: 0.32), Color(red: 0.08, green: 0.09, blue: 0.11)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    Text(posterLetter)
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(.white)
-                    if let url = AppSettings.shared.imageUrl(path: posterPath, size: "w342") {
-                        TmdbImageView(url: url, allowRetry: false, hidePlaceholderOnFailure: true)
-                    }
-                }
-                .frame(width: 52, height: 70)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                Image(posterAsset)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 52)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .top, spacing: 6) {
-                        Text("优化前：")
-                            .font(.caption)
-                            .foregroundStyle(Color(red: 0.60, green: 0.63, blue: 0.69))
-                        Image(systemName: isFolder ? "folder.fill" : "doc.fill")
-                            .font(.caption)
-                            .foregroundStyle(Color(red: 0.79, green: 0.80, blue: 0.83))
-                        Text(before)
-                            .font(.caption)
-                            .foregroundStyle(Color(red: 0.79, green: 0.80, blue: 0.83))
-                            .lineLimit(2)
-                    }
-
-                    HStack(alignment: .top, spacing: 6) {
-                        Text("优化后：")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color(red: 1.0, green: 0.55, blue: 0.22))
-                        Image(systemName: isFolder ? "folder.fill" : "doc.fill")
-                            .font(.caption)
-                            .foregroundStyle(Color(red: 1.0, green: 0.69, blue: 0.13))
-                        Text(after)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(Color(red: 1.0, green: 0.55, blue: 0.22))
-                            .lineLimit(2)
-                    }
+                    nameRow(before, renamed: false)
+                    nameRow(after, renamed: true)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(14)
         .background(Color(red: 0.12, green: 0.14, blue: 0.18))
         .clipShape(RoundedRectangle(cornerRadius: 18))
+    }
+
+    private func nameRow(_ name: String, renamed: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: isFolder ? "folder.fill" : "doc.fill")
+            Text(verbatim: name)
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.caption.weight(renamed ? .medium : .regular))
+        .foregroundStyle(renamed ? Color(red: 1.0, green: 0.55, blue: 0.22)
+                                 : Color(red: 0.79, green: 0.80, blue: 0.83))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(renamed ? Text("命名结果") : Text("原名称"))
+        .accessibilityValue(Text(verbatim: name))
     }
 }
 
@@ -835,31 +829,41 @@ public struct NfoFieldsSheet: View {
     }
 }
 
+/// Observe the midpoint selection in the dependent form sections, outside the preview row.
+private struct NamingPreferenceSections<Sections: View>: View {
+    @Binding var isTV: Bool
+    @ViewBuilder let sections: (Bool) -> Sections
+
+    var body: some View { sections(isTV) }
+}
+
 /// Shares segment tracking and gesture routing between naming previews and material cards.
 private struct PolicyMediaPager<Header: View, Page: View>: View {
     @Binding var isTV: Bool
     let tvFirst: Bool
+    let namingPreferences: Binding<Bool>?
     @ViewBuilder let header: () -> Header
     @ViewBuilder let page: (Bool) -> Page
     @Environment(\.layoutDirection) private var direction
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var card
     @State private var trackFrame = CGRect.zero
-    @State private var dragProgress: CGFloat?
+    @State private var movement = MediaPageMovement()
+    @State private var pressedIndex: Int?
     @State private var dragOrigin: Bool?
     @State private var heldThumb: CGFloat?
-    @State private var pendingThumbRelease: UUID?
 
-    init(isTV: Binding<Bool>, tvFirst: Bool, @ViewBuilder header: @escaping () -> Header,
+    init(isTV: Binding<Bool>, tvFirst: Bool, namingPreferences: Binding<Bool>? = nil, @ViewBuilder header: @escaping () -> Header,
          @ViewBuilder page: @escaping (Bool) -> Page) {
         _isTV = isTV
         self.tvFirst = tvFirst
+        self.namingPreferences = namingPreferences
         self.header = header
         self.page = page
     }
 
-    init(isTV: Binding<Bool>, tvFirst: Bool, @ViewBuilder page: @escaping (Bool) -> Page) where Header == EmptyView {
-        self.init(isTV: isTV, tvFirst: tvFirst, header: { EmptyView() }, page: page)
+    init(isTV: Binding<Bool>, tvFirst: Bool, namingPreferences: Binding<Bool>, @ViewBuilder page: @escaping (Bool) -> Page) where Header == EmptyView {
+        self.init(isTV: isTV, tvFirst: tvFirst, namingPreferences: namingPreferences, header: { EmptyView() }, page: page)
     }
 
     private var hasMaterialCards: Bool { Header.self != EmptyView.self }
@@ -867,7 +871,7 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
     private var pageOrder: [Bool] { [tvFirst, !tvFirst] }
     private func index(for tv: Bool) -> CGFloat { tv == tvFirst ? 0 : 1 }
     private func tv(at position: CGFloat) -> Bool { position < 0.5 ? tvFirst : !tvFirst }
-    private var progress: CGFloat { dragProgress ?? index(for: isTV) }
+    private var progress: CGFloat { movement.position ?? index(for: isTV) }
 
     var body: some View {
         VStack(spacing: hasMaterialCards ? 16 : 12) {
@@ -875,62 +879,57 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
                 VStack(alignment: .leading, spacing: 10) {
                     header()
                     Divider().padding(.horizontal, 20)
-                    trackedControl(at: progress).padding(.horizontal, 20)
+                    typeControl(at: progress).padding(.horizontal, 20)
                 }
                 .padding(.vertical, 12)
+                .fixedSize(horizontal: false, vertical: !usesNativeControl)
                 .background(Color(uiColor: .secondarySystemGroupedBackground),
                             in: RoundedRectangle(cornerRadius: 18))
 
-                let position = reduceMotion ? index(for: isTV) : progress
-                MaterialPageLayout(progress: position) {
-                    materialPage(tvFirst, position: position)
-                    materialPage(!tvFirst, position: position)
+                // Interactive opacity follows the finger. The quiet track commits the Form
+                // row's height once, so it never competes with a self-sizing pass during a drag.
+                let heightPosition = usesNativeControl ? progress : index(for: isTV)
+                MaterialPageLayout(progress: heightPosition) {
+                    materialPage(tvFirst, position: progress)
+                    materialPage(!tvFirst, position: progress)
                 }
                 .clipped()
             } else {
-                let position = reduceMotion ? index(for: isTV) : progress
-                trackedControl(at: heldThumb ?? position)
+                trackedControl(at: heldThumb ?? progress)
                 Divider()
-                previewPages(at: position)
+                previewPages(at: progress)
             }
         }
         .padding(.horizontal, hasMaterialCards ? 0 : 16)
         .padding(.vertical, hasMaterialCards ? 0 : 12)
         .coordinateSpace(name: card)
-        .onDisappear {
-            heldThumb = nil
-            pendingThumbRelease = nil
-            dragProgress = nil
-            dragOrigin = nil
-        }
+        .onChange(of: usesNativeControl) { _, _ in resetInteraction() }
+        .onDisappear { resetInteraction() }
         .background {
-            PolicyMediaCardPan(materialTrack: hasMaterialCards ? trackFrame : nil,
-                               excludedTrack: usesNativeControl ? .null : trackFrame) { start, location, velocity, state in
-                guard trackFrame.width > 0 else { return }
-                let rtl = direction == .rightToLeft
-                let onTrack = trackFrame.contains(start)
-                let position: CGFloat
-                if onTrack {
-                    position = PageTrackGeometry.index(at: location.x - trackFrame.minX,
-                                                       width: trackFrame.width, count: 2, rightToLeft: rtl)
-                } else {
-                    let travel = location.x - start.x + (state == .ended ? velocity * 0.12 : 0)
-                    position = index(for: dragOrigin ?? isTV) + travel * (rtl ? 1 : -1) / trackFrame.width
-                }
-                switch state {
-                case .began, .changed:
-                    track(position, fromCard: !onTrack)
-                case .ended:
-                    if onTrack && usesNativeControl {
-                        // UIKit commits the selection and its haptic via valueChanged.
-                        applySelection(isTV)
-                    } else {
-                        settle(onTV: tv(at: position), fromCard: !onTrack)
+            if !hasMaterialCards {
+                PolicyMediaCardPan(trackFrame: trackFrame, rtl: direction == .rightToLeft, visiblePosition: { progress }) { position, state in
+                    switch state {
+                    case .began, .changed:
+                        track(position, fromCard: true)
+                    case .ended:
+                        settle(onTV: tv(at: position), fromCard: true)
+                    case .cancelled, .failed:
+                        applySelection(dragOrigin ?? isTV)
+                    default:
+                        break
                     }
-                default:
-                    applySelection(dragOrigin ?? isTV)
                 }
             }
+        }
+    }
+
+    private func resetInteraction() {
+        pressedIndex = nil
+        heldThumb = nil
+        movement.reset()
+        dragOrigin = nil
+        if let namingPreferences, namingPreferences.wrappedValue != isTV {
+            namingPreferences.wrappedValue = isTV
         }
     }
 
@@ -945,7 +944,7 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
             .opacity(Double(1 - abs(distance)))
-            .allowsHitTesting(tv == isTV && dragProgress == nil)
+            .allowsHitTesting(tv == isTV && movement.position == nil)
             .accessibilityHidden(tv != isTV)
     }
 
@@ -956,20 +955,31 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
                 VStack(spacing: 0) { page(tv) }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
-                    .modifier(PreviewPageOffset(distance: distance))
-                    .allowsHitTesting(tv == isTV && dragProgress == nil)
+                    .modifier(PreviewPageOffset(distance: reduceMotion ? 0 : distance))
+                    .opacity(reduceMotion ? Double(1 - abs(distance)) : 1)
+                    .allowsHitTesting(false)
                     .accessibilityHidden(tv != isTV)
             }
         }
         .clipped()
+        .contentShape(Rectangle())
     }
 
     private var usesNativeControl: Bool { AppSettings.shared.hapticsEnabled }
 
     @ViewBuilder private func typeControl(at position: CGFloat) -> some View {
         if usesNativeControl {
-            NativeSegments(label: "媒体类型", selection: Binding(get: { heldThumb.map { tv(at: $0) } ?? isTV }, set: applySelection),
-                           values: pageOrder) { $0 ? "剧集" : "电影" }
+            NativeSegments(label: "媒体类型", selection: Binding(get: { heldThumb.map { tv(at: $0) } ?? isTV }, set: { value in
+                if dragOrigin != nil && heldThumb == nil {
+                    // Keep the interactive preview until the native pan ends, whichever callback arrives first.
+                    isTV = value
+                    showNamingPreferences(for: value)
+                } else {
+                    applySelection(value)
+                }
+            }), values: pageOrder,
+                           dragPreview: .init(position: progress, move: { track($0) },
+                                              finish: { applySelection(isTV) })) { $0 ? "剧集" : "电影" }
         } else {
             HStack(spacing: 0) {
                 ForEach(pageOrder, id: \.self) { tv in
@@ -977,7 +987,7 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
                         settle(onTV: tv)
                     } label: {
                         Text(tv ? "剧集" : "电影")
-                            .modifier(SegmentLabelWeight(position: position, index: Int(index(for: tv))))
+                            .modifier(SegmentLabelWeight(position: position, index: Int(index(for: tv)), pressedIndex: pressedIndex))
                             .lineLimit(1).minimumScaleFactor(0.75)
                             .foregroundStyle(.primary)
                             .frame(maxWidth: .infinity, minHeight: 32)
@@ -994,32 +1004,37 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
             }
             .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
             .overlay {
-                QuietTrackInput(count: 2, tap: { settle(onTV: pageOrder[$0]) }, move: { track($0) },
+                QuietTrackInput(count: 2, thumbPosition: { progress },
+                                press: { pressedIndex = $0 }, tap: { settle(onTV: pageOrder[$0]) }, move: { track($0) },
                                 end: { settle(onTV: tv(at: $0)) }, cancel: { applySelection(dragOrigin ?? isTV) })
                     .accessibilityHidden(true)
+                    .onDisappear { pressedIndex = nil }
             }
         }
     }
 
     private func track(_ position: CGFloat, fromCard: Bool = false) {
         let next = min(1, max(0, position))
-        guard dragProgress != next else { return }
+        guard dragOrigin == nil || movement.position != next else { return }
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            pendingThumbRelease = nil
             if fromCard && !hasMaterialCards && AppSettings.shared.hapticsEnabled && !reduceMotion {
                 if heldThumb == nil { heldThumb = index(for: isTV) }
             } else {
                 heldThumb = nil
             }
             if dragOrigin == nil { dragOrigin = isTV }
-            dragProgress = next
-            // Keep the preferences on the dominant preview while the finger is down.
-            if !hasMaterialCards && (fromCard || !usesNativeControl) {
-                let visibleTV = tv(at: next)
-                if isTV != visibleTV { isTV = visibleTV }
-            }
+            movement.track(next)
+        }
+        // Give the Form its own insertion/removal transaction when the dominant page changes.
+        showNamingPreferences(for: tv(at: next))
+    }
+
+    private func showNamingPreferences(for tv: Bool) {
+        guard let namingPreferences, namingPreferences.wrappedValue != tv else { return }
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) {
+            namingPreferences.wrappedValue = tv
         }
     }
 
@@ -1030,30 +1045,84 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
             return
         }
 
-        // A content swipe settles the page first. A new gesture supersedes this handoff.
-        let release = UUID()
-        pendingThumbRelease = release
-        withAnimation(.smooth(duration: 0.28), completionCriteria: .logicallyComplete) {
-            finishDrag(onTV: tv)
-        } completion: {
-            guard pendingThumbRelease == release else { return }
-            pendingThumbRelease = nil
+        finishDrag(onTV: tv) {
             withAnimation(.smooth(duration: 0.20)) { heldThumb = nil }
         }
     }
 
     private func applySelection(_ tv: Bool) {
-        pendingThumbRelease = nil
-        withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) {
-            heldThumb = nil
-            finishDrag(onTV: tv)
+        heldThumb = nil
+        finishDrag(onTV: tv)
+    }
+
+    private func finishDrag(onTV tv: Bool, completion: (() -> Void)? = nil) {
+        let start = progress
+        dragOrigin = nil
+        if hasMaterialCards && !usesNativeControl && !reduceMotion && isTV != tv {
+            withAnimation(.smooth(duration: 0.28)) { isTV = tv }
+        } else {
+            isTV = tv
+        }
+        movement.settle(from: start, to: index(for: tv), animated: !reduceMotion, completion: completion)
+        showNamingPreferences(for: tv)
+    }
+}
+
+/// The Form may replace the animation transaction when the preference rows change.
+/// Keep a single displayed fraction for the thumb and both preview cards through release.
+@MainActor
+@Observable
+private final class MediaPageMovement {
+    private(set) var position: CGFloat?
+    @ObservationIgnored private var link: CADisplayLink?
+    @ObservationIgnored private var startTime: CFTimeInterval = 0
+    @ObservationIgnored private var start: CGFloat = 0
+    @ObservationIgnored private var target: CGFloat = 0
+    @ObservationIgnored private var completion: (() -> Void)?
+
+    func track(_ value: CGFloat) {
+        stop()
+        position = value
+    }
+
+    func settle(from value: CGFloat, to target: CGFloat, animated: Bool, completion: (() -> Void)?) {
+        stop()
+        guard animated, abs(value - target) > 0.001 else {
+            position = nil
+            completion?()
+            return
+        }
+        position = value
+        start = value
+        self.target = target
+        self.completion = completion
+        startTime = CACurrentMediaTime()
+        let link = CADisplayLink(target: self, selector: #selector(advance(_:)))
+        self.link = link
+        link.add(to: .main, forMode: .common)
+    }
+
+    @objc private func advance(_ link: CADisplayLink) {
+        let t = CGFloat(min(1, max(0, (link.targetTimestamp - startTime) / 0.28)))
+        if t == 1 {
+            let finished = completion
+            reset()
+            finished?()
+        } else {
+            let remaining = 1 - t
+            position = target + (start - target) * remaining * remaining * remaining
         }
     }
 
-    private func finishDrag(onTV tv: Bool) {
-        dragProgress = nil
-        dragOrigin = nil
-        isTV = tv
+    func reset() {
+        stop()
+        position = nil
+    }
+
+    private func stop() {
+        link?.invalidate()
+        link = nil
+        completion = nil
     }
 }
 
@@ -1073,11 +1142,7 @@ private struct PreviewPageOffset: GeometryEffect {
 /// Size the form row from both pages at the current width. Keep their top edges
 /// aligned as the season and episode cards enter or leave the available space.
 private struct MaterialPageLayout: Layout {
-    var progress: CGFloat
-    var animatableData: CGFloat {
-        get { progress }
-        set { progress = newValue }
-    }
+    let progress: CGFloat
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         guard let first = subviews.first, let last = subviews.last else { return .zero }
@@ -1100,34 +1165,26 @@ private struct MaterialPageLayout: Layout {
 /// The form gets vertical pans. Its ancestor policy pager waits for a horizontal
 /// pan that began inside this card, including an outward swipe on the end page.
 private struct PolicyMediaCardPan: UIViewRepresentable {
-    typealias Handler = (CGPoint, CGPoint, CGFloat, UIGestureRecognizer.State) -> Void
-    var materialTrack: CGRect?
-    var excludedTrack: CGRect
+    typealias Handler = (CGFloat, UIGestureRecognizer.State) -> Void
+    let trackFrame: CGRect
+    let rtl: Bool
+    let visiblePosition: () -> CGFloat
     let update: Handler
 
     func makeUIView(context: Context) -> Marker {
         let marker = Marker()
         marker.isUserInteractionEnabled = false
-        marker.excludedTrack = excludedTrack
-        marker.materialTrack = materialTrack
-        marker.update = update
         return marker
     }
 
-    func updateUIView(_ marker: Marker, context: Context) {
-        marker.excludedTrack = excludedTrack
-        marker.materialTrack = materialTrack
-        marker.update = update
-    }
+    func updateUIView(_ marker: Marker, context: Context) { marker.input = self }
     static func dismantleUIView(_ marker: Marker, coordinator: ()) { marker.detach() }
 
     final class Marker: UIView, UIGestureRecognizerDelegate {
-        var excludedTrack = CGRect.null
-        var materialTrack: CGRect?
-        private var forwardsPan = true
-        var update: Handler?
-        private var start = CGPoint.zero
-        private weak var segmentedControl: UISegmentedControl?
+        var input: PolicyMediaCardPan?
+        private var startX: CGFloat = 0
+        private var startProgress: CGFloat = 0
+        private var progressPerPoint: CGFloat = 0
         private lazy var pan: UIPanGestureRecognizer = {
             let pan = UIPanGestureRecognizer(target: self, action: #selector(moved(_:)))
             pan.maximumNumberOfTouches = 1
@@ -1152,33 +1209,27 @@ private struct PolicyMediaCardPan: UIViewRepresentable {
         func detach() { pan.view?.removeGestureRecognizer(pan) }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard pan.numberOfTouches == 0, let input, let window else { return false }
             let point = touch.location(in: self)
-            guard bounds.contains(point), !excludedTrack.contains(point) else { return false }
-            if let materialTrack {
-                guard !materialTrack.isEmpty, point.y >= materialTrack.minY else { return false }
-                // Own horizontal pans below the track so they cannot page the outer form.
-                // Only a gesture starting on the segments can change the material type.
-                forwardsPan = materialTrack.contains(point)
-            } else {
-                forwardsPan = true
+            let frame = input.trackFrame
+            guard bounds.contains(point), frame.width > 0 else { return false }
+            // The control owns both native and quiet track drags. This recognizer owns the card.
+            guard !frame.contains(point) else { return false }
+            var hit = touch.view
+            while let view = hit {
+                if view is UISegmentedControl { return false }
+                hit = view.superview
             }
-            start = point
-            var view = touch.view
-            while let candidate = view, !(candidate is UISegmentedControl) { view = candidate.superview }
-            segmentedControl = view as? UISegmentedControl
-            pan.cancelsTouchesInView = forwardsPan && segmentedControl == nil
+            startX = touch.location(in: window).x
+            progressPerPoint = (input.rtl ? 1 : -1) / frame.width
             return true
         }
 
         override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             let v = pan.velocity(in: self)
-            return abs(v.x) > abs(v.y)
-        }
-
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
-                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-            guard let segmentedControl, let view = other.view else { return false }
-            return view === segmentedControl || view.isDescendant(of: segmentedControl)
+            guard abs(v.x) > abs(v.y), let input else { return false }
+            startProgress = input.visiblePosition()
+            return true
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
@@ -1188,8 +1239,16 @@ private struct PolicyMediaCardPan: UIViewRepresentable {
         }
 
         @objc private func moved(_ sender: UIPanGestureRecognizer) {
-            guard forwardsPan else { return }
-            update?(start, sender.location(in: self), sender.velocity(in: self).x, sender.state)
+            guard let window else { return }
+            let travel = sender.location(in: window).x - startX
+            var position = startProgress + travel * progressPerPoint
+            if sender.state == .ended {
+                let velocity = sender.velocity(in: window).x
+                if abs(velocity) >= 350 {
+                    position += min(0.25, max(-0.25, velocity * 0.12 * progressPerPoint))
+                }
+            }
+            input?.update(position, sender.state)
         }
     }
 }

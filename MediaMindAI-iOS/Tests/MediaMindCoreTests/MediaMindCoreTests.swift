@@ -70,6 +70,24 @@ final class MediaMindCoreTests: XCTestCase {
         XCTAssertEqual(base, "流浪地球 (2019) {tmdb-535167} - 2160p 24fps UHD BluRay TrueHD 7.1 Atmos")
     }
 
+    func testMoviePlacesIMAXBeforeAudioAndKeepsOtherEditionsAfterIt() {
+        var prefs = MediaNamingPrefs.movieDefault()
+        func fileBase(_ stem: String) -> String {
+            StandardNaming.movieFileBase(title: "电影", year: "", tmdbId: nil, fileStem: stem,
+                                         options: prefs.fileOptions(), fullFileSeparator: true)
+        }
+
+        XCTAssertEqual(fileBase("Movie.2160p.BluRay.TrueHD.7.1.IMAX"),
+                       "电影 - 2160p BluRay IMAX TrueHD 7.1")
+        let enhanced = "Movie.2160p.BluRay.TrueHD.7.1.IMAX.Enhanced.Extended"
+        prefs.fileSeparator = "_"
+        XCTAssertEqual(fileBase(enhanced), "电影_2160p_BluRay_IMAX Enhanced_TrueHD 7.1_Extended")
+        prefs.keepAudio = false
+        XCTAssertEqual(fileBase(enhanced), "电影_2160p_BluRay_IMAX Enhanced_Extended")
+        prefs.keepExtraInfo = false
+        XCTAssertEqual(fileBase(enhanced), "电影")
+    }
+
     func testStandardNamingTvEpisodeIncludesTmdbAfterSe() {
         let opts = MediaNamingPrefs.tvDefault().fileOptions()
         let base = StandardNaming.episodeFileBase(

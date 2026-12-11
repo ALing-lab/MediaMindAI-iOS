@@ -491,6 +491,7 @@ public struct CloudTabView: View {
         } label: {
             VStack(spacing: 6) {
                 Text(title)
+                    .modifier(DiscreteSegmentTitle(selected: selected))
                     .font(.subheadline.weight(selected ? .semibold : .regular))
                     .foregroundStyle(selected ? .primary : .secondary)
                 Capsule()

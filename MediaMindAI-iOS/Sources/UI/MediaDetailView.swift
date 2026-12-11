@@ -350,6 +350,7 @@ public struct MediaDetailView: View {
                                 }
                             } label: {
                                 Text(item.tabTitle)
+                                    .modifier(DiscreteSegmentTitle(selected: idx == safeIndex, style: .caption))
                                     .font(.caption.weight(idx == safeIndex ? .semibold : .regular))
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 6)

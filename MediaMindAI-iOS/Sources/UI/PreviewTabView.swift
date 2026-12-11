@@ -20,7 +20,11 @@ public struct PreviewTabView: View {
     }
 
     @State private var planStore = PlanAndTaskStore.shared
-    @State private var resultHeights: [Bool: CGFloat] = [:]
+    // Consumed only when paging settles. Measuring a folding card need not invalidate the whole results screen.
+    private final class PageMeasurements {
+        var heights: [Bool: CGFloat] = [:]
+    }
+    @State private var pageMeasurements = PageMeasurements()
     @State private var resultViewport: CGFloat = 0
     @State private var resultHeaderHeight: CGFloat = 0
     @State private var settledManualTab = false
@@ -89,7 +93,7 @@ public struct PreviewTabView: View {
                                                  initialHeight: 300, motion: resultMotion,
                                                  shortPageViewport: max(1, resultViewport - resultHeaderHeight - 12),
                                                  didSettle: { settledManualTab = $0 },
-                                                 didMeasure: { resultHeights[$0] = $1 }) { isManual in
+                                                 didMeasure: { pageMeasurements.heights[$0] = $1 }) { isManual in
                                 let sections = isManual ? manualSections : readySections
                                 LazyVStack(alignment: .leading, spacing: 12) {
                                     if !isManual, let categoryFilter {
@@ -151,7 +155,7 @@ public struct PreviewTabView: View {
                     .onChange(of: categoryFilter) { _, _ in scroll.scrollTo(PreviewScrollAnchor.top, anchor: .top) }
                     .onChange(of: settledManualTab) { _, selected in
                         guard let progress = capsuleReturnProgress, progress > 0,
-                              let height = resultHeights[selected], height + resultHeaderHeight + 12 <= resultViewport + 1 else {
+                              let height = pageMeasurements.heights[selected], height + resultHeaderHeight + 12 <= resultViewport + 1 else {
                             capsuleReturnProgress = nil
                             return
                         }
@@ -1301,6 +1305,8 @@ private struct PreviewStatusCapsule: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var indicatorPosition: CGFloat { motion.indicatorIndex ?? (manualSelected ? 1 : 0) }
+
     var body: some View {
         HStack(spacing: 0) {
             tabButton(manual: false, title: "可整理", shortTitle: "可整理", count: readyCount)
@@ -1313,7 +1319,7 @@ private struct PreviewStatusCapsule: View {
                     .fill(colorScheme == .dark ? Color(uiColor: .secondarySystemGroupedBackground) : Color.white)
                     .shadow(color: .black.opacity(0.07), radius: 1.5, y: 1)
                     .frame(width: half, height: max(0, trackHeight - 4))
-                    .position(x: PageTrackGeometry.center(for: motion.indicatorIndex ?? (manualSelected ? 1 : 0), width: geometry.size.width, count: 2, rightToLeft: direction == .rightToLeft), y: geometry.size.height / 2)
+                    .position(x: PageTrackGeometry.center(for: indicatorPosition, width: geometry.size.width, count: 2, rightToLeft: direction == .rightToLeft), y: geometry.size.height / 2)
 
             }
             .allowsHitTesting(false)
@@ -1349,6 +1355,8 @@ private struct PreviewStatusCapsule: View {
                 Text("\(shortTitle) (\(count))").fixedSize()
                 Text("\(shortTitle) (\(count))").lineLimit(1).minimumScaleFactor(0.72)
             }
+            .modifier(SegmentLabelWeight(position: indicatorPosition, index: manual ? 1 : 0,
+                                         pressedIndex: motion.pressedIndex, pointSize: fontSize))
             .font(.system(size: fontSize, weight: selected ? .semibold : .medium))
             .foregroundStyle(.primary)
             .padding(.horizontal, 4)
@@ -1449,6 +1457,39 @@ private struct FilmPolicyRequest: Identifiable {
     var id: String { group.id }
 }
 
+/// Lay out the episode list at its natural height and reveal it from the top.
+private struct EpisodeDetailReveal: Layout {
+    var progress: CGFloat
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    struct Cache {
+        var width: CGFloat?
+        var naturalSize: CGSize?
+    }
+
+    func makeCache(subviews: Subviews) -> Cache { Cache() }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) { cache = Cache() }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        guard let detail = subviews.first else { return CGSize(width: proposal.width ?? 0, height: 0) }
+        if cache.width != proposal.width || cache.naturalSize == nil {
+            cache.width = proposal.width
+            cache.naturalSize = detail.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        }
+        let size = cache.naturalSize ?? .zero
+        return CGSize(width: size.width, height: size.height * min(1, max(0, progress)))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        subviews.first?.place(at: CGPoint(x: bounds.midX, y: bounds.minY), anchor: .top,
+                              proposal: ProposedViewSize(width: bounds.width, height: nil))
+    }
+}
+
 private struct MediaGroupCardRow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var seasonMotion = PageMotion()
@@ -1466,6 +1507,8 @@ private struct MediaGroupCardRow: View {
     let onOpenDetail: () -> Void
 
     @State private var expanded = false
+    @State private var episodeDetailMounted = false
+    @State private var disclosureRevision = 0
     @State private var showArchivePaths = false
     @State private var selectedSeason: Int?
     @State private var previewVersionBySeason: [Int: PreviewVersions.Version.ID] = [:]
@@ -1610,14 +1653,6 @@ private struct MediaGroupCardRow: View {
             let uniq = Set(bucketItems.map { episodeGroupKey(for: $0) }).count
             return SeasonBucket(season: s, items: bucketItems, uniqueEpisodes: uniq)
         }
-    }
-
-    private var activeSeasonNumber: Int {
-        let buckets = seasonBuckets
-        if let s = selectedSeason, buckets.contains(where: { $0.season == s }) {
-            return s
-        }
-        return buckets.first?.season ?? 1
     }
 
     var body: some View {
@@ -1811,11 +1846,7 @@ private struct MediaGroupCardRow: View {
             }
 
             VStack(alignment: .leading, spacing: 0) {
-                Button {
-                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) {
-                        expanded.toggle()
-                    }
-                } label: {
+                Button(action: toggleDetails) {
                     HStack {
                         Text(detailToggleTitle)
                             .font(.caption.weight(.medium))
@@ -1831,7 +1862,19 @@ private struct MediaGroupCardRow: View {
                 }
                 .buttonStyle(.plain)
 
-                if expanded {
+                if usesEpisodeReveal {
+                    EpisodeDetailReveal(progress: expanded ? 1 : 0) {
+                        if episodeDetailMounted {
+                            expandedDetailContent
+                                .padding(.top, 2)
+                                .padding(.bottom, 12)
+                                .transition(.identity)
+                        }
+                    }
+                    .clipped()
+                    .allowsHitTesting(expanded)
+                    .accessibilityHidden(!expanded)
+                } else if expanded {
                     expandedDetailContent
                         .padding(.top, 2)
                         .padding(.bottom, 12)
@@ -1889,6 +1932,31 @@ private struct MediaGroupCardRow: View {
         .contentShape(Rectangle())
     }
 
+    private var usesEpisodeReveal: Bool { group.kind == "tv" && !isManualMode }
+
+    private func toggleDetails() {
+        let opening = !expanded
+        guard usesEpisodeReveal, !reduceMotion else {
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) {
+                expanded = opening
+                episodeDetailMounted = opening && usesEpisodeReveal
+                disclosureRevision += 1
+            }
+            return
+        }
+
+        disclosureRevision += 1
+        let revision = disclosureRevision
+        withAnimation(.easeInOut(duration: 0.24), completionCriteria: .removed) {
+            if opening { episodeDetailMounted = true }
+            expanded = opening
+        } completion: {
+            if !opening && !expanded && disclosureRevision == revision {
+                episodeDetailMounted = false
+            }
+        }
+    }
+
     private var detailToggleTitle: String {
         if isManualMode { return expanded ? "收起识别依据" : "查看识别依据" }
         if group.kind == "tv" { return expanded ? "收起剧集详情" : "查看剧集详情" }
@@ -1898,6 +1966,7 @@ private struct MediaGroupCardRow: View {
     @ViewBuilder
     private var expandedDetailContent: some View {
         let buckets = seasonBuckets
+        let activeSeason = buckets.first(where: { $0.season == selectedSeason }) ?? buckets.first
         VStack(alignment: .leading, spacing: 10) {
             if isManualMode {
                 ForEach(group.manualReviewReasons.dropFirst(), id: \.self) { reason in
@@ -1907,7 +1976,7 @@ private struct MediaGroupCardRow: View {
                 }
                 ManualMatchSourceView(source: reviewSource(), candidate: group.reviewCandidate)
             }
-            if let currentSeason = buckets.first(where: { $0.season == activeSeasonNumber }) {
+            if let currentSeason = activeSeason {
                 let versions = PreviewVersions.episodeVersions(
                     for: currentSeason.items, releaseDirName: group.folderName, episodeKey: episodeGroupKey(for:)
                 )
@@ -1961,7 +2030,7 @@ private struct MediaGroupCardRow: View {
                     .foregroundStyle(.secondary)
             }
 
-            let rematchSeason: Int? = (group.kind == "tv" && buckets.count > 1) ? activeSeasonNumber : nil
+            let rematchSeason: Int? = (group.kind == "tv" && buckets.count > 1) ? activeSeason?.season : nil
             let rematchTitle: String = {
                 if let s = rematchSeason {
                     return s == 0 ? "手动识别特别篇" : "手动识别第 \(s) 季"
