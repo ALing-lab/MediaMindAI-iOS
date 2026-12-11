@@ -146,7 +146,8 @@ public enum FolderContextResolver {
             if tmdbId == nil, let tid = dp.tmdbId { tmdbId = tid }
             if imdbId == nil, let iid = dp.imdbId { imdbId = iid }
             // 若文件名本身只有集数（如 "01" / "E01" / "S01E01"），借用有意义的父目录名作为片名
-            let isBareEp = title.count <= 2 || title.allSatisfy(\.isNumber) || title.lowercased().hasPrefix("s0") || title.lowercased().hasPrefix("ep")
+            let isBareEp = (title.allSatisfy(\.isNumber) && parsed.year == nil)
+                || title.range(of: #"(?i)^(?:S\d{1,3}(?:[ ._-]*E\d{1,4})?|EP?[ ._-]*\d{1,4})(?:$|[ ._-])"#, options: .regularExpression) != nil
             if isBareEp && !dp.cleanTitle.isEmpty && !dp.cleanTitle.lowercased().hasPrefix("season") && MediaParser.seasonFromName(dir) == nil {
                 title = dp.cleanTitle
             }

@@ -318,10 +318,19 @@ public enum TitleDeobfuscator {
         let safeRaw = String(rawName.prefix(maxInputLen))
         let pre = traditionalToSimplified(preClean(safeRaw))
         let parsed = MediaParser.parse(pre)
-        let baseTitle = parsed.cleanTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let yearStr = parsed.year.map(String.init)
+        return candidates(for: parsed.cleanTitle, year: parsed.year, tmdbId: parsed.tmdbId)
+    }
+
+    static func queryCandidates(for parsed: ParsedMedia) -> [String] {
+        let title = traditionalToSimplified(preClean(String(parsed.cleanTitle.prefix(maxInputLen))))
+        return candidates(for: title, year: parsed.year, tmdbId: parsed.tmdbId).queries
+    }
+
+    private static func candidates(for title: String, year: Int?, tmdbId: Int?) -> Extracted {
+        let baseTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let yearStr = year.map(String.init)
         guard !baseTitle.isEmpty else {
-            return Extracted(tmdbId: parsed.tmdbId, year: yearStr, queries: [], primaryTitle: "")
+            return Extracted(tmdbId: tmdbId, year: yearStr, queries: [], primaryTitle: "")
         }
 
         var candidates: [String] = []
@@ -411,7 +420,7 @@ public enum TitleDeobfuscator {
             ?? candidates.first
             ?? baseTitle
 
-        return Extracted(tmdbId: parsed.tmdbId, year: yearStr, queries: candidates, primaryTitle: primary)
+        return Extracted(tmdbId: tmdbId, year: yearStr, queries: candidates, primaryTitle: primary)
     }
 
     // MARK: - 内部清洗与还原算法

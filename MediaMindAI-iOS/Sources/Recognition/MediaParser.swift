@@ -174,6 +174,14 @@ public enum MediaParser {
         return knownMediaExts.contains(ext) ? String(trimmed[..<dot]) : trimmed
     }
 
+    // 相邻的两个年份中，前一个可以是片名的一部分，如 Cold War 1994 (2026)。
+    private static let releaseYear = try! NSRegularExpression(
+        pattern: #"(?:^|[\s._(\[（【-])((?:19|20)\d{2})(?:[\s._(\[（【]+((?:19|20)\d{2}))?(?=$|[\s._)\]）】-])"#
+    )
+    private static let standaloneEpisode = try! NSRegularExpression(
+        pattern: #"(?i)(?<![a-z0-9])EP?\.?\s*(\d{1,4})\b"#
+    )
+
     public static func parse(_ rawName: String, folderHint: String? = nil) -> ParsedMedia {
         let stemRaw = stripKnownMediaExt(rawName)
         let text = deobfuscate(stemRaw)
@@ -196,6 +204,11 @@ public enum MediaParser {
         var episode: Int? = nil
         var episodeEnd: Int? = nil
 
+        let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        let episodeToken = standaloneEpisode.firstMatch(in: text, range: fullRange)
+        let standaloneNumber = episodeToken.flatMap { Range($0.range(at: 1), in: text) }
+            .flatMap { Int(text[$0]) }
+
         if let rangeParsed = EpisodeRangeParser.parse(stemRaw), !rangeParsed.episodes.isEmpty {
             season = rangeParsed.season
             episode = rangeParsed.episodes.first
@@ -214,8 +227,7 @@ public enum MediaParser {
         } else if let cnEp = firstMatch(#"第\s*([零一二两三四五六七八九十百]+)\s*[集话話期]"#, in: text, group: 1),
                   let parsedEp = parseChineseCardinal(cnEp) {
             episode = parsedEp
-        } else if let m = matchGroups(#"(?i)(?<![a-z0-9])EP?\.?\s*(\d{1,4})\b"#, in: text),
-                  let ep = Int(m[1]), ep > 0, !(1900...2099).contains(ep) {
+        } else if let ep = standaloneNumber, ep > 0, !(1900...2099).contains(ep) {
             episode = ep
         } else if let anime = AnimeEpisodeParser.parse(stemRaw) {
             season = anime.season
@@ -230,18 +242,30 @@ public enum MediaParser {
             season = seasonFromName(fh)
         }
 
-        // 4. 年份提取（1900..2035）
-        let year = firstMatch(#"(?:^|[\s._(\[（【-])((?:19|20)\d{2})(?:$|[\s._)\]）】-])"#, in: text, group: 1).flatMap(Int.init)
-
-        // 5. 标题裁切（在季集、年份、分辨率、编码标签处截断）
-        var title = text
+        // 年份和片名边界取自同一个匹配，避免再次裁掉片名里的年份。
+        let yearTokens = releaseYear.matches(in: text, range: fullRange)
+        // 位于开头的数字也可能是片名，如 2001.A.Space.Odyssey.1968。
+        let yearToken = yearTokens.first { $0.range(at: 1).location > 0 || $0.range(at: 2).location != NSNotFound }
+            ?? yearTokens.first
+        let yearRange = yearToken.flatMap { match in
+            Range(match.range(at: match.range(at: 2).location == NSNotFound ? 1 : 2), in: text)
+        }
+        let year = yearRange.flatMap { Int(text[$0]) }
+        var titleEnd = text.endIndex
+        if let yearRange, yearRange.lowerBound > text.startIndex {
+            titleEnd = yearRange.lowerBound
+        }
+        if let episode, episode == standaloneNumber, let episodeToken,
+           let range = Range(episodeToken.range, in: text) {
+            titleEnd = min(titleEnd, range.lowerBound)
+        }
+        var title = String(text[..<titleEnd])
         let cutMarkers = [
             #"(?i)(?<![a-z0-9])S\d{1,2}[._\s-]*E\d{1,4}.*$"#,
             #"(?i)(?<=[\s._\-\u4e00-\u9fff])S\d{1,2}(?:[\s._-]|$).*$"#,
             #"第\s*\d{1,2}\s*季.*$"#,
             #"第\s*\d{1,4}\s*[集话話].*$"#,
             #"(?i)\b(?:2160p|1080p|720p|4K|BluRay|WEB-DL|WEBRip|HDR|SDR|DV|HEVC|H\.?265|H\.?264|x265|x264|10bit|8bit|\d+fps|Remux|AAC|DDP|FLAC)\b.*$"#,
-            #"(?:[\s._(\[（【-])(?:19|20)\d{2}(?:[\s._)\]）】-]|$).*$"#,
             #"(?i)\{?(?:(?:tv|movie)[._\s-]+)?tmdb(?:id)?[-_:\s=]?\d+\}?.*$"#,
         ]
         for p in cutMarkers {

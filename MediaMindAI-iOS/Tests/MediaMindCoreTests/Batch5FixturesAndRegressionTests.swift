@@ -100,16 +100,6 @@ final class Batch5FixturesAndRegressionTests: XCTestCase {
     }
 
     func testSearchQueriesFromFilenames() throws {
-        func check(_ actual: String?, expected: String?, knownIncorrect: String?, stem: String) {
-            let compare = { XCTAssertEqual(actual, expected, stem) }
-            if let knownIncorrect, actual == knownIncorrect || actual == expected {
-                // 修复后严格的预期失败会提示删除标记，其他错误值仍正常报错。
-                XCTExpectFailure("\(stem) 已知错误值：\(knownIncorrect)", failingBlock: compare)
-            } else {
-                compare()
-            }
-        }
-
         let root = try namingFixtures()
         let queries = try XCTUnwrap(root["query_from_name"] as? [[String: Any]])
         XCTAssertGreaterThanOrEqual(queries.count, 4)
@@ -119,8 +109,23 @@ final class Batch5FixturesAndRegressionTests: XCTestCase {
             let year = try XCTUnwrap(item["year"])
             XCTAssertTrue(year is String || year is NSNull, stem)
             let query = TitleDeobfuscator.bestQuery(stem)
-            check(query.title, expected: title, knownIncorrect: item["knownIncorrectTitle"] as? String, stem: stem)
-            check(query.year, expected: year as? String, knownIncorrect: item["knownIncorrectYear"] as? String, stem: stem)
+            XCTAssertEqual(query.title, title, stem)
+            XCTAssertEqual(query.year, year as? String, stem)
+
+            let parsed = MediaParser.parse(stem)
+            let enriched = FolderContextResolver.enrich(parsed: parsed, folderName: "待匹配", ancestors: [])
+            XCTAssertEqual(TitleDeobfuscator.queryCandidates(for: enriched).first, title, stem)
+            XCTAssertEqual(enriched.year.map(String.init), year as? String, stem)
+            XCTAssertEqual(enriched.episode, item["episode"] as? Int, stem)
+        }
+    }
+
+    func testEpisodeOnlyFilenameUsesSeriesFolderForSearch() {
+        for filename in ["01.mkv", "E11.mkv", "S01E03.mkv"] {
+            let parsed = MediaParser.parse(filename)
+            let enriched = FolderContextResolver.enrich(parsed: parsed, folderName: "Season 01", ancestors: ["繁花 (2023)"])
+            XCTAssertEqual(TitleDeobfuscator.queryCandidates(for: enriched).first, "繁花", filename)
+            XCTAssertEqual(enriched.year, 2023, filename)
         }
     }
 

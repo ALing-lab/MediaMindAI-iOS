@@ -225,15 +225,13 @@
     {
       "stem": "Cold.War.1994.2026.2160p.YK.WEB-DL",
       "title": "Cold War 1994",
-      "year": "2026",
-      "knownIncorrectTitle": "Cold War",
-      "knownIncorrectYear": "1994"
+      "year": "2026"
     },
     {
       "stem": "繁花.E11.4K.杜比视界.60帧.DDP5.1",
       "title": "繁花",
       "year": null,
-      "knownIncorrectTitle": "繁花 E11"
+      "episode": 11
     },
     {
       "stem": "Inception.2010.2160p.UHD.BluRay.REMUX.DoVi.60fps.TrueHD.Atmos-FGT",
@@ -244,6 +242,32 @@
       "stem": "复仇者联盟 The Avengers.2012.1080p",
       "title": "复仇者联盟 The Avengers",
       "year": "2012"
+    },
+    {
+      "stem": "1917.2019.1080p.mkv",
+      "title": "1917",
+      "year": "2019"
+    },
+    {
+      "stem": "2001.A.Space.Odyssey.1968.mkv",
+      "title": "2001 A Space Odyssey",
+      "year": "1968"
+    },
+    {
+      "stem": "Cold War 1994 (2026).mkv",
+      "title": "Cold War 1994",
+      "year": "2026"
+    },
+    {
+      "stem": "难哄.EP.03.mkv",
+      "title": "难哄",
+      "year": null,
+      "episode": 3
+    },
+    {
+      "stem": "CODE11.2018.mkv",
+      "title": "CODE11",
+      "year": "2018"
     }
   ],
   "season_dir": [

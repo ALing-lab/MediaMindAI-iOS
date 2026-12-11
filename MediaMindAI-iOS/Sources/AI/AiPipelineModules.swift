@@ -568,7 +568,7 @@ public enum HybridRecognitionOrchestrator {
         }
 
         // 3. 多候选词检索（中文/英文/去副标题）+ 续集消歧重排
-        let queries = TitleDeobfuscator.queryCandidates(from: parsed.cleanTitle)
+        let queries = TitleDeobfuscator.queryCandidates(for: parsed)
         for q in queries {
             let list = searchAsTv ? await tmdb.searchTv(query: q, year: parsed.year) : await tmdb.searchMovie(query: q, year: parsed.year)
             if let top = rerankCandidates(query: q, year: parsed.year, candidates: list).first,

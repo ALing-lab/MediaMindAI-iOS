@@ -312,25 +312,12 @@ public struct DefaultPolicyScreen: View {
                 } page: { isTV, reveal in
                     if let reveal {
                         VStack(spacing: 0) {
-                            MaterialPageLayout(progress: reveal) {
-                                primaryMaterialCard(false)
-                                    .opacity(1 - Double(reveal))
-                                    .allowsHitTesting(!isTV && reveal == 0)
-                                    .accessibilityHidden(isTV)
-                                primaryMaterialCard(true)
-                                    .opacity(Double(reveal))
-                                    .allowsHitTesting(isTV && reveal == 1)
-                                    .accessibilityHidden(!isTV)
-                            }
-                            .clipped()
-                            // One top-aligned clip reveals season before episode and closes in reverse.
-                            MaterialPageLayout(progress: reveal) {
-                                Color.clear.frame(height: 0)
+                            primaryMaterialCard(isTV, reveal: reveal)
+                                .id(isTV)
+                            // Reveal season before episode; only the visible part accepts touches.
+                            revealedMaterialRows(progress: reveal, active: isTV) {
                                 seriesMaterialCards.padding(.top, 16)
                             }
-                            .clipped()
-                            .allowsHitTesting(isTV && reveal == 1)
-                            .accessibilityHidden(!isTV || reveal < 1)
                         }
                     } else {
                         VStack(spacing: 16) {
@@ -354,8 +341,22 @@ public struct DefaultPolicyScreen: View {
         }
     }
 
-    private func primaryMaterialCard(_ isTV: Bool) -> some View {
-        materialCard(isTV ? "剧素材" : "电影素材") { artworkOptions(isTv: isTV) }
+    private func primaryMaterialCard(_ isTV: Bool, reveal: CGFloat? = nil) -> some View {
+        materialCard(isTV ? "剧素材" : "电影素材") {
+            artworkOptions(isTv: isTV, reveal: reveal)
+        }
+    }
+
+    private func revealedMaterialRows<Rows: View>(progress: CGFloat, active: Bool,
+                                                   @ViewBuilder rows: () -> Rows) -> some View {
+        MaterialPageLayout(progress: progress) {
+            Color.clear.frame(height: 0)
+            rows()
+        }
+        .clipped()
+        .contentShape(.interaction, Rectangle())
+        .allowsHitTesting(active && progress > 0)
+        .accessibilityHidden(!active || progress < 1)
     }
 
     private var seriesMaterialCards: some View {
@@ -397,10 +398,21 @@ public struct DefaultPolicyScreen: View {
     }
 
     @ViewBuilder
-    private func artworkOptions(isTv: Bool) -> some View {
+    private func artworkOptions(isTv: Bool, reveal: CGFloat?) -> some View {
         let media = isTv ? policiesBinding.tv : policiesBinding.movie
         materialToggle(isTv ? "剧 NFO" : "电影 NFO", isOn: media.nfo)
-        if media.wrappedValue.nfo {
+        if let reveal {
+            // Only this row varies in height when movie and series have different NFO settings.
+            let movieHeight: CGFloat = currentPolicies.movie.nfo ? 1 : 0
+            let seriesHeight: CGFloat = currentPolicies.tv.nfo ? 1 : 0
+            let fraction = movieHeight + (seriesHeight - movieHeight) * reveal
+            revealedMaterialRows(progress: fraction, active: media.wrappedValue.nfo) {
+                VStack(spacing: 0) {
+                    Divider()
+                    nfoFieldsButton(isEpisode: false, isTv: isTv)
+                }
+            }
+        } else if media.wrappedValue.nfo {
             Divider()
             nfoFieldsButton(isEpisode: false, isTv: isTv)
         }
