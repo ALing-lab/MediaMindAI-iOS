@@ -822,30 +822,65 @@ private final class PageScrubDriver {
 
 private struct PageScrollMarker: UIViewRepresentable {
     let driver: PageScrubDriver
-    final class Marker: UIView {
+    var onHorizontalDrag: (() -> Void)?
+
+    final class Marker: UIView, UIGestureRecognizerDelegate {
         weak var driver: PageScrubDriver?
+        var onHorizontalDrag: (() -> Void)?
+        private let verticalPan = UIPanGestureRecognizer()
+
         override func didMoveToWindow() {
             super.didMoveToWindow()
+            verticalPan.view?.removeGestureRecognizer(verticalPan)
             guard window != nil else { return }
             var ancestor = superview
             while let view = ancestor {
                 if let scroll = view as? UIScrollView {
                     driver?.scroll = scroll
+                    if onHorizontalDrag != nil {
+                        // Only the task pager nests this recognizer inside a vertical task list.
+                        // A vertical start yields to that list before the horizontal pager can claim it.
+                        verticalPan.delegate = self
+                        verticalPan.cancelsTouchesInView = false
+                        scroll.addGestureRecognizer(verticalPan)
+                    }
                     return
                 }
                 ancestor = view.superview
             }
+        }
+
+        override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard gestureRecognizer === verticalPan else { return super.gestureRecognizerShouldBegin(gestureRecognizer) }
+            let velocity = verticalPan.velocity(in: verticalPan.view)
+            if abs(velocity.x) > abs(velocity.y) {
+                onHorizontalDrag?()
+                return false
+            }
+            return true
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            other === driver?.scroll?.panGestureRecognizer
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            guard let outer = other.view as? UIScrollView, let pager = driver?.scroll else { return false }
+            return other === outer.panGestureRecognizer && outer !== pager && pager.isDescendant(of: outer)
         }
     }
 
     func makeUIView(context: Context) -> Marker {
         let marker = Marker()
         marker.driver = driver
+        marker.onHorizontalDrag = onHorizontalDrag
         marker.isUserInteractionEnabled = false
         return marker
     }
 
-    func updateUIView(_ marker: Marker, context: Context) {}
+    func updateUIView(_ marker: Marker, context: Context) { marker.onHorizontalDrag = onHorizontalDrag }
 }
 
 /// An inline horizontal pager whose selected page determines the enclosing vertical scroll range.
@@ -855,6 +890,7 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
     let initialHeight: CGFloat
     let motion: PageMotion
     let shortPageViewport: CGFloat?
+    let handOffVerticalDrags: Bool
     var fixedHeight: CGFloat? = nil
     @Environment(\.layoutDirection) private var direction
     var didSettle: ((Page) -> Void)? = nil
@@ -873,13 +909,14 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
     @State private var alignedPage: Page?
 
     init(pages: [Page], selection: Binding<Page>, initialHeight: CGFloat, motion: PageMotion,
-         fixedHeight: CGFloat? = nil, shortPageViewport: CGFloat? = nil, didSettle: ((Page) -> Void)? = nil,
+         fixedHeight: CGFloat? = nil, shortPageViewport: CGFloat? = nil, handOffVerticalDrags: Bool = false, didSettle: ((Page) -> Void)? = nil,
          didMeasure: ((Page, CGFloat) -> Void)? = nil, @ViewBuilder content: @escaping (Page) -> Content) {
         self.pages = pages
         self._selection = selection
         self.initialHeight = initialHeight
         self.motion = motion
         self.shortPageViewport = shortPageViewport
+        self.handOffVerticalDrags = handOffVerticalDrags
         self.fixedHeight = fixedHeight
         self.didSettle = didSettle
         self.didMeasure = didMeasure
@@ -942,7 +979,10 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
                     }
                 }
                 .scrollTargetLayout()
-                .background { PageScrollMarker(driver: scrollDriver).allowsHitTesting(false) }
+                .background {
+                    PageScrollMarker(driver: scrollDriver, onHorizontalDrag: handOffVerticalDrags ? { requestedPage = nil } : nil)
+                        .allowsHitTesting(false)
+                }
                 .id(fullTrack)
             }
             .scrollIndicators(.hidden)
@@ -965,7 +1005,7 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
             }
             .simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { drag in
                 if abs(drag.translation.width) > abs(drag.translation.height) { requestedPage = nil }
-            })
+            }, including: handOffVerticalDrags ? .subviews : .all)
             .frame(height: pagerHeight, alignment: .top)
             .onReceive(motion.commands) { command in
                 switch command {

@@ -138,7 +138,7 @@ public struct DefaultPolicyScreen: View {
         }
 
         Section("实时命名预览") {
-            PolicyMediaPager(isTV: $organizeIsTv, tvFirst: false, namingPreferences: $namingPreferencesAreTV) { isTv in
+            PolicyMediaPager(isTV: $organizeIsTv, tvFirst: true, namingPreferences: $namingPreferencesAreTV) { isTv in
                 let prefs = isTv ? currentPolicies.tvNaming : currentPolicies.movieNaming
                 let posterAsset = isTv ? "NamingPreviewFirstFrost" : "NamingPreviewWanderingEarth"
                 VStack(spacing: 12) {
@@ -309,29 +309,36 @@ public struct DefaultPolicyScreen: View {
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 20)
                     }
-                } page: { isTV in
-                    VStack(spacing: 16) {
-                        materialCard(isTV ? "剧素材" : "电影素材") {
-                            artworkOptions(isTv: isTV)
+                } page: { isTV, reveal in
+                    if let reveal {
+                        VStack(spacing: 0) {
+                            MaterialPageLayout(progress: reveal) {
+                                primaryMaterialCard(false)
+                                    .opacity(1 - Double(reveal))
+                                    .allowsHitTesting(!isTV && reveal == 0)
+                                    .accessibilityHidden(isTV)
+                                primaryMaterialCard(true)
+                                    .opacity(Double(reveal))
+                                    .allowsHitTesting(isTV && reveal == 1)
+                                    .accessibilityHidden(!isTV)
+                            }
+                            .clipped()
+                            // One top-aligned clip reveals season before episode and closes in reverse.
+                            MaterialPageLayout(progress: reveal) {
+                                Color.clear.frame(height: 0)
+                                seriesMaterialCards.padding(.top, 16)
+                            }
+                            .clipped()
+                            .allowsHitTesting(isTV && reveal == 1)
+                            .accessibilityHidden(!isTV || reveal < 1)
                         }
-                        if isTV {
-                            materialCard("分季素材") {
-                                materialToggle("分季海报", isOn: policiesBinding.seasonPoster)
-                            }
-                            materialCard("分集素材") {
-                                materialToggle("分集 NFO", isOn: policiesBinding.episodeNfo)
-                                if currentPolicies.episodeNfo {
-                                    Divider()
-                                    nfoFieldsButton(isEpisode: true, isTv: true)
-                                }
-                                Divider()
-                                materialToggle("分集缩略图", isOn: policiesBinding.episodeThumb)
-                            }
+                    } else {
+                        VStack(spacing: 16) {
+                            primaryMaterialCard(isTV)
+                            if isTV { seriesMaterialCards }
                         }
                     }
                 }
-                // The hosting cell can briefly propose its previous height while resizing.
-                // Keep the header and the first card at their intrinsic height and top edge.
                 .fixedSize(horizontal: false, vertical: !settings.hapticsEnabled)
                 .frame(maxHeight: settings.hapticsEnabled ? nil : .infinity, alignment: .top)
                 // Include the gaps between material cards in the outer pager's swipe area.
@@ -343,6 +350,27 @@ public struct DefaultPolicyScreen: View {
                 Text("素材设置")
             } footer: {
                 artworkPolicyNote
+            }
+        }
+    }
+
+    private func primaryMaterialCard(_ isTV: Bool) -> some View {
+        materialCard(isTV ? "剧素材" : "电影素材") { artworkOptions(isTv: isTV) }
+    }
+
+    private var seriesMaterialCards: some View {
+        VStack(spacing: 16) {
+            materialCard("分季素材") {
+                materialToggle("分季海报", isOn: policiesBinding.seasonPoster)
+            }
+            materialCard("分集素材") {
+                materialToggle("分集 NFO", isOn: policiesBinding.episodeNfo)
+                if currentPolicies.episodeNfo {
+                    Divider()
+                    nfoFieldsButton(isEpisode: true, isTv: true)
+                }
+                Divider()
+                materialToggle("分集缩略图", isOn: policiesBinding.episodeThumb)
             }
         }
     }
@@ -843,18 +871,20 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
     let tvFirst: Bool
     let namingPreferences: Binding<Bool>?
     @ViewBuilder let header: () -> Header
-    @ViewBuilder let page: (Bool) -> Page
+    @ViewBuilder let page: (Bool, CGFloat?) -> Page
     @Environment(\.layoutDirection) private var direction
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var card
     @State private var trackFrame = CGRect.zero
     @State private var movement = MediaPageMovement()
+    @State private var materialReveal = MediaPageMovement()
+    @State private var materialScroll = MaterialScrollAnchor()
     @State private var pressedIndex: Int?
     @State private var dragOrigin: Bool?
     @State private var heldThumb: CGFloat?
 
     init(isTV: Binding<Bool>, tvFirst: Bool, namingPreferences: Binding<Bool>? = nil, @ViewBuilder header: @escaping () -> Header,
-         @ViewBuilder page: @escaping (Bool) -> Page) {
+         @ViewBuilder page: @escaping (Bool, CGFloat?) -> Page) {
         _isTV = isTV
         self.tvFirst = tvFirst
         self.namingPreferences = namingPreferences
@@ -863,7 +893,7 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
     }
 
     init(isTV: Binding<Bool>, tvFirst: Bool, namingPreferences: Binding<Bool>, @ViewBuilder page: @escaping (Bool) -> Page) where Header == EmptyView {
-        self.init(isTV: isTV, tvFirst: tvFirst, namingPreferences: namingPreferences, header: { EmptyView() }, page: page)
+        self.init(isTV: isTV, tvFirst: tvFirst, namingPreferences: namingPreferences, header: { EmptyView() }) { tv, _ in page(tv) }
     }
 
     private var hasMaterialCards: Bool { Header.self != EmptyView.self }
@@ -886,14 +916,16 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
                 .background(Color(uiColor: .secondarySystemGroupedBackground),
                             in: RoundedRectangle(cornerRadius: 18))
 
-                // Interactive opacity follows the finger. The quiet track commits the Form
-                // row's height once, so it never competes with a self-sizing pass during a drag.
-                let heightPosition = usesNativeControl ? progress : index(for: isTV)
-                MaterialPageLayout(progress: heightPosition) {
-                    materialPage(tvFirst, position: progress)
-                    materialPage(!tvFirst, position: progress)
+                if usesNativeControl {
+                    MaterialPageLayout(progress: progress) {
+                        materialPage(tvFirst, position: progress)
+                        materialPage(!tvFirst, position: progress)
+                    }
+                    .clipped()
+                } else {
+                    page(isTV, materialReveal.position ?? (isTV ? 1 : 0))
+                        .background { MaterialScrollMarker(anchor: materialScroll) }
                 }
-                .clipped()
             } else {
                 trackedControl(at: heldThumb ?? progress)
                 Divider()
@@ -927,6 +959,8 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
         pressedIndex = nil
         heldThumb = nil
         movement.reset()
+        materialReveal.reset()
+        materialScroll.cancel()
         dragOrigin = nil
         if let namingPreferences, namingPreferences.wrappedValue != isTV {
             namingPreferences.wrappedValue = isTV
@@ -940,7 +974,7 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
 
     private func materialPage(_ tv: Bool, position: CGFloat) -> some View {
         let distance = index(for: tv) - position
-        return page(tv)
+        return page(tv, nil)
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
             .opacity(Double(1 - abs(distance)))
@@ -952,7 +986,7 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
         ZStack(alignment: .topLeading) {
             ForEach(pageOrder, id: \.self) { tv in
                 let distance = (index(for: tv) - position) * (direction == .rightToLeft ? -1 : 1)
-                VStack(spacing: 0) { page(tv) }
+                VStack(spacing: 0) { page(tv, nil) }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
                     .modifier(PreviewPageOffset(distance: reduceMotion ? 0 : distance))
@@ -1058,11 +1092,14 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
     private func finishDrag(onTV tv: Bool, completion: (() -> Void)? = nil) {
         let start = progress
         dragOrigin = nil
-        if hasMaterialCards && !usesNativeControl && !reduceMotion && isTV != tv {
-            withAnimation(.smooth(duration: 0.28)) { isTV = tv }
-        } else {
-            isTV = tv
+        if hasMaterialCards && !usesNativeControl && isTV != tv {
+            let from = materialReveal.position ?? (isTV ? 1 : 0)
+            materialScroll.begin()
+            materialReveal.settle(from: from, to: tv ? 1 : 0, animated: !reduceMotion, timing: .materialCards) {
+                materialScroll.finish()
+            }
         }
+        isTV = tv
         movement.settle(from: start, to: index(for: tv), animated: !reduceMotion, completion: completion)
         showNamingPreferences(for: tv)
     }
@@ -1075,6 +1112,19 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
 private final class MediaPageMovement {
     private(set) var position: CGFloat?
     @ObservationIgnored private var link: CADisplayLink?
+    enum Timing {
+        case snap, materialCards
+
+        var duration: CFTimeInterval { self == .snap ? 0.28 : 0.44 }
+
+        func fraction(at t: CGFloat) -> CGFloat {
+            if self == .materialCards { return t * t * (3 - 2 * t) }
+            let remaining = 1 - t
+            return 1 - remaining * remaining * remaining
+        }
+    }
+
+    @ObservationIgnored private var timing: Timing = .snap
     @ObservationIgnored private var startTime: CFTimeInterval = 0
     @ObservationIgnored private var start: CGFloat = 0
     @ObservationIgnored private var target: CGFloat = 0
@@ -1085,7 +1135,7 @@ private final class MediaPageMovement {
         position = value
     }
 
-    func settle(from value: CGFloat, to target: CGFloat, animated: Bool, completion: (() -> Void)?) {
+    func settle(from value: CGFloat, to target: CGFloat, animated: Bool, timing: Timing = .snap, completion: (() -> Void)?) {
         stop()
         guard animated, abs(value - target) > 0.001 else {
             position = nil
@@ -1095,6 +1145,7 @@ private final class MediaPageMovement {
         position = value
         start = value
         self.target = target
+        self.timing = timing
         self.completion = completion
         startTime = CACurrentMediaTime()
         let link = CADisplayLink(target: self, selector: #selector(advance(_:)))
@@ -1103,14 +1154,13 @@ private final class MediaPageMovement {
     }
 
     @objc private func advance(_ link: CADisplayLink) {
-        let t = CGFloat(min(1, max(0, (link.targetTimestamp - startTime) / 0.28)))
+        let t = CGFloat(min(1, max(0, (link.targetTimestamp - startTime) / timing.duration)))
         if t == 1 {
             let finished = completion
             reset()
             finished?()
         } else {
-            let remaining = 1 - t
-            position = target + (start - target) * remaining * remaining * remaining
+            position = start + (target - start) * timing.fraction(at: t)
         }
     }
 
@@ -1124,6 +1174,82 @@ private final class MediaPageMovement {
         link = nil
         completion = nil
     }
+}
+
+/// Preserve the Form's reading position while its material row changes height.
+/// UIKit may otherwise anchor the reset row below it during a self-sizing pass.
+@MainActor
+private final class MaterialScrollAnchor {
+    weak var marker: UIView?
+    private weak var scroll: UIScrollView?
+    private var observation: NSKeyValueObservation?
+    private var referenceY: CGFloat = 0
+    private var generation = 0
+
+    func begin() {
+        cancel()
+        var ancestor = marker?.superview
+        while let view = ancestor {
+            if let form = view as? UIScrollView, form is UICollectionView || form is UITableView {
+                guard !form.isDragging, !form.isDecelerating else { return }
+                scroll = form
+                referenceY = form.contentOffset.y
+                let current = generation
+                observation = form.observe(\.contentSize, options: [.new]) { [weak self] _, _ in
+                    DispatchQueue.main.async {
+                        guard let self, self.generation == current else { return }
+                        self.restoreOffset()
+                    }
+                }
+                return
+            }
+            ancestor = view.superview
+        }
+    }
+
+    func finish() {
+        guard observation != nil else { return }
+        let current = generation
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.generation == current else { return }
+            self.scroll?.layoutIfNeeded()
+            self.restoreOffset()
+            self.cancel()
+        }
+    }
+
+    private func restoreOffset() {
+        guard let scroll, !scroll.isDragging, !scroll.isDecelerating else {
+            cancel()
+            return
+        }
+        let top = -scroll.adjustedContentInset.top
+        let bottom = max(top, scroll.contentSize.height + scroll.adjustedContentInset.bottom - scroll.bounds.height)
+        let y = min(max(top, referenceY), bottom)
+        if abs(y - scroll.contentOffset.y) > 0.5 {
+            scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: y), animated: false)
+        }
+    }
+
+    func cancel() {
+        generation += 1
+        observation?.invalidate()
+        observation = nil
+        scroll = nil
+    }
+}
+
+private struct MaterialScrollMarker: UIViewRepresentable {
+    let anchor: MaterialScrollAnchor
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        anchor.marker = view
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {}
 }
 
 /// Interpolate a page fraction using the preview's actual laid-out width.

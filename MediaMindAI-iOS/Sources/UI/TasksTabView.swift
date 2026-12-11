@@ -111,16 +111,14 @@ public struct TasksTabView: View {
 
                 InlineSegmentedPager(pages: TaskFilterTab.allCases, selection: $selectedTab,
                                      initialHeight: availableHeight, motion: taskMotion,
-                                     shortPageViewport: availableHeight) { tab in
-                    let rows = taskPageRows(for: tab, pendingChecks: pendingChecks)
-                    if AppSettings.shared.hapticsEnabled {
-                        rows
-                    } else {
-                        // The quiet picker commits its selection inside an animation.
-                        rows.fixedSize(horizontal: false, vertical: true)
-                            .frame(minHeight: availableHeight, alignment: .top)
-                            .transaction(value: selectedTab) { $0.animation = nil }
-                    }
+                                     shortPageViewport: availableHeight, handOffVerticalDrags: true) { tab in
+                    taskPageRows(for: tab, pendingChecks: pendingChecks)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, minHeight: availableHeight, alignment: .top)
+                        .contentShape(.interaction, Rectangle())
+                        .transaction(value: selectedTab) {
+                            if !AppSettings.shared.hapticsEnabled { $0.animation = nil }
+                        }
                 }
                 // Let the outer scroll view own vertical bounce, including over the pager.
                 .scrollBounceBehavior(.basedOnSize, axes: .vertical)
@@ -143,15 +141,14 @@ public struct TasksTabView: View {
         let hasBanners = !missingBackupControls.isEmpty || !unverifiedAssetControls.isEmpty || !interruptedUndoControls.isEmpty || reconcileHint != nil || !pendingChecks.isEmpty
         let isTabEmpty = (tab == .active && activeCount == 0) || (tab == .completed && completedRuns.isEmpty)
         if isTabEmpty && !hasBanners {
-            TaskEmptyLayout(availableHeight: max(0, viewportHeight - pickerHeight)) {
-                ContentUnavailableView(
-                    tab == .active ? "暂无进行中的任务" : "暂无已完成任务",
-                    systemImage: tab == .active ? "bolt.circle" : "checkmark.circle",
-                    description: Text(tab == .active
-                                      ? "在「云盘」扫描完成后，待执行任务会显示在这里。"
-                                      : "执行完成或已取消的任务记录会归档在这里，可随时查看日志与一键回滚。")
-                )
-            }
+            ContentUnavailableView(
+                tab == .active ? "暂无进行中的任务" : "暂无已完成任务",
+                systemImage: tab == .active ? "bolt.circle" : "checkmark.circle",
+                description: Text(tab == .active
+                                  ? "在「云盘」扫描完成后，待执行任务会显示在这里。"
+                                  : "执行完成或已取消的任务记录会归档在这里，可随时查看日志与一键回滚。")
+            )
+            .frame(minHeight: max(0, viewportHeight - pickerHeight))
         } else {
             LazyVStack(spacing: 12) {
                 ForEach(interruptedUndoControls) { control in
@@ -1184,22 +1181,5 @@ private struct TaskStepIcon: View {
             .onChange(of: rotating) { _, value in spinning = value && !reduceMotion }
             .onChange(of: reduceMotion) { _, value in spinning = rotating && !value }
             .onDisappear { spinning = false }
-    }
-}
-
-/// Center the message without adding trailing content that could keep the large title collapsed.
-private struct TaskEmptyLayout: Layout {
-    let availableHeight: CGFloat
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard let message = subviews.first else { return .zero }
-        let size = message.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
-        let topInset = max(0, (availableHeight - size.height) / 2)
-        return CGSize(width: proposal.width ?? size.width, height: topInset + size.height)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        subviews.first?.place(at: CGPoint(x: bounds.midX, y: bounds.maxY), anchor: .bottom,
-                              proposal: ProposedViewSize(width: bounds.width, height: nil))
     }
 }
