@@ -1159,13 +1159,14 @@ final class MediaPageMovement {
     private(set) var position: CGFloat?
     @ObservationIgnored private var link: CADisplayLink?
     enum Timing {
-        case segmentTap, snap, materialCards
+        case segmentTap, snap, materialCards, tabPage
 
         var duration: CFTimeInterval {
             switch self {
             case .segmentTap: return QuietSegmentMotion.tapSpring.settlingDuration
             case .snap: return 0.28
             case .materialCards: return 0.44
+            case .tabPage: return TabPageMotion.duration
             }
         }
 
@@ -1179,6 +1180,8 @@ final class MediaPageMovement {
             case .materialCards:
                 let t = CGFloat(elapsed / duration)
                 return t * t * (3 - 2 * t)
+            case .tabPage:
+                return TabPageMotion.springFraction(after: elapsed)
             }
         }
     }

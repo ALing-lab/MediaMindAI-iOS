@@ -7,16 +7,61 @@ import SwiftUI
 final class TabPageTransitionTests: XCTestCase {
     func testBothSurfacesUseTheSameProgress() {
         for width: CGFloat in [320, 375, 390, 428, 744, 1024] {
+            let size = CGSize(width: width, height: 926)
             for step in 0...100 {
                 let progress = CGFloat(step) / 100
-                let x = TabPageMotion.offsets(width: width, progress: progress)
+                let x = TabPageMotion.frame(size: size, progress: progress)
                 XCTAssertEqual(x.page, width * (1 - progress), accuracy: 0.001)
                 XCTAssertEqual(x.home, -0.30 * (width - x.page), accuracy: 0.001)
                 XCTAssertGreaterThanOrEqual(width + x.home, x.page - 0.001)
             }
-            let half = TabPageMotion.offsets(width: width, progress: 0.5)
+            let half = TabPageMotion.frame(size: size, progress: 0.5)
             XCTAssertEqual(half.home, -width * 0.15, accuracy: 0.001)
             XCTAssertEqual(half.page, width / 2, accuracy: 0.001)
+        }
+    }
+
+    func testCornersCloseContinuouslyBeforeThePageReachesTheEdge() {
+        for size in [CGSize(width: 428, height: 926), CGSize(width: 926, height: 428),
+                     CGSize(width: 320, height: 568), CGSize(width: 744, height: 1133)] {
+            let full = min(size.width, size.height) * 0.13
+            var previous = full
+            for step in 0...1000 {
+                let p = CGFloat(step) / 1000
+                let frame = TabPageMotion.frame(size: size, progress: p)
+                XCTAssertGreaterThanOrEqual(frame.radius, 0)
+                XCTAssertLessThanOrEqual(frame.radius, previous + 0.0001)
+                XCTAssertLessThan(previous - frame.radius, full * 0.01)
+                if p <= 0.8 { XCTAssertEqual(frame.radius, full, accuracy: 0.0001) }
+                if p >= 0.98 { XCTAssertEqual(frame.radius, 0) }
+                previous = frame.radius
+            }
+        }
+    }
+
+    func testPushAndCancelledSwipesLeaveNoCornerAtTheEndOfTheSpring() {
+        // 05-12-31 录屏中的完整推入和三次短滑回弹，距离按 1284 像素宽度归一化。
+        let size = CGSize(width: 428, height: 926)
+        for distance: CGFloat in [1284, 122, 109, 135] {
+            let start = 1 - distance / 1284
+            for fps in [30, 60, 120] {
+                var flatBeforeCompletion = false
+                var previous = start
+                for tick in 0...Int(ceil(TabPageMotion.duration * Double(fps))) {
+                    let elapsed = Double(tick) / Double(fps)
+                    let p = start + (1 - start) * TabPageMotion.springFraction(after: elapsed)
+                    XCTAssertGreaterThanOrEqual(p, previous)
+                    XCTAssertLessThanOrEqual(p, 1)
+                    let frame = TabPageMotion.frame(size: size, progress: p)
+                    if frame.page < size.width * 0.02 {
+                        XCTAssertEqual(frame.radius, 0)
+                        if elapsed < TabPageMotion.duration { flatBeforeCompletion = true }
+                    }
+                    previous = p
+                }
+                XCTAssertTrue(flatBeforeCompletion)
+                XCTAssertEqual(previous, 1, accuracy: 0.0001)
+            }
         }
     }
 
@@ -75,8 +120,13 @@ final class TabPageTransitionTests: XCTestCase {
         XCTAssertEqual(front.bounds.size, home.bounds.size)
 
         // 重放刚入屏、推到半程、完全覆盖、右滑取消和返回。逐步核对真实 UITabBar 的实例和坐标。
-        for progress: CGFloat in [0.13, 0.5, 0.75, 1, 0.5, 1, 0.5, 0.25] {
+        XCTAssertEqual(front.layer.maskedCorners, [.layerMinXMinYCorner, .layerMinXMaxYCorner])
+        for progress: CGFloat in [0.13, 0.5, 0.80, 0.89, 0.98, 0.999, 1, 0.91, 0.99, 1, 0.5, 0.25] {
             host.setProgress(progress)
+            let full = min(front.bounds.width, front.bounds.height) * 0.13
+            if progress <= 0.80 { XCTAssertEqual(front.layer.cornerRadius, full, accuracy: 0.001) }
+            if progress == 0.89 { XCTAssertEqual(front.layer.cornerRadius, full / 2, accuracy: 0.001) }
+            if progress >= 0.98 { XCTAssertEqual(front.layer.cornerRadius, 0) }
             let rect = bar.convert(bar.bounds, to: host.view)
             XCTAssertTrue(tabBar(in: home) === bar)
             XCTAssertTrue(bar.window === window)

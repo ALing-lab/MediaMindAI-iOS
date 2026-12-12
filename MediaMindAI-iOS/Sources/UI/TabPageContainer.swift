@@ -1,11 +1,24 @@
 import SwiftUI
 import UIKit
 
-/// 同一进度同时驱动主页和子页。进度 0 为主页，1 为子页完全覆盖。
+/// 位置和圆角共享同一进度。进度 0 为主页，1 为子页完全覆盖。
 enum TabPageMotion {
-    static func offsets(width: CGFloat, progress: CGFloat) -> (home: CGFloat, page: CGFloat) {
-        let travel = width * min(1, max(0, progress))
-        return (-0.30 * travel, width - travel)
+    static let duration: TimeInterval = 0.42
+
+    static func springFraction(after elapsed: TimeInterval) -> CGFloat {
+        guard elapsed < duration else { return 1 }
+        // 沿用原先质量 1、刚度 625、阻尼 50、初速度 0 的临界阻尼弹簧。
+        let t = 25 * max(0, elapsed)
+        return CGFloat(1 - (1 + t) * exp(-t))
+    }
+
+    static func frame(size: CGSize, progress: CGFloat) -> (home: CGFloat, page: CGFloat, radius: CGFloat) {
+        let p = min(1, max(0, progress))
+        let travel = size.width * p
+        // 还剩 20% 屏宽时开始收圆角，最后 2% 保持直边。反向拖动沿相同曲线展开。
+        let t = min(1, max(0, (0.98 - p) / (0.98 - 0.80)))
+        let radius = min(size.width, size.height) * 0.13 * t * t * (3 - 2 * t)
+        return (-0.30 * travel, size.width - travel, radius)
     }
 
     static func shouldReturn(distance: CGFloat, speed: CGFloat, width: CGFloat) -> Bool {
@@ -35,7 +48,8 @@ struct TabPageContainer: UIViewControllerRepresentable {
         private let home: UIHostingController<AnyView>
         private var page: UIHostingController<AnyView>?
         private var route: MainRoute?
-        private var animator: UIViewPropertyAnimator?
+        private let movement = MediaPageMovement()
+        private var isAnimating: Bool { movement.position != nil }
         private var lastWidth: CGFloat = 0
         private var rootVisible = false
         private var atFirst = false
@@ -96,10 +110,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
             let content = state.makePage(first) { [weak self] visible in
                 guard let self, self.route == first else { return }
                 self.rootVisible = visible
-                if !visible, self.animator == nil {
-                    self.setProgress(1)
-                    self.page?.view.layer.cornerRadius = 0
-                }
+                if !visible, !self.isAnimating { self.setProgress(1) }
             }
             if route == first, let page {
                 page.rootView = content
@@ -127,8 +138,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
         }
 
         private func removePage() {
-            animator?.stopAnimation(true)
-            animator = nil
+            movement.reset()
             guard let page else { return }
             page.view.removeGestureRecognizer(backPan)
             page.willMove(toParent: nil)
@@ -147,67 +157,50 @@ struct TabPageContainer: UIViewControllerRepresentable {
             guard width > 0, lastWidth != width else { return }
             lastWidth = width
             // 转屏或分屏时丢弃旧宽度下的位移，避免露出底层空隙。
-            if let animator {
-                animator.stopAnimation(false)
-                animator.finishAnimation(at: .end)
-            }
-            if page != nil {
-                let wasVisible = rootVisible
-                rootVisible = false
-                backPan.isEnabled = false
-                backPan.isEnabled = true
-                rootVisible = wasVisible
-                setProgress(1)
-                page?.view.layer.cornerRadius = 0
-            }
+            guard page != nil else { return }
+            guard route != nil else { removePage(); return }
+            movement.reset()
+            let wasVisible = rootVisible
+            rootVisible = false
+            backPan.isEnabled = false
+            backPan.isEnabled = true
+            rootVisible = wasVisible
+            settle(1)
         }
 
         func setProgress(_ progress: CGFloat) {
-            let x = TabPageMotion.offsets(width: view.bounds.width, progress: progress)
-            home.view.transform = CGAffineTransform(translationX: x.home, y: 0)
-            page?.view.transform = CGAffineTransform(translationX: x.page, y: 0)
-        }
-
-        private func roundLeadingEdge() {
-            page?.view.layer.cornerRadius = min(view.bounds.width, view.bounds.height) * 0.13
+            let frame = TabPageMotion.frame(size: view.bounds.size, progress: progress)
+            UIView.performWithoutAnimation {
+                home.view.transform = CGAffineTransform(translationX: frame.home, y: 0)
+                page?.view.transform = CGAffineTransform(translationX: frame.page, y: 0)
+                page?.view.layer.cornerRadius = frame.radius
+            }
         }
 
         private func animate(to target: CGFloat) {
             guard let page else { return }
-            if let animator {
-                // 扫描可能恰好在目录打开时结束。从当前渲染位置返回。
-                let x = page.view.layer.presentation()?.affineTransform().tx ?? page.view.transform.tx
-                animator.stopAnimation(true)
-                self.animator = nil
-                setProgress(1 - x / max(view.bounds.width, 1))
-            }
-            guard !reduceMotion, view.window != nil, view.bounds.width > 0 else {
-                setProgress(target)
-                settle(target)
-                return
-            }
-            roundLeadingEdge()
+            // 手势松开或扫描中断推入时，从上一次实际绘制的位置续接。
+            let width = view.bounds.width
+            let start = 1 - page.view.transform.tx / max(width, 1)
             page.view.isUserInteractionEnabled = false
-            let spring = UISpringTimingParameters(mass: 1, stiffness: 625, damping: 50, initialVelocity: .zero)
-            let animation = UIViewPropertyAnimator(duration: 0.42, timingParameters: spring)
-            animator = animation
-            animation.addAnimations { [weak self] in self?.setProgress(target) }
-            animation.addCompletion { [weak self] _ in self?.settle(target) }
-            animation.startAnimation()
+            movement.settle(from: start, to: target,
+                            animated: !reduceMotion && view.window != nil && width > 0,
+                            timing: .tabPage,
+                            onFrame: { [weak self] value in self?.setProgress(value) },
+                            completion: { [weak self] in self?.settle(target) })
         }
 
         private func settle(_ target: CGFloat) {
-            animator = nil
+            setProgress(target)
             if target == 0 {
                 removePage()
             } else {
-                page?.view.layer.cornerRadius = 0
                 page?.view.isUserInteractionEnabled = true
             }
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            guard atFirst, rootVisible, animator == nil, let page else { return false }
+            guard atFirst, rootVisible, !isAnimating, let page else { return false }
             edgeStart = touch.location(in: view).x <= view.safeAreaInsets.left + 24
             if edgeStart { return true }
 
@@ -227,7 +220,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             let v = backPan.velocity(in: view)
-            return atFirst && rootVisible && animator == nil && v.x > abs(v.y) * 1.4
+            return atFirst && rootVisible && !isAnimating && v.x > abs(v.y) * 1.4
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
@@ -238,14 +231,11 @@ struct TabPageContainer: UIViewControllerRepresentable {
 
         @objc private func drag(_ pan: UIPanGestureRecognizer) {
             let width = view.bounds.width
-            guard atFirst, rootVisible, animator == nil, width > 0 else { return }
+            guard atFirst, rootVisible, !isAnimating, width > 0 else { return }
             let distance = pan.translation(in: view).x
             switch pan.state {
             case .began, .changed:
-                if !reduceMotion {
-                    roundLeadingEdge()
-                    setProgress(1 - distance / width)
-                }
+                if !reduceMotion { setProgress(1 - distance / width) }
             case .ended:
                 if TabPageMotion.shouldReturn(distance: distance, speed: pan.velocity(in: view).x, width: width) {
                     onBack?()
