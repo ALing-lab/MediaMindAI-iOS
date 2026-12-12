@@ -909,6 +909,11 @@ public struct PreviewTabView: View {
             errorMsg = "未找到该计划对应的原网盘账号，已取消移入保留区"
             return
         }
+        guard plan.provider == drive.kind.rawValue,
+              plan.scanBinding?.isEmpty != false || plan.scanBinding == drive.approvalBinding else {
+            errorMsg = "原网盘账号或登录信息已变化，请重新扫描并确认"
+            return
+        }
         let targets = actions.filter { ($0.fileId ?? "").isEmpty == false }
         guard !targets.isEmpty else {
             return

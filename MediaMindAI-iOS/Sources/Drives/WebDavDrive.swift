@@ -538,6 +538,46 @@ public final class WebDavDrive: CloudDrive, @unchecked Sendable {
         }
     }
 
+    /// PROPFIND 解析器返回去掉双引号的值。保留大小写，拒绝弱标签、通配符及多值。
+    static func strongIfMatch(_ etag: String?) -> String? {
+        guard var value = etag, !value.lowercased().hasPrefix("w/") else { return nil }
+        if value.count >= 2, value.first == "\"", value.last == "\"" {
+            value.removeFirst()
+            value.removeLast()
+        }
+        guard !value.isEmpty, value != "*",
+              value.utf8.allSatisfy({ $0 == 0x21 || (0x23...0x7e).contains($0) }) else { return nil }
+        return "\"\(value)\""
+    }
+
+    public func trashRetainedFile(_ entry: CloudEntry) async throws -> String {
+        let path = try norm(entry.fileId)
+        guard !entry.isDir, path != "/", path == entry.fileId,
+              let tag = Self.strongIfMatch(entry.etag) else {
+            throw DriveError.invalidInput("缺少可用于条件删除的 WebDAV 文件版本，请手动核实")
+        }
+        // 不能沿用普通 trash 的目录删除或 404 成功语义。
+        let (_, props) = try await propfind(path: path, depth: 0, asDir: false)
+        let matches = props.filter { $0.id == path }
+        guard matches.count == 1, let file = matches.first, file.hasVerifiedType,
+              !file.isDir, file.hasVerifiedSize else {
+            throw DriveError.invalidInput("无法确认 WebDAV 保留项仍为原文件，已停止清理")
+        }
+        let live = CloudEntry(fileId: path, fileName: entry.fileName, isDir: false, size: file.size,
+                              etag: file.etag, contentHash: file.contentHash, hashAlgorithm: file.hashAlgorithm)
+        try RetentionFileCheck.compare(entry, with: live)
+        var request = makeRequest(try urlFor(path, isDir: false), method: "DELETE")
+        request.setValue(tag, forHTTPHeaderField: "If-Match")
+        try Task.checkCancellation()
+        let (_, response) = try await session.data(for: request)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        switch code {
+        case 200, 204: return "已删除"
+        case 404, 412: throw DriveError.invalidInput("WebDAV 文件已移走或版本已变化，保留登记，请核实")
+        default: try await fail("保留区清理", status: code)
+        }
+    }
+
     /// WebDAV DELETE（没有回收站）。执行引擎会先确认文件夹里没有视频才调用。
     public func trash(fileId: String) async throws -> String {
         let path = try norm(fileId)

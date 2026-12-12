@@ -136,15 +136,20 @@ private final class WebDAVUploadWireProtocol: URLProtocol, @unchecked Sendable {
         let method = request.httpMethod ?? ""
         let depth = request.value(forHTTPHeaderField: "Depth") ?? ""
         let condition = request.value(forHTTPHeaderField: "If-None-Match") ?? ""
+        let ifMatch = request.value(forHTTPHeaderField: "If-Match") ?? ""
         let uploaded = Self.lock.withLock {
             let hadPut = Self.trace[host, default: []].contains("PUT *")
-            Self.trace[host, default: []].append(method == "PUT" ? "PUT " + condition : method + " " + depth)
+            let header = method == "PUT" ? condition : method == "DELETE" ? ifMatch : depth
+            Self.trace[host, default: []].append(method + " " + header)
             return hadPut
         }
         let scenario = host.split(separator: ".").first
         let status: Int
         let body: String
-        if method == "PUT" {
+        if method == "DELETE", path == Self.filePath {
+            status = ifMatch == "\"asset-version\"" && scenario == "clean" ? 204 : 412
+            body = ""
+        } else if method == "PUT" {
             status = path == Self.filePath && condition == "*" ? (scenario == "collision" ? 412 : 201) : 400
             body = ""
         } else if method == "PROPFIND", depth == "1", path == "/dav/Season%2001/" {
@@ -152,7 +157,10 @@ private final class WebDAVUploadWireProtocol: URLProtocol, @unchecked Sendable {
             let folder = element(path: path, type: "<d:collection/>")
             body = multistatus(folder + (uploaded ? element(path: Self.filePath, type: "", size: 3) : ""))
         } else if method == "PROPFIND", depth == "0", path == Self.filePath {
-            if !uploaded || scenario == "missing" {
+            if scenario == "clean" || scenario == "replaced" || scenario == "changed" {
+                status = 207
+                body = multistatus(element(path: path, type: "", size: scenario == "changed" ? 4 : 3))
+            } else if !uploaded || scenario == "missing" {
                 status = 404
                 body = ""
             } else if scenario == "unsupported" {
@@ -357,6 +365,32 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
         }
         let row = try XCTUnwrap(wal.find(taskId: "webdav-wire", actionId: "asset"))
         return (created, row, WebDAVUploadWireProtocol.requests(host: host), metrics.summary())
+    }
+
+    func testWebDAVRetentionCleanupUsesConditionalDeleteWithoutRetry() async throws {
+        for invalid in ["", "*", "W/\"weak\"", "\"a\", \"b\"", "a\r\nb"] {
+            XCTAssertNil(WebDavDrive.strongIfMatch(invalid))
+        }
+        for scenario in ["clean", "replaced", "changed"] {
+            let host = "\(scenario).\(UUID().uuidString.lowercased()).webdav-upload.test"
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [WebDAVUploadWireProtocol.self]
+            let session = URLSession(configuration: config)
+            defer { session.invalidateAndCancel(); WebDAVUploadWireProtocol.clear(host: host) }
+            let raw = try WebDavDrive(accountId: host, baseUrl: "https://\(host)/dav",
+                                      username: "", password: "", session: session)
+            let drive: any CloudDrive = PacedDrive(delegate: raw)
+            let file = CloudEntry(fileId: "/Season 01/第 1 集 100%.nfo", fileName: "第 1 集 100%.nfo",
+                                  isDir: false, size: 3, parentFileId: "/Season 01", etag: "asset-version")
+            do {
+                _ = try await drive.trashRetainedFile(file)
+                XCTAssertEqual(scenario, "clean")
+            } catch DriveError.invalidInput {
+                XCTAssertNotEqual(scenario, "clean")
+            }
+            let expected = scenario == "changed" ? ["PROPFIND 0"] : ["PROPFIND 0", "DELETE \"asset-version\""]
+            XCTAssertEqual(WebDAVUploadWireProtocol.requests(host: host), expected, scenario)
+        }
     }
 
     func testWebDAVWriteBackUsesDepthZeroAndPreservesDirectoryBudget() async throws {
@@ -953,6 +987,7 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
         XCTAssertGreaterThan(UpdateChecker.compare("0.6.0", "0.5.78"), 0)
         XCTAssertEqual(UpdateChecker.compare("0.5.78-beta1", "0.5.78"), 0)
         XCTAssertTrue(UpdateChecker.isNewer("v0.5.79", than: "0.5.78"))
+        XCTAssertTrue(UpdateChecker.isNewer("v0.5.80", than: "0.5.79"))
         XCTAssertFalse(UpdateChecker.isNewer("v0.5.78", than: "0.5.78"))
 
         let json = """

@@ -220,6 +220,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
     public internal(set) var replaceExisting: Bool
     public var folderPath: String?
     public var archiveTargetAccountId: String?
+    public var duplicateEvidence: DuplicateRetentionPlanner.Evidence?
 
     public init(
         id: String,
@@ -251,7 +252,8 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         artworkUrlQuality: ImageQualityOption? = nil,
         artworkRenderConfig: ArtworkRenderConfig? = nil,
         artworkScanState: ArtworkScanState? = nil,
-        archiveTargetAccountId: String? = nil
+        archiveTargetAccountId: String? = nil,
+        duplicateEvidence: DuplicateRetentionPlanner.Evidence? = nil
     ) {
         self.id = id
         self.op = op
@@ -272,6 +274,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         self.artworkUrlQuality = artworkUrlQuality
         self.artworkScanState = artworkScanState
         self.archiveTargetAccountId = archiveTargetAccountId
+        self.duplicateEvidence = duplicateEvidence
         self.artworkRenderConfig = artworkRenderConfig
         self.selected = selected
         self.enabled = enabled
@@ -288,6 +291,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         case id, op, groupId, fileId, parentId, oldName, newName, destParentId, destRef, destLabel
         case kind, mediaKind, tmdbId, season, episode, artworkUrl, selected, enabled, blocked, done, error, note
         case metadataSeason, metadataEpisode, replaceExisting, folderPath, artworkUrlQuality, artworkRenderConfig, artworkScanState, archiveTargetAccountId
+        case duplicateEvidence
     }
 
     public init(from decoder: Decoder) throws {
@@ -311,6 +315,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         self.artworkUrlQuality = try c.decodeIfPresent(ImageQualityOption.self, forKey: .artworkUrlQuality)
         self.artworkScanState = try c.decodeIfPresent(ArtworkScanState.self, forKey: .artworkScanState)
         self.archiveTargetAccountId = try c.decodeIfPresent(String.self, forKey: .archiveTargetAccountId)
+        self.duplicateEvidence = try c.decodeIfPresent(DuplicateRetentionPlanner.Evidence.self, forKey: .duplicateEvidence)
         self.artworkRenderConfig = try c.decodeIfPresent(ArtworkRenderConfig.self, forKey: .artworkRenderConfig)
         self.selected = try c.decodeIfPresent(Bool.self, forKey: .selected) ?? true
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
@@ -1163,6 +1168,7 @@ public extension PlanAction {
             selected: selected, enabled: enabled, blocked: blocked, done: done, error: error, note: note,
             metadataSeason: metadataSeason, metadataEpisode: metadataEpisode, replaceExisting: replaceExisting,
             folderPath: folderPath, artworkUrlQuality: artworkUrlQuality, artworkRenderConfig: artworkRenderConfig,
-            artworkScanState: artworkScanState, archiveTargetAccountId: archiveTargetAccountId)
+            artworkScanState: artworkScanState, archiveTargetAccountId: archiveTargetAccountId,
+            duplicateEvidence: duplicateEvidence)
     }
 }

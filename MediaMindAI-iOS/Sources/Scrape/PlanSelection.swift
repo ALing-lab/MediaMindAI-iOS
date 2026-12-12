@@ -66,16 +66,26 @@ public enum PlanSelection {
         }
     }
 
-    /// move 依赖的 mkdir（先按 `destRef`，再按同分组同父目录 `destLabel`）。
+    /// 明确的建目录引用允许跨作品共享。仅有目录名的旧计划必须在本作品、本父目录中唯一匹配。
     public static func dependencyOf(_ move: PlanAction, all: [PlanAction]) -> PlanAction? {
         if let ref = move.destRef {
-            return all.first(where: { $0.id == ref && $0.op == "mkdir" })
+            guard !ref.isEmpty else { return nil }
+            let matches = all.filter { $0.id == ref }
+            return matches.count == 1 && matches[0].op == "mkdir" ? matches[0] : nil
         }
-        guard move.op == "move", move.destParentId == nil, let label = move.destLabel, !label.isEmpty else {
+        guard move.op == "move", move.kind != DuplicateRetentionPlanner.kindRetentionDuplicate,
+              move.destParentId == nil, !move.groupId.isEmpty, let parent = move.parentId,
+              let label = move.destLabel, !label.isEmpty else {
             return nil
         }
-        return all.first(where: { $0.op == "mkdir" && $0.newName == label && $0.parentId == move.parentId && $0.groupId == move.groupId })
-            ?? all.first(where: { $0.op == "mkdir" && $0.newName == label && $0.parentId == move.parentId })
+        let matches = all.filter {
+            $0.op == "mkdir" && $0.groupId == move.groupId && $0.destRef == nil &&
+            ($0.destParentId ?? $0.parentId) == parent &&
+            $0.newName.caseInsensitiveCompare(label) == .orderedSame
+        }
+        guard matches.count == 1, let target = matches.first, target.newName == label,
+              !target.id.isEmpty, all.filter({ $0.id == target.id }).count == 1 else { return nil }
+        return target
     }
 
     /// 不动点依赖传播勾选/取消勾选（1:1 复刻 Android `PlanSelection.set`）。

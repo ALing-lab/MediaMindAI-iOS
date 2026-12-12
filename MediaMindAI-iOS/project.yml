@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.10"
-    MARKETING_VERSION: "0.5.79"
-    CURRENT_PROJECT_VERSION: "98"
+    MARKETING_VERSION: "0.5.80"
+    CURRENT_PROJECT_VERSION: "99"
 targets:
   MediaMindAI:
     type: application

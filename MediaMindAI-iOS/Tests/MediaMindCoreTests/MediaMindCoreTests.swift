@@ -10,6 +10,8 @@ private final class MockCloudDrive: CloudDrive, @unchecked Sendable {
     let kind: ProviderKind = .webdav
     let accountId: String = "mock-acct"
     let rootId: String = "/"
+    let trashSupport: TrashSupport = .permanent
+    var approvalBinding = "mock-server"
 
     var callOrder: [String] = []
     var renamed: [(String, String)] = []
@@ -50,6 +52,9 @@ private final class MockCloudDrive: CloudDrive, @unchecked Sendable {
         trashed.append(fileId)
         callOrder.append("trash:\(fileId)")
         return fileId
+    }
+    func trashRetainedFile(_ entry: CloudEntry) async throws -> String {
+        try await trash(fileId: entry.fileId)
     }
     func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt {
         .created(fileId: DrivePaths.join(parent: parentId, name: name))
@@ -344,21 +349,89 @@ final class MediaMindCoreTests: XCTestCase {
     }
 
     @MainActor
-    func testCloudRetentionZoneParkRestoreAndDelete() async throws {
-        let drive = MockCloudDrive()
-        drive.listingByFolder["/"] = []
+    private func parkTestFile(_ drive: MockCloudDrive, store: RetentionZoneStore) async throws -> RetentionItem {
+        let folder = "/_MediaMind保留区"
+        let original = CloudEntry(fileId: "/Movies/dup.mkv", fileName: "dup.mkv", isDir: false,
+                                  size: 8192, parentFileId: "/Movies", etag: "vA")
+        drive.listingByFolder["/Movies"] = [original]
+        drive.listingByFolder[folder] = []
         let item = try await CloudRetentionZone.parkToCloud(
-            fileId: "/Movies/dup.mkv",
-            fileName: "dup.mkv",
-            originalParentId: "/Movies",
-            reason: "测试重复副本",
-            drive: drive
+            fileId: original.fileId, fileName: original.fileName, originalParentId: "/Movies",
+            reason: "测试重复副本", drive: drive, store: store
         )
+        drive.listingByFolder["/"] = [CloudEntry(fileId: folder, fileName: "_MediaMind保留区", isDir: true)]
+        drive.listingByFolder["/Movies"] = []
+        drive.listingByFolder[folder] = [CloudEntry(fileId: folder + "/dup.mkv", fileName: "dup.mkv",
+                                                   isDir: false, size: 8192, parentFileId: folder, etag: "vA")]
+        return item
+    }
+
+    @MainActor
+    func testCloudRetentionZoneParkRestoreAndDelete() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let drive = MockCloudDrive()
+        let item = try await parkTestFile(drive, store: RetentionZoneStore(fileURL: url))
         XCTAssertEqual(drive.callOrder.first, "mkdir:/_MediaMind保留区")
         XCTAssertEqual(drive.moved.first?.1, "/_MediaMind保留区")
-
-        try await CloudRetentionZone.restoreFromCloud(item: item, drive: drive)
+        let store = RetentionZoneStore(fileURL: url)
+        let loaded = try XCTUnwrap(store.items.first)
+        XCTAssertEqual(loaded.retainedEntry?.etag, "vA")
+        XCTAssertEqual(loaded.fileId, item.fileId)
+        try await CloudRetentionZone.restoreFromCloud(item: loaded, drive: drive, store: store)
         XCTAssertEqual(drive.moved.last?.1, "/Movies")
+        XCTAssertTrue(store.items.isEmpty)
+        let again = try await parkTestFile(drive, store: store)
+        try await CloudRetentionZone.deleteFromCloud(item: again, drive: drive, store: store)
+        XCTAssertEqual(drive.trashed, ["/_MediaMind保留区/dup.mkv"])
+        XCTAssertTrue(RetentionZoneStore(fileURL: url).items.isEmpty)
+    }
+
+    @MainActor
+    func testManualCleanupRefusesReusedPathsAndUnverifiedObjects() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let drive = MockCloudDrive()
+        let store = RetentionZoneStore(fileURL: url)
+        let item = try await parkTestFile(drive, store: store)
+        let folder = "/_MediaMind保留区"
+        let original = try XCTUnwrap(drive.listingByFolder[folder]?.first)
+        for scenario in ["sameSize", "missing", "folder", "ambiguous", "server", "offline", "missingRoot", "weak"] {
+            drive.approvalBinding = scenario == "server" ? "changed-server" : "mock-server"
+            drive.unreadableFolder = scenario == "offline" ? folder : nil
+            drive.listingByFolder["/"] = scenario == "missingRoot" ? [] :
+                [CloudEntry(fileId: folder, fileName: "_MediaMind保留区", isDir: true)]
+            let tag: String? = scenario == "missing" ? nil : scenario == "sameSize" ? "va" : scenario == "weak" ? "W/\"vA\"" : "vA"
+            let current = CloudEntry(fileId: item.fileId, fileName: item.fileName, isDir: scenario == "folder",
+                                     size: 8192, parentFileId: folder, etag: tag)
+            drive.listingByFolder[folder] = scenario == "ambiguous" ? [original, current] : [current]
+            do {
+                try await CloudRetentionZone.deleteFromCloud(item: item, drive: drive, store: store)
+                XCTFail("不应删除 \(scenario)")
+            } catch { XCTAssertFalse(error.localizedDescription.isEmpty) }
+            XCTAssertTrue(drive.trashed.isEmpty, scenario)
+            XCTAssertEqual(store.items, [item], scenario)
+        }
+    }
+
+    @MainActor
+    func testManualLegacyRecordDoesNotAdoptNewEvidence() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let drive = MockCloudDrive()
+        let old = RetentionItem(accountId: drive.accountId, provider: "webdav",
+                                fileId: "/_MediaMind保留区/dup.mkv", fileName: "dup.mkv",
+                                originalParentId: "/Movies", reason: "旧登记")
+        try JSONEncoder().encode([old]).write(to: url)
+        let store = RetentionZoneStore(fileURL: url)
+        let loaded = try XCTUnwrap(store.items.first)
+        XCTAssertNil(loaded.retainedEntry)
+        do {
+            try await CloudRetentionZone.deleteFromCloud(item: loaded, drive: drive, store: store)
+            XCTFail("不能用同名文件补全旧登记")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("核实")) }
+        XCTAssertEqual(store.items, [loaded])
+        XCTAssertTrue(drive.trashed.isEmpty)
     }
 
     // MARK: - 5. 三级策略覆盖体系（影片级 > 任务级 > 全局级）与预览筛选

@@ -169,6 +169,8 @@ public protocol CloudDrive: Sendable {
     func moveBatch(fileIds: [String], destParentId: String) async throws -> [String: String]
     func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt
     func trash(fileId: String) async throws -> String
+    /// 保留区核验后的单文件清理。路径型驱动必须使用有条件的删除。
+    func trashRetainedFile(_ entry: CloudEntry) async throws -> String
     func parentIdOf(fileId: String) async throws -> String?
     func assetMD5(fileId: String, parentId: String, expectedSize: Int64) async throws -> String?
     func pendingOperationState(taskId: String, operation: String) async throws -> PendingOperationState
@@ -205,6 +207,13 @@ public extension CloudDrive {
 
     func trash(fileId: String) async throws -> String {
         throw DriveError.unsupported(TrashSupport.noneHint(kind))
+    }
+
+    func trashRetainedFile(_ entry: CloudEntry) async throws -> String {
+        guard !kind.idsArePaths, !entry.isDir else {
+            throw DriveError.unsupported("当前驱动无法安全清理该保留项")
+        }
+        return try await trash(fileId: entry.fileId)
     }
 
     func parentIdOf(fileId: String) async throws -> String? { nil }

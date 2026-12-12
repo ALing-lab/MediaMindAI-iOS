@@ -44,6 +44,8 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
         var renameErrorBeforeWriteForTest: Error?
         var listErrorAfterRenameForTest: Error?
         var moveMutationForTest: ((inout Node) -> Void)?
+        var unreadableFolderForTest: String?
+        var removeDuringMkdirForTest: String?
         private var pendingListErrorForTest: Error?
         private var renameCallCountForTest = 0
         private var moveCallCountForTest = 0
@@ -130,6 +132,7 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
         func list(folderId: String) async throws -> [CloudEntry] {
             try lock.withLock {
                 listCallCount += 1
+                if unreadableFolderForTest == folderId { throw DriveError.network("目录不可读") }
                 if let failure = pendingListErrorForTest {
                     pendingListErrorForTest = nil
                     throw failure
@@ -168,6 +171,7 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
 
         func mkdir(parentId: String, name: String) async throws -> String {
             lock.withLock {
+                if let id = removeDuringMkdirForTest { nodes.removeValue(forKey: id) }
                 if let existing = nodes.values.first(where: { $0.parentId == parentId && $0.isDir && $0.name == name }) {
                     return existing.id
                 }
@@ -326,8 +330,53 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
         let byDirect = makeAction(id: "m3", op: "move", destParentId: "dir-direct", destRef: "mk1")
 
         XCTAssertEqual(ExecutionEngine.resolveDest(action: byRef, refs: refs), "dir-100")
-        XCTAssertEqual(ExecutionEngine.resolveDest(action: byLabel, refs: refs), "dir-200")
+        XCTAssertNil(ExecutionEngine.resolveDest(action: byLabel, refs: refs))
         XCTAssertEqual(ExecutionEngine.resolveDest(action: byDirect, refs: refs), "dir-direct")
+    }
+
+    func testSeasonMovesNeverBorrowAnotherWorksDirectory() async throws {
+        let season = "Season 01"
+        let mkdirA = makeAction(id: "mk-a", op: "mkdir", groupId: "A", parentId: "root", newName: season)
+        let mkdirB = makeAction(id: "mk-b", op: "mkdir", groupId: "B", parentId: "root", newName: season)
+        let legacy = makeAction(id: "old", op: "move", groupId: "B", fileId: "f1", parentId: "root", destLabel: season)
+        let explicit = makeAction(id: "new", op: "move", groupId: "B", fileId: "f2", parentId: "root",
+                                  destRef: mkdirB.id, destLabel: season)
+        let otherParent = makeAction(id: "third", op: "mkdir", groupId: "B", parentId: "elsewhere", newName: season)
+        XCTAssertNil(PlanSelection.dependencyOf(legacy, all: [mkdirA, otherParent]))
+        XCTAssertNil(PlanSelection.dependencyOf(legacy, all: [mkdirB, mkdirB.withId("other")]))
+        XCTAssertNil(PlanSelection.dependencyOf(explicit, all: [mkdirA, mkdirB.withId("other")]))
+        let plan = ScrapePlan(id: "seasons", accountId: "acc-test", provider: "123", createdAt: Date(),
+                              roots: [], groups: [], actions: [mkdirA, mkdirB, legacy, explicit], flags: [])
+        let ids = [legacy.id, explicit.id]
+        let prepared = try ExecutionEngine.preparedExecution(plan: plan, actionIds: ids, appliedDirectoryIds: [])
+        XCTAssertEqual(prepared.actionIds, [mkdirB.id] + ids)
+        let moves = prepared.plan.actions.filter { $0.op == "move" }
+        XCTAssertEqual(moves.compactMap(\.destRef), ["mk-b", "mk-b"])
+        var refs = ["action:mk-a": "dir-a", "root:Season 01": "dir-a", "another:Season 01": "dir-a"]
+        XCTAssertEqual(ExecutionEngine.unresolvedMoves(moves, refs: refs), Set(ids))
+        let drive = InMemoryCloudDrive()
+        for id in ["f1", "f2"] { drive.seedFile(id: id, parentId: "root", name: id + ".mkv") }
+        let walURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: walURL) }
+        let tx = ReversibleTransaction(taskId: "seasons", drive: drive, wal: ReversibleWalStore(storageURL: walURL))
+        func dispatch(_ actions: [PlanAction], refs: [String: String]) async throws {
+            let grouped = Dictionary(grouping: actions) { ExecutionEngine.resolveDest(action: $0, refs: refs) }
+            for (destination, group) in grouped {
+                guard let destination else { continue }
+                let items = group.map { BatchMoveItem(action: $0.id, id: $0.fileId!, parent: "root") }
+                _ = try await tx.moveBatch(items: items, dest: destination)
+            }
+        }
+        try await dispatch(moves, refs: refs)
+        XCTAssertEqual(drive.moveCallsForTest, 0)
+        XCTAssertEqual(drive.node(id: "f1")?.parentId, "root")
+        let retry = try ExecutionEngine.preparedExecution(plan: prepared.plan, actionIds: ids, appliedDirectoryIds: [mkdirB.id])
+        XCTAssertEqual(retry.actionIds, ids)
+        refs["action:mk-b"] = "dir-b"
+        XCTAssertTrue(ExecutionEngine.unresolvedMoves(moves, refs: refs).isEmpty)
+        try await dispatch(retry.plan.actions.filter { ids.contains($0.id) }, refs: refs)
+        XCTAssertEqual(drive.moveCallsForTest, 2)
+        for id in ["f1", "f2"] { XCTAssertEqual(drive.node(id: id)?.parentId, "dir-b") }
     }
 
     func testCountVideosBoundedCompleteAndLimitGuards() async throws {
@@ -1189,7 +1238,8 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
         XCTAssertFalse(RetentionZoneEngine.isProtectedPath("\(RetentionZoneEngine.rootDir)/确定重复/t1/w/k/a.mkv"))
 
         let srcDir = drive.seedDir(id: "d_inbox", parentId: "0", name: "Inbox")
-        let dupId = drive.seedFile(id: "f_dup", parentId: srcDir, name: "Dup.mkv", size: 4096, contentHash: "abc123", hashAlgorithm: "md5")
+        let dupId = drive.seedFile(id: "f_dup", parentId: srcDir, name: "Dup.mkv", size: 4096,
+                                   contentHash: String(repeating: "a", count: 32), hashAlgorithm: "md5")
         let dupEntry = try await drive.list(folderId: srcDir).first { $0.fileId == dupId }!
 
         let tx = ReversibleTransaction(taskId: "t-ret-1", drive: drive, wal: wal)
@@ -1244,6 +1294,164 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
         let restored = try await engine.restoreRecord(recordId: rec2.recordId, drive: drive)
         XCTAssertEqual(restored.status, RetentionZoneEngine.statusRestored)
         XCTAssertEqual(drive.node(id: dup2Id)?.parentId, srcDir)
+    }
+
+    @MainActor
+    func testManualStableIDOutsideRetentionIsNeverTrashed() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let store = RetentionZoneStore(fileURL: url)
+        let drive = InMemoryCloudDrive()
+        let file = drive.seedFile(parentId: "0", name: "dup.mkv")
+        let item = try await CloudRetentionZone.parkToCloud(fileId: file, fileName: "dup.mkv",
+            originalParentId: "0", reason: "测试", drive: drive, store: store)
+        let folder = try XCTUnwrap(item.retainedEntry?.parentFileId)
+        _ = try await drive.move(fileId: file, destParentId: "0")
+        drive.seedFile(parentId: folder, name: "dup.mkv")
+        do {
+            try await CloudRetentionZone.deleteFromCloud(item: item, drive: drive, store: store)
+            XCTFail("原文件已离开保留区")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("核实")) }
+        XCTAssertEqual(store.items, [item])
+        XCTAssertTrue(drive.trashedIds.isEmpty)
+        XCTAssertEqual(drive.node(id: file)?.parentId, "0")
+    }
+
+    @MainActor
+    func testRetentionBothChecksRequireEveryRecordedSignalAndKeepProcessing() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("registry.json")
+        let wal = ReversibleWalStore(storageURL: dir.appendingPathComponent("wal.json"))
+        let engine = RetentionZoneEngine(registryURL: url, wal: wal)
+        let drive = InMemoryCloudDrive()
+        let hash = String(repeating: "a", count: 32)
+        let scenarios = ["missingHash", "missingAlgorithm", "missingTag", "wrongHash", "wrongTag", "readError", "ok"]
+        let records = scenarios.map { id -> RetentionZoneEngine.Record in
+            let slot = "slot-\(id)"
+            drive.seedFile(id: id, parentId: slot, name: "video.mkv", size: 12, etag: "vA",
+                           contentHash: hash.uppercased(), hashAlgorithm: "md5")
+            return RetentionZoneEngine.Record(recordId: id, accountId: drive.accountId, provider: drive.kind.rawValue,
+                taskId: dir.lastPathComponent, actionId: id, workTitle: "保留区", category: RetentionZoneEngine.catConfirmed,
+                reason: "重复", originalFileId: id, originalParentId: "in", originalPath: "in/video.mkv",
+                originalName: "video.mkv", size: 12, contentHash: hash, hashAlgorithm: "MD5", etag: "vA",
+                retentionFileId: id, retentionParentId: slot, retentionPath: "重复保留区/确定重复/t/w/\(id)/video.mkv")
+        }
+        let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(records))
+        try JSONSerialization.data(withJSONObject: ["version": 1, "records": json]).write(to: url)
+        let approved = await engine.verifyForCleanup(records: records, drive: drive)
+        XCTAssertTrue(approved.allSatisfy(\.verified))
+        drive.mutateNodeForTest(id: "missingHash") { $0.contentHash = nil }
+        drive.mutateNodeForTest(id: "missingAlgorithm") { $0.hashAlgorithm = nil }
+        drive.mutateNodeForTest(id: "missingTag") { $0.etag = nil }
+        drive.mutateNodeForTest(id: "wrongHash") { $0.contentHash = String(repeating: "b", count: 32) }
+        drive.mutateNodeForTest(id: "wrongTag") { $0.etag = "va" }
+        drive.unreadableFolderForTest = "slot-readError"
+        let changed = await engine.verifyForCleanup(records: records, drive: drive)
+        XCTAssertEqual(changed.filter(\.verified).map(\.id), ["ok"])
+        XCTAssertTrue(changed.dropLast().allSatisfy { !$0.detail.isEmpty })
+        let outcome = try await engine.cleanupVerified(checks: approved, drive: drive)
+        XCTAssertEqual(outcome.skipped, 6)
+        XCTAssertEqual(outcome.cleaned, 1)
+        XCTAssertEqual(outcome.failed, 0)
+        XCTAssertEqual(drive.trashedIds, ["ok"])
+        XCTAssertEqual(Set(engine.retainedRecords().map(\.id)), Set(scenarios.dropLast()))
+        let repeated = try await engine.cleanupVerified(checks: approved, drive: drive)
+        XCTAssertEqual(repeated.skipped, records.count)
+        XCTAssertEqual(drive.trashedIds, ["ok"])
+    }
+
+    func testDuplicateMoveRequiresOriginalPairThroughFinalWriteCheck() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let md5 = String(repeating: "a", count: 32)
+        let changed = String(repeating: "b", count: 32)
+        for scenario in ["removed", "replaced", "changed", "bothChanged", "lostHash", "lostCopyHash",
+                         "size", "duringMkdir", "oldPlan", "renamedAndMoved", "ok"] {
+            let drive = InMemoryCloudDrive()
+            let wal = ReversibleWalStore(storageURL: dir.appendingPathComponent(scenario + ".wal"))
+            let engine = RetentionZoneEngine(registryURL: dir.appendingPathComponent(scenario + ".json"), wal: wal)
+            let tx = ReversibleTransaction(taskId: scenario, drive: drive, wal: wal)
+            let group = PlanGroup(id: "g1", kind: "movie", tmdbId: 42, title: "Movie", year: "2024", posterPath: nil,
+                                  folderId: "source", folderName: "Movie", folderNewName: nil, rating: nil,
+                                  confidence: nil, note: nil, warn: nil, actionIds: ["main", "copy"])
+            let actions = [("main", "Movie.mkv"), ("copy", "Other.mkv")].map { id, name in
+                drive.seedFile(id: id, parentId: "source", name: name, size: 100, contentHash: md5, hashAlgorithm: "MD5")
+                return makeAction(id: id, op: "rename", fileId: id, parentId: "source", oldName: name,
+                                  newName: "Movie.mkv", kind: "file", tmdbId: 42)
+            }
+            let plan = ScrapePlan(id: "p", accountId: drive.accountId, provider: drive.kind.rawValue,
+                                  createdAt: Date(), roots: [], groups: [group], actions: actions, flags: [])
+            var policies = DefaultPolicies()
+            policies.autoMoveConfirmedDuplicates = true
+            let updated = await DuplicateRetentionPlanner.apply(plan: plan, policies: policies, drive: drive)
+            let planned = try XCTUnwrap(updated.actions.first { $0.kind == DuplicateRetentionPlanner.kindRetentionDuplicate })
+            var action = try JSONDecoder().decode(PlanAction.self, from: JSONEncoder().encode(planned))
+            XCTAssertEqual(action.duplicateEvidence?.primary.fileId, "main")
+            XCTAssertEqual(action.withId("new-id").duplicateEvidence?.candidate.fileId, "copy")
+            switch scenario {
+            case "removed": drive.removeSilently(id: "main")
+            case "replaced": drive.mutateNodeForTest(id: "copy") { $0.contentHash = changed }
+            case "changed": drive.mutateNodeForTest(id: "main") { $0.contentHash = changed }
+            case "bothChanged":
+                for id in ["main", "copy"] { drive.mutateNodeForTest(id: id) { $0.contentHash = changed } }
+            case "lostHash": drive.mutateNodeForTest(id: "main") { $0.contentHash = nil }
+            case "lostCopyHash": drive.mutateNodeForTest(id: "copy") { $0.contentHash = nil }
+            case "size": drive.mutateSize(id: "copy", newSize: 101)
+            case "duringMkdir": drive.removeDuringMkdirForTest = "main"
+            case "oldPlan": action.duplicateEvidence = nil
+            case "renamedAndMoved":
+                _ = try await tx.rename(action: "rename", id: "main", parent: "source", name: "New.mkv")
+                _ = try await tx.move(action: "move", id: "main", parent: "source", dest: "library")
+            default: break
+            }
+            let count = drive.moveCallsForTest
+            let valid = scenario == "ok" || scenario == "renamedAndMoved"
+            do {
+                let rec = try await DuplicateRetentionPlanner.moveVerifiedCopy(action: action, workTitle: "Movie",
+                    ops: tx, remap: IdRemap(pathMode: false), prior: [], engine: engine)
+                XCTAssertTrue(valid, scenario)
+                XCTAssertEqual(rec.originalFileId, "copy")
+                XCTAssertEqual(drive.node(id: "copy")?.parentId, rec.retentionParentId)
+                XCTAssertEqual(drive.node(id: "main")?.parentId, scenario == "ok" ? "source" : "library")
+            } catch {
+                XCTAssertFalse(valid, "\(scenario) \(error)")
+                XCTAssertEqual(drive.node(id: "copy")?.parentId, "source")
+                XCTAssertNil(wal.find(taskId: scenario, actionId: action.id))
+                XCTAssertTrue(engine.retainedRecords().isEmpty)
+            }
+            XCTAssertEqual(drive.moveCallsForTest - count, valid ? 1 : 0, scenario)
+        }
+    }
+
+    func testDuplicateEvidenceFollowsConfirmedWebDAVFolderRename() async throws {
+        let drive = InMemoryCloudDrive(kind: .webdav, rootId: "/")
+        let hash = String(repeating: "b", count: 64)
+        func snapshot(_ name: String) -> CloudEntry {
+            CloudEntry(fileId: "/Old/" + name, fileName: name, isDir: false, size: 128,
+                       parentFileId: "/Old", contentHash: hash, hashAlgorithm: "SHA-256")
+        }
+        let proof = DuplicateRetentionPlanner.Evidence(accountId: drive.accountId,
+            primary: snapshot("main.mkv"), candidate: snapshot("copy.mkv"))
+        let remap = IdRemap(pathMode: true)
+        remap.record(old: "/Old", new: "/New")
+        remap.record(old: "/New/main.mkv", new: "/Library/renamed.mkv")
+        drive.seedFile(id: "/Library/renamed.mkv", parentId: "/Library", name: "renamed.mkv", size: 128,
+                       contentHash: hash, hashAlgorithm: "SHA256")
+        drive.seedFile(id: "/New/copy.mkv", parentId: "/New", name: "copy.mkv", size: 128,
+                       contentHash: hash, hashAlgorithm: "SHA256")
+        let moved = try proof.located(drive: drive, remap: remap, history: [])
+        let entry = try await moved.verifiedCopy(drive: drive)
+        XCTAssertEqual(entry.fileId, "/New/copy.mkv")
+        drive.removeSilently(id: "/Library/renamed.mkv")
+        drive.seedFile(id: "/Old/main.mkv", parentId: "/Old", name: "main.mkv", size: 128,
+                       contentHash: hash, hashAlgorithm: "SHA256")
+        do {
+            _ = try await moved.verifiedCopy(drive: drive)
+            XCTFail("不能退回到已经复用的旧路径")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("核实")) }
     }
 
     // MARK: - 6. ArtworkFetcher 分辨率/多语言优选 + MovieNfo 构建 + NfoFields 过滤

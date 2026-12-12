@@ -291,21 +291,94 @@ public enum DuplicateDetector {
     }
 }
 
-/// 云端保留区实体操作引擎（1:1 对标 Android `RetentionZone.kt`：云盘新建保留区目录、实体移入、实体还原与确认清理）。
+/// 手动和自动保留区共用的身份核验。目录内的同名对象不能替代登记的文件。
+enum RetentionFileCheck {
+    static func locate(drive: any CloudDrive, parent: String, id: String, name: String) async throws -> CloudEntry {
+        guard !id.isEmpty, !name.isEmpty, id != parent, id != drive.rootId else {
+            throw DriveError.invalidInput("文件标识不完整，请在网盘中核实")
+        }
+        if drive.kind.idsArePaths {
+            guard DrivePaths.parentOf(id) == parent, DrivePaths.nameOf(id) == name,
+                  DrivePaths.join(parent: parent, name: name) == id else {
+                throw DriveError.invalidInput("文件路径与登记目录不一致，请在网盘中核实")
+            }
+        }
+        let matches = try await drive.list(folderId: parent).filter {
+            $0.fileId == id || $0.fileName.caseInsensitiveCompare(name) == .orderedSame
+        }
+        guard matches.count == 1, let file = matches.first, !file.isDir, file.fileId == id,
+              file.fileName == name, file.parentFileId == nil || file.parentFileId == parent else {
+            throw DriveError.invalidInput("在登记目录中无法唯一确认原文件，请在网盘中核实")
+        }
+        return file
+    }
+
+    static func verify(_ saved: CloudEntry, drive: any CloudDrive, deleting: Bool) async throws -> CloudEntry {
+        guard !saved.isDir, let parent = saved.parentFileId, !parent.isEmpty, parent != drive.rootId else {
+            throw DriveError.invalidInput("缺少有效的保留目录，请在网盘中核实")
+        }
+        let live = try await locate(drive: drive, parent: parent, id: saved.fileId, name: saved.fileName)
+        try compare(saved, with: live)
+        // 路径和大小不足以确认 WebDAV 对象。永久删除还需要服务端在写入时核验版本。
+        if drive.kind.idsArePaths, WebDavDrive.strongIfMatch(saved.etag) == nil,
+           deleting || saved.contentHash == nil {
+            throw DriveError.invalidInput("缺少可核验的 WebDAV 文件版本，请在网盘中手动核实")
+        }
+        try Task.checkCancellation()
+        return live
+    }
+
+    static func compare(_ saved: CloudEntry, with live: CloudEntry) throws {
+        guard saved.size >= 0, live.size == saved.size else {
+            throw DriveError.invalidInput("文件大小已变化，请核实")
+        }
+        if saved.contentHash != nil || saved.hashAlgorithm != nil {
+            guard let expected = ContentDigest.normalize(algorithm: saved.hashAlgorithm, hash: saved.contentHash),
+                  let current = ContentDigest.normalize(algorithm: live.hashAlgorithm, hash: live.contentHash),
+                  expected == current else {
+                throw DriveError.invalidInput("文件摘要缺失、无效或与登记不一致，请核实")
+            }
+        }
+        if let tag = saved.etag, !tag.isEmpty {
+            guard let current = live.etag, tag.utf8.elementsEqual(current.utf8) else {
+                throw DriveError.invalidInput("文件 ETag 缺失或已变化，请核实")
+            }
+        }
+    }
+}
+
+/// 云端手动保留区。只使用暂存时保存的证据，不根据同名新文件反推原件。
 public enum CloudRetentionZone {
     public static let defaultFolderName = "_MediaMind保留区"
 
-    /// 确保云端保留区目录存在并返回其目录 ID。
-    public static func ensureRetentionFolder(drive: any CloudDrive, rootParentId: String? = nil) async throws -> String {
-        let parent = rootParentId ?? drive.rootId
-        let existing = try await drive.list(folderId: parent)
-        if let hit = existing.first(where: { $0.isDir && $0.fileName == defaultFolderName }) {
-            return hit.fileId
-        }
-        return try await drive.mkdir(parentId: parent, name: defaultFolderName)
+    enum RestoreError: LocalizedError {
+        case missingDestination
+        var errorDescription: String? { "还原目标目录不存在，请选择其他位置" }
     }
 
-    /// 将文件真实移入云盘 `_MediaMind保留区` 目录，并写入本地 `RetentionZoneStore` 记录以便还原。
+    private static func existingFolder(drive: any CloudDrive, parent: String) async throws -> String? {
+        guard let folder = try await drive.uniqueEntry(parentId: parent, name: defaultFolderName) else { return nil }
+        guard folder.isDir, folder.fileName == defaultFolderName, !folder.fileId.isEmpty,
+              folder.fileId != parent, folder.fileId != drive.rootId,
+              folder.parentFileId == nil || folder.parentFileId == parent,
+              !drive.kind.idsArePaths || folder.fileId == DrivePaths.join(parent: parent, name: defaultFolderName) else {
+            throw DriveError.invalidInput("无法确认手动保留区目录，请在网盘中核实")
+        }
+        return folder.fileId
+    }
+
+    public static func ensureRetentionFolder(drive: any CloudDrive, rootParentId: String? = nil) async throws -> String {
+        let parent = rootParentId ?? drive.rootId
+        if let existing = try await existingFolder(drive: drive, parent: parent) { return existing }
+        let created = try await drive.mkdir(parentId: parent, name: defaultFolderName)
+        guard !created.isEmpty, created != parent, created != drive.rootId,
+              !drive.kind.idsArePaths || created == DrivePaths.join(parent: parent, name: defaultFolderName) else {
+            throw DriveError.invalidInput("无法确认新建的保留区目录，已停止移动")
+        }
+        return created
+    }
+
+    @MainActor
     @discardableResult
     public static func parkToCloud(
         fileId: String,
@@ -313,45 +386,83 @@ public enum CloudRetentionZone {
         originalParentId: String,
         reason: String,
         drive: any CloudDrive,
-        rootParentId: String? = nil
+        rootParentId: String? = nil,
+        store: RetentionZoneStore? = nil
     ) async throws -> RetentionItem {
-        let folderId = try await ensureRetentionFolder(drive: drive, rootParentId: rootParentId)
-        let movedId = try await drive.move(fileId: fileId, destParentId: folderId)
-        let item = RetentionItem(
-            accountId: drive.accountId,
-            provider: drive.kind.rawValue,
-            fileId: movedId.isEmpty ? fileId : movedId,
-            fileName: fileName,
-            originalParentId: originalParentId,
-            reason: reason
-        )
-        await MainActor.run {
-            RetentionZoneStore.shared.add(item)
+        let store = store ?? .shared
+        let root = rootParentId ?? drive.rootId
+        let folderId = try await ensureRetentionFolder(drive: drive, rootParentId: root)
+        let expectedId = drive.kind.idsArePaths ? DrivePaths.join(parent: folderId, name: fileName) : fileId
+        guard folderId != originalParentId,
+              !store.items.contains(where: { $0.accountId == drive.accountId && $0.fileId == expectedId }),
+              try await drive.uniqueEntry(parentId: folderId, name: fileName) == nil else {
+            throw DriveError.invalidInput("保留区已有同名对象或暂存记录，请先核实")
         }
+        let source = try await RetentionFileCheck.locate(drive: drive, parent: originalParentId, id: fileId, name: fileName)
+        try Task.checkCancellation()
+        let movedId = try await drive.move(fileId: fileId, destParentId: folderId)
+        // 移动后即使路径被其他客户端复用，也不能把后来出现的对象作为原始证据。
+        let saved = CloudEntry(fileId: expectedId, fileName: fileName, isDir: false, size: source.size,
+                               parentFileId: folderId, etag: source.etag,
+                               contentHash: source.contentHash, hashAlgorithm: source.hashAlgorithm)
+        let item = RetentionItem(
+            accountId: drive.accountId, provider: drive.kind.rawValue,
+            fileId: movedId.isEmpty ? expectedId : movedId, fileName: fileName,
+            originalParentId: originalParentId, reason: reason,
+            retainedEntry: saved, retentionRootId: root, accountBinding: drive.approvalBinding
+        )
+        store.add(item)
         return item
     }
 
-    /// 将保留区文件实体还原到原目录（或当原目录缺失时还原到用户指定的 fallbackParentId）。
-    public static func restoreFromCloud(
-        item: RetentionItem,
-        drive: any CloudDrive,
-        fallbackParentId: String? = nil
-    ) async throws {
-        let dest = (fallbackParentId?.isEmpty == false ? fallbackParentId : nil) ?? item.originalParentId
-        guard !dest.isEmpty else {
-            throw DriveError.invalidInput("原目录信息缺失，请指定还原目标目录")
+    @MainActor
+    private static func verified(_ item: RetentionItem, drive: any CloudDrive, store: RetentionZoneStore,
+                                 deleting: Bool) async throws -> CloudEntry {
+        guard !item.accountId.isEmpty, item.accountId == drive.accountId, item.provider == drive.kind.rawValue else {
+            throw DriveError.invalidInput("网盘账号或服务不匹配，请核实")
         }
-        _ = try await drive.move(fileId: item.fileId, destParentId: dest)
-        await MainActor.run {
-            RetentionZoneStore.shared.remove(id: item.id)
+        guard let saved = item.retainedEntry, let root = item.retentionRootId, let binding = item.accountBinding,
+              saved.fileId == item.fileId, saved.fileName == item.fileName, let folder = saved.parentFileId else {
+            throw DriveError.invalidInput("暂存记录缺少原文件证据，请在网盘中手动核实")
         }
+        guard binding == drive.approvalBinding, store.items.contains(item),
+              try await existingFolder(drive: drive, parent: root) == folder else {
+            throw DriveError.invalidInput("账号凭据、暂存记录或保留目录已变化，请核实")
+        }
+        let file = try await RetentionFileCheck.verify(saved, drive: drive, deleting: deleting)
+        guard store.items.contains(item) else { throw DriveError.invalidInput("暂存记录已变化，请刷新后核实") }
+        return file
     }
 
-    /// 确认清理保留区中的云端文件（移入回收站或 WebDAV 删除）并移除本地记录。
-    public static func deleteFromCloud(item: RetentionItem, drive: any CloudDrive) async throws {
-        _ = try await drive.trash(fileId: item.fileId)
-        await MainActor.run {
-            RetentionZoneStore.shared.remove(id: item.id)
+    @MainActor
+    public static func restoreFromCloud(
+        item: RetentionItem, drive: any CloudDrive, fallbackParentId: String? = nil,
+        store: RetentionZoneStore? = nil
+    ) async throws {
+        let store = store ?? .shared
+        let dest = fallbackParentId ?? item.originalParentId
+        guard !dest.isEmpty || drive.rootId.isEmpty else {
+            throw DriveError.invalidInput("原目录信息缺失，请指定还原目标目录")
         }
+        do {
+            guard try await drive.uniqueEntry(parentId: dest, name: item.fileName) == nil else {
+                throw DriveError.invalidInput("还原位置已存在同名对象，未覆盖")
+            }
+        } catch DriveError.api(404, _) {
+            throw RestoreError.missingDestination
+        }
+        let file = try await verified(item, drive: drive, store: store, deleting: false)
+        _ = try await drive.move(fileId: file.fileId, destParentId: dest)
+        store.remove(id: item.id)
+    }
+
+    @MainActor
+    public static func deleteFromCloud(item: RetentionItem, drive: any CloudDrive,
+                                       store: RetentionZoneStore? = nil) async throws {
+        let store = store ?? .shared
+        guard drive.trashSupport != .none else { throw DriveError.unsupported(TrashSupport.noneHint(drive.kind)) }
+        let file = try await verified(item, drive: drive, store: store, deleting: true)
+        _ = try await drive.trashRetainedFile(file)
+        store.remove(id: item.id)
     }
 }

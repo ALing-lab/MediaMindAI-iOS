@@ -304,7 +304,7 @@ private struct RetentionZoneView: View {
                         manualRow(item, accountAvailable: group.account != nil)
                             .swipeActions(allowsFullSwipe: AppSettings.shared.hapticsEnabled) {
                                 if busyId == nil {
-                                    Button("删除", role: .destructive) { store.remove(id: item.id) }
+                                    Button("移除记录", role: .destructive) { store.remove(id: item.id) }
                                 }
                             }
                     }
@@ -398,7 +398,7 @@ private struct RetentionZoneView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                Button("核验并清理", role: .destructive) {
+                Button(record.provider == ProviderKind.webdav.rawValue ? "核验并永久删除" : "核验并清理", role: .destructive) {
                     Task { await cleanupEngineRecords([record]) }
                 }
                 .buttonStyle(.bordered)
@@ -421,19 +421,23 @@ private struct RetentionZoneView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
+            if item.retainedEntry == nil {
+                Text("旧记录缺少原文件信息，请在网盘中手动核实。移除记录只影响本机。")
+                    .font(.caption).foregroundStyle(.orange)
+            }
             HStack(spacing: 10) {
                 Button("还原至原目录") {
                     Task { await restore(item: item, fallbackParentId: nil) }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                Button("彻底清理云端", role: .destructive) {
+                Button(item.provider == ProviderKind.webdav.rawValue ? "核验并永久删除" : "核验并清理", role: .destructive) {
                     Task { await deleteCloud(item: item) }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             }
-            .disabled(busyId != nil || !accountAvailable)
+            .disabled(busyId != nil || !accountAvailable || item.retainedEntry == nil)
         }
         .padding(.vertical, 4)
     }
@@ -450,7 +454,7 @@ private struct RetentionZoneView: View {
             try await CloudRetentionZone.restoreFromCloud(item: item, drive: drive, fallbackParentId: fallbackParentId)
             statusHint = "已还原：\(item.fileName)"
         } catch {
-            if fallbackParentId == nil {
+            if case CloudRetentionZone.RestoreError.missingDestination = error, fallbackParentId == nil {
                 missingBackupItem = item
                 statusHint = "原目录不可用，请选择备选还原位置"
             } else {
@@ -490,7 +494,8 @@ private struct RetentionZoneView: View {
         do {
             let outcome = try await RetentionZoneEngine.shared.cleanupVerified(checks: checks, drive: drive)
             engineRecords = RetentionZoneEngine.shared.retainedRecords()
-            cleanupSummary = "清理结果（\(outcome.modeLabel)）：已清理 \(outcome.cleaned) / 跳过 \(outcome.skipped) / 失败 \(outcome.failed)"
+            let counts = "清理结果（\(outcome.modeLabel)） 已清理 \(outcome.cleaned) / 跳过 \(outcome.skipped) / 失败 \(outcome.failed)"
+            cleanupSummary = ([counts] + outcome.details).joined(separator: "\n")
         } catch {
             cleanupSummary = "清理中止：\(error.localizedDescription)"
         }

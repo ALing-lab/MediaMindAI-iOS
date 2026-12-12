@@ -218,14 +218,20 @@ public final class ExecutionEngine {
     }
 
     private nonisolated static func reusableDirectoryIds(in rows: [ReversibleWalRecord]) -> Set<String> {
-        Set(rows.filter { row in
-            guard row.operation == "mkdir", row.after?.id.isEmpty == false else { return false }
-            // 两阶段建目录尚未改成最终名时，临时目录不能作为已完成前置复用。
-            if row.state != "skipped", row.after?.name.hasPrefix(".PanScraper.New-") == true {
-                return rows.contains { $0.taskId == row.taskId && $0.actionId == row.actionId + ":finalize" && $0.state == "applied" }
-            }
-            return true
-        }.map(\.actionId))
+        Set(rows.compactMap { reusableDirectory($0, in: rows) == nil ? nil : $0.actionId })
+    }
+
+    private nonisolated static func reusableDirectory(_ row: ReversibleWalRecord,
+                                                       in rows: [ReversibleWalRecord]) -> RemoteSnapshot? {
+        guard row.operation == "mkdir", let directory = row.after, !directory.id.isEmpty,
+              directory.directory, row.state == "applied" || row.state == "skipped" else { return nil }
+        guard row.state != "skipped", directory.name.hasPrefix(".PanScraper.New-") else { return directory }
+        // 不同尝试可能复用动作 ID。临时目录只认同一次尝试中已确认的最终改名。
+        return rows.first {
+            $0.taskId == row.taskId && $0.accountId == row.accountId &&
+            $0.actionId == row.actionId + ":finalize" && $0.state == "applied" &&
+            $0.before?.id == directory.id && $0.after?.directory == true && $0.after?.id.isEmpty == false
+        }?.after
     }
 
     /// 仅补齐所选动作的 mkdir 前置步骤；未生效的历史目录可重建，历史影片操作不扩大。
@@ -245,6 +251,11 @@ public final class ExecutionEngine {
             guard action.enabled && action.blocked == nil else { throw DriveError.invalidInput("所选操作依赖的目录已禁用或待确认，请检查策略") }
             if let dependency = PlanSelection.dependencyOf(action, all: plan.actions) {
                 try visit(dependency.id)
+                // 旧计划的唯一同组目录在执行前固定成引用。后续批处理、回放和重试都只认这个目录。
+                if action.destRef == nil {
+                    action.destRef = dependency.id
+                    byId[id] = action
+                }
             } else if action.destRef != nil && action.destParentId == nil {
                 throw DriveError.invalidInput("缺少目录依赖，请重新扫描确认")
             }
@@ -288,8 +299,10 @@ public final class ExecutionEngine {
         }
         let scoped = plan.executionSnapshot(actionIds: allIds.sorted())
         let actionsById = Dictionary(scoped.actions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let locations = Set(scoped.actions.flatMap { [$0.fileId, $0.parentId, $0.destParentId].compactMap { $0 } }
-            + scoped.groups.compactMap(\.folderId))
+        let locations = Set(scoped.actions.flatMap { action -> [String] in
+            let primary = action.duplicateEvidence?.primary
+            return [action.fileId, action.parentId, action.destParentId, primary?.fileId, primary?.parentFileId].compactMap { $0 }
+        } + scoped.groups.compactMap(\.folderId))
         func affectsLocation(_ id: String?) -> Bool {
             guard let id, !id.isEmpty else { return false }
             return locations.contains(id) || (id.hasPrefix("/") && locations.contains {
@@ -601,11 +614,17 @@ public final class ExecutionEngine {
 
     nonisolated public static func resolveDest(action: PlanAction, refs: [String: String]) -> String? {
         if let dp = action.destParentId, !dp.isEmpty { return dp }
-        if let ref = action.destRef, let hit = refs["action:\(ref)"] { return hit }
-        if let ref = action.destRef, let hit = refs[ref] { return hit }
-        guard let label = action.destLabel, !label.isEmpty else { return nil }
-        if let parent = action.parentId, let hit = refs["\(parent):\(label)"] { return hit }
-        return refs.first(where: { $0.key.hasSuffix(":\(label)") })?.value
+        guard let ref = action.destRef, !ref.isEmpty, let hit = refs["action:\(ref)"], !hit.isEmpty else { return nil }
+        return hit
+    }
+
+    nonisolated static func unresolvedMoves(_ actions: [PlanAction], refs: [String: String]) -> Set<String> {
+        Set(actions.compactMap { action in
+            guard action.op == "move", !action.done, action.enabled,
+                  action.kind != DuplicateRetentionPlanner.kindRetentionDuplicate,
+                  resolveDest(action: action, refs: refs) == nil else { return nil }
+            return action.id
+        })
     }
 
     /// 删除前有界 BFS 视频计数（1:1 对标 Android `countVideosBounded`：超过层级/条目/目录上限立即返回 complete=false 拒绝删除）。
@@ -820,21 +839,15 @@ public final class ExecutionEngine {
             var mkdirRefs: [String: String] = [:]
             let idRemap = IdRemap(pathMode: drive.kind.idsArePaths)
             let priorApplied = prepared.priorRecords
-            // 第 1 遍先建 idRemap（含 :finalize 重命名），第 2 遍再用 remap 解析重建 mkdirRefs（含 parent:label 键）
+            // 先建路径映射，再按已确认的建目录动作重建目标，不能复用未完成改名的临时目录。
             for rec in priorApplied where rec.operation == "rename" || rec.operation == "move" || rec.operation == "quarantine" || rec.operation == "backup" {
                 if let oldId = rec.before?.id, let newId = rec.after?.id, !oldId.isEmpty, !newId.isEmpty {
                     idRemap.record(old: oldId, new: newId)
                 }
             }
             for rec in priorApplied where rec.operation == "mkdir" {
-                if let rawAfterId = rec.after?.id, !rawAfterId.isEmpty {
-                    let resolvedId = idRemap.resolveOrSelf(rawAfterId)
-                    mkdirRefs["action:\(rec.actionId)"] = resolvedId
-                    mkdirRefs[rec.actionId] = resolvedId
-                    if let act = planActions[rec.actionId], !act.newName.isEmpty {
-                        let pid = act.parentId ?? drive.rootId
-                        mkdirRefs["\(pid):\(act.newName)"] = resolvedId
-                    }
+                if let directory = Self.reusableDirectory(rec, in: priorApplied) {
+                    mkdirRefs["action:\(rec.actionId)"] = idRemap.resolveOrSelf(directory.id)
                 }
             }
             var newlyOkIds: [String] = []
@@ -947,8 +960,6 @@ public final class ExecutionEngine {
                     let parent = idRemap.resolveOrSelf(resolvedParent)
                     let createdId = try await tx.mkdir(action: act.id, parent: parent, name: act.newName)
                     mkdirRefs["action:\(act.id)"] = createdId
-                    mkdirRefs[act.id] = createdId
-                    mkdirRefs["\(act.parentId ?? drive.rootId):\(act.newName)"] = createdId
                     return (createdId, nil)
 
                 case "move":
@@ -963,35 +974,12 @@ public final class ExecutionEngine {
                     } else {
                         resolvedMoveParent = try await drive.parentIdOf(fileId: fid)
                     }
-                    // 重复保留区移入前强复核：必须重新列目录确认 size > 0 且具备强格式内容哈希
                     if act.kind == DuplicateRetentionPlanner.kindRetentionDuplicate {
-                        guard let safeParent = resolvedMoveParent else {
-                            throw DriveError.invalidInput("缺少原父目录，无法移入重复保留区")
-                        }
-                        let liveItems = try await drive.list(folderId: safeParent)
-                        guard let liveEntry = liveItems.first(where: { !$0.isDir && $0.fileId == fid }) else {
-                            throw DriveError.invalidInput("执行前复核未找到待移入保留区的重复文件，已停止移动")
-                        }
-                        guard liveEntry.size > 0,
-                              ContentDigest.normalize(algorithm: liveEntry.hashAlgorithm, hash: liveEntry.contentHash) != nil else {
-                            throw DriveError.invalidInput("执行前复核未通过：文件缺少强格式内容哈希或大小为 0，已保留原位")
-                        }
-                        let grp = planGroups[act.groupId]
-                        let workTitle = (grp?.title.isEmpty == false ? grp?.title : grp?.folderName) ?? act.oldName
-                        let rec = try await RetentionZoneEngine.shared.moveToRetention(
-                            ops: tx,
-                            drive: drive,
-                            taskId: runId,
-                            actionId: act.id,
-                            entry: liveEntry,
-                            originalParentId: safeParent,
-                            originalPath: act.folderPath ?? safeParent,
-                            workTitle: workTitle,
-                            confirmedDuplicate: true,
-                            reason: act.note ?? "完全重复文件",
-                            customRootId: act.destParentId
-                        )
-                        idRemap.record(old: fid, new: rec.retentionFileId)
+                        let group = planGroups[act.groupId]
+                        let title = (group?.title.isEmpty == false ? group?.title : group?.folderName) ?? act.oldName
+                        let rec = try await DuplicateRetentionPlanner.moveVerifiedCopy(
+                            action: act, workTitle: title, ops: tx, remap: idRemap, prior: priorApplied)
+                        idRemap.record(old: rec.originalFileId, new: rec.retentionFileId)
                         idRemap.record(old: rawFid, new: rec.retentionFileId)
                         return (rec.retentionFileId, "已移入重复保留区")
                     }
@@ -1010,7 +998,7 @@ public final class ExecutionEngine {
                 case "artwork":
                     let rawDest: String?
                     if let ref = act.destRef {
-                        rawDest = mkdirRefs["action:\(ref)"] ?? mkdirRefs[ref]
+                        rawDest = mkdirRefs["action:\(ref)"]
                     } else {
                         rawDest = act.destParentId ?? act.parentId
                     }
@@ -1096,8 +1084,6 @@ public final class ExecutionEngine {
                 }
                 if act.op == "mkdir" {
                     mkdirRefs["action:\(act.id)"] = after.id
-                    mkdirRefs[act.id] = after.id
-                    mkdirRefs["\(act.parentId ?? drive.rootId):\(act.newName)"] = after.id
                 } else if act.op != "artwork" {
                     if let before = row.before { idRemap.record(old: before.id, new: after.id) }
                     if let original = act.fileId { idRemap.record(old: original, new: after.id) }
@@ -1306,6 +1292,21 @@ public final class ExecutionEngine {
                     }
                     phaseStarted = DispatchTime.now().uptimeNanoseconds
                     currentPhase = nextPhase
+                    if nextPhase == ExecPhases.move {
+                        // 建目录阶段已结束。串行、并发和批量入口共用挂起清单。
+                        let actions = ordered.compactMap { planActions[$0] }
+                        let missing = Self.unresolvedMoves(actions, refs: mkdirRefs)
+                        for moveId in missing where deferredByDep[moveId] == nil {
+                            deferredByDep[moveId] = "目标目录未确认或存在歧义，文件保留在原处，请核实后重试"
+                        }
+                        if !missing.isEmpty {
+                            for deletion in actions where deletion.op == "delete" {
+                                if PlanSelection.deleteNeeds(deletion, all: actions).contains(where: { missing.contains($0.id) }) {
+                                    deferredByDep[deletion.id] = "前置移动已挂起，原目录保留"
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // 上传阶段前统一等待一次网盘后台落盘
@@ -1742,7 +1743,7 @@ public final class ExecutionEngine {
         case "artwork":
             let rawDest: String?
             if let ref = act.destRef {
-                rawDest = mkdirRefs["action:\(ref)"] ?? mkdirRefs[ref]
+                rawDest = mkdirRefs["action:\(ref)"]
             } else {
                 rawDest = act.destParentId ?? act.parentId
             }

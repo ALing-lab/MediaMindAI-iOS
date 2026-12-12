@@ -7,6 +7,92 @@ import Foundation
 public enum DuplicateRetentionPlanner {
     public static let kindRetentionDuplicate = "retention_duplicate"
 
+    /// 随计划、排队确认和重试快照一起保存，两端都要与扫描时的内容相符。
+    public struct Evidence: Codable, Hashable, Sendable {
+        let accountId: String
+        let primary: CloudEntry
+        let candidate: CloudEntry
+
+        private func relocated(_ file: CloudEntry, paths: Bool, remap: IdRemap,
+                               history: [ReversibleWalRecord]) throws -> CloudEntry {
+            guard var parent = file.parentFileId, !file.isDir, !file.fileId.isEmpty else {
+                throw DriveError.invalidInput("重复文件的扫描位置不完整，请重新扫描")
+            }
+            var id = file.fileId
+            var name = file.fileName
+            if paths {
+                guard DrivePaths.join(parent: parent, name: name) == id, let mapped = try remap.resolve(id) else {
+                    throw DriveError.invalidInput("重复文件的原路径无法确认，请重新扫描")
+                }
+                id = mapped
+                parent = DrivePaths.parentOf(id)
+                name = DrivePaths.nameOf(id)
+            } else {
+                // 稳定 ID 在移动后通常不变，只按本计划已生效的日志跟踪父目录和文件名。
+                for row in history where row.accountId == accountId && row.state == "applied" &&
+                    (row.operation == "rename" || row.operation == "move") && row.before?.id == id {
+                    guard let before = row.before, let after = row.after, !after.directory, !after.id.isEmpty,
+                          before.parent == parent, before.name == name, before.size == file.size, after.size == file.size else {
+                        throw DriveError.invalidInput("重复文件的位置变更记录不一致，请重新扫描")
+                    }
+                    id = after.id
+                    parent = after.parent
+                    name = after.name
+                }
+            }
+            return CloudEntry(fileId: id, fileName: name, isDir: false, size: file.size, parentFileId: parent,
+                              etag: file.etag, contentHash: file.contentHash, hashAlgorithm: file.hashAlgorithm)
+        }
+
+        func located(drive: any CloudDrive, remap: IdRemap, history: [ReversibleWalRecord]) throws -> Evidence {
+            guard !accountId.isEmpty, accountId == drive.accountId, primary.fileId != candidate.fileId,
+                  ContentDigest.isSameContent(primary, candidate) else {
+                throw DriveError.invalidInput("主本和副本的扫描证据不完整，请重新扫描")
+            }
+            let keep = try relocated(primary, paths: drive.kind.idsArePaths, remap: remap, history: history)
+            let copy = try relocated(candidate, paths: drive.kind.idsArePaths, remap: remap, history: history)
+            guard keep.fileId != copy.fileId else { throw DriveError.invalidInput("主本与副本指向同一文件，已停止移动") }
+            return Evidence(accountId: accountId, primary: keep, candidate: copy)
+        }
+
+        func verifiedCopy(drive: any CloudDrive) async throws -> CloudEntry {
+            func check(_ expected: CloudEntry, role: String) async throws -> CloudEntry {
+                guard let parent = expected.parentFileId else { throw DriveError.invalidInput("缺少\(role)所在目录") }
+                let live = try await RetentionFileCheck.locate(drive: drive, parent: parent,
+                                                               id: expected.fileId, name: expected.fileName)
+                guard ContentDigest.isSameContent(expected, live) else {
+                    throw DriveError.invalidInput("\(role)已变化或缺少完整摘要，副本保留在原处，请重新扫描")
+                }
+                return live
+            }
+            let copy = try await check(candidate, role: "副本")
+            let keep = try await check(primary, role: "主本")
+            guard ContentDigest.isSameContent(keep, copy) else {
+                throw DriveError.invalidInput("主本与副本内容不同，已停止移动")
+            }
+            return copy
+        }
+    }
+
+    static func moveVerifiedCopy(action: PlanAction, workTitle: String, ops: ReversibleTransaction,
+                                 remap: IdRemap, prior: [ReversibleWalRecord],
+                                 engine: RetentionZoneEngine = .shared) async throws -> RetentionZoneEngine.Record {
+        guard action.kind == kindRetentionDuplicate, action.op == "move",
+              let saved = action.duplicateEvidence, saved.candidate.fileId == action.fileId,
+              saved.candidate.parentFileId == action.parentId, saved.candidate.fileName == action.oldName else {
+            throw DriveError.invalidInput("缺少主本与副本的扫描证据，已保留原件，请重新扫描")
+        }
+        let drive = ops.drive
+        let history = prior + ops.wal.rows(taskId: ops.taskId).reversed()
+        let evidence = try saved.located(drive: drive, remap: remap, history: history)
+        let entry = try await evidence.verifiedCopy(drive: drive)
+        guard let parent = evidence.candidate.parentFileId else { throw DriveError.invalidInput("缺少副本原目录") }
+        return try await engine.moveToRetention(ops: ops, drive: drive, taskId: ops.taskId, actionId: action.id,
+            entry: entry, originalParentId: parent, originalPath: action.folderPath ?? parent, workTitle: workTitle,
+            confirmedDuplicate: true, reason: action.note ?? "完全重复文件", customRootId: action.destParentId,
+            verifyBeforeMove: { _ = try await evidence.verifiedCopy(drive: drive) })
+    }
+
     public static func apply(plan: ScrapePlan, policies: DefaultPolicies, drive: any CloudDrive) async -> ScrapePlan {
         let baseActions = plan.actions.filter { $0.kind != kindRetentionDuplicate }
         let baseFlags = plan.flags.filter { !$0.hasPrefix("重复文件：") }
@@ -34,7 +120,12 @@ public enum DuplicateRetentionPlanner {
         let parentIds = Array(Set(videoActions.compactMap(\.parentId)))
         for pid in parentIds {
             if let list = try? await drive.list(folderId: pid) {
-                dirCache[pid] = Dictionary(list.filter { !$0.isDir }.map { ($0.fileId, $0) }, uniquingKeysWith: { first, _ in first })
+                dirCache[pid] = Dictionary(grouping: list, by: \.fileId).compactMapValues { entries in
+                    guard entries.count == 1, let file = entries.first, !file.isDir,
+                          file.parentFileId == nil || file.parentFileId == pid else { return nil }
+                    return CloudEntry(fileId: file.fileId, fileName: file.fileName, isDir: false, size: file.size,
+                                      parentFileId: pid, etag: file.etag, contentHash: file.contentHash, hashAlgorithm: file.hashAlgorithm)
+                }
             } else {
                 dirCache[pid] = [:]
             }
@@ -79,6 +170,7 @@ public enum DuplicateRetentionPlanner {
         for dg in dupGroups {
             switch dg.kind {
             case .confirmedDuplicate:
+                guard let primary = dg.items.first(where: { $0.entry.fileId == dg.primaryFileId }) else { continue }
                 var resolved = dg
                 resolved.resolution = .moveToRetention
                 let targets = resolved.retentionTargets()
@@ -106,7 +198,8 @@ public enum DuplicateRetentionPlanner {
                         selected: true,
                         done: false,
                         error: nil,
-                        note: dg.evidence
+                        note: dg.evidence,
+                        duplicateEvidence: Evidence(accountId: stripped.accountId, primary: primary.entry, candidate: cand.entry)
                     ))
                 }
                 if !targets.isEmpty {

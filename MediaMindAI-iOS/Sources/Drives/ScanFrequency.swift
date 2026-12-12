@@ -416,6 +416,11 @@ public final class PacedDrive: CloudDrive, @unchecked Sendable {
         return try await delegate.trash(fileId: fileId)
     }
 
+    public func trashRetainedFile(_ entry: CloudEntry) async throws -> String {
+        try await validateBinding()
+        return try await delegate.trashRetainedFile(entry)
+    }
+
     public func parentIdOf(fileId: String) async throws -> String? {
         try await validateBinding()
         return try await pacedRead { try await delegate.parentIdOf(fileId: fileId) }

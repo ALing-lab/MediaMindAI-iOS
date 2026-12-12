@@ -380,8 +380,14 @@ public struct RetentionItem: Identifiable, Codable, Hashable, Sendable {
     public let originalParentId: String
     public let reason: String
     public let parkedAt: Date
+    // 旧版记录缺少这些字段，仍可展示，不能用当前路径的内容补签旧记录。
+    public let retainedEntry: CloudEntry?
+    public let retentionRootId: String?
+    public let accountBinding: String?
 
-    public init(id: String = String(UUID().uuidString.prefix(8)), accountId: String, provider: String, fileId: String, fileName: String, originalParentId: String, reason: String, parkedAt: Date = Date()) {
+    public init(id: String = UUID().uuidString, accountId: String, provider: String, fileId: String,
+                fileName: String, originalParentId: String, reason: String, parkedAt: Date = Date(),
+                retainedEntry: CloudEntry? = nil, retentionRootId: String? = nil, accountBinding: String? = nil) {
         self.id = id
         self.accountId = accountId
         self.provider = provider
@@ -390,6 +396,9 @@ public struct RetentionItem: Identifiable, Codable, Hashable, Sendable {
         self.originalParentId = originalParentId
         self.reason = reason
         self.parkedAt = parkedAt
+        self.retainedEntry = retainedEntry
+        self.retentionRootId = retentionRootId
+        self.accountBinding = accountBinding
     }
 }
 
@@ -401,12 +410,12 @@ public final class RetentionZoneStore {
     public private(set) var items: [RetentionItem] = []
     private let fileUrl: URL
 
-    private init() {
+    init(fileURL: URL? = nil) {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let folder = dir.appendingPathComponent("MediaMindAI", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        self.fileUrl = folder.appendingPathComponent("retention_zone.json")
+        self.fileUrl = fileURL ?? folder.appendingPathComponent("retention_zone.json")
         if let data = try? Data(contentsOf: fileUrl), let list = try? JSONDecoder().decode([RetentionItem].self, from: data) {
             self.items = list
         }

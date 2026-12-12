@@ -693,7 +693,8 @@ public final class ReversibleTransaction: @unchecked Sendable {
     }
 
     public func move(action: String, id: String, parent: String, dest: String, operation: String = "move", workLabel: String? = nil,
-                     expectedSource: RemoteSnapshot? = nil) async throws -> String {
+                     expectedSource: RemoteSnapshot? = nil,
+                     verifyBeforeMove: (@Sendable () async throws -> Void)? = nil) async throws -> String {
         if let existing = try known(action: action) { return try await replay(existing) }
         let current = try await snapshot(id: id, parent: parent).with(workLabel: workLabel)
         if let expectedSource, !matchesSnapshotContents(expectedSource, current) {
@@ -704,6 +705,9 @@ public final class ReversibleTransaction: @unchecked Sendable {
         guard !destList.contains(where: { $0.fileId != id && $0.fileName.caseInsensitiveCompare(before.name) == .orderedSame }) else {
             throw DriveError.invalidInput("目标目录已有同名对象，未覆盖")
         }
+        // 保留区准备目录可能耗时。把双端复验放在最后一次目录查询之后、写移动意图之前。
+        try await verifyBeforeMove?()
+        try Task.checkCancellation()
         let row = try wal.prepare(taskId: taskId, accountId: drive.accountId, actionId: action, operation: operation, before: before, after: before.with(parent: dest))
         return try await write(row) {
             try await self.drive.move(fileId: id, destParentId: dest)

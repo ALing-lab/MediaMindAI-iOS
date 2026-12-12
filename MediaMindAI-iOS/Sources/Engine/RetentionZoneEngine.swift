@@ -24,6 +24,7 @@ public final class RetentionZoneEngine: @unchecked Sendable {
         public let recordId: String
         public let accountId: String
         public let provider: String
+        public let accountBinding: String?
         public let taskId: String
         public let actionId: String
         public let workTitle: String
@@ -70,11 +71,13 @@ public final class RetentionZoneEngine: @unchecked Sendable {
             movedAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
             status: String = RetentionZoneEngine.statusRetained,
             cleanedMode: String? = nil,
-            updatedAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+            updatedAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+            accountBinding: String? = nil
         ) {
             self.recordId = recordId
             self.accountId = accountId
             self.provider = provider
+            self.accountBinding = accountBinding
             self.taskId = taskId
             self.actionId = actionId
             self.workTitle = workTitle
@@ -202,8 +205,8 @@ public final class RetentionZoneEngine: @unchecked Sendable {
 
     private func saveAllLocked(_ records: [Record]) throws {
         let data = try encoder.encode(Registry(version: 1, records: records))
-        let text = String(data: data, encoding: .utf8) ?? "{}"
-        try AtomicFileIO.writeText(text, to: registryURL)
+        try FileManager.default.createDirectory(at: registryURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: registryURL, options: .atomic)
     }
 
     private func upsert(_ record: Record) throws {
@@ -267,7 +270,8 @@ public final class RetentionZoneEngine: @unchecked Sendable {
         workTitle: String,
         confirmedDuplicate: Bool,
         reason: String,
-        customRootId: String? = nil
+        customRootId: String? = nil,
+        verifyBeforeMove: (@Sendable () async throws -> Void)? = nil
     ) async throws -> Record {
         guard !entry.isDir else { throw DriveError.invalidInput("仅支持将重复文件移入保留区") }
         let category = confirmedDuplicate ? Self.catConfirmed : Self.catSuspected
@@ -308,7 +312,8 @@ public final class RetentionZoneEngine: @unchecked Sendable {
             retentionFileId: "",
             retentionParentId: slotDirId,
             retentionPath: displayPath,
-            status: Self.statusRetained
+            status: Self.statusRetained,
+            accountBinding: drive.approvalBinding
         )
         try upsert(intent)
 
@@ -320,7 +325,8 @@ public final class RetentionZoneEngine: @unchecked Sendable {
                 parent: originalParentId,
                 dest: slotDirId,
                 operation: "retention_move",
-                workLabel: workTitle
+                workLabel: workTitle,
+                verifyBeforeMove: verifyBeforeMove
             )
         } catch {
             let rowState = wal.find(taskId: taskId, actionId: actionId)?.state
@@ -402,15 +408,16 @@ public final class RetentionZoneEngine: @unchecked Sendable {
         guard rec.status == Self.statusRetained else {
             throw DriveError.invalidInput("该记录当前不在保留区（\(rec.status)）")
         }
-        guard rec.accountId == drive.accountId else {
+        guard rec.accountId == drive.accountId, rec.provider == drive.kind.rawValue,
+              rec.accountBinding == nil || rec.accountBinding == drive.approvalBinding else {
             throw DriveError.invalidInput("网盘账号不匹配，无法恢复")
         }
         guard let inRetention = try await locateInRetention(drive: drive, rec: rec) else {
             throw DriveError.invalidInput("保留区中找不到该文件，可能已被手动移动或删除")
         }
-        guard inRetention.size == rec.size else {
-            throw DriveError.invalidInput("保留区文件大小已变化，已停止恢复，请手动核实")
-        }
+        let original = CloudEntry(fileId: rec.retentionFileId, fileName: rec.originalName, isDir: false,
+                                  size: rec.size, etag: rec.etag, contentHash: rec.contentHash, hashAlgorithm: rec.hashAlgorithm)
+        try RetentionFileCheck.compare(original, with: inRetention)
         let origSiblings = try await drive.list(folderId: rec.originalParentId)
         guard !origSiblings.contains(where: { $0.fileName.caseInsensitiveCompare(rec.originalName) == .orderedSame }) else {
             throw DriveError.invalidInput("原位置已存在同名文件，未覆盖")
@@ -470,6 +477,26 @@ public final class RetentionZoneEngine: @unchecked Sendable {
         return out
     }
 
+    private func verifiedFile(_ rec: Record, drive: any CloudDrive, protected: Set<String>) async throws -> CloudEntry {
+        guard rec.status == Self.statusRetained else {
+            throw DriveError.invalidInput("登记状态已变化，请刷新后核实")
+        }
+        guard !rec.accountId.isEmpty, rec.accountId == drive.accountId, rec.provider == drive.kind.rawValue,
+              rec.accountBinding == nil || rec.accountBinding == drive.approvalBinding else {
+            throw DriveError.invalidInput("网盘账号、服务或登录凭据与登记不匹配")
+        }
+        guard !protected.contains(rec.taskId) else {
+            throw DriveError.invalidInput("所属任务尚未终结归档，跳过清理")
+        }
+        guard !Self.isProtectedPath(rec.retentionPath), !rec.retentionFileId.isEmpty else {
+            throw DriveError.invalidInput("保留路径不安全或移动尚未确认，请核实")
+        }
+        let saved = CloudEntry(fileId: rec.retentionFileId, fileName: rec.originalName, isDir: false,
+                               size: rec.size, parentFileId: rec.retentionParentId, etag: rec.etag,
+                               contentHash: rec.contentHash, hashAlgorithm: rec.hashAlgorithm)
+        return try await RetentionFileCheck.verify(saved, drive: drive, deleting: true)
+    }
+
     public func verifyForCleanup(
         records: [Record],
         drive: any CloudDrive,
@@ -477,65 +504,30 @@ public final class RetentionZoneEngine: @unchecked Sendable {
     ) async -> [CleanupCheck] {
         var out: [CleanupCheck] = []
         for rec in records {
-            if rec.status != Self.statusRetained {
-                out.append(CleanupCheck(record: rec, verified: false, detail: "记录状态不是保留中（\(rec.status)）"))
-            } else if rec.accountId != drive.accountId {
-                out.append(CleanupCheck(record: rec, verified: false, detail: "网盘账号与当前账号不匹配"))
-            } else if activeTaskIds.contains(rec.taskId) {
-                out.append(CleanupCheck(record: rec, verified: false, detail: "所属任务尚未终结归档（仍可撤销/恢复），跳过清理"))
-            } else if Self.isProtectedPath(rec.retentionPath) {
-                out.append(CleanupCheck(record: rec, verified: false, detail: "路径不在重复保留区内，拒绝清理"))
-            } else {
-                let found = try? await locateInRetention(drive: drive, rec: rec)
-                guard let found else {
-                    out.append(CleanupCheck(record: rec, verified: false, detail: "保留区中未找到该文件或存在同名歧义"))
-                    continue
-                }
-                if found.size != rec.size {
-                    out.append(CleanupCheck(record: rec, verified: false, detail: "远端文件大小已变化（现 \(found.size) B ≠ 原 \(rec.size) B），跳过"))
-                } else if let ch = rec.contentHash, let fch = found.contentHash,
-                          ((found.hashAlgorithm ?? "").caseInsensitiveCompare(rec.hashAlgorithm ?? "") != .orderedSame ||
-                           fch.caseInsensitiveCompare(ch) != .orderedSame) {
-                    out.append(CleanupCheck(record: rec, verified: false, detail: "远端内容校验值已变化，跳过"))
-                } else if let et = rec.etag, let fet = found.etag, fet.caseInsensitiveCompare(et) != .orderedSame {
-                    out.append(CleanupCheck(record: rec, verified: false, detail: "远端 ETag 已变化，跳过"))
-                } else {
-                    out.append(CleanupCheck(record: rec, verified: true, detail: "核验通过：\(rec.retentionPath)"))
-                }
+            do {
+                _ = try await verifiedFile(rec, drive: drive, protected: activeTaskIds)
+                out.append(CleanupCheck(record: rec, verified: true, detail: "核验通过 \(rec.retentionPath)"))
+            } catch {
+                out.append(CleanupCheck(record: rec, verified: false, detail: error.localizedDescription))
             }
         }
         return out
     }
 
-    private func reverifiedEntry(rec: Record, drive: any CloudDrive) async throws -> (Record, CloudEntry) {
-        let current: Record = try {
-            lock.lock(); defer { lock.unlock() }
-            guard let hit = try loadRecordsLocked().first(where: { $0.recordId == rec.recordId }) else {
-                throw DriveError.invalidInput("登记记录已不存在")
-            }
-            return hit
-        }()
-        guard current.status == Self.statusRetained else { throw DriveError.invalidInput("记录状态已变化（\(current.status)）") }
-        guard current.accountId == drive.accountId else { throw DriveError.invalidInput("网盘账号与当前账号不匹配") }
-        guard !Self.isProtectedPath(current.retentionPath) else { throw DriveError.invalidInput("路径不在重复保留区内") }
-        guard let found = try await locateInRetention(drive: drive, rec: current) else {
-            throw DriveError.invalidInput("保留区中未找到该文件")
+    private func requireCurrent(_ rec: Record) throws {
+        lock.lock(); defer { lock.unlock() }
+        let matches = try loadRecordsLocked().filter { $0.recordId == rec.recordId }
+        guard matches.count == 1, matches.first == rec else {
+            throw DriveError.invalidInput("核验后登记已变化，请刷新后重新核验")
         }
-        guard found.size == current.size else {
-            throw DriveError.invalidInput("远端文件大小已变化（现 \(found.size) B ≠ 原 \(current.size) B）")
-        }
-        if let ch = current.contentHash, let fch = found.contentHash {
-            guard (found.hashAlgorithm ?? "").caseInsensitiveCompare(current.hashAlgorithm ?? "") == .orderedSame,
-                  fch.caseInsensitiveCompare(ch) == .orderedSame else {
-                throw DriveError.invalidInput("远端内容校验值已变化")
-            }
-        }
-        if let et = current.etag, let fet = found.etag {
-            guard fet.caseInsensitiveCompare(et) == .orderedSame else {
-                throw DriveError.invalidInput("远端 ETag 已变化")
-            }
-        }
-        return (current, found)
+    }
+
+    private func reverifiedEntry(rec: Record, drive: any CloudDrive) async throws -> CloudEntry {
+        try requireCurrent(rec)
+        let protected = await cleanupProtectedTaskIds(records: [rec])
+        let entry = try await verifiedFile(rec, drive: drive, protected: protected)
+        try requireCurrent(rec)
+        return entry
     }
 
     /// 执行保留区清理：先核验登记可读，每条在删除前再复验一次，遇首条删除失败保守暂停。
@@ -562,10 +554,10 @@ public final class RetentionZoneEngine: @unchecked Sendable {
                 details.append("跳过 \(item.record.originalName)：\(item.detail)")
                 continue
             }
-            let current: Record
+            let current = item.record
             let entry: CloudEntry
             do {
-                (current, entry) = try await reverifiedEntry(rec: item.record, drive: drive)
+                entry = try await reverifiedEntry(rec: current, drive: drive)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -575,21 +567,32 @@ public final class RetentionZoneEngine: @unchecked Sendable {
             }
 
             do {
-                _ = try await drive.trash(fileId: entry.fileId)
-                cleaned += 1
-                var updated = current
-                updated.status = Self.statusCleaned
-                updated.cleanedMode = mode
-                updated.updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
-                try upsert(updated)
-                details.append("已清理 \(current.originalName)（\(modeLabel)）")
+                try Task.checkCancellation()
+                _ = try await drive.trashRetainedFile(entry)
             } catch is CancellationError {
                 throw CancellationError()
+            } catch DriveError.invalidInput(let reason) {
+                skipped += 1
+                details.append("跳过 \(current.originalName)，\(reason)")
+                continue
             } catch {
                 failed += 1
                 details.append("清理失败 \(current.originalName)：\(error.localizedDescription)")
                 break // 未知请求结果保守暂停，不盲目继续永久删除
             }
+            var updated = current
+            updated.status = Self.statusCleaned
+            updated.cleanedMode = mode
+            updated.updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
+            do {
+                try upsert(updated)
+            } catch {
+                failed += 1
+                details.append("云端已清理 \(current.originalName)，登记更新失败，请核实后再操作")
+                break
+            }
+            cleaned += 1
+            details.append("已清理 \(current.originalName)（\(modeLabel)）")
         }
         return CleanupOutcome(cleaned: cleaned, skipped: skipped, failed: failed, modeLabel: modeLabel, details: details)
     }
