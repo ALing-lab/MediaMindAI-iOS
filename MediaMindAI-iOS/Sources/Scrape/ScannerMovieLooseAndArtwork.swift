@@ -538,7 +538,11 @@ public enum ScannerMovieLooseAndArtwork {
             return videos.count
         }
         let gid = "tv-\(show.id)-\(folder.fileId)"
-        let ids = planDir(items: items, show: show, defaultSeason: defaultSeason, gid: gid, actions: &actions, flags: &flags)
+        var hints: [String: Int] = [:]
+        for file in videos { hints[file.fileId] = defaultSeason }
+        let variety = await VarietyEpisodes.resolve(videos, hints: hints, show: show.id, tmdb: tmdb)
+        let ids = planDir(items: items, show: show, defaultSeason: defaultSeason, gid: gid, actions: &actions,
+                          flags: &flags, variety: variety, folderId: folder.fileId)
         groups.append(PlanGroup(
             id: gid, kind: "tv", tmdbId: show.id, title: show.title, year: show.year, posterPath: show.posterPath,
             folderId: folder.fileId, folderName: folder.fileName, folderNewName: nil,
@@ -555,6 +559,14 @@ public enum ScannerMovieLooseAndArtwork {
         actions: inout [PlanAction],
         flags: inout [String]
     ) -> [String] {
+        planDir(items: items, show: show, defaultSeason: defaultSeason, gid: gid, actions: &actions,
+                flags: &flags, variety: [:], folderId: nil)
+    }
+
+    private static func planDir(
+        items: [CloudEntry], show: MatchInfo, defaultSeason: Int?, gid: String, actions: inout [PlanAction],
+        flags: inout [String], variety: [String: VarietyEpisodes.Decision], folderId: String?
+    ) -> [String] {
         struct VideoPlan { let oldStem: String; let newBase: String; let season: Int; let episode: Int }
         var taken = Set(items.map { $0.fileName.lowercased() })
         var ids: [String] = []
@@ -563,7 +575,14 @@ public enum ScannerMovieLooseAndArtwork {
         for item in items where !item.isDir && ScannerTreeEngine.isVideo(item) {
             let (stem, ext) = MediaParser.splitNameExt(item.fileName)
             let parsed = MediaParser.parse(stem)
-            guard let epNum = parsed.episode else {
+            let decision = variety[item.fileId]
+            if let decision, decision.pending {
+                let review = decision.review(item, parent: item.parentFileId ?? folderId, gid: gid, show: show.id, flags: &flags)
+                actions.append(review)
+                ids.append(review.id)
+                continue
+            }
+            guard let epNum = decision?.episode ?? parsed.episode else {
                 flags.append("剧集文件认不出集数，未改名：\(item.fileName)")
                 let id = aid()
                 actions.append(PlanAction(
@@ -575,22 +594,27 @@ public enum ScannerMovieLooseAndArtwork {
                 ids.append(id)
                 continue
             }
-            let season = parsed.season ?? defaultSeason ?? 1
+            let season = decision?.season ?? parsed.season ?? defaultSeason ?? 1
             let base = StandardNaming.episodeFileBase(
                 title: show.title, season: season, episode: epNum, episodeEnd: parsed.episodeEnd, tmdbId: show.id, fileStem: stem, year: show.year
             )
             guard let target = ScannerTvAndBdmv.claimName(base + ext, currentName: item.fileName, taken: &taken) else {
-                flags.append("目标名已被占用（命名冲突），未改名：\(item.fileName)")
+                let pending = ScannerTvAndBdmv.conflictingEpisode(
+                    item, parentId: item.parentFileId, groupId: gid, showId: show.id,
+                    season: season, episode: epNum, target: base + ext, flags: &flags
+                )
+                actions.append(pending)
+                ids.append(pending.id)
                 continue
             }
             videos.append(VideoPlan(oldStem: stem, newBase: MediaParser.splitNameExt(target).0, season: season, episode: epNum))
             let id = aid()
             actions.append(PlanAction(
                 id: id, op: target == item.fileName ? "skip" : "rename", groupId: gid,
-                fileId: item.fileId, parentId: item.parentFileId,
+                fileId: item.fileId, parentId: item.parentFileId ?? folderId,
                 oldName: item.fileName, newName: target, destParentId: nil, destRef: nil, destLabel: nil,
                 kind: "file", mediaKind: "tv", tmdbId: show.id, season: season, episode: epNum, artworkUrl: nil,
-                selected: true, enabled: true, blocked: nil, done: false, error: nil, note: nil
+                selected: true, enabled: true, blocked: nil, done: false, error: nil, note: decision?.note
             ))
             ids.append(id)
         }
@@ -617,7 +641,9 @@ public enum ScannerMovieLooseAndArtwork {
                 let ep = MediaParser.parse(stem)
                 if let epNum = ep.episode {
                     let s = ep.season ?? defaultSeason ?? 1
-                    matched = videos.first(where: { $0.episode == epNum && $0.season == s })
+                    let tag = VarietyTag.parse(stem)
+                    let choices = videos.filter { $0.episode == epNum && $0.season == s && (tag == nil || VarietyTag.parse($0.oldStem) == tag) }
+                    if choices.count == 1 { matched = choices[0] }
                 } else if videos.count == 1 {
                     matched = videos[0]
                 }
@@ -706,7 +732,7 @@ public enum ScannerMovieLooseAndArtwork {
                 info = await tmdb.show(names: tvCandidateNames, fixedId: effectiveHint?.id).0
             } else if effectiveHint?.kind == "movie" {
                 info = await tmdb.movie(stem: stemHasTitle ? stem : dir.fileName, fallbackNames: movieFallbacks, fallbackId: effectiveHint?.id)
-            } else if epPair != nil {
+            } else if epPair != nil || VarietyTag.parse(stem) != nil {
                 info = await tmdb.show(names: tvCandidateNames, fixedId: effectiveHint?.id).0
             } else if let sh = effectiveHint {
                 if let m = await tmdb.movie(stem: stemHasTitle ? stem : dir.fileName, fallbackNames: movieFallbacks, fallbackId: sh.id) {
@@ -746,6 +772,17 @@ public enum ScannerMovieLooseAndArtwork {
             }
         }
 
+        var byShow: [Int: [CloudEntry]] = [:]
+        for item in looseVideos {
+            guard let info = preResolved[item.fileId]?.info, info.kind == "tv", episodeOverride?.fileId != item.fileId else { continue }
+            byShow[info.id, default: []].append(item)
+        }
+        var variety: [String: VarietyEpisodes.Decision] = [:]
+        for (show, files) in byShow {
+            var hints: [String: Int] = [:]
+            if let s = MediaParser.seasonFromName(dir.fileName) { for file in files { hints[file.fileId] = s } }
+            variety.merge(await VarietyEpisodes.resolve(files, hints: hints, show: show, tmdb: tmdb), uniquingKeysWith: { a, _ in a })
+        }
         for item in looseVideos {
             let (stem, ext) = MediaParser.splitNameExt(item.fileName)
             seen += 1
@@ -781,7 +818,16 @@ public enum ScannerMovieLooseAndArtwork {
             let gid = "\(info.kind)-\(info.id)-loose-\(item.fileId)"
             let start = actions.count
             if info.kind == "tv" {
-                guard let ep = epPair else {
+                let decision = variety[item.fileId]
+                if let decision, decision.pending {
+                    let pending = decision.review(item, parent: parent, gid: gid, show: info.id, flags: &flags)
+                    actions.append(pending)
+                    groups.append(PlanGroup(id: gid, kind: info.kind, tmdbId: info.id, title: info.title, year: info.year,
+                        posterPath: info.posterPath, folderId: nil, folderName: dir.fileName, folderNewName: nil,
+                        rating: info.rating, confidence: "中", note: "综艺季集待确认", warn: nil, actionIds: [pending.id]))
+                    continue
+                }
+                guard let ep = decision?.episode.map({ (decision?.season, $0) }) ?? epPair else {
                     actions.append(PlanAction(
                         id: aid(), op: "unmatched", groupId: gid, fileId: item.fileId, parentId: parent,
                         oldName: item.fileName, newName: "", destParentId: nil, destRef: nil, destLabel: nil,
@@ -801,17 +847,22 @@ public enum ScannerMovieLooseAndArtwork {
                 let base = StandardNaming.episodeFileBase(
                     title: info.title, season: season, episode: ep.1, episodeEnd: parsedRange.episodeEnd.map { ep.1 + $0 - (parsedRange.episode ?? ep.1) }, tmdbId: info.id, fileStem: stem, year: info.year
                 )
-                guard let target = ScannerTvAndBdmv.claimName(base + ext, currentName: item.fileName, taken: &taken) else {
-                    flags.append("目标名已被占用（命名冲突），未改名：\(item.fileName)")
-                    continue
+                if let target = ScannerTvAndBdmv.claimName(base + ext, currentName: item.fileName, taken: &taken) {
+                    actions.append(PlanAction(
+                        id: aid(), op: target == item.fileName ? "skip" : "rename", groupId: gid,
+                        fileId: item.fileId, parentId: parent, oldName: item.fileName, newName: target,
+                        destParentId: nil, destRef: nil, destLabel: nil,
+                        kind: "file", mediaKind: info.kind, tmdbId: info.id, season: season, episode: ep.1, artworkUrl: nil,
+                        selected: true, enabled: true, blocked: nil, done: false, error: nil,
+                        note: episodeOverride?.fileId == item.fileId && VarietyTag.parse(stem) != nil
+                            ? VarietyEpisodes.manualNote : decision?.note
+                    ))
+                } else {
+                    actions.append(ScannerTvAndBdmv.conflictingEpisode(
+                        item, parentId: parent, groupId: gid, showId: info.id,
+                        season: season, episode: ep.1, target: base + ext, flags: &flags
+                    ))
                 }
-                actions.append(PlanAction(
-                    id: aid(), op: target == item.fileName ? "skip" : "rename", groupId: gid,
-                    fileId: item.fileId, parentId: parent, oldName: item.fileName, newName: target,
-                    destParentId: nil, destRef: nil, destLabel: nil,
-                    kind: "file", mediaKind: info.kind, tmdbId: info.id, season: season, episode: ep.1, artworkUrl: nil,
-                    selected: true, enabled: true, blocked: nil, done: false, error: nil, note: nil
-                ))
                 groups.append(PlanGroup(
                     id: gid, kind: info.kind, tmdbId: info.id, title: info.title, year: info.year, posterPath: info.posterPath,
                     folderId: nil, folderName: dir.fileName, folderNewName: nil,

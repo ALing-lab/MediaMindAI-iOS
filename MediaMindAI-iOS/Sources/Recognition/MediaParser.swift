@@ -215,7 +215,7 @@ public enum MediaParser {
             if rangeParsed.episodes.count >= 2 { episodeEnd = rangeParsed.episodes.last }
         } else if let m = matchGroups(#"(?i)(?<![a-z0-9])S(\d{1,2})[._\s-]*E(\d{1,4})\s*[-~]\s*E?(\d{1,4})\b"#, in: text) {
             season = Int(m[1]); episode = Int(m[2]); episodeEnd = Int(m[3])
-        } else if let m = matchGroups(#"(?i)(?<![a-z0-9])S(\d{1,2})[._\s-]*E(\d{1,4})\b"#, in: text) {
+        } else if let m = matchGroups(#"(?i)(?<![a-z0-9])S(\d{1,2})[._\s-]*E(\d{1,4})(?![0-9a-z])"#, in: text) {
             season = Int(m[1]); episode = Int(m[2])
         } else if let m = matchGroups(#"(?i)第\s*(\d{1,2})\s*季.*?第\s*(\d{1,4})\s*[集话話]"#, in: text) {
             season = Int(m[1]); episode = Int(m[2])
@@ -265,6 +265,7 @@ public enum MediaParser {
             #"(?i)(?<=[\s._\-\u4e00-\u9fff])S\d{1,2}(?:[\s._-]|$).*$"#,
             #"第\s*\d{1,2}\s*季.*$"#,
             #"第\s*\d{1,4}\s*[集话話].*$"#,
+            #"第\s*[0-9零一二三四五六七八九十百两]{1,4}\s*期.*$"#,
             #"(?i)\b(?:2160p|1080p|720p|4K|BluRay|WEB-DL|WEBRip|HDR|SDR|DV|HEVC|H\.?265|H\.?264|x265|x264|10bit|8bit|\d+fps|Remux|AAC|DDP|FLAC)\b.*$"#,
             #"(?i)\{?(?:(?:tv|movie)[._\s-]+)?tmdb(?:id)?[-_:\s=]?\d+\}?.*$"#,
         ]
@@ -391,7 +392,7 @@ public enum MediaParser {
         return nil
     }
 
-    private static func parseChineseCardinal(_ cn: String) -> Int? {
+    static func parseChineseCardinal(_ cn: String) -> Int? {
         let digits: [Character: Int] = [
             "零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
             "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,

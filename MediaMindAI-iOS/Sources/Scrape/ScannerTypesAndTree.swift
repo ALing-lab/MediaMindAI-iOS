@@ -18,12 +18,14 @@ public protocol ScannerTmdbProvider: Sendable {
     func collectionOf(movieId: Int) async -> (Int, String)?
     func collectionPosterOf(movieId: Int, collectionId: Int) async -> String?
     func seasonCounts(showId: Int) async -> [Int: Int]
+    func varietyEpisodes(showId: Int, season: Int) async -> [EpisodeMeta]
     func episodeGroupMap(groupId: String) async -> [EpisodeMapping.Episode: EpisodeMapping.Episode]
 }
 
 public extension ScannerTmdbProvider {
     func collectionPosterOf(movieId: Int, collectionId: Int) async -> String? { nil }
     func seasonCounts(showId: Int) async -> [Int: Int] { [:] }
+    func varietyEpisodes(showId: Int, season: Int) async -> [EpisodeMeta] { [] }
     func episodeGroupMap(groupId: String) async -> [EpisodeMapping.Episode: EpisodeMapping.Episode] { [:] }
 }
 

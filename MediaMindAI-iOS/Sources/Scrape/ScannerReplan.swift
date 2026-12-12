@@ -604,6 +604,13 @@ public enum ScannerReplan {
         }
         if let sgIdx = result.groups.firstIndex(where: { $0.id == sourceGroup }) {
             result.groups[sgIdx].actionIds = result.actions.filter { $0.groupId == sourceGroup }.map(\.id)
+            if let reason = source.blocked, source.op == "unmatched", episodeOverride != nil,
+               !result.actions.contains(where: { $0.blocked == reason }) {
+                result.groups[sgIdx].confirmReasons.removeAll { $0 == reason }
+                if result.groups[sgIdx].warn == reason { result.groups[sgIdx].warn = result.groups[sgIdx].confirmReasons.first }
+                if result.groups[sgIdx].confirmReasons.isEmpty { result.groups[sgIdx].confirmRequired = false }
+                result.flags.removeAll { $0 == reason }
+            }
         }
         result.groups = result.groups.filter { $0.id != sourceGroup || result.actions.contains(where: { a in a.groupId == sourceGroup }) }
         let oldGroupIds = Set(plan.groups.map { $0.id })
@@ -737,13 +744,14 @@ public enum ScannerReplan {
                     )
                 }
                 let parsed = MediaParser.parse(stem)
-                let allowEpisode = totalFiles == 1 && target.actionIds.count == 1 && fileInfo.kind == "tv"
+                let allowEpisode = target.actionIds.count == 1 && fileInfo.kind == "tv"
+                    && (totalFiles == 1 || VarietyTag.parse(stem) != nil)
                 let epOverride: (Int, Int)?
                 if fileInfo.kind != "tv" {
                     epOverride = nil
                 } else if allowEpisode, let ep = target.episode {
                     epOverride = (target.season ?? parsed.season ?? 1, ep)
-                } else if let s = target.season, let epNum = parsed.episode {
+                } else if let s = target.season, let epNum = parsed.episode, VarietyTag.parse(stem) == nil {
                     epOverride = (s, epNum)
                 } else {
                     epOverride = nil

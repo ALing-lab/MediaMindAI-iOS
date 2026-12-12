@@ -1819,6 +1819,345 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertEqual(store.pendingPlans.count, 1)
     }
 
+    private struct VarietyFixture {
+        let root = PlanRoot(folderId: "root", name: "/测试", parentId: "0")
+        let seasonRoot = PlanRoot(folderId: "season", name: "/测试/A/喜欢你我也是 (2019) {124265}/Season 3", parentId: "show")
+        let show = MatchInfo(kind: "tv", id: 124265, title: "喜欢你我也是", year: "2019")
+        var provider: MockScannerTmdb {
+            MockScannerTmdb(movies: [:], shows: [show.title: show], seasonCounts: [show.id: [3: 60]])
+        }
+        func file(_ id: String, _ name: String, parent: String = "season") -> CloudEntry {
+            CloudEntry(fileId: id, fileName: name, isDir: false, size: 1024, parentFileId: parent, etag: id)
+        }
+        var clips: [CloudEntry] {
+            ["41.第8期纯享", "42.第9期未播", "43.第9期纯享", "44.第10期未播", "45.第10期纯享",
+             "46.第11期加更", "47.第11期未播", "49.第12期加更上", "50.第12期加更下", "51.第12期未播"]
+                .map { file(String($0.prefix(2)), "\(show.title).S03E\($0).mp4") }
+        }
+        func drive(_ videos: [CloudEntry]) -> MockScrapeDrive {
+            func dir(_ id: String, _ name: String, _ parent: String) -> CloudEntry {
+                CloudEntry(fileId: id, fileName: name, isDir: true, parentFileId: parent)
+            }
+            return MockScrapeDrive(tree: [
+                "root": [dir("a", "A", "root"), dir("b", "B", "root"), dir("c", "C", "root")],
+                "a": [dir("show", "\(show.title) (2019) {124265}", "a")],
+                "show": [dir("season", "Season 3", "show")], "season": videos
+            ])
+        }
+    }
+
+    private func air(_ number: Int, _ name: String, _ season: Int = 3, date: String = "") -> EpisodeMeta {
+        EpisodeMeta(seasonNumber: season, episodeNumber: number, name: name, airDate: date, overview: "", stillPath: nil)
+    }
+
+    func testVarietyIssueAndReleaseParserIgnoresStoryText() {
+        XCTAssertEqual(VarietyTag.parse("节目.第十二期（上）")?.label, "第12期上")
+        XCTAssertEqual(VarietyTag.parse("第１２期 【中】 纯享版")?.label, "第12期纯享版中")
+        XCTAssertEqual(VarietyTag.parse("第12期加更下 结局")?.label, "第12期加更下")
+        XCTAssertEqual(VarietyTag.parse("第12期 上海之行")?.part, "")
+        XCTAssertEqual(VarietyTag.parse("第12期 王某上门做客")?.part, "")
+        XCTAssertNil(VarietyTag.parse("电影.上部.1080p"))
+        XCTAssertEqual(MediaParser.parse("节目.S03E23第12期上").episode, 23)
+        XCTAssertEqual(VarietyTag.parse("第１２期.去广告版")?.label, "第12期去广告版")
+        XCTAssertEqual(MediaParser.parse("喜欢你我也是.第十二期加更下 故事标题.mp4").cleanTitle, "喜欢你我也是")
+    }
+
+    @MainActor
+    func testVarietyWrongLowerPartUsesVerifiedAiringsAcrossLayouts() async throws {
+        let f = VarietyFixture()
+        var provider = f.provider
+        provider.airings = [air(23, "第12期上"), air(24, "第12期下"), air(25, "先导片")]
+        let names = ["喜欢你我也是.S03E23.第12期上 终极告白惊现神转折.mp4",
+                     "喜欢你我也是.S03E23.第12期下 CU王蓓甜蜜牵手.mp4",
+                     "喜欢你我也是.S03E25.先导片.mp4"]
+        for layout in 0...3 {
+            let parent = layout == 3 ? "0" : "season"
+            let files = names.enumerated().map { f.file("v\($0.offset)", $0.element, parent: parent) }
+            let root = layout == 0 ? f.root : (layout == 1 ? f.seasonRoot : PlanRoot(folderId: "0", name: "根目录"))
+            let season = CloudEntry(fileId: "season", fileName: "Season 3", isDir: true, parentFileId: "0")
+            let drive = layout <= 1 ? f.drive(files) : MockScrapeDrive(tree: layout == 2 ? ["0": [season], "season": files] : ["0": files])
+            let plan = try await Scanner.scan(roots: [root], drive: drive, tmdbProvider: provider, preflightTmdb: false, persistResult: false)
+            let actions = plan.actions.filter { $0.kind == "file" && $0.op == "rename" }
+            XCTAssertEqual(actions.compactMap(\.episode).sorted(), [23, 24, 25], "入口 \(layout)")
+            let lower = try XCTUnwrap(actions.first { $0.fileId == "v1" })
+            XCTAssertTrue(lower.newName.contains("S03E24") && lower.newName.contains("第12期下"))
+            XCTAssertTrue(lower.oldName.contains("S03E23") && lower.note?.contains("TMDB") == true)
+            XCTAssertTrue(PreviewVersions.File(action: lower, releaseDirectory: "").numberingNote?.contains("S03E23 → S03E24") == true)
+            XCTAssertFalse(plan.actions.contains { $0.op == "unmatched" })
+        }
+    }
+
+    @MainActor
+    func testVarietyGapOnlySuggestsNumberAndManualChoiceSurvivesRescan() async throws {
+        let f = VarietyFixture()
+        let clips = ["23.第12期上","23.第12期下","25.先导片"].map { f.file($0, "喜欢你我也是.S03E\($0).mp4") }
+        let drive = f.drive(clips)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PlanAndTaskStore(storageURL: dir)
+        let plan = try await ScanPlanUpdater.scan(roots: [f.root], drive: drive, store: store, tmdbProvider: f.provider, preflightTmdb: false)
+        let review = try XCTUnwrap(plan.actions.first { $0.fileId == "23.第12期下" && $0.op == "unmatched" })
+        XCTAssertEqual(review.episode, 24)
+        XCTAssertTrue(review.blocked?.contains("S03E24") == true)
+        XCTAssertFalse(review.enabled || review.selected || PlanSelection.executable(review))
+        XCTAssertTrue(PlanSelection.selectedIds(plan: plan).isEmpty)
+        let assignment = GroupMatchOverride(key: "lower", actionIds: [review.id], season: 3, episode: 24, year: "2019")
+        let edited = try await Scanner.replanTargetGroups(plan: plan, targets: [assignment], info: f.show, drive: drive, tmdbProvider: f.provider)
+        XCTAssertTrue(edited.actions.contains { $0.fileId == review.fileId && $0.op == "rename" && $0.newName.contains("S03E24") })
+        XCTAssertFalse(edited.groups.contains(where: \.confirmRequired))
+        store.savePlan(edited)
+        let rescanned = try await ScanPlanUpdater.scan(roots: [f.root], drive: drive, store: store, tmdbProvider: f.provider, preflightTmdb: false)
+        XCTAssertTrue(rescanned.actions.contains { $0.fileId == review.fileId && $0.op == "rename" && $0.episode == 24 })
+        XCTAssertFalse(rescanned.actions.contains { $0.op == "unmatched" })
+    }
+
+    @MainActor
+    func testVarietyVerifiedOneEpisodeKeepsThreeSegmentsInOrderAndDistinctSidecars() async throws {
+        let f = VarietyFixture()
+        var provider = f.provider
+        provider.airings = [air(23, "第12期")]
+        let parts = ["下", "上", "中"]
+        var clips = parts.map { f.file($0, "喜欢你我也是.S03E23.第12期\($0).mp4") }
+        clips += parts.map { f.file("sub\($0)", "喜欢你我也是.S03E23.第12期\($0).zh.srt") }
+        clips.append(f.file("ambiguous", "S03E23.srt"))
+        let p = try await Scanner.scan(roots: [f.root], drive: f.drive(clips), tmdbProvider: provider, preflightTmdb: false, persistResult: false)
+        let videos = PreviewVersions.videoActions(p.actions)
+        let rows = PreviewVersions.rowsByEpisode(videos) { "\($0.season ?? 0)-\($0.episode ?? 0)" }
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows.first?.countText, "3 段")
+        XCTAssertEqual(rows.first?.files.compactMap(\.fileId), ["上", "中", "下"])
+        XCTAssertTrue(PreviewVersions.episodeVersions(for: videos, releaseDirName: "") { _ in "S03E23" }.isEmpty)
+        XCTAssertEqual(Set(videos.map(\.newName)).count, 3)
+        for part in parts {
+            XCTAssertTrue(p.actions.contains { $0.fileId == "sub\(part)" && $0.newName.contains("第12期\(part)") })
+        }
+        XCTAssertFalse(p.actions.contains { $0.fileId == "ambiguous" })
+        let stable = videos.map { f.file($0.fileId!, $0.newName) }
+        let second = try await Scanner.scan(roots: [f.root], drive: f.drive(stable), tmdbProvider: provider, preflightTmdb: false, persistResult: false)
+        XCTAssertTrue(PreviewVersions.videoActions(second.actions).allSatisfy { $0.op == "skip" })
+    }
+
+    @MainActor
+    func testVarietyBareIssueUsesAiringNumberAndKeepsVersionsDistinct() async throws {
+        let f = VarietyFixture()
+        var provider = f.provider
+        provider.airings = [air(17, "第九期"), air(18, "第9期加更"), air(19, "第9期未播")]
+        let names = ["上", "中", "下", "纯享", "去广告版", "加长版", "完整版", "加更", "未播"]
+        let clips = names.map { f.file($0, "喜欢你我也是.第9期\($0).mp4") }
+        let plan = try await Scanner.scan(roots: [f.root], drive: f.drive(clips), tmdbProvider: provider, preflightTmdb: false, persistResult: false)
+        let files = PreviewVersions.videoActions(plan.actions)
+        XCTAssertEqual(files.count, names.count)
+        XCTAssertEqual(Set(files.map(\.newName)).count, names.count)
+        XCTAssertEqual(files.filter { $0.episode == 17 && $0.season == 3 }.count, 7)
+        XCTAssertTrue(files.contains { $0.fileId == "加更" && $0.episode == 18 })
+        XCTAssertTrue(files.contains { $0.fileId == "未播" && $0.episode == 19 })
+        XCTAssertFalse(files.contains { $0.episode == 9 || $0.season == 0 })
+    }
+
+    func testVarietySpecialRequiresMatchingSeasonAndAirDateDisambiguates() async throws {
+        let f = VarietyFixture()
+        var provider = f.provider
+        provider.airings = [air(1, "第1期"), air(41, "第9期纯享", date: "2022-06-01"),
+                             air(42, "第9期纯享", date: "2022-06-02"), air(5, "第二季 第9期加更", 0), air(7, "第三季 第9期加更", 0)]
+        let files = [f.file("sp", "第9期加更.mp4"), f.file("date", "第9期纯享.20220602.mp4"),
+                     f.file("ambiguous", "第9期纯享.mp4"), f.file("missing", "第17期未播.mp4"),
+                     f.file("explicit", "S00E09.第9期加更.mp4"), f.file("special", "S03E48.第9期纯享.mp4")]
+        let result = await VarietyEpisodes.resolve(files, hints: [:], show: f.show.id, tmdb: provider)
+        XCTAssertEqual(result["sp"]?.season, 0)
+        XCTAssertEqual(result["sp"]?.episode, 7)
+        XCTAssertEqual(result["date"]?.episode, 42)
+        XCTAssertEqual(result["ambiguous"]?.pending, true)
+        XCTAssertEqual(result["missing"]?.pending, true)
+        XCTAssertEqual(result["explicit"]?.episode, 9)
+        XCTAssertEqual(result["special"]?.episode, 48)
+    }
+
+    func testVarietyNoGuessForMultipleSeasonsOrOccupiedNextSlot() async throws {
+        let f = VarietyFixture()
+        let provider = MockScannerTmdb(movies: [:], shows: [f.show.title: f.show], seasonCounts: [f.show.id: [2: 60, 3: 60]],
+            airings: [air(23, "第12期上"), air(24, "第12期下")])
+        let files = [f.file("a", "S03E23.第12期上.mp4"), f.file("b", "S03E23.第12期下.mp4"),
+                     f.file("taken", "S03E24.mp4"), f.file("bare", "第12期上.mp4")]
+        let map = await VarietyEpisodes.resolve(files, hints: [:], show: f.show.id, tmdb: provider)
+        XCTAssertEqual(map["b"]?.pending, true)
+        XCTAssertNil(map["b"]?.suggestedEpisode)
+        XCTAssertEqual(map["bare"]?.pending, true)
+    }
+
+    @MainActor
+    func testVarietyUnverifiedIssueDoesNotBecomeEpisodeOrSpecialOnScan() async throws {
+        let f = VarietyFixture()
+        let files = [f.file("upper", "喜欢你我也是.第十二期上.mp4"),
+                     f.file("bonus", "喜欢你我也是.第12期加更.mp4"), f.file("cut", "喜欢你我也是.纯享版.mp4")]
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let plan = try await ScanPlanUpdater.scan(roots: [f.root], drive: f.drive(files),
+            store: PlanAndTaskStore(storageURL: dir), tmdbProvider: f.provider, preflightTmdb: false)
+        let actions = PreviewVersions.videoActions(plan.actions)
+        XCTAssertEqual(Set(actions.compactMap(\.fileId)), Set(files.map(\.fileId)))
+        XCTAssertTrue(actions.allSatisfy { $0.op == "unmatched" && $0.blocked != nil && $0.episode == nil && $0.season == 3 })
+        XCTAssertTrue(PlanSelection.selectedIds(plan: plan).isEmpty)
+        XCTAssertTrue(plan.groups.contains(where: \.confirmRequired))
+    }
+
+    @MainActor
+    func testVarietyManualChoiceWinsEvenWhenCatalogSplitsSegments() async throws {
+        let f = VarietyFixture()
+        let clips = ["23.第12期上","23.第12期下","25.先导片"].map { f.file($0, "喜欢你我也是.S03E\($0).mp4") }
+        let drive = f.drive(clips)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PlanAndTaskStore(storageURL: dir)
+        let plan = try await ScanPlanUpdater.scan(roots: [f.root], drive: drive, store: store, tmdbProvider: f.provider, preflightTmdb: false)
+        let pending = try XCTUnwrap(plan.actions.first { $0.op == "unmatched" && $0.fileId == "23.第12期下" })
+        let keep = GroupMatchOverride(key: "keep", actionIds: [pending.id], season: 3, episode: 23, year: "2019")
+        let edited = try await Scanner.replanTargetGroups(plan: plan, targets: [keep], info: f.show, drive: drive, tmdbProvider: f.provider)
+        store.savePlan(edited)
+        var provider = f.provider
+        provider.airings = [air(23, "第12期上"), air(24, "第12期下")]
+        let next = try await ScanPlanUpdater.scan(roots: [f.root], drive: drive, store: store, tmdbProvider: provider, preflightTmdb: false)
+        let decision = try XCTUnwrap(next.actions.first { $0.op == "rename" && $0.fileId == pending.fileId })
+        XCTAssertEqual(decision.episode, 23)
+        XCTAssertTrue(decision.newName.contains("第12期下"))
+        XCTAssertFalse(next.actions.contains { $0.op == "unmatched" })
+    }
+
+    func testVarietyDifferentPartsAndEditionsExcludedFromDuplicateGrouping() {
+        let items = ["上", "下", "纯享版", "完整版"].map { part -> DuplicateDetector.Candidate in
+            let name = "喜欢你我也是.S03E23.第12期\(part).mp4"
+            let entry = CloudEntry(fileId: part, fileName: name, isDir: false, size: 100, parentFileId: "s",
+                                   contentHash: String(repeating: "a", count: 32), hashAlgorithm: "MD5")
+            return DuplicateDetector.Candidate(accountId: "mock", entry: entry, sourcePath: name, workKey: "1",
+                workTitle: "喜欢你我也是", season: 3, episode: 23, targetDir: "Season 03", targetName: name)
+        }
+        XCTAssertTrue(DuplicateDetector.analyze(candidates: items).isEmpty)
+    }
+
+    @MainActor
+    func testVarietyExplicitEpisodesWinOverReleaseLabelsAcrossContainers() async throws {
+        let f = VarietyFixture()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let plan = try await ScanPlanUpdater.scan(roots: [f.root], drive: f.drive(f.clips),
+            store: PlanAndTaskStore(storageURL: dir), tmdbProvider: f.provider, preflightTmdb: false)
+        let videos = plan.actions.filter { $0.kind == "file" }
+        XCTAssertEqual(videos.count, 10)
+        XCTAssertEqual(Set(videos.compactMap(\.fileId)), Set(f.clips.map(\.fileId)))
+        XCTAssertTrue(videos.allSatisfy { $0.season == 3 && $0.episode == $0.fileId.flatMap(Int.init) && $0.op == "rename" })
+        XCTAssertFalse(plan.actions.contains { $0.season == 0 || $0.episode == 48 })
+    }
+
+    @MainActor
+    func testVarietySeasonRootAndRematchDoNotCreateNestedSeason() async throws {
+        let f = VarietyFixture()
+        let drive = f.drive([f.file("49", "S03E49.第12期加更上.mp4"), f.file("50", "S03E50.第12期加更下.mp4")])
+        let first = try await Scanner.scan(roots: [f.seasonRoot], drive: drive, tmdbProvider: f.provider,
+            preflightTmdb: false, persistResult: false)
+        let group = try XCTUnwrap(first.groups.first)
+        let rematched = try await Scanner.replanGroup(plan: first, groupId: group.id, info: f.show, drive: drive, tmdbProvider: f.provider)
+        for plan in [first, rematched] {
+            XCTAssertEqual(plan.groups.first?.tmdbId, f.show.id)
+            XCTAssertNil(plan.groups.first?.folderNewName)
+            XCTAssertEqual(plan.actions.filter { $0.kind == "file" && $0.season == 3 }.compactMap(\.episode).sorted(), [49, 50])
+            XCTAssertFalse(plan.actions.contains { $0.op == "mkdir" || $0.op == "move" || ($0.kind == "folder" && $0.op == "rename") })
+        }
+    }
+
+    @MainActor
+    func testVarietyKeepsGenuineSpecialsAndSubtitles() async throws {
+        let f = VarietyFixture()
+        let files = [f.file("49", "喜欢你我也是.S03E49.第12期加更上.mp4"),
+                     f.file("sub", "喜欢你我也是.S03E49.第12期加更上.zh.srt"),
+                     f.file("sp", "喜欢你我也是.S00E03.花絮.mp4"), f.file("bonus", "喜欢你我也是.花絮02.mp4")]
+        let plan = try await Scanner.scan(roots: [f.root], drive: f.drive(files), tmdbProvider: f.provider,
+            preflightTmdb: false, persistResult: false)
+        XCTAssertTrue(plan.actions.contains { $0.fileId == "sub" && $0.newName.contains("S03E49") && $0.op == "rename" })
+        for id in ["sp", "bonus"] {
+            XCTAssertTrue(plan.actions.contains { $0.fileId == id && $0.season == 0 && $0.kind == "file" })
+        }
+    }
+
+    @MainActor
+    func testVarietyNameCollisionRetainsSourceAndDeselectsWorkOnRescan() async throws {
+        let f = VarietyFixture()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PlanAndTaskStore(storageURL: dir)
+        let old = try await ScanPlanUpdater.scan(roots: [f.root], drive: f.drive(f.clips), store: store,
+            tmdbProvider: f.provider, preflightTmdb: false)
+        let extra = f.file("another", "喜欢你我也是.S03E42.第9期未播 另一份.mp4")
+        let drive = f.drive(f.clips + [extra])
+        let plan = try await ScanPlanUpdater.scan(roots: [f.root], drive: drive, store: store,
+            tmdbProvider: f.provider, preflightTmdb: false)
+        XCTAssertEqual(plan.id, old.id)
+        XCTAssertEqual(store.pendingPlans.count, 1)
+        XCTAssertEqual(Set(plan.actions.filter { $0.kind == "file" }.compactMap(\.fileId)), Set((f.clips + [extra]).map(\.fileId)))
+        let pending = try XCTUnwrap(plan.actions.first { $0.op == "unmatched" && $0.episode == 42 })
+        XCTAssertFalse(pending.enabled || pending.selected || PlanSelection.executable(pending))
+        XCTAssertTrue(pending.blocked?.contains(pending.oldName) == true)
+        XCTAssertFalse(plan.actions.contains { $0.fileId == pending.fileId && $0.op != "unmatched" })
+        let rematched = try await Scanner.replanGroup(plan: plan, groupId: pending.groupId, info: f.show, drive: drive, tmdbProvider: f.provider)
+        for result in [plan, rematched] {
+            XCTAssertTrue(result.groups.contains { $0.confirmRequired && $0.confirmReasons.contains { $0.contains("命名冲突") } })
+            XCTAssertTrue(PlanSelection.selectedIds(plan: result).isEmpty)
+        }
+
+        // 目标在扫描前就存在时，另一部剧仍须能正常预览，冲突不能影响整批作品。
+        let target = try XCTUnwrap(old.actions.first { $0.fileId == "42" && $0.op == "rename" }?.newName)
+        let other = MatchInfo(kind: "tv", id: 777, title: "Other Show", year: "2020")
+        let mixed = MockScrapeDrive(tree: [
+            "0": [CloudEntry(fileId: "season", fileName: "Season 3", isDir: true, parentFileId: "0"),
+                  CloudEntry(fileId: "other", fileName: other.title, isDir: true, parentFileId: "0")],
+            "season": [extra, f.file("standard", target)],
+            "other": [f.file("good", "Other Show.S01E02.mp4", parent: "other")]
+        ])
+        let provider = MockScannerTmdb(movies: [:], shows: [f.show.title: f.show, other.title: other], seasonCounts: [:])
+        let separate = try await ScanPlanUpdater.scan(roots: [PlanRoot(folderId: "0", name: "根目录")], drive: mixed,
+            store: PlanAndTaskStore(storageURL: dir.appendingPathComponent("mixed")), tmdbProvider: provider, preflightTmdb: false)
+        XCTAssertTrue(separate.actions.contains { $0.fileId == "another" && $0.blocked != nil })
+        XCTAssertTrue(separate.actions.contains { $0.fileId == "standard" && $0.op == "skip" })
+        XCTAssertTrue(separate.actions.contains { $0.fileId == "good" && $0.selected && PlanSelection.executable($0) })
+    }
+
+    @MainActor
+    func testVarietyCollisionInSeasonAndLooseLayoutKeepsBothSourceIDs() async throws {
+        let f = VarietyFixture()
+        for loose in [false, true] {
+            let parent = loose ? "0" : "season"
+            let clips = ["甲", "乙"].map { f.file($0, "喜欢你我也是.S03E42.第9期未播 \($0).mp4", parent: parent) }
+            let season = CloudEntry(fileId: "season", fileName: "Season 3", isDir: true, parentFileId: "0")
+            let drive = MockScrapeDrive(tree: loose ? ["0": clips] : ["0": [season], "season": clips])
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let plan = try await ScanPlanUpdater.scan(roots: [PlanRoot(folderId: "0", name: "根目录")], drive: drive,
+                store: PlanAndTaskStore(storageURL: dir), tmdbProvider: f.provider, preflightTmdb: false)
+            XCTAssertEqual(Set(plan.actions.filter { $0.kind == "file" }.compactMap(\.fileId)), Set(["甲", "乙"]))
+            let pending = try XCTUnwrap(plan.actions.first { $0.op == "unmatched" && $0.blocked != nil })
+            XCTAssertTrue(plan.groups.contains { $0.id == pending.groupId && $0.actionIds.contains(pending.id) && $0.confirmRequired })
+        }
+    }
+
+    @MainActor
+    func testVarietyRescanDoesNotRestoreLegacyAutomaticSpecialNumbers() async throws {
+        let f = VarietyFixture()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PlanAndTaskStore(storageURL: dir)
+        let drive = f.drive(f.clips)
+        var old = try await ScanPlanUpdater.scan(roots: [f.root], drive: drive, store: store,
+            tmdbProvider: f.provider, preflightTmdb: false)
+        let index = try XCTUnwrap(old.actions.firstIndex { $0.fileId == "49" && $0.op == "rename" })
+        let a = old.actions[index]
+        old.actions[index] = PlanAction(id: a.id, op: a.op, groupId: a.groupId, fileId: a.fileId, parentId: a.parentId,
+            oldName: a.oldName, newName: "喜欢你我也是 - S00E05.mp4", destParentId: nil, destRef: nil,
+            kind: "file", mediaKind: "tv", tmdbId: f.show.id, season: 0, episode: 5, artworkUrl: nil,
+            selected: true, done: false, error: nil, note: "特别篇 → S00E05")
+        store.savePlan(old)
+        let plan = try await ScanPlanUpdater.scan(roots: [f.root], drive: drive, store: store,
+            tmdbProvider: f.provider, preflightTmdb: false)
+        XCTAssertTrue(plan.actions.contains { $0.fileId == "49" && $0.season == 3 && $0.episode == 49 })
+    }
+
     @MainActor
     func testOrdinaryUnplannedVideoStillRejectsWholeScan() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -1827,13 +2166,20 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let season = CloudEntry(fileId: "season", fileName: "Season 01", isDir: true, parentFileId: "0")
         let video = CloudEntry(fileId: "episode", fileName: "Unknown.S01E01.mkv", isDir: false, parentFileId: "season")
         let provider = MockScannerTmdb(movies: [:], shows: [:], seasonCounts: [:])
+        let roots = [PlanRoot(folderId: "0", name: "根目录")]
+        let drive = MockScrapeDrive(tree: ["0": [season], "season": [video]])
+        let known = MatchInfo(kind: "tv", id: 777, title: "Unknown")
+        let previous = try await ScanPlanUpdater.scan(roots: roots, drive: drive, store: store,
+            tmdbProvider: MockScannerTmdb(movies: [:], shows: ["Unknown": known], seasonCounts: [:]), preflightTmdb: false)
         do {
-            _ = try await ScanPlanUpdater.scan(roots: [PlanRoot(folderId: "0", name: "根目录")],
-                drive: MockScrapeDrive(tree: ["0": [season], "season": [video]]), store: store, tmdbProvider: provider, preflightTmdb: false)
+            _ = try await ScanPlanUpdater.scan(roots: roots, drive: drive, store: store, tmdbProvider: provider, preflightTmdb: false)
             XCTFail("普通目录不能绕过完整性保护")
         } catch {
             XCTAssertTrue(error.localizedDescription.contains("部分源视频未进入识别计划"))
-            XCTAssertTrue(store.plans.isEmpty)
+            XCTAssertTrue(error.localizedDescription.contains("共 1 个"))
+            XCTAssertTrue(error.localizedDescription.contains(video.fileName))
+            XCTAssertEqual(store.pendingPlans.map(\.id), [previous.id])
+            XCTAssertEqual(store.pendingPlans.first?.actions, previous.actions)
         }
     }
 
@@ -2118,6 +2464,11 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let movies: [String: MatchInfo]
         let shows: [String: MatchInfo]
         let seasonCounts: [Int: [Int: Int]]
+
+        var airings: [EpisodeMeta] = []
+        func varietyEpisodes(showId: Int, season: Int) async -> [EpisodeMeta] {
+            airings.filter { $0.seasonNumber == season }
+        }
 
         func show(names: [String], fixedId: Int?) async -> (MatchInfo?, Int) {
             if let fixedId, let hit = shows.values.first(where: { $0.id == fixedId }) { return (hit, -1) }

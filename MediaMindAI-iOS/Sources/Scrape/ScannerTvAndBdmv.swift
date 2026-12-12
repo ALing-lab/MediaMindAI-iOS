@@ -14,6 +14,7 @@ public final class ScannerTvVideo: @unchecked Sendable {
     public var metadataSeason: Int? = nil
     public var metadataEpisode: Int? = nil
     public var special: Bool = false
+    var varietyNote: String?
     public var number: Int? = nil
     public var newName: String
     public var newBase: String
@@ -102,6 +103,13 @@ public struct ScannerTvAndBdmvHooks: Sendable {
 }
 
 public enum ScannerTvAndBdmv {
+    private static let explicitEpisodeRx = VarietyTag.explicit
+    static func hasExplicitRegularEpisode(_ name: String, season: Int?, episode: Int?) -> Bool {
+        guard let season, season > 0, let episode,
+              let match = explicitEpisodeRx.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)),
+              let s = Range(match.range(at: 1), in: name), let e = Range(match.range(at: 2), in: name) else { return false }
+        return Int(name[s]) == season && Int(name[e]) == episode
+    }
     private static let cnExtraRx = try! NSRegularExpression(
         pattern: #"番外|花絮|加更|彩蛋|先导|纯享|特辑|特别篇|特別篇|幕后|剧场版|劇場版|OVA|OAD"#,
         options: [.caseInsensitive]
@@ -168,6 +176,21 @@ public enum ScannerTvAndBdmv {
         if taken.contains(low) { return nil }
         taken.insert(low)
         return want
+    }
+
+    /// 目标名冲突时保留真实源文件，禁止把它当作已改名、可移动或可清理的视频。
+    static func conflictingEpisode(
+        _ entry: CloudEntry, parentId: String?, groupId: String, showId: Int,
+        season: Int, episode: Int, target: String, flags: inout [String]
+    ) -> PlanAction {
+        let reason = "命名冲突：「\(entry.fileName)」的目标名「\(target)」已被占用，请核对季集编号或命名规则后重新扫描"
+        flags.append(reason)
+        return PlanAction(
+            id: aid(), op: "unmatched", groupId: groupId, fileId: entry.fileId, parentId: parentId,
+            oldName: entry.fileName, newName: "", destParentId: nil, destRef: nil,
+            kind: "file", mediaKind: "tv", tmdbId: showId, season: season, episode: episode, artworkUrl: nil,
+            selected: false, enabled: false, blocked: reason, done: false, error: nil, note: reason
+        )
     }
 
     // MARK: - 1. BDMV 原盘外层目录保护（1:1 对标 planBdmvFolder）
@@ -293,9 +316,15 @@ public enum ScannerTvAndBdmv {
             : nil
         let tagHint = folderHint ?? fileHint
 
-        let isMultiPartMovie = allVideos.count >= 2 && allVideos.allSatisfy { EditionParser.parseStackPart(MediaParser.splitNameExt($0.fileName).0) != nil }
+        // “加更上 / 加更下”也会命中电影分段标记，不能盖过各自的 SxxEyy。
+        let isMultiPartMovie = allVideos.count >= 2 && allVideos.allSatisfy {
+            let stem = MediaParser.splitNameExt($0.fileName).0
+            return EditionParser.parseStackPart(stem) != nil && !matches(explicitEpisodeRx, stem) && VarietyTag.parse(stem) == nil
+        }
         let hasSeasonSubdir = tree.count > 1 && tree.dropFirst().contains(where: { ScannerTreeEngine.seasonOfDir($0.entry.fileName) != nil })
-        let hasEpisodeVideo = allVideos.contains(where: { MediaParser.parse(MediaParser.splitNameExt($0.fileName).0).episode != nil })
+        let hasEpisodeVideo = allVideos.contains(where: {
+            MediaParser.parse(MediaParser.splitNameExt($0.fileName).0).episode != nil || VarietyTag.parse($0.fileName) != nil
+        })
 
         var resolvedIsTv: Bool
         if let match0 {
@@ -321,12 +350,13 @@ public enum ScannerTvAndBdmv {
 
         let startIdx = actions.count
         if resolvedIsTv {
+            let parentName = dirPathMap[folder.fileId]?.split(separator: "/").dropLast().last.map(String.init)
             return try await planTvFolder(
                 folder: folder, tree: tree, allVideos: allVideos, drive: drive, tmdb: tmdb,
                 actions: &actions, groups: &groups, flags: &flags, rootTaken: &rootTaken,
                 forced: forced, remembered: remembered, doneId: doneId, startIdx: startIdx,
                 strategy: strategy, episodeGroupId: episodeGroupId, episodeGroupName: episodeGroupName,
-                hooks: hooks
+                parentName: parentName, hooks: hooks
             )
         } else {
             return try await hooks.planMovieFolder(
@@ -354,16 +384,21 @@ public enum ScannerTvAndBdmv {
         strategy: EpisodeStrategy = .original,
         episodeGroupId: String? = nil,
         episodeGroupName: String? = nil,
+        parentName: String? = nil,
         hooks: ScannerTvAndBdmvHooks
     ) async throws -> Int {
         let root = tree[0]
-        var names = [folder.fileName]
+        // 单扫季目录和再次匹配共用一条规划路径，季目录本身就是目标位置。
+        let seasonRoot = tree.count == 1 ? ScannerTreeEngine.seasonOfDir(folder.fileName).flatMap { $0 > 0 ? $0 : nil } : nil
+        var names = seasonRoot == nil ? [folder.fileName] : []
+        if seasonRoot != nil, let parentName, !ScannerTreeEngine.isCategoryDir(parentName) { names.append(parentName) }
         if let firstVid = allVideos.first {
             names.append(MediaParser.splitNameExt(firstVid.fileName).0)
         }
         var matchedBy = -1
         let fileIds = Array(Set(allVideos.compactMap { MediaParser.tmdbHint($0.fileName)?.id }))
-        let hintId = doneId ?? (fileIds.count == 1 ? fileIds[0] : nil)
+        let parentHint = seasonRoot == nil ? nil : parentName.flatMap { MediaParser.tmdbHint($0)?.id }
+        let hintId = doneId ?? parentHint ?? (fileIds.count == 1 ? fileIds[0] : nil)
 
         let show: MatchInfo?
         if let forced {
@@ -411,6 +446,15 @@ public enum ScannerTvAndBdmv {
         // ① 收集视频：正片 / 特别篇 / 剧场版
         var vids: [ScannerTvVideo] = []
         var movieCands: [ScannerTvVideo] = []
+        var hints: [String: Int] = [:]
+        for node in tree {
+            let season = node.chain().compactMap { ScannerTreeEngine.seasonOfDir($0.entry.fileName) }.first
+                ?? MediaParser.seasonFromName(folder.fileName)
+            if let season {
+                for entry in node.items where ScannerTreeEngine.isVideo(entry) { hints[entry.fileId] = season }
+            }
+        }
+        let variety = await VarietyEpisodes.resolve(allVideos, hints: hints, show: show.id, tmdb: tmdb)
         for n in tree {
             let hint = n.chain().compactMap { ScannerTreeEngine.seasonOfDir($0.entry.fileName) }.first
             for f in n.items where ScannerTreeEngine.isVideo(f) {
@@ -419,10 +463,24 @@ public enum ScannerTvAndBdmv {
                     ? CloudEntry(fileId: f.fileId, fileName: f.fileName, isDir: f.isDir, size: f.size, parentFileId: n.id, etag: f.etag, contentHash: f.contentHash, hashAlgorithm: f.hashAlgorithm)
                     : f
                 let v = ScannerTvVideo(entry: normalizedEntry, node: n, stem: stem, ext: ext)
+                if let decision = variety[f.fileId] {
+                    guard let season = decision.season, let episode = decision.episode else {
+                        actions.append(decision.review(f, parent: n.id, gid: gid, show: show.id, flags: &flags))
+                        continue
+                    }
+                    v.season = season
+                    v.episode = episode
+                    v.varietyNote = decision.note
+                    vids.append(v)
+                    continue
+                }
                 let parsed = MediaParser.parse(stem)
                 let s2 = stemForExtra(stem)
                 var extra = extraKind(of: s2)
-                if extra != nil, let ps = parsed.season, ps != 0, !matches(cnExtraRx, s2) {
+                // S03E49.第12期加更上 和 S03E50.第12期加更下 是两个独立编号。
+                // 只有文件名自身给出明确的正季季集号时，才覆盖中文特别篇关键词。
+                if extra != nil, let ps = parsed.season, ps > 0,
+                   !matches(cnExtraRx, s2) || hasExplicitRegularEpisode(stem, season: ps, episode: parsed.episode) {
                     extra = nil
                 }
                 if parsed.episodeEnd != nil && (strategy != .original || episodeGroupId != nil || extra != nil || hint == 0) {
@@ -583,7 +641,9 @@ public enum ScannerTvAndBdmv {
             a.season != b.season ? a.season < b.season : a.episode < b.episode
         }
         for v in sortedVids {
-            if let existing = targets[v.season] {
+            if let seasonRoot {
+                v.target = ScannerSeasonTarget(season: seasonRoot, label: folder.fileName, dirId: root.id, mkdirId: nil)
+            } else if let existing = targets[v.season] {
                 v.target = existing
             } else {
                 let name = StandardNaming.seasonDirName(v.season)
@@ -628,7 +688,10 @@ public enum ScannerTvAndBdmv {
             let curName = v.node.id == t.dirId ? v.entry.fileName : ""
             var set = takenBySeason[t.season] ?? []
             guard let claimed = claimName(base + v.ext, currentName: curName, taken: &set) else {
-                flags.append("目标名已被占用（命名冲突），未改名：\(v.entry.fileName)")
+                actions.append(conflictingEpisode(
+                    v.entry, parentId: v.node.id, groupId: gid, showId: show.id,
+                    season: v.season, episode: v.episode, target: base + v.ext, flags: &flags
+                ))
                 conflictedIds.insert(v.entry.fileId)
                 continue
             }
@@ -641,7 +704,7 @@ public enum ScannerTvAndBdmv {
                 oldName: v.entry.fileName, newName: claimed, destParentId: nil, destRef: nil, destLabel: nil,
                 kind: "file", mediaKind: "tv", tmdbId: show.id, season: v.season, episode: v.episode, artworkUrl: nil,
                 selected: true, enabled: true, blocked: nil, done: false, error: nil,
-                note: v.special ? String(format: "特别篇 → S00E%02d", v.episode) : nil,
+                note: v.special ? String(format: "特别篇 → S00E%02d", v.episode) : v.varietyNote,
                 metadataSeason: v.metadataSeason,
                 metadataEpisode: v.metadataEpisode
             ))
@@ -673,7 +736,12 @@ public enum ScannerTvAndBdmv {
                 if matched == nil {
                     let ep = MediaParser.parse(stem)
                     if let epNum = ep.episode {
-                        matched = local.first(where: { !$0.special && $0.episode == epNum && $0.season == (ep.season ?? $0.season) })
+                        let tag = VarietyTag.parse(stem)
+                        let choices = local.filter {
+                            !$0.special && $0.episode == epNum && $0.season == (ep.season ?? $0.season)
+                                && (tag == nil || VarietyTag.parse($0.stem) == tag)
+                        }
+                        if choices.count == 1 { matched = choices[0] }
                     } else if local.count == 1 {
                         matched = local[0]
                     }
@@ -776,7 +844,7 @@ public enum ScannerTvAndBdmv {
         )
 
         // ⑨ 剧集文件夹改名
-        var folderTarget = StandardNaming.folderName(title: show.title, year: show.year, tmdbId: show.id, isTv: true)
+        var folderTarget = seasonRoot != nil ? folder.fileName : StandardNaming.folderName(title: show.title, year: show.year, tmdbId: show.id, isTv: true)
         if folderTarget != folder.fileName {
             if rootTaken.contains(folderTarget.lowercased()) && folderTarget.lowercased() != folder.fileName.lowercased() {
                 flags.append("文件夹目标名「\(folderTarget)」已被占用，「\(folder.fileName)」保持不变")
@@ -807,9 +875,11 @@ public enum ScannerTvAndBdmv {
         }
         let virtualItems = root.items.filter { !$0.isDir } + seasonDirsAfter
         let dirItems = Dictionary(tree.map { ($0.id, $0.items) }, uniquingKeysWith: { _, last in last })
-        hooks.planArtwork(folder.fileId, folder.fileName, show, gid, &actions, virtualItems, newSeasonDirs, dirItems)
+        if seasonRoot == nil {
+            hooks.planArtwork(folder.fileId, folder.fileName, show, gid, &actions, virtualItems, newSeasonDirs, dirItems)
+        }
 
-        let mismatch = forced == nil && remembered == nil && matchedBy > 0 && ScannerHeuristics.folderTitleMismatch(folderName: folder.fileName, matchedTitle: show.title, matchedOriginal: show.originalTitle)
+        let mismatch = seasonRoot == nil && forced == nil && remembered == nil && matchedBy > 0 && ScannerHeuristics.folderTitleMismatch(folderName: folder.fileName, matchedTitle: show.title, matchedOriginal: show.originalTitle)
         let conf: String
         if forced != nil { conf = "手动" }
         else if remembered != nil { conf = "历史" }

@@ -247,7 +247,8 @@ public enum DuplicateDetector {
             var byHash: [String: [Candidate]] = [:]
             for c in remaining {
                 if let d = ContentDigest.normalize(algorithm: c.entry.hashAlgorithm, hash: c.entry.contentHash), c.entry.size > 0 {
-                    let key = "\(d.algorithm)|\(d.digest)|\(c.entry.size)"
+                    let release = c.episode == nil ? "" : (VarietyTag.parse(c.entry.fileName)?.label ?? "")
+                    let key = "\(d.algorithm)|\(d.digest)|\(c.entry.size)|\(release)"
                     byHash[key, default: []].append(c)
                 }
             }
@@ -270,7 +271,10 @@ public enum DuplicateDetector {
 
             // 2b. 剩余项按 (versionLabel, size) 检查疑似重复；版本不同则属多版本共存不列为重复
             let rest = remaining.filter { !handledIds.contains($0.entry.fileId) }
-            let byVerSize = Dictionary(grouping: rest) { "\($0.versionLabel.lowercased())|\($0.entry.size)" }
+            let byVerSize = Dictionary(grouping: rest) { file in
+                let release = file.episode == nil ? "" : (VarietyTag.parse(file.entry.fileName)?.label ?? "")
+                return "\(file.versionLabel.lowercased())|\(file.entry.size)|\(release)"
+            }
             for (_, matched) in byVerSize.sorted(by: { $0.key < $1.key }) where matched.count > 1 {
                 let sz = matched[0].entry.size
                 let ver = matched[0].versionLabel

@@ -1613,14 +1613,21 @@ private struct CloudDirectoryBrowserView: View {
     private func startScan() {
         guard !BackgroundScanManager.shared.isScanning, !isOpeningArchive, !loading, errorMsg == nil else { return }
         let cur = currentFolder
-        let currentRoot = PlanRoot(folderId: cur.id, name: cur.name, parentId: cur.favorite == nil ? pathStack.dropLast().last?.id : nil)
+        // 单独选中季目录时把面包屑中的作品名交给扫描器，仍然只扫描用户选中的目录 ID。
+        func scanName(_ name: String, child: Bool) -> String {
+            guard let season = ScannerTreeEngine.seasonOfDir(name), season > 0,
+                  let path = currentFolderComponents else { return name }
+            let parts = child ? path + [name] : path
+            return parts.count > 1 ? "/" + parts.joined(separator: "/") : name
+        }
+        let currentRoot = PlanRoot(folderId: cur.id, name: scanName(cur.name, child: false), parentId: cur.favorite == nil ? pathStack.dropLast().last?.id : nil)
         let picked: [PlanRoot]
         if selectedIds.isEmpty {
             picked = [currentRoot]
         } else {
             picked = visibleEntries
                 .filter { $0.isDir && selectedIds.contains($0.fileId) }
-                .map { PlanRoot(folderId: $0.fileId, name: $0.fileName, parentId: $0.parentFileId ?? cur.id) }
+                .map { PlanRoot(folderId: $0.fileId, name: scanName($0.fileName, child: true), parentId: $0.parentFileId ?? cur.id) }
         }
         guard !picked.isEmpty else { return }
         selectedIds.removeAll()

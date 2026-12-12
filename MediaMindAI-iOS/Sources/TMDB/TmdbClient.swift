@@ -917,6 +917,19 @@ public actor TmdbClient {
         )
     }
 
+    /// 综艺核对只用整季缓存，不为缺失的每个期号另外发一次单集请求。
+    func varietyEpisodes(tvId: Int, season: Int) async -> [EpisodeMeta] {
+        guard let data = await get(path: "/tv/\(tvId)/season/\(season)"),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let episodes = obj["episodes"] as? [[String: Any]] else { return [] }
+        return episodes.compactMap { row in
+            guard let ep = row["episode_number"] as? Int, ep > 0,
+                  (row["season_number"] as? Int ?? season) == season else { return nil }
+            return EpisodeMeta(seasonNumber: season, episodeNumber: ep, name: row["name"] as? String ?? "",
+                airDate: row["air_date"] as? String ?? "", overview: "", stillPath: nil)
+        }
+    }
+
     /// 整季批量拉取单集元数据（剧集 NFO 与剧照共享同一次请求，失败回退单集接口）。
     public func episodeFromSeasonBatch(tvId: Int, season: Int, episode: Int) async -> EpisodeMeta? {
         if let data = await get(path: "/tv/\(tvId)/season/\(season)"),

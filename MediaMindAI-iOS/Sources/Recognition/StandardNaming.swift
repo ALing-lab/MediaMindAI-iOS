@@ -608,7 +608,8 @@ public enum StandardNaming {
         let parsed = parseVersion(fileStem: fileStem, releaseDirName: releaseDirName)
         let version = (effOpts.map { parsed.filteredBy($0) } ?? parsed)
             .label(separatedBy: useCustomSeparator ? sep : " ")
-        return [titlePart, seAndTag, version].filter { !$0.isEmpty }.joined(separator: sectionSeparator)
+        let issue = VarietyTag.parse(fileStem)?.label ?? ""
+        return [titlePart, seAndTag, issue, version].filter { !$0.isEmpty }.joined(separator: sectionSeparator)
     }
 
     /// 判定是否为 BDMV 蓝光原盘根目录（仅命名外层目录，保护内部 BDMV/CERTIFICATE 结构不动）。

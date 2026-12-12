@@ -410,6 +410,7 @@ enum PreviewVersions {
         let sourceFolder: String?
         let sourcePath: String
         let isBdmvDirectory: Bool
+        let numberingNote: String?
 
         init(action: PlanAction, releaseDirectory: String, sourcePath: String = "") {
             id = action.id
@@ -421,6 +422,7 @@ enum PreviewVersions {
             sourceFolder = action.parentId ?? action.folderPath
             self.sourcePath = sourcePath
             isBdmvDirectory = false
+            numberingNote = action.note?.contains("TMDB 核对") == true ? action.note : nil
         }
 
         init(disc group: PlanGroup) {
@@ -433,6 +435,7 @@ enum PreviewVersions {
             sourceFolder = group.folderId
             sourcePath = group.folderPath ?? group.folderName
             isBdmvDirectory = true
+            numberingNote = nil
         }
 
         var stem: String {
@@ -565,6 +568,22 @@ enum PreviewVersions {
     struct EpisodeRow: Identifiable {
         let id: String
         var files: [PlanAction]
+
+        var hasParts: Bool {
+            files.contains { !(VarietyTag.parse($0.oldName)?.part ?? "").isEmpty }
+        }
+
+        var partsOnly: Bool {
+            let tags = files.compactMap { VarietyTag.parse($0.oldName) }
+            return tags.count == files.count && tags.allSatisfy { !$0.part.isEmpty }
+                && Set(tags.map(\.part)).count == files.count && Set(tags.map(\.edition)).count == 1
+                && Set(tags.map(\.issue)).count == 1
+        }
+
+        var countText: String {
+            if partsOnly { return "\(files.count) 段" }
+            return hasParts ? "\(files.count) 个文件" : "\(files.count) 个版本"
+        }
     }
 
     static func compactLabelsByActionID(in versions: [Version]) -> [String: String] {
@@ -590,6 +609,14 @@ enum PreviewVersions {
                 rows.append(EpisodeRow(id: key, files: [item]))
             }
         }
+        for index in rows.indices where rows[index].files.count > 1 && rows[index].hasParts {
+            rows[index].files.sort { a, b in
+                let left = VarietyTag.parse(a.oldName), right = VarietyTag.parse(b.oldName)
+                let l = (left?.edition ?? "", left?.partOrder ?? 0)
+                let r = (right?.edition ?? "", right?.partOrder ?? 0)
+                return l < r
+            }
+        }
         return rows
     }
 
@@ -600,6 +627,13 @@ enum PreviewVersions {
         episodeKey: (PlanAction) -> String
     ) -> [Version] {
         guard items.count > 1 else { return [] }
+        // 同一期分段在一行中按上、中、下展开，不能拆成整季的“副本”菜单。
+        if items.contains(where: { VarietyTag.parse($0.oldName) != nil }) {
+            let releases = Dictionary(grouping: items, by: episodeKey)
+            if releases.values.contains(where: { $0.count > 1 && $0.contains { VarietyTag.parse($0.oldName) != nil } }) {
+                return []
+            }
+        }
         let fields: [Feature] = [.dynamicRange, .frameRate, .resolution, .audio]
         var entriesBySpec: [Specification: [Entry]] = [:]
         var detailsByFile: [String: Specification] = [:]

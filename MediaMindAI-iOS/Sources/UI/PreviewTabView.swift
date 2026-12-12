@@ -32,6 +32,7 @@ public struct PreviewTabView: View {
         let id = UUID()
         let groups: [PlanGroup]
         let season: Int?
+        var actionID: String? = nil
     }
 
     @State private var rematchRequest: RematchRequest?
@@ -598,6 +599,9 @@ public struct PreviewTabView: View {
                         onRematch: { season in
                             presentRematch(groups: [group], season: season)
                         },
+                        onReviewEpisode: { action in
+                            rematchRequest = RematchRequest(groups: [group], season: nil, actionID: action.id)
+                        },
                         onParkRetention: {
                             parkToRetention(plan: plan, group: group, actions: groupActions)
                         },
@@ -963,9 +967,9 @@ public struct PreviewTabView: View {
             let hasSubmittedActions = plan.actions.contains { action in
                 submitted.contains(action.id) && groupIds.contains(action.groupId)
             }
-            let useTargetMode = request.groups.contains { $0.kind == "unmatched" } || request.season != nil || hasSubmittedActions
+            let useTargetMode = request.actionID != nil || request.groups.contains { $0.kind == "unmatched" } || request.season != nil || hasSubmittedActions
             let targets = useTargetMode
-                ? buildMatchTargetGroups(for: request.groups, plan: plan, seasonFilter: request.season)
+                ? buildMatchTargetGroups(for: request.groups, plan: plan, seasonFilter: request.season, actionID: request.actionID)
                 : []
             let parsed = MediaParser.parse(primary.folderName)
             if useTargetMode && targets.isEmpty {
@@ -973,7 +977,7 @@ public struct PreviewTabView: View {
                     detail: "已提交的文件可在历史任务中查看，剩余操作仍可在原计划预览。")
             } else {
                 ManualMatchSheet(
-                    initialQuery: parsed.cleanTitle.isEmpty ? primary.title : parsed.cleanTitle,
+                    initialQuery: request.actionID != nil || parsed.cleanTitle.isEmpty ? primary.title : parsed.cleanTitle,
                     initialKind: primary.kind == "tv" ? "tv" : "movie",
                     initialYear: primary.year.isEmpty ? (parsed.year.map { String($0) } ?? "") : primary.year,
                     applying: $rematchApplying,
@@ -1004,11 +1008,13 @@ public struct PreviewTabView: View {
         }
     }
 
-    private func buildMatchTargetGroups(for groups: [PlanGroup], plan: ScrapePlan, seasonFilter: Int? = nil) -> [MatchTargetGroup] {
+    private func buildMatchTargetGroups(for groups: [PlanGroup], plan: ScrapePlan, seasonFilter: Int? = nil, actionID: String? = nil) -> [MatchTargetGroup] {
         return groups.compactMap { grp in
             let allFiles = plan.manualMatchActions(groupId: grp.id)
             let fileActions: [PlanAction]
-            if let seasonFilter {
+            if let actionID {
+                fileActions = allFiles.filter { $0.id == actionID }
+            } else if let seasonFilter {
                 let bySeason = allFiles.filter { act in
                     let s = act.season ?? MediaParser.parse(act.oldName.isEmpty ? act.newName : act.oldName, folderHint: grp.folderName).season ?? 1
                     return s == seasonFilter
@@ -1518,6 +1524,7 @@ private struct MediaGroupCardRow: View {
     let onToggleBatchManual: () -> Void
     let onToggleGroup: (Bool) -> Void
     let onRematch: (Int?) -> Void
+    let onReviewEpisode: (PlanAction) -> Void
     let onParkRetention: () -> Void
     let onOpenDetail: () -> Void
 
@@ -1610,6 +1617,7 @@ private struct MediaGroupCardRow: View {
 
     private func resolvedSeason(for act: PlanAction) -> Int {
         if let s = act.season { return s }
+        if act.op == "unmatched" && act.blocked != nil { return -1 }
         let parsed = MediaParser.parse(act.oldName.isEmpty ? act.newName : act.oldName, folderHint: group.folderName)
         return parsed.season ?? 1
     }
@@ -1620,6 +1628,7 @@ private struct MediaGroupCardRow: View {
     }
 
     private func episodeGroupKey(for act: PlanAction) -> String {
+        if act.op == "unmatched" && act.blocked != nil { return act.fileId ?? act.id }
         if group.kind == "tv", let ep = resolvedEpisode(for: act) {
             return String(format: "S%02dE%02d", resolvedSeason(for: act), ep)
         }
@@ -1632,11 +1641,14 @@ private struct MediaGroupCardRow: View {
         let season: Int
         let items: [PlanAction]
         let rows: [PreviewVersions.EpisodeRow]
-        var uniqueEpisodes: Int { rows.count }
+        var uniqueEpisodes: Int { rows.count - pendingCount }
+        var pendingCount: Int { items.filter { $0.op == "unmatched" && $0.blocked != nil }.count }
+        var inlineVariety: Bool { rows.contains { $0.files.count > 1 && $0.files.contains { VarietyTag.parse($0.oldName) != nil } } }
         let versions: [PreviewVersions.Version]
         var id: Int { season }
-        var label: String { season == 0 ? "特别篇" : "第 \(season) 季" }
+        var label: String { season < 0 ? "季号待确认" : (season == 0 ? "特别篇" : "第 \(season) 季") }
         var countLabel: String {
+            if pendingCount > 0 { return "\(uniqueEpisodes) 集 · \(pendingCount) 待确认" }
             if items.count > uniqueEpisodes {
                 return "\(uniqueEpisodes) 集 · \(items.count) 文件"
             }
@@ -1669,7 +1681,8 @@ private struct MediaGroupCardRow: View {
         return map.keys.sorted().map { s in
             let bucketItems = map[s] ?? []
             let rows = PreviewVersions.rowsByEpisode(bucketItems, episodeKey: episodeGroupKey(for:))
-            let needsVersionLabels = AppSettings.shared.episodeVersionGrouping || rows.contains { $0.files.count > 1 }
+            let needsVersionLabels = !bucketItems.contains { $0.op == "unmatched" && $0.blocked != nil }
+                && (AppSettings.shared.episodeVersionGrouping || rows.contains { $0.files.count > 1 })
             let versions = needsVersionLabels
                 ? PreviewVersions.episodeVersions(for: bucketItems, releaseDirName: group.folderName,
                                                  expectedEpisodes: expectedEpisodeRange(for: s),
@@ -1683,7 +1696,10 @@ private struct MediaGroupCardRow: View {
         let buckets = seasonBuckets
         let uniqueEpisodeCount = buckets.reduce(0) { $0 + $1.uniqueEpisodes }
         let hasMultiVersion = buckets.contains {
-            AppSettings.shared.episodeVersionGrouping ? $0.versions.count > 1 : $0.items.count > $0.uniqueEpisodes
+            if $0.inlineVariety || $0.pendingCount > 0 {
+                return $0.rows.contains { $0.files.count > 1 && !$0.partsOnly }
+            }
+            return AppSettings.shared.episodeVersionGrouping ? $0.versions.count > 1 : $0.items.count > $0.uniqueEpisodes
         } || (moviePreview?.versions.count ?? 0) > 1
         let archivePaths = archivePreview.paths
         VStack(alignment: .leading, spacing: 5) {
@@ -1717,7 +1733,9 @@ private struct MediaGroupCardRow: View {
                             .foregroundStyle(.secondary)
 
                             if !buckets.isEmpty {
-                                let recText = "已识别 \(buckets.count) 季 \(uniqueEpisodeCount) 集"
+                                let count = buckets.filter { $0.uniqueEpisodes > 0 }.count
+                                let pending = buckets.reduce(0) { $0 + $1.pendingCount }
+                                let recText = "已识别 \(count) 季 \(uniqueEpisodeCount) 集" + (pending > 0 ? " · \(pending) 待确认" : "")
                                 let fullText: String = {
                                     if let c = tmdbTotalCounts {
                                         return "\(recText) | 共 \(c.seasons) 季 \(c.episodes) 集"
@@ -2012,6 +2030,14 @@ private struct MediaGroupCardRow: View {
                         .foregroundStyle(.secondary)
                 }
                 ManualMatchSourceView(source: reviewSource(), candidate: group.reviewCandidate)
+                ForEach(episodeFileActions.filter { $0.op == "unmatched" && $0.blocked != nil && VarietyTag.parse($0.oldName) != nil }) { action in
+                    Button { onReviewEpisode(action) } label: {
+                        Label("核对季集 · \(action.oldName)", systemImage: "number")
+                            .font(.caption.weight(.medium))
+                            .multilineTextAlignment(.leading)
+                    }
+                    .buttonStyle(.borderless)
+                }
             }
             if let currentSeason = activeSeason {
                 let versions = AppSettings.shared.episodeVersionGrouping ? currentSeason.versions : []
@@ -2057,7 +2083,7 @@ private struct MediaGroupCardRow: View {
                     .foregroundStyle(.secondary)
             }
 
-            let rematchSeason: Int? = (group.kind == "tv" && buckets.count > 1) ? activeSeason?.season : nil
+            let rematchSeason: Int? = (group.kind == "tv" && buckets.count > 1 && (activeSeason?.season ?? -1) >= 0) ? activeSeason?.season : nil
             let rematchTitle: String = {
                 if let s = rematchSeason {
                     return s == 0 ? "手动识别特别篇" : "手动识别第 \(s) 季"
@@ -2081,7 +2107,7 @@ private struct MediaGroupCardRow: View {
 
     @ViewBuilder
     private func seasonFileRows(_ season: SeasonBucket) -> some View {
-        if AppSettings.shared.episodeVersionGrouping {
+        if AppSettings.shared.episodeVersionGrouping && !season.inlineVariety && season.pendingCount == 0 {
             let version = season.versions.first { $0.id == previewVersionBySeason[season.season] } ?? season.versions.first
             previewFileRows(version?.items ?? season.items.map { PreviewVersions.File(action: $0, releaseDirectory: group.folderName) })
         } else {
@@ -2093,7 +2119,7 @@ private struct MediaGroupCardRow: View {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 6) {
                             Text(row.id).font(.caption.weight(.semibold))
-                            Text("\(row.files.count) 个版本")
+                            Text(row.countText)
                                 .font(.caption2.weight(.medium))
                                 .foregroundStyle(MMTheme.purpleBadge)
                                 .padding(.horizontal, 6)
@@ -2104,7 +2130,7 @@ private struct MediaGroupCardRow: View {
                             let file = PreviewVersions.File(action: action, releaseDirectory: group.folderName)
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
-                                    Text(labels[action.id] ?? "规格未识别")
+                                    Text(VarietyTag.parse(action.oldName)?.label ?? labels[action.id] ?? "规格未识别")
                                         .font(.caption2.weight(.medium))
                                         .foregroundStyle(MMTheme.accent)
                                         .padding(.horizontal, 6)
@@ -2112,6 +2138,13 @@ private struct MediaGroupCardRow: View {
                                         .background(MMTheme.accent.opacity(0.12), in: Capsule())
                                         .lineLimit(1)
                                     Text(file.targetName).font(.caption).lineLimit(1).truncationMode(.middle)
+                                    if row.hasParts {
+                                        Button("改季集") { onReviewEpisode(action) }
+                                            .font(.caption.weight(.medium))
+                                            .buttonStyle(.borderless)
+                                            .fixedSize()
+                                            .accessibilityLabel("修改\(file.sourceName)的季集号")
+                                    }
                                 }
                                 if file.sourceName != file.targetName {
                                     Text(file.sourceName).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
@@ -2181,6 +2214,11 @@ private struct MediaGroupCardRow: View {
 
     private func previewFileLabel(_ file: PreviewVersions.File) -> some View {
         VStack(alignment: .leading, spacing: 3) {
+            if let note = file.numberingNote {
+                Label(note, systemImage: "checkmark.circle")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(MMTheme.accent)
+            }
             Text(file.targetName)
                 .font(.caption.weight(.medium))
                 .lineLimit(2)

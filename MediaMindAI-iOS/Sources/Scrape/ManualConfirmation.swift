@@ -21,7 +21,7 @@ public enum ManualConfirmation {
         standardSpec: Bool = false
     ) -> [String] {
         if group.kind == "unmatched" { return ["未能自动识别影视信息"] }
-        var reasons: [String] = []
+        var reasons = actions.compactMap { !$0.done && $0.op == "unmatched" ? $0.blocked : nil }
         let sourceHint = !group.folderName.isEmpty
             ? group.folderName
             : (actions.first(where: { $0.kind == "file" })?.oldName ?? "")
@@ -64,12 +64,16 @@ public enum ManualConfirmation {
     }
 
     /// 为计划写入确认标记并自动取消待确认分组的执行勾选，阻止未经确认写入云盘。
-    public static func applyGate(to plan: ScrapePlan, standardSpec: Bool = false) -> ScrapePlan {
+    public static func applyGate(to plan: ScrapePlan, standardSpec: Bool = false, groupIds: Set<String>? = nil) -> ScrapePlan {
         let byGroup = Dictionary(grouping: plan.actions, by: \.groupId)
         var blockedGroups: Set<String> = []
         var nextGroups: [PlanGroup] = []
 
         for g in plan.groups {
+            if let groupIds, !groupIds.contains(g.id) {
+                nextGroups.append(g)
+                continue
+            }
             let acts = byGroup[g.id] ?? []
             let detected = evaluateGroup(g, actions: acts, standardSpec: standardSpec)
             var seen: Set<String> = []

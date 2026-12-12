@@ -98,6 +98,10 @@ public struct RealScannerTmdbProvider: ScannerTmdbProvider {
         await tmdb.tvSeasonCounts(id: showId)
     }
 
+    public func varietyEpisodes(showId: Int, season: Int) async -> [EpisodeMeta] {
+        await tmdb.varietyEpisodes(tvId: showId, season: season)
+    }
+
     public func episodeGroupMap(groupId: String) async -> [EpisodeMapping.Episode: EpisodeMapping.Episode] {
         let subs = await tmdb.tvEpisodeGroupDetails(groupId: groupId)
         return EpisodeStrategyMapper.groupMap(groups: subs)
@@ -455,7 +459,9 @@ public enum Scanner {
             resolved.actions[i].enabled = false
             resolved.actions[i].selected = false
         }
-        return resolved
+        // 手动重匹配和继承历史策略都可能重新生成同名目标。只复核本次冲突的作品。
+        let conflicts = Set(fresh.filter { $0.op == "unmatched" && $0.blocked != nil }.map(\.groupId))
+        return conflicts.isEmpty ? resolved : ManualConfirmation.applyGate(to: resolved, groupIds: conflicts)
     }
 
     private static func restoringArchive(
@@ -849,8 +855,11 @@ public enum ScanPlanUpdater {
         let requiredSources = Set(newFiles.keys.filter { id in
             !protectedDiscRoots.contains { contains(id, root: $0, parents: inventory.parents, paths: drive.kind.idsArePaths) }
         })
-        guard requiredSources.isSubset(of: plannedSources) else {
-            throw DriveError.invalidInput("部分源视频未进入识别计划，不能安全判断删除或合并；请拆分目录重新扫描，旧计划未更新")
+        let missing = requiredSources.subtracting(plannedSources)
+        if !missing.isEmpty {
+            let sample = missing.compactMap { newFiles[$0]?.fileName }.min() ?? ""
+            let label = sample.count > 60 ? "\(sample.prefix(57))…" : sample
+            throw DriveError.invalidInput("部分源视频未进入识别计划（共 \(missing.count) 个，含「\(label)」），不能安全判断删除或合并，请核对后重扫，旧计划未更新")
         }
         let allOldFiles = files(affected.reduce(into: [String: [CloudEntry]]()) { result, old in
             result.merge(old.scanListings ?? [:], uniquingKeysWith: { first, _ in first })
@@ -927,15 +936,27 @@ public enum ScanPlanUpdater {
                 plan = plan.restoringRenameOnlySelections()
                 let oldActions = matches.flatMap { old, group in
                     old.restoringRenameOnlySelections().actions.filter {
-                        $0.groupId == group.id && ExecutionEngine.execOps.contains($0.op) && !$0.done
+                        $0.groupId == group.id && (ExecutionEngine.execOps.contains($0.op) || $0.note == VarietyEpisodes.manualNote) && !$0.done
                     }
                 }
                 var numberedFiles = Set<String>()
                 let numbering = plan.actions.compactMap { action -> GroupMatchOverride? in
-                    guard let file = action.fileId, ids.contains(file), action.kind == "file", ["rename", "skip"].contains(action.op),
+                    guard let file = action.fileId, ids.contains(file), action.kind == "file", ["rename", "skip", "unmatched"].contains(action.op),
                           let old = oldActions.first(where: { $0.fileId == original(file) && $0.kind == "file" && ["rename", "skip"].contains($0.op) }),
                           let season = old.season, let episode = old.episode,
-                          (old.season != action.season || old.episode != action.episode), numberedFiles.insert(file).inserted else { return nil }
+                          (old.season != action.season || old.episode != action.episode || old.note == VarietyEpisodes.manualNote),
+                          numberedFiles.insert(file).inserted else { return nil }
+                    // 未确认的建议永远不能在重扫时生效。旧版自动采用的期号也不能盖过新播出表。
+                    if old.note != VarietyEpisodes.manualNote {
+                        if action.op == "unmatched" { return nil }
+                        if VarietyTag.parse(action.oldName) != nil && (!manual || old.note?.hasPrefix("综艺 ·") == true) { return nil }
+                    }
+                    // 旧扫描器给“纯享 / 加更”自动分配的 S00 编号不能当作用户手动改号继承。
+                    if season == 0, old.note?.hasPrefix("特别篇 → S00E") == true,
+                       oldGroup.episodeStrategy == "original", oldGroup.episodeGroupId == nil,
+                       ScannerTvAndBdmv.hasExplicitRegularEpisode(action.oldName, season: action.season, episode: action.episode) {
+                        return nil
+                    }
                     return GroupMatchOverride(key: file, actionIds: [action.id], season: season, episode: episode, year: oldGroup.year)
                 }
                 if !numbering.isEmpty, let id = oldGroup.tmdbId, oldGroup.kind == "tv" {
