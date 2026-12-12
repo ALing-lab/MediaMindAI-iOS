@@ -103,7 +103,6 @@ public struct SettingsTabView: View {
                     .toolbar(.hidden, for: .tabBar)
             }
             .navigationTitle("设置")
-            .toolbar(.visible, for: .tabBar)
             .confirmationDialog("清除全部本地计划、TMDB 与图片缓存？", isPresented: $showClearConfirm, titleVisibility: .visible) {
                 Button("确认清除", role: .destructive) {
                     PlanAndTaskStore.shared.clearAllCache()
@@ -120,6 +119,7 @@ public struct SettingsTabView: View {
                 Button("取消", role: .cancel) {}
             }
         }
+        .toolbar(path.isEmpty ? .visible : .hidden, for: .tabBar)
     }
 
     @ViewBuilder

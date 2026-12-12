@@ -91,6 +91,14 @@ private struct TaskContentPan: UIViewRepresentable {
     static func dismantleUIView(_ marker: Marker, coordinator: ()) { marker.detach() }
 }
 
+// 保留初始记录，运行中的任务可能尚未写入历史。
+private struct TaskDetailRoute: Hashable {
+    let run: TaskRun
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.run.id == rhs.run.id }
+    func hash(into hasher: inout Hasher) { hasher.combine(run.id) }
+}
+
 /// 任务中心页（参考任务中心双标签卡片流：进行中 / 已完成 + 4 步流水线状态 + 队列与实时进度 + WAL 崩溃核实）。
 public struct TasksTabView: View {
     public init() {}
@@ -125,7 +133,7 @@ public struct TasksTabView: View {
     @State private var showStopConfirm = false
     @State private var stoppingRun: TaskRun? = nil
     @State private var pendingDeleteRun: TaskRun? = nil
-    @State private var detailRunID: String?
+    @State private var path: [TaskDetailRoute] = []
     @State private var cancellation = TaskCancellation.shared
     @State private var backupChoice: TaskControl? = nil
     @State private var applyingBackupChoice = false
@@ -384,15 +392,12 @@ public struct TasksTabView: View {
     }
 
     public var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             taskPageContent
             .softTopScrollEdge()
             .navigationTitle("任务中心")
-            .toolbar(.visible, for: .tabBar)
-            .navigationDestination(item: $detailRunID) { id in
-                if let run = store.tasks.first(where: { $0.id == id }) {
-                    CompletedTaskDetailScreen(run: run)
-                }
+            .navigationDestination(for: TaskDetailRoute.self) { route in
+                CompletedTaskDetailScreen(run: route.run)
             }
             .navigationBarTitleDisplayMode(.large)
             .fullScreenCover(item: $previewPlan) { plan in
@@ -521,6 +526,7 @@ public struct TasksTabView: View {
                 Text("仅删除本次尝试的本地记录；其它尝试仍保留，较早的一次可能重新显示在任务中心。不影响网盘文件。若需要撤销本次操作，请保留此记录。")
             }
         }
+        .toolbar(path.isEmpty ? .visible : .hidden, for: .tabBar)
     }
 
     private func continueUndoWithSubstitutions(_ control: TaskControl) {
@@ -756,9 +762,7 @@ public struct TasksTabView: View {
             }
 
             cardFooterRow(fileCount: fileCount, folderCount: folderCount, extraCount: nil, date: run.startedAt)
-            NavigationLink {
-                CompletedTaskDetailScreen(run: run)
-            } label: {
+            NavigationLink(value: TaskDetailRoute(run: run)) {
                 Text("查看执行详情（\(max(1, attemptCount(run))) 次尝试）")
                     .font(.caption).foregroundStyle(MMTheme.accent)
             }
@@ -813,9 +817,7 @@ public struct TasksTabView: View {
         let upload = TaskUploadRecovery.candidate(run)
 
         return VStack(alignment: .leading, spacing: 10) {
-            NavigationLink {
-                CompletedTaskDetailScreen(run: run)
-            } label: {
+            NavigationLink(value: TaskDetailRoute(run: run)) {
                 VStack(alignment: .leading, spacing: 10) {
                     cardHeaderRow(
                         taskId: run.id,
@@ -971,9 +973,7 @@ public struct TasksTabView: View {
                 Text(reason).font(.caption).foregroundStyle(MMTheme.redErr)
             }
             if let previous = TaskRunHistory.representatives(in: store.tasks).first(where: { item.isRetry(of: $0, in: store.tasks) }) {
-                NavigationLink {
-                    CompletedTaskDetailScreen(run: previous)
-                } label: {
+                NavigationLink(value: TaskDetailRoute(run: previous)) {
                     Text("查看历史尝试").font(.caption).foregroundStyle(MMTheme.accent)
                 }
 
@@ -1008,7 +1008,7 @@ public struct TasksTabView: View {
                 ("刮削", hasScrape ? .done : .none)
             ]
 
-        return TaskHistoryCardLink(run: run, allowsMenu: !hasUncertain, openDetail: { detailRunID = run.id }) {
+        return TaskHistoryCardLink(run: run, allowsMenu: !hasUncertain, openDetail: { path.append(TaskDetailRoute(run: run)) }) {
             VStack(alignment: .leading, spacing: 10) {
                 cardHeaderRow(
                     taskId: run.id,
@@ -1305,7 +1305,7 @@ private struct TaskHistoryCardLink<Card: View, Actions: View>: View {
                 .accessibilityAction(named: Text("更多操作")) { menuOpen = true }
                 .modifier(QuietMenuPresentation(open: $menuOpen, presentsBelow: true, actions: actions))
         } else {
-            let link = NavigationLink { CompletedTaskDetailScreen(run: run) } label: { card() }
+            let link = NavigationLink(value: TaskDetailRoute(run: run)) { card() }
                 .buttonStyle(.plain)
             if allowsMenu {
                 link.contextMenu(menuItems: actions)

@@ -427,7 +427,6 @@ public struct CloudTabView: View {
             }
             .softTopScrollEdge()
             .navigationTitle("文件来源")
-            .toolbar(.visible, for: .tabBar)
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {

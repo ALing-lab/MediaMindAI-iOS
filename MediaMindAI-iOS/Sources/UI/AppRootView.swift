@@ -100,7 +100,9 @@ public struct AppRootView: View {
     @ViewBuilder
     private func tabContent(_ tab: MainTab) -> some View {
         switch tab {
-        case .cloud: CloudTabView(onScanFinished: { selectedTab = .tasks }, openDirectory: { cloudDirectory = $0 })
+        case .cloud:
+            CloudTabView(onScanFinished: { selectedTab = .tasks }, openDirectory: { cloudDirectory = $0 })
+                .toolbar(cloudDirectory == nil ? .visible : .hidden, for: .tabBar)
         case .tasks: TasksTabView()
         case .settings: SettingsTabView()
         }
