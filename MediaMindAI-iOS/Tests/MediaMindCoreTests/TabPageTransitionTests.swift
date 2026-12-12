@@ -48,7 +48,8 @@ final class TabPageTransitionTests: XCTestCase {
                     XCTAssertLessThanOrEqual(frame.page, previous)
                     XCTAssertGreaterThanOrEqual(frame.page, 0)
                     XCTAssertEqual(frame.page, size.width * (1 - p), accuracy: 0.5 / 3)
-                    XCTAssertTrue(frame.page == 0 || frame.page * 3 >= 0.5)
+                    XCTAssertTrue(frame.page == 0 || frame.page * 3 >= 1)
+                    XCTAssertEqual(frame.aligned, frame.page == 0)
                     previous = frame.page
                 }
                 XCTAssertEqual(previous, 0)
@@ -59,11 +60,29 @@ final class TabPageTransitionTests: XCTestCase {
     func testSubpixelAlignmentWhenReversing() {
         let size = CGSize(width: 428, height: 926)
         for scale: CGFloat in [1, 2, 3] {
-            for pixels: CGFloat in [2, 1, 0.51, 0.49, 0, -2, 0.49, 0.51, 1, 2] {
+            for pixels: CGFloat in [2, 1.4, 1, 0.51, 0.49, 0, -2, 0.49, 0.51, 1, 1.4, 2] {
                 let p = 1 - pixels / (size.width * scale)
                 let frame = TabPageMotion.frame(size: size, progress: p, displayScale: scale)
-                XCTAssertEqual(frame.page * scale, pixels < 0.5 ? 0 : pixels, accuracy: 0.0001)
+                XCTAssertEqual(frame.page * scale, pixels < 0.5 ? 0 : max(1, pixels), accuracy: 0.0001)
                 XCTAssertEqual(frame.home, -0.3 * (size.width - frame.page), accuracy: 0.0001)
+                XCTAssertEqual(frame.aligned, pixels < 0.5)
+            }
+        }
+    }
+
+    func testBackSwipeStartsAtTheMatchedEdge() {
+        let size = CGSize(width: 428, height: 926)
+        for scale: CGFloat in [1, 2, 3] {
+            // 模拟手势刚被识别、缓慢右滑、反向贴边后不松手再次右滑。
+            for origin: CGFloat in [0, 6, 14] {
+                for delta: CGFloat in [0, 0.49, 0.51, 1, 2, 12, 2, 1, 0, -1, 1] {
+                    let p = TabPageMotion.dragProgress(translation: origin + delta / scale,
+                                                       origin: origin, width: size.width)
+                    let frame = TabPageMotion.frame(size: size, progress: p, displayScale: scale)
+                    let expected: CGFloat = delta < 0.5 ? 0 : max(1, delta)
+                    XCTAssertEqual(frame.page * scale, expected, accuracy: 0.0001)
+                    XCTAssertEqual(frame.aligned, expected == 0)
+                }
             }
         }
     }
@@ -75,6 +94,59 @@ final class TabPageTransitionTests: XCTestCase {
         XCTAssertFalse(TabPageMotion.shouldReturn(distance: 210, speed: -400, width: width))
         XCTAssertTrue(TabPageMotion.shouldReturn(distance: 60, speed: 850, width: width))
         XCTAssertTrue(TabPageMotion.shouldReturn(distance: 210, speed: 0, width: width))
+    }
+
+    @MainActor
+    func testCoveredCornerPixelsAreIndependentOfHomeColor() async throws {
+        let host = TabPageContainer.Controller(home: AnyView(Color.black))
+        host.traitOverrides.userInterfaceStyle = .dark
+        host.view.frame = CGRect(x: 0, y: 0, width: 428, height: 926)
+        host.view.layoutIfNeeded()
+        let state = TabPageContainer(home: AnyView(Color.black), first: .settings(.ai), atFirst: true,
+                                     onBack: {}, makePage: { _, _ in AnyView(Color.black) })
+        host.update(state, reduceMotion: true)
+        host.view.layoutIfNeeded()
+        let home = try XCTUnwrap(host.children.first?.view)
+        let front = try XCTUnwrap(host.children.last?.view)
+        let viewport = try XCTUnwrap(home.superview)
+        // 脱离窗口运行时也用圆角。两块纯色面板隔离真实列表及玻璃材质的变化。
+        viewport.layer.cornerRadius = 53
+        front.layer.cornerRadius = 53
+        let marker = UIView(frame: home.bounds)
+        home.addSubview(marker)
+        let cover = UIView(frame: front.bounds)
+        cover.backgroundColor = .black
+        front.addSubview(cover)
+
+        for scale: CGFloat in [2, 3] {
+            let size = CGSize(width: 96, height: 96)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = scale
+            format.opaque = true
+            format.preferredRange = .standard
+            let renderer = UIGraphicsImageRenderer(size: size, format: format)
+            func pixels(behind color: UIColor) throws -> Data {
+                marker.backgroundColor = color
+                let image = renderer.image { output in
+                    let context = output.cgContext
+                    context.setFillColor(UIColor.black.cgColor)
+                    context.fill(CGRect(origin: .zero, size: size))
+                    context.translateBy(x: 0, y: size.height - viewport.bounds.height)
+                    viewport.layer.render(in: context)
+                }
+                let data = try XCTUnwrap(image.cgImage?.dataProvider?.data)
+                return data as Data
+            }
+
+            // 覆盖、短滑、取消、再次滑动、再次贴边。先用露出时的色差验证采样有效。
+            let firstPixel = 1 / (viewport.bounds.width * scale)
+            for progress: CGFloat in [0.9, 1, 1 - firstPixel, 1 - 2 * firstPixel, 1, 0.98, 1, 0.5, 1] {
+                host.setProgress(progress)
+                let dark = try pixels(behind: .black)
+                let bright = try pixels(behind: .white)
+                XCTAssertEqual(dark == bright, progress == 1, "scale=\(scale), progress=\(progress)")
+            }
+        }
     }
 
     @MainActor
@@ -123,7 +195,13 @@ final class TabPageTransitionTests: XCTestCase {
         XCTAssertEqual(viewport.bounds, front.bounds)
         XCTAssertEqual(viewport.layer.cornerCurve, .continuous)
         XCTAssertEqual(viewport.layer.cornerCurve, front.layer.cornerCurve)
-        XCTAssertEqual(viewport.layer.maskedCorners, front.layer.maskedCorners)
+        let windowCorners = viewport.layer.maskedCorners
+        XCTAssertFalse(windowCorners.isEmpty)
+        XCTAssertEqual(front.layer.maskedCorners, windowCorners)
+        let backing = try XCTUnwrap(viewport.subviews.first { $0 !== front && $0 !== home })
+        XCTAssertFalse(backing.isUserInteractionEnabled)
+        XCTAssertEqual(backing.frame, viewport.bounds)
+        XCTAssertFalse(backing.isHidden)
         let radius = viewport.layer.cornerRadius
         if host.traitCollection.userInterfaceIdiom == .phone && host.view.safeAreaInsets.bottom > 0 {
             XCTAssertGreaterThan(radius, 0)
@@ -141,15 +219,28 @@ final class TabPageTransitionTests: XCTestCase {
         XCTAssertEqual(front.bounds.size, home.bounds.size)
 
         // 重放刚入屏、推到半程、完全覆盖、右滑取消和返回。逐步核对真实 UITabBar 的实例和坐标。
-        for progress: CGFloat in [0.13, 0.5, 0.80, 0.89, 0.98, 0.999, 1, 0.91, 0.99, 1, 0.5, 0.25] {
+        let scale = max(1, host.traitCollection.displayScale)
+        let firstPixel = 1 / (width * scale)
+        let steps: [CGFloat] = [0.13, 0.5, 0.80, 0.89, 0.98, 0.999, 1,
+                                1 - 0.49 * firstPixel, 1 - firstPixel, 1 - 2 * firstPixel,
+                                1 - firstPixel, 1, 0.91, 0.99, 1, 0.5, 0.25]
+        for progress in steps {
             host.setProgress(progress)
             host.view.layoutIfNeeded()
             XCTAssertEqual(viewport.layer.cornerRadius, radius)
             XCTAssertEqual(front.layer.cornerRadius, radius)
+            XCTAssertEqual(front.layer.cornerCurve, .continuous)
             XCTAssertEqual(viewport.bounds.size, front.bounds.size)
-            if progress == 1 {
+            XCTAssertEqual(viewport.layer.maskedCorners, windowCorners)
+            XCTAssertEqual(front.layer.maskedCorners, windowCorners)
+            XCTAssertTrue(viewport.clipsToBounds && front.clipsToBounds)
+            if (1 - progress) * width * scale < 0.5 {
+                XCTAssertFalse(backing.isHidden)
                 XCTAssertEqual(front.convert(front.bounds, to: viewport), viewport.bounds)
                 XCTAssertTrue(front.transform.isIdentity)
+            } else {
+                XCTAssertTrue(backing.isHidden)
+                XCTAssertGreaterThanOrEqual(front.transform.tx * scale, 1)
             }
             let rect = bar.convert(bar.bounds, to: host.view)
             XCTAssertTrue(tabBar(in: home) === bar)
@@ -170,6 +261,7 @@ final class TabPageTransitionTests: XCTestCase {
         state = TabPageContainer(home: tabs, first: nil, atFirst: false, onBack: {}, makePage: state.makePage)
         host.update(state, reduceMotion: true)
         XCTAssertNil(front.superview)
+        XCTAssertTrue(backing.isHidden)
         XCTAssertEqual(host.children.count, 1)
         XCTAssertTrue(home.isUserInteractionEnabled)
         XCTAssertFalse(home.accessibilityElementsHidden)

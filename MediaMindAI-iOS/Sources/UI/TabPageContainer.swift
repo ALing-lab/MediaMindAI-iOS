@@ -21,12 +21,20 @@ enum TabPageMotion {
         return roundedPhone ? shortSide / 8 : 0
     }
 
-    static func frame(size: CGSize, progress: CGFloat, displayScale: CGFloat) -> (home: CGFloat, page: CGFloat) {
+    static func dragProgress(translation: CGFloat, origin: CGFloat, width: CGFloat) -> CGFloat {
+        guard width > 0 else { return 1 }
+        return 1 - min(width, max(0, translation - origin)) / width
+    }
+
+    static func frame(size: CGSize, progress: CGFloat, displayScale: CGFloat)
+        -> (home: CGFloat, page: CGFloat, aligned: Bool) {
         let p = min(1, max(0, progress))
         let remaining = size.width * (1 - p)
-        // 弹簧尾段不足半个物理像素时直接对齐，避免露出细线。
-        let page = remaining * max(1, displayScale) < 0.5 ? 0 : remaining
-        return (-0.30 * (size.width - page), page)
+        // 起手和回弹共用同一边界。只在离边不足一个物理像素时取整。
+        let scale = max(1, displayScale)
+        let pixels = remaining * scale
+        let page = pixels < 1 ? pixels.rounded() / scale : remaining
+        return (-0.30 * (size.width - page), page, page == 0)
     }
 
     static func shouldReturn(distance: CGFloat, speed: CGFloat, width: CGFloat) -> Bool {
@@ -55,6 +63,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
     final class Controller: UIViewController, UIGestureRecognizerDelegate {
         private let viewport = UIView()
         private let home: UIHostingController<AnyView>
+        private let pageBacking = UIView()
         private var page: UIHostingController<AnyView>?
         private var route: MainRoute?
         private let movement = MediaPageMovement()
@@ -65,6 +74,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
         private var reduceMotion = false
         private var onBack: (() -> Void)?
         private var edgeStart = false
+        private var dragOrigin: CGFloat = 0
 
         private lazy var backPan: UIPanGestureRecognizer = {
             let pan = UIPanGestureRecognizer(target: self, action: #selector(drag(_:)))
@@ -92,6 +102,14 @@ struct TabPageContainer: UIViewControllerRepresentable {
             viewport.layer.cornerCurve = .continuous
             view.addSubview(viewport)
             mount(home)
+
+            // 完全重合时，子页抗锯齿像素的底色应取自子页，不能透出主页的图标。
+            pageBacking.frame = viewport.bounds
+            pageBacking.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            pageBacking.backgroundColor = .systemBackground
+            pageBacking.isUserInteractionEnabled = false
+            pageBacking.isHidden = true
+            viewport.addSubview(pageBacking)
         }
 
         private func matchWindowCorners() {
@@ -181,6 +199,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
             page.removeFromParent()
             self.page = nil
             rootVisible = false
+            pageBacking.isHidden = true
             home.view.transform = .identity
             home.view.isUserInteractionEnabled = true
             home.view.accessibilityElementsHidden = false
@@ -208,6 +227,8 @@ struct TabPageContainer: UIViewControllerRepresentable {
             let frame = TabPageMotion.frame(size: viewport.bounds.size, progress: progress,
                                             displayScale: traitCollection.displayScale)
             UIView.performWithoutAnimation {
+                // 子页始终保持完整圆角。底色和位移在同一帧提交，不改变 TabView。
+                pageBacking.isHidden = !frame.aligned
                 home.view.transform = CGAffineTransform(translationX: frame.home, y: 0)
                 page?.view.transform = CGAffineTransform(translationX: frame.page, y: 0)
             }
@@ -270,8 +291,13 @@ struct TabPageContainer: UIViewControllerRepresentable {
             guard atFirst, rootVisible, !isAnimating, width > 0 else { return }
             let distance = pan.translation(in: view).x
             switch pan.state {
-            case .began, .changed:
-                if !reduceMotion { setProgress(1 - distance / width) }
+            case .began:
+                // 识别手势前已积累的距离不参与位移，第一帧仍贴合窗口。
+                dragOrigin = distance
+            case .changed:
+                if !reduceMotion {
+                    setProgress(TabPageMotion.dragProgress(translation: distance, origin: dragOrigin, width: width))
+                }
             case .ended:
                 if TabPageMotion.shouldReturn(distance: distance, speed: pan.velocity(in: view).x, width: width) {
                     onBack?()
