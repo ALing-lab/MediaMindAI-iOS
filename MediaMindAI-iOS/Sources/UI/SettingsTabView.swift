@@ -98,8 +98,12 @@ public struct SettingsTabView: View {
                 TopAmbientGlow()
                 settingsList.softTopScrollEdge()
             }
-            .navigationDestination(for: SettingsRoute.self, destination: destination)
+            .navigationDestination(for: SettingsRoute.self) { route in
+                destination(route)
+                    .toolbar(.hidden, for: .tabBar)
+            }
             .navigationTitle("设置")
+            .toolbar(.visible, for: .tabBar)
             .confirmationDialog("清除全部本地计划、TMDB 与图片缓存？", isPresented: $showClearConfirm, titleVisibility: .visible) {
                 Button("确认清除", role: .destructive) {
                     PlanAndTaskStore.shared.clearAllCache()

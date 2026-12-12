@@ -521,11 +521,23 @@ public struct AboutView: View {
                         .padding(16)
                         .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 16))
                         VStack(spacing: 12) {
-                            NavigationLink("开源许可与组件声明") { LicensesView().toolbarBackground(.automatic, for: .navigationBar) }
+                            NavigationLink("开源许可与组件声明") {
+                                LicensesView()
+                                    .toolbarBackground(.automatic, for: .navigationBar)
+                                    .toolbar(.hidden, for: .tabBar)
+                            }
 
-                            NavigationLink("开源协议") { AboutLicenseView().toolbarBackground(.automatic, for: .navigationBar) }
+                            NavigationLink("开源协议") {
+                                AboutLicenseView()
+                                    .toolbarBackground(.automatic, for: .navigationBar)
+                                    .toolbar(.hidden, for: .tabBar)
+                            }
 
-                            NavigationLink("隐私政策") { AboutPrivacyView().toolbarBackground(.automatic, for: .navigationBar) }
+                            NavigationLink("隐私政策") {
+                                AboutPrivacyView()
+                                    .toolbarBackground(.automatic, for: .navigationBar)
+                                    .toolbar(.hidden, for: .tabBar)
+                            }
 
                         }
                         .font(.footnote).foregroundStyle(.blue)

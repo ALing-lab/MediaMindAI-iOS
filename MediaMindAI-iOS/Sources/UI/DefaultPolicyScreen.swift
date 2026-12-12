@@ -72,6 +72,23 @@ public struct DefaultPolicyScreen: View {
     private var currentPolicies: DefaultPolicies { settings.policies }
     private var policiesBinding: Binding<DefaultPolicies> { $settings.policies }
 
+    // Track only structural changes. Switching the preview between movie and TV
+    // already has its own transaction, so the selected segment isn't part of this key.
+    private var namingRowVisibility: [Bool] {
+        let policies = currentPolicies
+        var rows = [policies.renameFiles, policies.renameFolders]
+        for prefs in [policies.movieNaming, policies.tvNaming] {
+            if policies.renameFiles {
+                rows += [prefs.fileTmdbEnabled, prefs.fileYearEnabled,
+                         prefs.keepExtraInfo, prefs.keepExtraInfo && prefs.keepQuality]
+            }
+            if policies.renameFolders {
+                rows += [prefs.folderTmdbEnabled, prefs.folderYearEnabled, !prefs.folderMatchFileName]
+            }
+        }
+        return rows
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             MotionSegments(pages: PolicyCategory.allCases, selection: $category, motion: categoryMotion, nativeLabel: "策略类别") { $0.title }
@@ -101,6 +118,11 @@ public struct DefaultPolicyScreen: View {
                                 .frame(maxWidth: .infinity, alignment: .center)
                         }
                     }
+                    // Form owns the row insertions and moves the footer and reset button with them.
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.28),
+                               value: page == .organize ? namingRowVisibility : [])
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.28),
+                               value: page == .episode && currentPolicies.mergeSeries)
                 }
             }
         }
@@ -458,14 +480,6 @@ public struct DefaultPolicyScreen: View {
 
     @ViewBuilder
     private var episodeSections: some View {
-        Section {
-            Toggle("多版本分组", isOn: $settings.episodeVersionGrouping)
-        } header: {
-            Text("剧集预览")
-        } footer: {
-            Text("开启后可按版本查看整季。关闭后，同一集的所有版本一起显示。")
-        }
-
         Section("季集处理（默认策略）") {
             ForEach(EpisodeStrategy.allCases, id: \.self) { option in
                 let isSelected = currentPolicies.episodeStrategy == option.rawValue
@@ -491,6 +505,14 @@ public struct DefaultPolicyScreen: View {
                 }
                 .buttonStyle(.plain)
             }
+        }
+
+        Section {
+            Toggle("多版本分组", isOn: $settings.episodeVersionGrouping)
+        } header: {
+            Text("版本预览")
+        } footer: {
+            Text("开启后可按版本查看整季。关闭后，同一集的所有版本一起显示。")
         }
 
         Section {

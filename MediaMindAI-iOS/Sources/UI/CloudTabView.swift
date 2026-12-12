@@ -167,7 +167,6 @@ struct CloudDirectoryCover: ViewModifier {
                 .accessibilityHidden(request != nil)
             if let request {
                 CloudFolderNavigation(request: request) { self.request = nil }
-                    .background(Color(uiColor: .systemBackground).ignoresSafeArea())
                     .transition(reduceMotion ? .opacity : .move(edge: .trailing))
                     .zIndex(1)
             }
@@ -182,12 +181,63 @@ private struct CloudFolderLocation: Hashable {
     var favorite: FavoriteCloudFolder? = nil
 }
 
+/// Lock direction once so a vertical scroll cannot become a back gesture midway.
+private struct CloudRootSwipe {
+    private(set) var horizontal: Bool?
+    private(set) var offset: CGFloat = 0
+
+    mutating func update(_ translation: CGSize, width: CGFloat) {
+        if horizontal == nil {
+            horizontal = translation.width > abs(translation.height) * 1.4
+        }
+        guard horizontal == true else { return }
+        offset = min(width, max(0, translation.width))
+    }
+
+    func shouldClose(translation: CGSize, projectedX: CGFloat, width: CGFloat) -> Bool {
+        let distance = translation.width
+        guard horizontal == true, width > 0, distance >= 32,
+              distance > abs(translation.height) * 1.2 else { return false }
+        // A short flick can finish the gesture. Pulling back towards the origin cancels it.
+        return projectedX >= min(width / 3, 180)
+    }
+}
+
 struct CloudFolderNavigation: View {
     let request: CloudDirectoryRequest
     let close: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var path: [CloudFolderLocation]
     @State private var preloaded: [String: [CloudEntry]] = [:]
+    @State private var viewportWidth: CGFloat = 0
+    @GestureState private var draggingRoot = false
+    @State private var rootSwipe = CloudRootSwipe()
+
+    private var canSwipeBack: Bool { path.isEmpty && request.archiveSelection == nil }
+
+    private var rootBackGesture: some Gesture {
+        DragGesture(minimumDistance: 14, coordinateSpace: .global)
+            .updating($draggingRoot) { _, active, _ in active = true }
+            .onChanged { drag in
+                guard canSwipeBack, rootSwipe.horizontal != false else { return }
+                rootSwipe.update(drag.translation, width: viewportWidth)
+            }
+            .onEnded { drag in
+                if canSwipeBack, rootSwipe.shouldClose(translation: drag.translation,
+                    projectedX: drag.predictedEndTranslation.width, width: viewportWidth) {
+                    close()
+                } else {
+                    resetRootSwipe()
+                }
+            }
+    }
+
+    private func resetRootSwipe() {
+        guard rootSwipe.horizontal != nil else { return }
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.24)) {
+            rootSwipe = CloudRootSwipe()
+        }
+    }
 
     init(request: CloudDirectoryRequest, close: @escaping () -> Void) {
         self.request = request
@@ -203,6 +253,7 @@ struct CloudFolderNavigation: View {
         let root = CloudFolderLocation(id: request.account.provider.rootId, name: request.account.label)
         NavigationStack(path: $path) {
             page([root])
+                .simultaneousGesture(rootBackGesture, including: canSwipeBack ? .all : .subviews)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
                         Button(action: close) {
@@ -219,6 +270,13 @@ struct CloudFolderNavigation: View {
         }
         .tint(Color(uiColor: .label))
         .toolbar(.hidden, for: .tabBar)
+        .background(Color(uiColor: .systemBackground).ignoresSafeArea())
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewportWidth = $0 }
+        .offset(x: canSwipeBack && !reduceMotion ? rootSwipe.offset : 0)
+        .onChange(of: draggingRoot) { _, active in
+            // GestureState also resets on interruptions that never deliver onEnded.
+            if !active { resetRootSwipe() }
+        }
     }
 
     private func page(_ trail: [CloudFolderLocation]) -> some View {
@@ -369,6 +427,7 @@ public struct CloudTabView: View {
             }
             .softTopScrollEdge()
             .navigationTitle("文件来源")
+            .toolbar(.visible, for: .tabBar)
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {

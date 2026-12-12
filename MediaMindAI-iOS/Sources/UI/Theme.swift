@@ -122,6 +122,13 @@ private struct QuietSwitchFace: UIViewRepresentable {
     var isOn: Bool
     var reduceMotion: Bool
 
+    @MainActor
+    final class Coordinator {
+        var pendingValue: Bool?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeUIView(context: Context) -> UISwitch {
         let face = UISwitch()
         face.isUserInteractionEnabled = false
@@ -132,8 +139,31 @@ private struct QuietSwitchFace: UIViewRepresentable {
     }
 
     func updateUIView(_ face: UISwitch, context: Context) {
+        let coordinator = context.coordinator
+        guard !reduceMotion, face.window != nil else {
+            coordinator.pendingValue = nil
+            if face.isOn != isOn { face.setOn(isOn, animated: false) }
+            return
+        }
+
+        // Form/List may suppress UIKit animations during a row refresh. Keep the
+        // binding synchronous and let UISwitch start its own spring after that update.
+        if coordinator.pendingValue != nil {
+            coordinator.pendingValue = isOn
+            return
+        }
         guard face.isOn != isOn else { return }
-        face.setOn(isOn, animated: !reduceMotion && face.window != nil)
+        coordinator.pendingValue = isOn
+        DispatchQueue.main.async { [weak face, weak coordinator] in
+            guard let coordinator, let target = coordinator.pendingValue else { return }
+            coordinator.pendingValue = nil
+            guard let face, face.isOn != target else { return }
+            face.setOn(target, animated: face.window != nil && !UIAccessibility.isReduceMotionEnabled)
+        }
+    }
+
+    static func dismantleUIView(_ uiView: UISwitch, coordinator: Coordinator) {
+        coordinator.pendingValue = nil
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UISwitch, context: Context) -> CGSize? {

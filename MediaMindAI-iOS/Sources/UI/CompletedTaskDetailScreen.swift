@@ -336,6 +336,7 @@ public struct CompletedTaskDetailScreen: View {
         }
         .softTopScrollEdge()
         .navigationTitle("MediaMind AI 智能整理")
+        .toolbar(.hidden, for: .tabBar)
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $logRequest) { request in
             let scope = TaskLogScope(plan: matchingPlan, groupId: request.groupId)
@@ -611,6 +612,7 @@ public struct CompletedTaskDetailScreen: View {
             if matchingPlan != nil {
                 NavigationLink {
                     TaskItemsView(run: run)
+                        .toolbar(.hidden, for: .tabBar)
                 } label: {
                     actionRowLabel(icon: "checklist", title: "查看逐条计划操作明细", tint: .primary)
                 }

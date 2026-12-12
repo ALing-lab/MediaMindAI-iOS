@@ -388,6 +388,7 @@ public struct TasksTabView: View {
             taskPageContent
             .softTopScrollEdge()
             .navigationTitle("任务中心")
+            .toolbar(.visible, for: .tabBar)
             .navigationDestination(item: $detailRunID) { id in
                 if let run = store.tasks.first(where: { $0.id == id }) {
                     CompletedTaskDetailScreen(run: run)
