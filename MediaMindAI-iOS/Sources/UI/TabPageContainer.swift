@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// 位置和圆角共享同一进度。进度 0 为主页，1 为子页完全覆盖。
+/// 进度只控制位移。两层的轮廓由静止的窗口决定。
 enum TabPageMotion {
     static let duration: TimeInterval = 0.42
 
@@ -12,13 +12,21 @@ enum TabPageMotion {
         return CGFloat(1 - (1 + t) * exp(-t))
     }
 
-    static func frame(size: CGSize, progress: CGFloat) -> (home: CGFloat, page: CGFloat, radius: CGFloat) {
+    static func cornerRadius(size: CGSize, systemRadius: CGFloat, roundedPhone: Bool) -> CGFloat {
+        let shortSide = max(0, min(size.width, size.height))
+        if systemRadius.isFinite, systemRadius > 0 {
+            return min(systemRadius, shortSide / 2)
+        }
+        // 无法读取系统半径时，仅给带底部安全区的手机估算圆角。
+        return roundedPhone ? shortSide / 8 : 0
+    }
+
+    static func frame(size: CGSize, progress: CGFloat, displayScale: CGFloat) -> (home: CGFloat, page: CGFloat) {
         let p = min(1, max(0, progress))
-        let travel = size.width * p
-        // 还剩 20% 屏宽时开始收圆角，最后 2% 保持直边。反向拖动沿相同曲线展开。
-        let t = min(1, max(0, (0.98 - p) / (0.98 - 0.80)))
-        let radius = min(size.width, size.height) * 0.13 * t * t * (3 - 2 * t)
-        return (-0.30 * travel, size.width - travel, radius)
+        let remaining = size.width * (1 - p)
+        // 弹簧尾段不足半个物理像素时直接对齐，避免露出细线。
+        let page = remaining * max(1, displayScale) < 0.5 ? 0 : remaining
+        return (-0.30 * (size.width - page), page)
     }
 
     static func shouldReturn(distance: CGFloat, speed: CGFloat, width: CGFloat) -> Bool {
@@ -45,6 +53,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
     }
 
     final class Controller: UIViewController, UIGestureRecognizerDelegate {
+        private let viewport = UIView()
         private let home: UIHostingController<AnyView>
         private var page: UIHostingController<AnyView>?
         private var route: MainRoute?
@@ -73,8 +82,34 @@ struct TabPageContainer: UIViewControllerRepresentable {
 
         override func viewDidLoad() {
             super.viewDidLoad()
-            view.clipsToBounds = true
+            // 只在静止的根视图上解析系统圆角。移动中的子页始终用固定值。
+            if #available(iOS 26.0, *) {
+                view.cornerConfiguration = .uniformCorners(radius: .containerConcentric())
+            }
+            viewport.frame = view.bounds
+            viewport.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            viewport.clipsToBounds = true
+            viewport.layer.cornerCurve = .continuous
+            view.addSubview(viewport)
             mount(home)
+        }
+
+        private func matchWindowCorners() {
+            let systemRadius: CGFloat
+            if #available(iOS 26.0, *) {
+                systemRadius = view.effectiveRadius(corner: .allCorners)
+            } else {
+                systemRadius = 0
+            }
+            let radius = TabPageMotion.cornerRadius(
+                size: viewport.bounds.size, systemRadius: systemRadius,
+                roundedPhone: traitCollection.userInterfaceIdiom == .phone && view.safeAreaInsets.bottom > 0
+            )
+            // 同尺寸、同曲线。圆弧间的水平距离与直边间距相同，落位时整条边一起重合。
+            UIView.performWithoutAnimation {
+                if viewport.layer.cornerRadius != radius { viewport.layer.cornerRadius = radius }
+                if let page, page.view.layer.cornerRadius != radius { page.view.layer.cornerRadius = radius }
+            }
         }
 
         private func mount(_ host: UIHostingController<AnyView>) {
@@ -82,12 +117,12 @@ struct TabPageContainer: UIViewControllerRepresentable {
             let surface = host.view!
             surface.backgroundColor = .systemBackground
             surface.translatesAutoresizingMaskIntoConstraints = false
-            view.addSubview(surface)
+            viewport.addSubview(surface)
             NSLayoutConstraint.activate([
-                surface.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-                surface.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-                surface.topAnchor.constraint(equalTo: view.topAnchor),
-                surface.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+                surface.leadingAnchor.constraint(equalTo: viewport.leadingAnchor),
+                surface.trailingAnchor.constraint(equalTo: viewport.trailingAnchor),
+                surface.topAnchor.constraint(equalTo: viewport.topAnchor),
+                surface.bottomAnchor.constraint(equalTo: viewport.bottomAnchor)
             ])
             host.didMove(toParent: self)
         }
@@ -129,9 +164,9 @@ struct TabPageContainer: UIViewControllerRepresentable {
                 host.view.accessibilityViewIsModal = true
                 host.view.clipsToBounds = true
                 host.view.layer.cornerCurve = .continuous
-                host.view.layer.maskedCorners = [.layerMinXMinYCorner, .layerMinXMaxYCorner]
                 host.view.addGestureRecognizer(backPan)
                 view.layoutIfNeeded()
+                matchWindowCorners()
                 setProgress(0)
             }
             animate(to: 1)
@@ -153,7 +188,8 @@ struct TabPageContainer: UIViewControllerRepresentable {
 
         override func viewDidLayoutSubviews() {
             super.viewDidLayoutSubviews()
-            let width = view.bounds.width
+            matchWindowCorners()
+            let width = viewport.bounds.width
             guard width > 0, lastWidth != width else { return }
             lastWidth = width
             // 转屏或分屏时丢弃旧宽度下的位移，避免露出底层空隙。
@@ -169,11 +205,11 @@ struct TabPageContainer: UIViewControllerRepresentable {
         }
 
         func setProgress(_ progress: CGFloat) {
-            let frame = TabPageMotion.frame(size: view.bounds.size, progress: progress)
+            let frame = TabPageMotion.frame(size: viewport.bounds.size, progress: progress,
+                                            displayScale: traitCollection.displayScale)
             UIView.performWithoutAnimation {
                 home.view.transform = CGAffineTransform(translationX: frame.home, y: 0)
                 page?.view.transform = CGAffineTransform(translationX: frame.page, y: 0)
-                page?.view.layer.cornerRadius = frame.radius
             }
         }
 
