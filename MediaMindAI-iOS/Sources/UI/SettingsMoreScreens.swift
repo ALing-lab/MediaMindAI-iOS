@@ -524,19 +524,16 @@ public struct AboutView: View {
                             NavigationLink("开源许可与组件声明") {
                                 LicensesView()
                                     .toolbarBackground(.automatic, for: .navigationBar)
-                                    .toolbar(.hidden, for: .tabBar)
                             }
 
                             NavigationLink("开源协议") {
                                 AboutLicenseView()
                                     .toolbarBackground(.automatic, for: .navigationBar)
-                                    .toolbar(.hidden, for: .tabBar)
                             }
 
                             NavigationLink("隐私政策") {
                                 AboutPrivacyView()
                                     .toolbarBackground(.automatic, for: .navigationBar)
-                                    .toolbar(.hidden, for: .tabBar)
                             }
 
                         }

@@ -11,6 +11,14 @@ public enum MainTab: String, CaseIterable, Identifiable {
         case .settings: return "设置"
         }
     }
+    var homeTitle: String {
+        switch self {
+        case .cloud: return "文件来源"
+        case .tasks: return "任务中心"
+        case .settings: return "设置"
+        }
+    }
+
     public var icon: String {
         switch self {
         case .cloud: return "cloud.fill"
@@ -20,9 +28,19 @@ public enum MainTab: String, CaseIterable, Identifiable {
     }
 }
 
-/// 预览从任务卡片以全屏方式打开，不再作为底栏入口。
+/// 紧凑布局的首项是覆盖主页的二级页，后续各项交给二级页自己的导航栈。
+enum MainRoute: Hashable {
+    case settings(SettingsRoute)
+    indirect case task(TaskDetailRoute)
+    case preview(String)
+    case folder(CloudFolderRoute)
+}
+
 public struct AppRootView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @State private var path: [MainRoute] = []
+    @State private var taskFilter: TasksTabView.TaskFilterTab = .active
+    @State private var showCloudHelp = false
     @State private var cloudDirectory: CloudDirectoryRequest?
     @State private var selectedTab: MainTab = .cloud
     @State private var scanManager = BackgroundScanManager.shared
@@ -32,7 +50,9 @@ public struct AppRootView: View {
         mainContent
             .modifier(CloudDirectoryCover(request: $cloudDirectory))
             .overlay(alignment: .bottom) {
-                floatingScanBanner.padding(.bottom, cloudDirectory != nil ? 64 : (sizeClass == .regular ? 24 : 100))
+                if !showingPreview {
+                    floatingScanBanner.padding(.bottom, bannerInset)
+                }
             }
             .confirmationDialog("待执行计划的默认规则不同，请选择合并后的规则", isPresented: Binding(
                 get: { !scanManager.policyOptions.isEmpty },
@@ -45,15 +65,31 @@ public struct AppRootView: View {
             } message: { Text("仅影响待执行计划，历史任务和云盘文件不会修改。作品自定义将继续保留。") }
             .animation(.easeInOut(duration: 0.22), value: scanManager.isScanning)
             .onChange(of: scanManager.finishedSummary) { _, summary in
-                if summary != nil {
-                    cloudDirectory = nil
-                    selectedTab = .tasks
+                if summary != nil, !showingPreview {
+                    showTaskCenter()
                 }
             }
             .onChange(of: selectedTab) { _, tab in
-                if tab != .cloud { cloudDirectory = nil }
                 if tab == .tasks, scanManager.finishedSummary != nil { scanManager.dismissBanner() }
             }
+    }
+
+    private var showingPreview: Bool {
+        if case .preview = path.first { return true }
+        return false
+    }
+
+    private var bannerInset: CGFloat {
+        if cloudDirectory != nil { return 64 }
+        if case .folder = path.last { return 64 }
+        return sizeClass == .regular || !path.isEmpty ? 24 : 100
+    }
+
+    private func showTaskCenter() {
+        cloudDirectory = nil
+        path.removeAll()
+        selectedTab = .tasks
+        taskFilter = .active
     }
 
     private func selectMainTab(_ tab: MainTab) {
@@ -66,7 +102,11 @@ public struct AppRootView: View {
     private var mainContent: some View {
         if sizeClass == .regular {
             NavigationSplitView {
-                List(selection: Binding<MainTab?>(get: { selectedTab }, set: { if let value = $0 { selectedTab = value } })) {
+                List(selection: Binding<MainTab?>(get: { selectedTab }, set: { value in
+                    guard let value, value != selectedTab else { return }
+                    path.removeAll()
+                    selectedTab = value
+                })) {
                     ForEach(MainTab.allCases) { tab in
                         Label(tab.label, systemImage: tab.icon).tag(tab)
                     }
@@ -85,26 +125,129 @@ public struct AppRootView: View {
                             .accessibilityLabel("MediaMind AI")
                     }
                 }
-            } detail: { tabContent(selectedTab) }
-        } else {
-            TabView(selection: Binding(get: { selectedTab }, set: selectMainTab)) {
-                ForEach(MainTab.allCases) { tab in
-                    tabContent(tab)
-                        .tabItem { Label(tab.label, systemImage: tab.icon) }
-                        .tag(tab)
+            } detail: {
+                NavigationStack(path: $path) {
+                    homeScreen(selectedTab)
+                        .navigationDestination(for: MainRoute.self, destination: destination)
                 }
+                .sheet(isPresented: $showCloudHelp) { CloudHelpSheet() }
+            }
+        } else {
+            TabPageContainer(home: AnyView(tabs), first: path.first, atFirst: path.count == 1,
+                             onBack: returnHome, makePage: pageStack)
+                .ignoresSafeArea()
+        }
+    }
+
+    // 每个标签只管理自己的标题和工具栏。推入子页不会改变主页导航状态。
+    private var tabs: some View {
+        TabView(selection: Binding(get: { selectedTab }, set: selectMainTab)) {
+            ForEach(MainTab.allCases) { tab in
+                NavigationStack { homeScreen(tab) }
+                    .tabItem { Label(tab.label, systemImage: tab.icon) }
+                    .tag(tab)
             }
         }
+        .sheet(isPresented: $showCloudHelp) { CloudHelpSheet() }
+        .tint(MMTheme.accent)
+        .toggleStyle(AppSwitchStyle())
+    }
+
+    private func homeScreen(_ tab: MainTab) -> some View {
+        tabContent(tab)
+            .navigationTitle(tab.homeTitle)
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                if tab == .cloud {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("帮助") { showCloudHelp = true }
+                            .foregroundStyle(MMTheme.accent)
+                    }
+                }
+            }
+    }
+
+    private func returnHome() {
+        guard path.count == 1 else { return }
+        path.removeAll()
+    }
+
+    private func pageStack(_ first: MainRoute, visibility: @escaping (Bool) -> Void) -> AnyView {
+        let deeper = Binding<[MainRoute]>(
+            get: { path.first == first ? Array(path.dropFirst()) : [] },
+            set: { next in
+                guard path.first == first else { return }
+                path = [first] + next
+            }
+        )
+        return AnyView(
+            NavigationStack(path: deeper) {
+                destination(first)
+                    .toolbar {
+                        if !showingPreview {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button(action: returnHome) {
+                                    Image(systemName: "chevron.backward")
+                                        .fontWeight(.semibold)
+                                        .foregroundStyle(Color(uiColor: .label))
+                                }
+                                .accessibilityLabel("返回" + selectedTab.homeTitle)
+                            }
+                        }
+                    }
+                    .accessibilityAction(.escape, returnHome)
+                    // NavigationLink(destination:) 不写入值路径，必须同时跟踪根页是否在前台。
+                    .onAppear { visibility(true) }
+                    .onDisappear { visibility(false) }
+                    .navigationDestination(for: MainRoute.self, destination: destination)
+            }
+            .environment(\.openCloudDirectory, { cloudDirectory = $0 })
+            .tint(MMTheme.accent)
+            .toggleStyle(AppSwitchStyle())
+        )
     }
 
     @ViewBuilder
     private func tabContent(_ tab: MainTab) -> some View {
         switch tab {
-        case .cloud:
-            CloudTabView(onScanFinished: { selectedTab = .tasks }, openDirectory: { cloudDirectory = $0 })
-                .toolbar(cloudDirectory == nil ? .visible : .hidden, for: .tabBar)
-        case .tasks: TasksTabView()
-        case .settings: SettingsTabView()
+        case .cloud: CloudTabView(openDirectory: openDirectory)
+        case .tasks: TasksTabView(selectedTab: $taskFilter, open: openFromHome)
+        case .settings: SettingsTabView { openFromHome(.settings($0)) }
+        }
+    }
+
+    private func openFromHome(_ route: MainRoute) {
+        guard path.isEmpty else { return }
+        path.append(route)
+    }
+
+    private func openDirectory(_ request: CloudDirectoryRequest) {
+        guard path.isEmpty, cloudDirectory == nil else { return }
+        if sizeClass == .regular {
+            cloudDirectory = request
+        } else {
+            path = CloudFolderRoute.initial(request).map(MainRoute.folder)
+        }
+    }
+
+    @ViewBuilder
+    private func destination(_ route: MainRoute) -> some View {
+        switch route {
+        case .settings(let page):
+            SettingsTabView.destination(page) {
+                guard path.last == route else { return }
+                path.append(.settings(.ruleLibrary))
+            }
+        case .task(let detail):
+            CompletedTaskDetailScreen(run: detail.run)
+        case .preview(let planID):
+            PreviewTabView(planId: planID, onReturn: returnHome) { taskFilter = .active }
+        case .folder(let folder):
+            folder.page(close: { path.removeAll() }) { next in
+                guard path.last == route else { return }
+                path = next.map(MainRoute.folder)
+            }
+            .tint(Color(uiColor: .label))
         }
     }
 
@@ -150,7 +293,7 @@ public struct AppRootView: View {
                 Spacer(minLength: 6)
                 Button("查看任务") {
                     scanManager.dismissBanner()
-                    selectedTab = .tasks
+                    showTaskCenter()
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(MMTheme.accent)

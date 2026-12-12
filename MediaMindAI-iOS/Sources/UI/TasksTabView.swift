@@ -92,7 +92,7 @@ private struct TaskContentPan: UIViewRepresentable {
 }
 
 // 保留初始记录，运行中的任务可能尚未写入历史。
-private struct TaskDetailRoute: Hashable {
+struct TaskDetailRoute: Hashable {
     let run: TaskRun
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.run.id == rhs.run.id }
@@ -100,14 +100,22 @@ private struct TaskDetailRoute: Hashable {
 }
 
 /// 任务中心页（参考任务中心双标签卡片流：进行中 / 已完成 + 4 步流水线状态 + 队列与实时进度 + WAL 崩溃核实）。
-public struct TasksTabView: View {
-    public init() {}
+struct TasksTabView: View {
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Binding private var selectedTab: TaskFilterTab
+    private let open: (MainRoute) -> Void
+
+    init(selectedTab: Binding<TaskFilterTab>, open: @escaping (MainRoute) -> Void) {
+        _selectedTab = selectedTab
+        self.open = open
+    }
+
     @State private var previewPlan: ScrapePlan? = nil
     @State private var pendingCancelPlan: ScrapePlan? = nil
 
     private var pendingPlans: [ScrapePlan] { store.pendingPlans }
 
-    private enum TaskFilterTab: Int, CaseIterable {
+    enum TaskFilterTab: Int, CaseIterable {
         case active = 0
         case completed = 1
     }
@@ -117,7 +125,6 @@ public struct TasksTabView: View {
     @State private var pickerHeight: CGFloat = 0
     @State private var measuredPages: [TaskFilterTab: CGFloat] = [:]
     @State private var taskMotion = PageMotion(interpolatesRelease: true)
-    @State private var selectedTab: TaskFilterTab = .active
     @State private var engine = ExecutionEngine.shared
     @State private var store = PlanAndTaskStore.shared
     @State private var queue = TaskQueue.shared
@@ -133,7 +140,6 @@ public struct TasksTabView: View {
     @State private var showStopConfirm = false
     @State private var stoppingRun: TaskRun? = nil
     @State private var pendingDeleteRun: TaskRun? = nil
-    @State private var path: [TaskDetailRoute] = []
     @State private var cancellation = TaskCancellation.shared
     @State private var backupChoice: TaskControl? = nil
     @State private var applyingBackupChoice = false
@@ -391,15 +397,9 @@ public struct TasksTabView: View {
         .disabled(busy || engine.isRollingBack)
     }
 
-    public var body: some View {
-        NavigationStack(path: $path) {
-            taskPageContent
+    var body: some View {
+        taskPageContent
             .softTopScrollEdge()
-            .navigationTitle("任务中心")
-            .navigationDestination(for: TaskDetailRoute.self) { route in
-                CompletedTaskDetailScreen(run: route.run)
-            }
-            .navigationBarTitleDisplayMode(.large)
             .fullScreenCover(item: $previewPlan) { plan in
                 PreviewTabView(planId: plan.id, onStartExecution: {
                     previewPlan = nil
@@ -525,8 +525,6 @@ public struct TasksTabView: View {
             } message: { _ in
                 Text("仅删除本次尝试的本地记录；其它尝试仍保留，较早的一次可能重新显示在任务中心。不影响网盘文件。若需要撤销本次操作，请保留此记录。")
             }
-        }
-        .toolbar(path.isEmpty ? .visible : .hidden, for: .tabBar)
     }
 
     private func continueUndoWithSubstitutions(_ control: TaskControl) {
@@ -626,22 +624,35 @@ public struct TasksTabView: View {
         }
     }
 
+    private func openTask(_ run: TaskRun) {
+        open(.task(TaskDetailRoute(run: run)))
+    }
+
+    private func openPreview(_ plan: ScrapePlan) {
+        if sizeClass == .regular {
+            // 宽屏预览仍需占满分栏，手机直接从任务中心推入。
+            previewPlan = plan
+        } else {
+            open(.preview(plan.id))
+        }
+    }
+
     private func pendingPlanCard(_ plan: ScrapePlan) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             cardHeaderRow(taskId: plan.id,
                 subtitle: "\(providerDisplay(plan.provider)) · \(plan.roots.map(\.name).joined(separator: "、"))",
                 badgeText: "", badgeColor: MMTheme.accent)
                 .contentShape(Rectangle()).onTapGesture {
-                    previewPlan = plan
+                    openPreview(plan)
                 }
             pipelineStepRow(steps: [("识别", .done), ("待执行", .active), ("整理", .pending), ("刮削", .pending)])
                 .contentShape(Rectangle()).onTapGesture {
-                    previewPlan = plan
+                    openPreview(plan)
                 }
             if let update = plan.flags.last(where: { $0.hasPrefix("扫描更新：") }) {
                 Text(update).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
                     .contentShape(Rectangle()).onTapGesture {
-                        previewPlan = plan
+                        openPreview(plan)
                     }
             }
             HStack {
@@ -667,7 +678,7 @@ public struct TasksTabView: View {
             .buttonStyle(.plain).foregroundStyle(MMTheme.accent)
             cardFooterRow(fileCount: uniqueVideoCount(in: plan, pendingOnly: true) ?? 0, folderCount: plan.groups.count, extraCount: nil, date: plan.createdAt)
                 .contentShape(Rectangle()).onTapGesture {
-                    previewPlan = plan
+                    openPreview(plan)
                 }
         }
         .padding(14)
@@ -676,7 +687,7 @@ public struct TasksTabView: View {
                 .fill(Color(.secondarySystemGroupedBackground))
                 .contentShape(RoundedRectangle(cornerRadius: 16))
                 .onTapGesture {
-                    previewPlan = plan
+                    openPreview(plan)
                 }
                 .accessibilityLabel("预览扫描计划 \(plan.id)")
                 .accessibilityAddTraits(.isButton)
@@ -762,7 +773,7 @@ public struct TasksTabView: View {
             }
 
             cardFooterRow(fileCount: fileCount, folderCount: folderCount, extraCount: nil, date: run.startedAt)
-            NavigationLink(value: TaskDetailRoute(run: run)) {
+            Button { openTask(run) } label: {
                 Text("查看执行详情（\(max(1, attemptCount(run))) 次尝试）")
                     .font(.caption).foregroundStyle(MMTheme.accent)
             }
@@ -817,7 +828,7 @@ public struct TasksTabView: View {
         let upload = TaskUploadRecovery.candidate(run)
 
         return VStack(alignment: .leading, spacing: 10) {
-            NavigationLink(value: TaskDetailRoute(run: run)) {
+            Button { openTask(run) } label: {
                 VStack(alignment: .leading, spacing: 10) {
                     cardHeaderRow(
                         taskId: run.id,
@@ -973,7 +984,7 @@ public struct TasksTabView: View {
                 Text(reason).font(.caption).foregroundStyle(MMTheme.redErr)
             }
             if let previous = TaskRunHistory.representatives(in: store.tasks).first(where: { item.isRetry(of: $0, in: store.tasks) }) {
-                NavigationLink(value: TaskDetailRoute(run: previous)) {
+                Button { openTask(previous) } label: {
                     Text("查看历史尝试").font(.caption).foregroundStyle(MMTheme.accent)
                 }
 
@@ -1008,7 +1019,7 @@ public struct TasksTabView: View {
                 ("刮削", hasScrape ? .done : .none)
             ]
 
-        return TaskHistoryCardLink(run: run, allowsMenu: !hasUncertain, openDetail: { path.append(TaskDetailRoute(run: run)) }) {
+        return TaskHistoryCardLink(allowsMenu: !hasUncertain, openDetail: { openTask(run) }) {
             VStack(alignment: .leading, spacing: 10) {
                 cardHeaderRow(
                     taskId: run.id,
@@ -1283,7 +1294,6 @@ private struct TaskStepIcon: View {
 }
 
 private struct TaskHistoryCardLink<Card: View, Actions: View>: View {
-    let run: TaskRun
     let allowsMenu: Bool
     let openDetail: () -> Void
     @ViewBuilder let card: () -> Card
@@ -1305,7 +1315,7 @@ private struct TaskHistoryCardLink<Card: View, Actions: View>: View {
                 .accessibilityAction(named: Text("更多操作")) { menuOpen = true }
                 .modifier(QuietMenuPresentation(open: $menuOpen, presentsBelow: true, actions: actions))
         } else {
-            let link = NavigationLink(value: TaskDetailRoute(run: run)) { card() }
+            let link = Button(action: openDetail) { card() }
                 .buttonStyle(.plain)
             if allowsMenu {
                 link.contextMenu(menuItems: actions)

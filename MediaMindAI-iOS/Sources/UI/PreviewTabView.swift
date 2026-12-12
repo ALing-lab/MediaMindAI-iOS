@@ -5,6 +5,7 @@ import UIKit
 public struct PreviewTabView: View {
     public let onStartExecution: () -> Void
     private let planId: String
+    private let onReturn: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -15,8 +16,9 @@ public struct PreviewTabView: View {
     @State private var wantsSearchFocus = false
     @FocusState private var searchFocused: Bool
 
-    public init(planId: String, onStartExecution: @escaping () -> Void = {}) {
+    public init(planId: String, onReturn: (() -> Void)? = nil, onStartExecution: @escaping () -> Void = {}) {
         self.planId = planId
+        self.onReturn = onReturn
         self.onStartExecution = onStartExecution
     }
 
@@ -169,10 +171,16 @@ public struct PreviewTabView: View {
     }
 
     public var body: some View {
-        NavigationStack {
-            previewPageContent
+        if onReturn != nil {
+            previewScreen
+        } else {
+            NavigationStack { previewScreen }
+        }
+    }
+
+    private var previewScreen: some View {
+        previewPageContent
             .toolbar(.hidden, for: .navigationBar)
-            .toolbar(.hidden, for: .tabBar)
             .navigationDestination(item: $detailGroup) { group in
                 previewDetail(for: group)
             }
@@ -223,7 +231,6 @@ public struct PreviewTabView: View {
             } message: {
                 Text(batchScrapeNotice ?? "")
             }
-        }
     }
 
     private func previewHeader(isManual: Bool) -> some View {
@@ -264,8 +271,12 @@ public struct PreviewTabView: View {
                                     topBarHeight: topBarHeight, compactHeight: compactCapsuleHeight)
     }
 
+    private func returnToTasks() {
+        if let onReturn { onReturn() } else { dismiss() }
+    }
+
     private var previewBackButton: some View {
-        Button { dismiss() } label: {
+        Button(action: returnToTasks) {
             Image(systemName: "chevron.left")
                 .foregroundStyle(Color(uiColor: .label))
                 .modifier(PreviewNavigationButtonSurface())
@@ -883,7 +894,7 @@ public struct PreviewTabView: View {
             let drive = try AccountStore.shared.buildDrive(for: acct)
             if ExecutionEngine.shared.enqueueOrStart(plan: plan, drive: drive) {
                 onStartExecution()
-                dismiss()
+                returnToTasks()
             } else {
                 errorMsg = ExecutionEngine.shared.lastStartError
             }

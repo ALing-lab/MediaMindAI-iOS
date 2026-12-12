@@ -37,6 +37,7 @@
 		211FE0C95A6CE6AC2E1E6E6B /* Batch2ExecTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD0861FEDACCA0DBF45671A4 /* Batch2ExecTests.swift */; };
 		37E4C77CD2B654C81CDCD82A /* Batch3NamingAndDriveTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDF1B2BCD0FE4C3EEDF4922A /* Batch3NamingAndDriveTests.swift */; };
 		D26AAFCBEF66E5D59C355205 /* Batch5FixturesAndRegressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAC2725C2A07C481CF499DC8 /* Batch5FixturesAndRegressionTests.swift */; };
+		DDEEF7F1401443EDBB73E6FC /* TabPageTransitionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6124AD02835241E0A3C8F5B2 /* TabPageTransitionTests.swift */; };
 		BDF7CD94D407738FD2213038 /* AiPipelineModules.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FB07760FF0A56C6B495EF75 /* AiPipelineModules.swift */; };
 		141CA78794477DA338F645D1 /* AiRecognizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64DCCD14522E62F612620BE7 /* AiRecognizer.swift */; };
 		6D686DB78066E3A20F9E59AC /* MediaMindAIApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACC6FEBAE4D7E3440F177A53 /* MediaMindAIApp.swift */; };
@@ -69,6 +70,7 @@
 		01D7329581E10BDB85441088 /* TmdbClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1737715EC4E953271E62E26A /* TmdbClient.swift */; };
 		B9DD6A716ACC4C82B0EE2F8A /* TmdbNet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 579D6522C81D8D9DC7EE9014 /* TmdbNet.swift */; };
 		A8923AB88767E6429EE72637 /* AppRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3EFF54AE88F8C281A5BFB86 /* AppRootView.swift */; };
+		3BC1707128DE4AE492054201 /* TabPageContainer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6025845028BB4776A2E6FD3A /* TabPageContainer.swift */; };
 		E9944AFDFFD1B8720E8462EB /* AuxiliarySheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = B97F1BD1CA8D6278A010AB21 /* AuxiliarySheets.swift */; };
 		EB451ED2996E2CAFA0C8BBBE /* CloudTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3C87177C50E1B673B00AB0F /* CloudTabView.swift */; };
 		0486EF11EE8672C996BD50B5 /* LoginViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D434FAA52B291CDFAFB1E27D /* LoginViews.swift */; };
@@ -116,6 +118,7 @@
 		CD0861FEDACCA0DBF45671A4 /* Batch2ExecTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "Batch2ExecTests.swift"; path = "Tests/MediaMindCoreTests/Batch2ExecTests.swift"; sourceTree = "<group>"; };
 		BDF1B2BCD0FE4C3EEDF4922A /* Batch3NamingAndDriveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "Batch3NamingAndDriveTests.swift"; path = "Tests/MediaMindCoreTests/Batch3NamingAndDriveTests.swift"; sourceTree = "<group>"; };
 		DAC2725C2A07C481CF499DC8 /* Batch5FixturesAndRegressionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "Batch5FixturesAndRegressionTests.swift"; path = "Tests/MediaMindCoreTests/Batch5FixturesAndRegressionTests.swift"; sourceTree = "<group>"; };
+		6124AD02835241E0A3C8F5B2 /* TabPageTransitionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TabPageTransitionTests.swift"; path = "Tests/MediaMindCoreTests/TabPageTransitionTests.swift"; sourceTree = "<group>"; };
 		10AE42147A6926CF39CBE402 /* PlanStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "PlanStore.swift"; path = "Sources/Scrape/PlanStore.swift"; sourceTree = "<group>"; };
 		2A3C3CAAA575C64CA80568F5 /* ScannerTypesAndTree.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ScannerTypesAndTree.swift"; path = "Sources/Scrape/ScannerTypesAndTree.swift"; sourceTree = "<group>"; };
 		AD14D00D4A00CDF6DFE8367E /* ScannerReplan.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ScannerReplan.swift"; path = "Sources/Scrape/ScannerReplan.swift"; sourceTree = "<group>"; };
@@ -155,6 +158,7 @@
 		1737715EC4E953271E62E26A /* TmdbClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TmdbClient.swift"; path = "Sources/TMDB/TmdbClient.swift"; sourceTree = "<group>"; };
 		579D6522C81D8D9DC7EE9014 /* TmdbNet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TmdbNet.swift"; path = "Sources/TMDB/TmdbNet.swift"; sourceTree = "<group>"; };
 		E3EFF54AE88F8C281A5BFB86 /* AppRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AppRootView.swift"; path = "Sources/UI/AppRootView.swift"; sourceTree = "<group>"; };
+		6025845028BB4776A2E6FD3A /* TabPageContainer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TabPageContainer.swift"; path = "Sources/UI/TabPageContainer.swift"; sourceTree = "<group>"; };
 		B97F1BD1CA8D6278A010AB21 /* AuxiliarySheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AuxiliarySheets.swift"; path = "Sources/UI/AuxiliarySheets.swift"; sourceTree = "<group>"; };
 		E3C87177C50E1B673B00AB0F /* CloudTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CloudTabView.swift"; path = "Sources/UI/CloudTabView.swift"; sourceTree = "<group>"; };
 		D434FAA52B291CDFAFB1E27D /* LoginViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LoginViews.swift"; path = "Sources/UI/LoginViews.swift"; sourceTree = "<group>"; };
@@ -274,6 +278,7 @@
 			isa = PBXGroup;
 			children = (
 				E3EFF54AE88F8C281A5BFB86 /* AppRootView.swift */,
+				6025845028BB4776A2E6FD3A /* TabPageContainer.swift */,
 				B97F1BD1CA8D6278A010AB21 /* AuxiliarySheets.swift */,
 				E3C87177C50E1B673B00AB0F /* CloudTabView.swift */,
 				D434FAA52B291CDFAFB1E27D /* LoginViews.swift */,
@@ -301,6 +306,7 @@
 				CD0861FEDACCA0DBF45671A4 /* Batch2ExecTests.swift */,
 				BDF1B2BCD0FE4C3EEDF4922A /* Batch3NamingAndDriveTests.swift */,
 				DAC2725C2A07C481CF499DC8 /* Batch5FixturesAndRegressionTests.swift */,
+				6124AD02835241E0A3C8F5B2 /* TabPageTransitionTests.swift */,
 				98198A35A5EDF44A43B414BA /* NamingAndRecognitionSuiteTests.swift */,
 				B0A0A19DDE6AB9F83DF1C024 /* ScrapeAndScannerSuiteTests.swift */,
 				D53000010000000000000001 /* ExecReversibleRetentionArtworkTests.swift */,
@@ -430,6 +436,7 @@
 				01D7329581E10BDB85441088 /* TmdbClient.swift in Sources */,
 				B9DD6A716ACC4C82B0EE2F8A /* TmdbNet.swift in Sources */,
 				A8923AB88767E6429EE72637 /* AppRootView.swift in Sources */,
+				3BC1707128DE4AE492054201 /* TabPageContainer.swift in Sources */,
 				E9944AFDFFD1B8720E8462EB /* AuxiliarySheets.swift in Sources */,
 				EB451ED2996E2CAFA0C8BBBE /* CloudTabView.swift in Sources */,
 				0486EF11EE8672C996BD50B5 /* LoginViews.swift in Sources */,
@@ -451,6 +458,7 @@
 			211FE0C95A6CE6AC2E1E6E6B /* Batch2ExecTests.swift in Sources */,
 			37E4C77CD2B654C81CDCD82A /* Batch3NamingAndDriveTests.swift in Sources */,
 			D26AAFCBEF66E5D59C355205 /* Batch5FixturesAndRegressionTests.swift in Sources */,
+			DDEEF7F1401443EDBB73E6FC /* TabPageTransitionTests.swift in Sources */,
 				C142C4EE3FEC0E3B4C1B7A4A /* MediaMindCoreTests.swift in Sources */,
 				A8B6476C37F148650D0026BB /* NamingAndRecognitionSuiteTests.swift in Sources */,
 				26A84A0A4DB8DBD489849C2F /* ScrapeAndScannerSuiteTests.swift in Sources */,

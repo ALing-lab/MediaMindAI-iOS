@@ -155,23 +155,33 @@ extension EnvironmentValues {
     }
 }
 
+/// 归档选择和宽屏目录的独立覆盖层。
 struct CloudDirectoryCover: ViewModifier {
     @Binding var request: CloudDirectoryRequest?
+    @State private var rootSwipe = CloudRootSwipe()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
+        let covered = request != nil && !reduceMotion
+        let drag = rootSwipe.offset
         ZStack {
             content
                 .environment(\.openCloudDirectory, { self.request = $0 })
+                .visualEffect { effect, proxy in
+                    effect.offset(x: covered ? -max(0, proxy.size.width - drag) / 3 : 0)
+                }
                 .allowsHitTesting(request == nil)
                 .accessibilityHidden(request != nil)
             if let request {
-                CloudFolderNavigation(request: request) { self.request = nil }
-                    .transition(reduceMotion ? .opacity : .move(edge: .trailing))
+                CloudFolderNavigation(request: request, rootSwipe: $rootSwipe) { self.request = nil }
+                    .transition(reduceMotion ? .identity : .move(edge: .trailing))
                     .zIndex(1)
             }
         }
         .animation(reduceMotion ? nil : .smooth(duration: 0.32), value: request != nil)
+        .onChange(of: request != nil) { _, presented in
+            if !presented { rootSwipe = CloudRootSwipe() }
+        }
     }
 }
 
@@ -181,8 +191,60 @@ private struct CloudFolderLocation: Hashable {
     var favorite: FavoriteCloudFolder? = nil
 }
 
+/// 手机和宽屏布局共用同一组目录页面。路径包含根目录，
+/// 从收藏直达子目录时可以先退回账号根目录。
+struct CloudFolderRoute: Hashable {
+    private final class Session {
+        let request: CloudDirectoryRequest
+        var preloaded: [String: [CloudEntry]] = [:]
+
+        init(_ request: CloudDirectoryRequest) { self.request = request }
+    }
+
+    private let session: Session
+    private let trail: ArraySlice<CloudFolderLocation>
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.session === rhs.session && lhs.trail == rhs.trail
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(ObjectIdentifier(session))
+        hasher.combine(trail.last)
+    }
+
+    private static func routes(_ trail: [CloudFolderLocation], in session: Session) -> [Self] {
+        trail.indices.map { Self(session: session, trail: trail[...$0]) }
+    }
+
+    static func initial(_ request: CloudDirectoryRequest) -> [Self] {
+        let account = request.account
+        var trail = [CloudFolderLocation(id: account.provider.rootId, name: account.label)]
+        if let fav = request.favorite, fav.folderId != account.provider.rootId {
+            trail.append(.init(id: fav.folderId, name: fav.folderName, favorite: fav))
+        }
+        return routes(trail, in: Session(request))
+    }
+
+    @MainActor
+    func page(close: @escaping () -> Void, navigate: @escaping ([Self]) -> Void) -> some View {
+        let request = session.request
+        return CloudDirectoryBrowserView(account: request.account, pathStack: Array(trail),
+            archiveSelection: request.archiveSelection, close: close,
+            onFavoritesChanged: request.onFavoritesChanged,
+            browse: { navigate(Self.routes($0, in: session)) },
+            takePreloaded: { session.preloaded.removeValue(forKey: $0) },
+            openResolved: { route in
+                guard let root = trail.first, let target = route.path.last else { return }
+                session.preloaded[target.id] = route.entries
+                let children = route.path.dropFirst().map { CloudFolderLocation(id: $0.id, name: $0.name) }
+                navigate(Self.routes([root] + children, in: session))
+            })
+    }
+}
+
 /// Lock direction once so a vertical scroll cannot become a back gesture midway.
-private struct CloudRootSwipe {
+struct CloudRootSwipe {
     private(set) var horizontal: Bool?
     private(set) var offset: CGFloat = 0
 
@@ -207,11 +269,11 @@ struct CloudFolderNavigation: View {
     let request: CloudDirectoryRequest
     let close: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var path: [CloudFolderLocation]
-    @State private var preloaded: [String: [CloudEntry]] = [:]
+    @State private var root: CloudFolderRoute
+    @State private var path: [CloudFolderRoute]
     @State private var viewportWidth: CGFloat = 0
     @GestureState private var draggingRoot = false
-    @State private var rootSwipe = CloudRootSwipe()
+    @Binding private var rootSwipe: CloudRootSwipe
 
     private var canSwipeBack: Bool { path.isEmpty && request.archiveSelection == nil }
 
@@ -225,7 +287,11 @@ struct CloudFolderNavigation: View {
             .onEnded { drag in
                 if canSwipeBack, rootSwipe.shouldClose(translation: drag.translation,
                     projectedX: drag.predictedEndTranslation.width, width: viewportWidth) {
-                    close()
+                    // 退出转场会移动整屏，同时归零拖动位移，避免多滑一段。
+                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.32)) {
+                        rootSwipe = CloudRootSwipe()
+                        close()
+                    }
                 } else {
                     resetRootSwipe()
                 }
@@ -239,20 +305,19 @@ struct CloudFolderNavigation: View {
         }
     }
 
-    init(request: CloudDirectoryRequest, close: @escaping () -> Void) {
+    init(request: CloudDirectoryRequest, rootSwipe: Binding<CloudRootSwipe> = .constant(CloudRootSwipe()),
+         close: @escaping () -> Void) {
         self.request = request
+        _rootSwipe = rootSwipe
         self.close = close
-        if let fav = request.favorite, fav.folderId != request.account.provider.rootId {
-            _path = State(initialValue: [.init(id: fav.folderId, name: fav.folderName, favorite: fav)])
-        } else {
-            _path = State(initialValue: [])
-        }
+        let routes = CloudFolderRoute.initial(request)
+        _root = State(initialValue: routes[0])
+        _path = State(initialValue: Array(routes.dropFirst()))
     }
 
     var body: some View {
-        let root = CloudFolderLocation(id: request.account.provider.rootId, name: request.account.label)
         NavigationStack(path: $path) {
-            page([root])
+            page(root)
                 .simultaneousGesture(rootBackGesture, including: canSwipeBack ? .all : .subviews)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
@@ -263,13 +328,9 @@ struct CloudFolderNavigation: View {
                             .accessibilityLabel(request.archiveSelection == nil ? "返回文件来源" : "返回整理策略")
                     }
                 }
-                .navigationDestination(for: CloudFolderLocation.self) { location in
-                    let prefix = path.prefix { $0 != location }
-                    page([root] + Array(prefix) + [location])
-                }
+                .navigationDestination(for: CloudFolderRoute.self, destination: page)
         }
         .tint(Color(uiColor: .label))
-        .toolbar(.hidden, for: .tabBar)
         .background(Color(uiColor: .systemBackground).ignoresSafeArea())
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewportWidth = $0 }
         .offset(x: canSwipeBack && !reduceMotion ? rootSwipe.offset : 0)
@@ -279,22 +340,11 @@ struct CloudFolderNavigation: View {
         }
     }
 
-    private func page(_ trail: [CloudFolderLocation]) -> some View {
-        CloudDirectoryBrowserView(account: request.account, pathStack: trail,
-            archiveSelection: request.archiveSelection, close: close,
-            onFavoritesChanged: request.onFavoritesChanged,
-            browse: { next in
-                guard path.elementsEqual(trail.dropFirst()) else { return }
-                withAnimation(reduceMotion ? nil : .default) { path = Array(next.dropFirst()) }
-            },
-            takePreloaded: { preloaded.removeValue(forKey: $0) },
-            openResolved: { route in
-                guard path.elementsEqual(trail.dropFirst()), let target = route.path.last else { return }
-                preloaded[target.id] = route.entries
-                withAnimation(reduceMotion ? nil : .default) {
-                    path = route.path.dropFirst().map { .init(id: $0.id, name: $0.name) }
-                }
-            })
+    private func page(_ route: CloudFolderRoute) -> some View {
+        route.page(close: close) { next in
+            guard (path.last ?? root) == route else { return }
+            withAnimation(reduceMotion ? nil : .default) { path = Array(next.dropFirst()) }
+        }
     }
 }
 
@@ -352,22 +402,41 @@ private struct CloudAccountMenuButton: UIViewRepresentable {
     }
 }
 
+struct CloudHelpSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("使用说明") {
+                    Label("点击「添加文件来源」可接入 123 云盘、光鸭云盘或 WebDAV / OpenList。", systemImage: "plus.square")
+                    Label("点击已连接的网盘卡片即可浏览目录，勾选影视文件夹后开始识别与整理。", systemImage: "folder")
+                    Label("在目录浏览页右上角点击星标，可将常用目录加入「我的收藏」一键直达。", systemImage: "star")
+                    Label("点击网盘卡片右侧「⋮」可重命名、检测连接、重新登录或删除账号。", systemImage: "ellipsis.circle")
+                }
+            }
+            .softTopScrollEdge()
+            .navigationTitle("帮助")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+}
+
 /// 全新「文件来源」页（参考文件来源卡片 Hub 风格）：
 /// - 顶部「我的设备 / 我的收藏」下划线切换 + 右上角「帮助」
 /// - 已登录网盘以独立圆角卡片展示，点击直接浏览目录并扫描，右侧 ⋮ 菜单支持重新登录、检测连接、删除账号
 /// - 底部「+ 添加文件来源」直接呼出原生登录页（123 / 光鸭 / WebDAV）
-public struct CloudTabView: View {
-    public let onScanFinished: () -> Void
-    private var openDirectory: ((CloudDirectoryRequest) -> Void)?
-    @State private var localDirectory: CloudDirectoryRequest?
+struct CloudTabView: View {
+    private let openDirectory: (CloudDirectoryRequest) -> Void
 
-    init(onScanFinished: @escaping () -> Void, openDirectory: @escaping (CloudDirectoryRequest) -> Void) {
-        self.onScanFinished = onScanFinished
+    init(openDirectory: @escaping (CloudDirectoryRequest) -> Void) {
         self.openDirectory = openDirectory
-    }
-
-    public init(onScanFinished: @escaping () -> Void) {
-        self.onScanFinished = onScanFinished
     }
 
     private enum SourceTab: Int {
@@ -379,7 +448,6 @@ public struct CloudTabView: View {
     @State private var activeTab: SourceTab = .devices
     @State private var favorites: [FavoriteCloudFolder] = CloudFavoritesStore.load()
     @State private var showAddAccount = false
-    @State private var showHelpSheet = false
     @State private var reloginTarget: DriveAccount? = nil
     @State private var deleteTarget: DriveAccount? = nil
     @State private var renameTarget: DriveAccount? = nil
@@ -387,144 +455,110 @@ public struct CloudTabView: View {
     @State private var pingStatusByAccount: [String: String] = [:]
     @State private var pingingAccountId: String? = nil
 
-    public var body: some View {
-        NavigationStack {
-            ZStack(alignment: .top) {
-                Color(.systemGroupedBackground).ignoresSafeArea()
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color(.systemGroupedBackground).ignoresSafeArea()
 
-                // 顶部柔和渐变光晕
-                LinearGradient(
-                    colors: [
-                        MMTheme.accent.opacity(0.22),
-                        MMTheme.accent.opacity(0.06),
-                        Color.clear
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: 170)
-                .ignoresSafeArea(edges: [.top, .horizontal])
+            // 顶部柔和渐变光晕
+            LinearGradient(
+                colors: [
+                    MMTheme.accent.opacity(0.22),
+                    MMTheme.accent.opacity(0.06),
+                    Color.clear
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 170)
+            .ignoresSafeArea(edges: [.top, .horizontal])
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        // 「我的设备 / 我的收藏」下划线分段标签
-                        HStack(spacing: 24) {
-                            tabHeaderButton(title: "我的设备", tab: .devices)
-                            tabHeaderButton(title: "我的收藏", tab: .favorites)
-                            Spacer()
-                        }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    // 「我的设备 / 我的收藏」下划线分段标签
+                    HStack(spacing: 24) {
+                        tabHeaderButton(title: "我的设备", tab: .devices)
+                        tabHeaderButton(title: "我的收藏", tab: .favorites)
+                        Spacer()
+                    }
 
-                        if activeTab == .devices {
-                            devicesSection
-                        } else {
-                            favoritesSection
-                        }
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.top, 8)
-                    .padding(.bottom, 24)
-                }
-            }
-            .softTopScrollEdge()
-            .navigationTitle("文件来源")
-            .navigationBarTitleDisplayMode(.large)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("帮助") {
-                        showHelpSheet = true
-                    }
-                    .foregroundStyle(MMTheme.accent)
-                }
-            }
-            .sensoryFeedback(.impact(weight: .light, intensity: 0.55), trigger: showAddAccount) { _, opened in
-                opened && AppSettings.shared.hapticsEnabled
-            }
-            .sheet(isPresented: $showAddAccount) {
-                AddAccountSheet()
-            }
-            .sheet(item: $reloginTarget) { acct in
-                NavigationStack {
-                    Group {
-                        switch acct.provider {
-                        case .p123:
-                            Pan123LoginView(targetAccountId: acct.id) { reloginTarget = nil }
-                        case .guangya:
-                            GuangyaLoginView(targetAccountId: acct.id) { reloginTarget = nil }
-                        case .webdav:
-                            WebDavLoginView(targetAccountId: acct.id) { reloginTarget = nil }
-                        }
-                    }
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("取消") { reloginTarget = nil }
-                        }
+                    if activeTab == .devices {
+                        devicesSection
+                    } else {
+                        favoritesSection
                     }
                 }
-            }
-            .sheet(isPresented: $showHelpSheet) {
-                NavigationStack {
-                    List {
-                        Section("使用说明") {
-                            Label("点击「添加文件来源」可接入 123 云盘、光鸭云盘或 WebDAV / OpenList。", systemImage: "plus.square")
-                            Label("点击已连接的网盘卡片即可浏览目录，勾选影视文件夹后开始识别与整理。", systemImage: "folder")
-                            Label("在目录浏览页右上角点击星标，可将常用目录加入「我的收藏」一键直达。", systemImage: "star")
-                            Label("点击网盘卡片右侧「⋮」可重命名、检测连接、重新登录或删除账号。", systemImage: "ellipsis.circle")
-                        }
-                    }
-                    .softTopScrollEdge()
-                    .navigationTitle("帮助")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("完成") { showHelpSheet = false }
-                        }
-                    }
-                }
-                .presentationDetents([.medium])
-            }
-            .confirmationDialog(
-                "确认删除「\(deleteTarget?.label ?? "")」？",
-                isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }),
-                titleVisibility: .visible
-            ) {
-                Button("删除账号", role: .destructive) {
-                    if let acct = deleteTarget {
-                        store.remove(id: acct.id)
-                        favorites.removeAll { $0.accountId == acct.id }
-                        CloudFavoritesStore.save(favorites)
-                        pingStatusByAccount.removeValue(forKey: acct.id)
-                    }
-                    deleteTarget = nil
-                }
-                Button("取消", role: .cancel) { deleteTarget = nil }
-            } message: {
-                Text("仅移除本机保存的登录凭据，不会删除云盘中的任何文件。")
-            }
-            .alert(
-                "自定义账号名称",
-                isPresented: Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } })
-            ) {
-                TextField("输入账号备注名（如：光鸭主号）", text: $renameDraft)
-                Button("保存") {
-                    if let acct = renameTarget {
-                        let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmed.isEmpty {
-                            store.rename(id: acct.id, label: trimmed)
-                        }
-                    }
-                    renameTarget = nil
-                }
-                Button("取消", role: .cancel) {
-                    renameTarget = nil
-                }
-            } message: {
-                Text("用于区分多个云盘账号，仅在本地显示。")
-            }
-            .onAppear {
-                favorites = CloudFavoritesStore.load()
+                .padding(.horizontal, 18)
+                .padding(.top, 8)
+                .padding(.bottom, 24)
             }
         }
-        .modifier(CloudDirectoryCover(request: $localDirectory))
+        .softTopScrollEdge()
+        .sensoryFeedback(.impact(weight: .light, intensity: 0.55), trigger: showAddAccount) { _, opened in
+            opened && AppSettings.shared.hapticsEnabled
+        }
+        .sheet(isPresented: $showAddAccount) {
+            AddAccountSheet()
+        }
+        .sheet(item: $reloginTarget) { acct in
+            NavigationStack {
+                Group {
+                    switch acct.provider {
+                    case .p123:
+                        Pan123LoginView(targetAccountId: acct.id) { reloginTarget = nil }
+                    case .guangya:
+                        GuangyaLoginView(targetAccountId: acct.id) { reloginTarget = nil }
+                    case .webdav:
+                        WebDavLoginView(targetAccountId: acct.id) { reloginTarget = nil }
+                    }
+                }
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") { reloginTarget = nil }
+                    }
+                }
+            }
+        }
+        .confirmationDialog(
+            "确认删除「\(deleteTarget?.label ?? "")」？",
+            isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("删除账号", role: .destructive) {
+                if let acct = deleteTarget {
+                    store.remove(id: acct.id)
+                    favorites.removeAll { $0.accountId == acct.id }
+                    CloudFavoritesStore.save(favorites)
+                    pingStatusByAccount.removeValue(forKey: acct.id)
+                }
+                deleteTarget = nil
+            }
+            Button("取消", role: .cancel) { deleteTarget = nil }
+        } message: {
+            Text("仅移除本机保存的登录凭据，不会删除云盘中的任何文件。")
+        }
+        .alert(
+            "自定义账号名称",
+            isPresented: Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } })
+        ) {
+            TextField("输入账号备注名（如：光鸭主号）", text: $renameDraft)
+            Button("保存") {
+                if let acct = renameTarget {
+                    let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        store.rename(id: acct.id, label: trimmed)
+                    }
+                }
+                renameTarget = nil
+            }
+            Button("取消", role: .cancel) {
+                renameTarget = nil
+            }
+        } message: {
+            Text("用于区分多个云盘账号，仅在本地显示。")
+        }
+        .onAppear {
+            favorites = CloudFavoritesStore.load()
+        }
     }
 
     private func open(account: DriveAccount, favorite: FavoriteCloudFolder?) {
@@ -533,7 +567,7 @@ public struct CloudTabView: View {
         let request = CloudDirectoryRequest(account: account, favorite: favorite) {
             favorites = CloudFavoritesStore.load()
         }
-        if let openDirectory { openDirectory(request) } else { localDirectory = request }
+        openDirectory(request)
     }
 
     private func tabHeaderButton(title: String, tab: SourceTab) -> some View {

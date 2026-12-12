@@ -72,7 +72,6 @@ public struct LicensesView: View {
                         }
                         .softTopScrollEdge()
                         .navigationTitle(f.name)
-                        .toolbar(.hidden, for: .tabBar)
                         .navigationBarTitleDisplayMode(.inline)
                     }
 

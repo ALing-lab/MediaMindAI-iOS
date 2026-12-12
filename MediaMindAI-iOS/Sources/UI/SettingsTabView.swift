@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-private enum SettingsRoute: Hashable {
+enum SettingsRoute: Hashable {
     case tmdb, ai, diagnostics, ruleLibrary, organize, scrape, episode, history, retention, storage, library, logs, crashes, about
 }
 
@@ -82,52 +82,47 @@ private struct SettingsNavigationRow: View {
 }
 
 /// 设置总页及全部子页面（1:1 对标 Android SettingsScreens + DefaultPolicyScreen + NfoFields + RetentionZone + AiDiagnostics + AiSettingsScreen + TmdbNetScreen + AccountDetailScreen）。
-public struct SettingsTabView: View {
-    @State private var path: [SettingsRoute] = []
+struct SettingsTabView: View {
+    private let open: (SettingsRoute) -> Void
     @ScaledMetric(relativeTo: .subheadline) private var themeControlHeight: CGFloat = 32
-    public init() {}
     @State private var settings = AppSettings.shared
     @State private var retention = RetentionZoneStore.shared
     @State private var engineRetainedCount: Int = RetentionZoneEngine.shared.retainedRecords().count
     @State private var showClearConfirm = false
 
-    public var body: some View {
-        NavigationStack(path: $path) {
-            ZStack(alignment: .top) {
-                Color(.systemGroupedBackground).ignoresSafeArea()
-                TopAmbientGlow()
-                settingsList.softTopScrollEdge()
-            }
-            .navigationDestination(for: SettingsRoute.self) { route in
-                destination(route)
-                    .toolbar(.hidden, for: .tabBar)
-            }
-            .navigationTitle("设置")
-            .confirmationDialog("清除全部本地计划、TMDB 与图片缓存？", isPresented: $showClearConfirm, titleVisibility: .visible) {
-                Button("确认清除", role: .destructive) {
-                    PlanAndTaskStore.shared.clearAllCache()
-                    PlanStore.shared.reset()
-                    TaskQueue.shared.clear()
-                    Task {
-                        await TmdbClient.shared.clearCache()
-                        await ArtworkFetcher.shared.clearMemoryCache()
-                        await TmdbImageLoader.shared.clearCache()
-                        try? FileManager.default.removeItem(at: AppDirs.imgCacheDir)
-                        await AiRecognizerClient.shared.clearCache()
-                    }
-                }
-                Button("取消", role: .cancel) {}
-            }
+    init(open: @escaping (SettingsRoute) -> Void) {
+        self.open = open
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color(.systemGroupedBackground).ignoresSafeArea()
+            TopAmbientGlow()
+            settingsList.softTopScrollEdge()
         }
-        .toolbar(path.isEmpty ? .visible : .hidden, for: .tabBar)
+        .confirmationDialog("清除全部本地计划、TMDB 与图片缓存？", isPresented: $showClearConfirm, titleVisibility: .visible) {
+            Button("确认清除", role: .destructive) {
+                PlanAndTaskStore.shared.clearAllCache()
+                PlanStore.shared.reset()
+                TaskQueue.shared.clear()
+                Task {
+                    await TmdbClient.shared.clearCache()
+                    await ArtworkFetcher.shared.clearMemoryCache()
+                    await TmdbImageLoader.shared.clearCache()
+                    try? FileManager.default.removeItem(at: AppDirs.imgCacheDir)
+                    await AiRecognizerClient.shared.clearCache()
+                }
+            }
+            Button("取消", role: .cancel) {}
+        }
     }
 
     @ViewBuilder
-    private func destination(_ route: SettingsRoute) -> some View {
+    static func destination(_ route: SettingsRoute, openRuleLibrary: @escaping () -> Void) -> some View {
         switch route {
         case .tmdb: TmdbSettingsView()
         case .ai: AiSettingsView()
-        case .diagnostics: AiDiagnosticsAndRulesView { path.append(.ruleLibrary) }
+        case .diagnostics: AiDiagnosticsAndRulesView(openRuleLibrary: openRuleLibrary)
         case .ruleLibrary: DistilledRulesLibraryView()
         case .organize: DefaultPolicyScreen(initialCategory: .organize)
         case .scrape: DefaultPolicyScreen(initialCategory: .scrape)
@@ -143,7 +138,7 @@ public struct SettingsTabView: View {
     }
 
     private func settingsRow(_ route: SettingsRoute, _ title: String, value: String? = nil) -> some View {
-        SettingsNavigationRow(title: title, value: value) { path.append(route) }
+        SettingsNavigationRow(title: title, value: value) { open(route) }
     }
 
     private var hapticsPreference: Binding<Bool> {
