@@ -99,13 +99,6 @@ public struct DefaultPolicyScreen: View {
                 InlineSegmentedPager(pages: PolicyCategory.allCases, selection: $category,
                     initialHeight: geometry.size.height, motion: categoryMotion, fixedHeight: geometry.size.height) { page in
                     Form {
-                        Section {
-                            Text("新扫描使用当前默认规则。已有预览的整理和刮削选项沿用原计划规则。")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                                .listRowBackground(Color.clear)
-                                .listRowInsets(EdgeInsets())
-                        }
                         switch page {
                         case .organize: organizeSections
                         case .scrape: scrapeSections
@@ -305,7 +298,7 @@ public struct DefaultPolicyScreen: View {
         Section {
             Toggle("启用海报与 NFO 刮削", isOn: policiesBinding.scrapeEnabled)
             if currentPolicies.scrapeEnabled {
-                SettingSegments("刮削模式", selection: policiesBinding.fullScrape, values: [false, true], supportsNativeDrag: true) { $0 ? "完整刮削" : "只刮削缺失文件" }
+                SettingSegments("刮削模式", selection: policiesBinding.fullScrape, values: [false, true]) { $0 ? "完整刮削" : "只刮削缺失文件" }
             }
         } header: {
             Text("刮削文件策略")
@@ -1076,6 +1069,7 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
             .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
             .overlay {
                 QuietTrackInput(count: 2, thumbPosition: { progress },
+                                shortDragOrigin: Int(index(for: dragOrigin ?? isTV)),
                                 press: { pressedIndex = $0 }, tap: { tapSegment(pageOrder[$0]) }, move: { track($0) },
                                 end: { settle(onTV: tv(at: $0)) }, cancel: { applySelection(dragOrigin ?? isTV) })
                     .accessibilityHidden(true)
@@ -1212,7 +1206,7 @@ final class MediaPageMovement {
         self.timing = timing
         self.completion = completion
         // Material layout can occupy the tap frame. Start the spring on its first displayed frame.
-        startTime = timing == .segmentTap || onFrame != nil ? nil : CACurrentMediaTime()
+        startTime = timing == .segmentTap || timing == .snap || onFrame != nil ? nil : CACurrentMediaTime()
         let link = CADisplayLink(target: self, selector: #selector(advance(_:)))
         self.link = link
         link.add(to: .main, forMode: .common)
@@ -1464,14 +1458,14 @@ private struct PolicyMediaCardPan: UIViewRepresentable {
         @objc private func moved(_ sender: UIPanGestureRecognizer) {
             guard let window else { return }
             let travel = sender.location(in: window).x - startX
-            var position = startProgress + travel * progressPerPoint
             if sender.state == .ended {
-                let velocity = sender.velocity(in: window).x
-                if abs(velocity) >= 350 {
-                    position += min(0.25, max(-0.25, velocity * 0.12 * progressPerPoint))
-                }
+                let sign: CGFloat = progressPerPoint < 0 ? -1 : 1
+                let target = SwipeLanding.page(start: startProgress, travel: travel * sign,
+                                               width: 1 / abs(progressPerPoint), speed: sender.velocity(in: window).x * sign)
+                input?.update(CGFloat(target), sender.state)
+            } else {
+                input?.update(startProgress + travel * progressPerPoint, sender.state)
             }
-            input?.update(position, sender.state)
         }
     }
 }

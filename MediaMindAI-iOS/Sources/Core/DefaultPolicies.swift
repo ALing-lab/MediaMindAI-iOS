@@ -649,6 +649,15 @@ public enum PolicyResolver {
             })
 
             let targetFolder: String = {
+                if out.actions.contains(where: { $0.groupId == group.id && $0.archiveVideoId != nil }) {
+                    return group.folderName
+                }
+                if group.standaloneSeason != nil {
+                    return out.actions.first {
+                        $0.groupId == group.id && $0.op == "rename" && $0.kind == "folder"
+                            && $0.fileId == group.folderId && $0.season != nil && eff.seasonFolders
+                    }?.newName ?? group.folderName
+                }
                 if isCollection {
                     let cid = group.collectionId ?? group.tmdbId ?? 0
                     return cid > 0
@@ -702,7 +711,10 @@ public enum PolicyResolver {
                     out.actions[aIdx].enabled = enableFolder
                     out.actions[aIdx].selected = enableFolder && maySelect
                     if act.season != nil && !enableFolder { disabledSeasonIds.append(act.id) }
-                } else if isTv && act.season != nil && ((act.op == "mkdir" && act.kind == "folder") || (act.op == "move" && act.kind != "folder")) {
+                } else if act.op == "move" && act.archiveVideoId != nil {
+                    out.actions[aIdx].enabled = eff.organizeEnabled
+                    out.actions[aIdx].selected = eff.organizeEnabled && maySelect
+                } else if isTv && act.season != nil && act.kind != AdaptiveDirectoryPlanner.kindAdaptiveMove && ((act.op == "mkdir" && act.kind == "folder") || (act.op == "move" && act.kind != "folder")) {
                     let enableSeason = eff.organizeEnabled && eff.seasonFolders
                     out.actions[aIdx].enabled = enableSeason
                     out.actions[aIdx].selected = enableSeason && maySelect

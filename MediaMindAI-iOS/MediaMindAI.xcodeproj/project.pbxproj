@@ -56,6 +56,7 @@
 		1A515BEBCF6476D58F872A88 /* ScanFrequency.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C1EED2857BC9C5E2025F960 /* ScanFrequency.swift */; };
 		E94163AE6AF7BE697FFD816C /* WebDavDrive.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48A9FDC10B08E4E460735005 /* WebDavDrive.swift */; };
 		0A7EA4E60A9B48050C338E67 /* AdaptiveAndConflictEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = C185EBF1CDE8D46B1C9A58F4 /* AdaptiveAndConflictEngine.swift */; };
+		7AD50223144B433F93F35FFC /* TVArchiveMerger.swift in Sources */ = {isa = PBXBuildFile; fileRef = 639D4CE3ADAD4AC99EA753DF /* TVArchiveMerger.swift */; };
 		DDEA2E14BB2D7CB617D6CEFA /* ArtworkFetcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 806018CDE7CD1C694B65416B /* ArtworkFetcher.swift */; };
 		DDD8A07C633C7214EA9F2F30 /* DuplicateAndRetentionEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4DC0E9DF5A97D29601CDC04B /* DuplicateAndRetentionEngine.swift */; };
 		277016353211C84522E143BE /* ExecutionEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 838E884DA04843CD73229793 /* ExecutionEngine.swift */; };
@@ -145,6 +146,7 @@
 		9C1EED2857BC9C5E2025F960 /* ScanFrequency.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ScanFrequency.swift"; path = "Sources/Drives/ScanFrequency.swift"; sourceTree = "<group>"; };
 		48A9FDC10B08E4E460735005 /* WebDavDrive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WebDavDrive.swift"; path = "Sources/Drives/WebDavDrive.swift"; sourceTree = "<group>"; };
 		C185EBF1CDE8D46B1C9A58F4 /* AdaptiveAndConflictEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AdaptiveAndConflictEngine.swift"; path = "Sources/Engine/AdaptiveAndConflictEngine.swift"; sourceTree = "<group>"; };
+		639D4CE3ADAD4AC99EA753DF /* TVArchiveMerger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TVArchiveMerger.swift"; path = "Sources/Engine/TVArchiveMerger.swift"; sourceTree = "<group>"; };
 		806018CDE7CD1C694B65416B /* ArtworkFetcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ArtworkFetcher.swift"; path = "Sources/Engine/ArtworkFetcher.swift"; sourceTree = "<group>"; };
 		4DC0E9DF5A97D29601CDC04B /* DuplicateAndRetentionEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "DuplicateAndRetentionEngine.swift"; path = "Sources/Engine/DuplicateAndRetentionEngine.swift"; sourceTree = "<group>"; };
 		838E884DA04843CD73229793 /* ExecutionEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ExecutionEngine.swift"; path = "Sources/Engine/ExecutionEngine.swift"; sourceTree = "<group>"; };
@@ -234,6 +236,7 @@
 			isa = PBXGroup;
 			children = (
 				C185EBF1CDE8D46B1C9A58F4 /* AdaptiveAndConflictEngine.swift */,
+				639D4CE3ADAD4AC99EA753DF /* TVArchiveMerger.swift */,
 				806018CDE7CD1C694B65416B /* ArtworkFetcher.swift */,
 				4DC0E9DF5A97D29601CDC04B /* DuplicateAndRetentionEngine.swift */,
 				838E884DA04843CD73229793 /* ExecutionEngine.swift */,
@@ -425,6 +428,7 @@
 				1A515BEBCF6476D58F872A88 /* ScanFrequency.swift in Sources */,
 				E94163AE6AF7BE697FFD816C /* WebDavDrive.swift in Sources */,
 				0A7EA4E60A9B48050C338E67 /* AdaptiveAndConflictEngine.swift in Sources */,
+				7AD50223144B433F93F35FFC /* TVArchiveMerger.swift in Sources */,
 				DDEA2E14BB2D7CB617D6CEFA /* ArtworkFetcher.swift in Sources */,
 				DDD8A07C633C7214EA9F2F30 /* DuplicateAndRetentionEngine.swift in Sources */,
 				277016353211C84522E143BE /* ExecutionEngine.swift in Sources */,
@@ -472,8 +476,8 @@
 		653A93A4C015A182A1028E8C = { isa = PBXTargetDependency; target = 10943DF7A51E112A319082B6; targetProxy = 7B32BE1D703654D91D0D21CC; };
 		F5E7AF555BF2CF4951F094E8 = { isa = XCBuildConfiguration; buildSettings = { IPHONEOS_DEPLOYMENT_TARGET = 17.0; SDKROOT = iphoneos; SWIFT_VERSION = 5.10; TARGETED_DEVICE_FAMILY = "1,2"; }; name = Debug; };
 		76BCA9EB975B76ACF518E7F1 = { isa = XCBuildConfiguration; buildSettings = { IPHONEOS_DEPLOYMENT_TARGET = 17.0; SDKROOT = iphoneos; SWIFT_VERSION = 5.10; TARGETED_DEVICE_FAMILY = "1,2"; }; name = Release; };
-		FE0F73E16A7E5369EE3ECAA4 = { isa = XCBuildConfiguration; buildSettings = { ENABLE_TESTABILITY = YES; ASSETCATALOG_COMPILER_ACCENT_COLOR_NAME = AccentColor; ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; CURRENT_PROJECT_VERSION = 101; INFOPLIST_FILE = Resources/Info.plist; MARKETING_VERSION = 0.5.82; PRODUCT_BUNDLE_IDENTIFIER = com.tamu.mediamindai; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_EMIT_LOC_STRINGS = YES; }; name = Debug; };
-		343C3DA4C2CBCD36A2789842 = { isa = XCBuildConfiguration; buildSettings = { ASSETCATALOG_COMPILER_ACCENT_COLOR_NAME = AccentColor; ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; CURRENT_PROJECT_VERSION = 101; INFOPLIST_FILE = Resources/Info.plist; MARKETING_VERSION = 0.5.82; PRODUCT_BUNDLE_IDENTIFIER = com.tamu.mediamindai; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_EMIT_LOC_STRINGS = YES; }; name = Release; };
+		FE0F73E16A7E5369EE3ECAA4 = { isa = XCBuildConfiguration; buildSettings = { ENABLE_TESTABILITY = YES; ASSETCATALOG_COMPILER_ACCENT_COLOR_NAME = AccentColor; ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; CURRENT_PROJECT_VERSION = 106; INFOPLIST_FILE = Resources/Info.plist; MARKETING_VERSION = 0.5.87; PRODUCT_BUNDLE_IDENTIFIER = com.tamu.mediamindai; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_EMIT_LOC_STRINGS = YES; }; name = Debug; };
+		343C3DA4C2CBCD36A2789842 = { isa = XCBuildConfiguration; buildSettings = { ASSETCATALOG_COMPILER_ACCENT_COLOR_NAME = AccentColor; ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; CURRENT_PROJECT_VERSION = 106; INFOPLIST_FILE = Resources/Info.plist; MARKETING_VERSION = 0.5.87; PRODUCT_BUNDLE_IDENTIFIER = com.tamu.mediamindai; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_EMIT_LOC_STRINGS = YES; }; name = Release; };
 		434216359093E46B4F3DED16 = { isa = XCBuildConfiguration; buildSettings = { BUNDLE_LOADER = "$(TEST_HOST)"; GENERATE_INFOPLIST_FILE = YES; PRODUCT_BUNDLE_IDENTIFIER = com.tamu.mediamindai.tests; PRODUCT_NAME = "$(TARGET_NAME)"; TEST_HOST = "$(BUILT_PRODUCTS_DIR)/MediaMindAI.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/MediaMindAI"; }; name = Debug; };
 		5953C32D0AB8545ACBECC7A8 = { isa = XCBuildConfiguration; buildSettings = { BUNDLE_LOADER = "$(TEST_HOST)"; GENERATE_INFOPLIST_FILE = YES; PRODUCT_BUNDLE_IDENTIFIER = com.tamu.mediamindai.tests; PRODUCT_NAME = "$(TARGET_NAME)"; TEST_HOST = "$(BUILT_PRODUCTS_DIR)/MediaMindAI.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/MediaMindAI"; }; name = Release; };
 		14106D35A17AD4574F55E1ED = { isa = XCConfigurationList; buildConfigurations = (F5E7AF555BF2CF4951F094E8, 76BCA9EB975B76ACF518E7F1); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };

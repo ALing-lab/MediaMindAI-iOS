@@ -701,17 +701,41 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
         XCTAssertTrue(AppSettings(defaults: defaults).episodeVersionGrouping)
     }
 
-    func testInteractionHapticsAreOptInAndPersistAcrossLaunches() throws {
+    func testReduceMotionDefaultsOffAndPersistsAcrossLaunches() throws {
         let suite = "interaction-haptics-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = AppSettings(defaults: defaults)
+        XCTAssertFalse(settings.reduceMotionEnabled)
+        XCTAssertTrue(settings.hapticsEnabled)
+        settings.reduceMotionEnabled = true
         XCTAssertFalse(settings.hapticsEnabled)
-        settings.hapticsEnabled = true
+        XCTAssertEqual(defaults.object(forKey: "interaction_haptics_enabled") as? Bool, false)
         let reopened = AppSettings(defaults: defaults)
+        XCTAssertTrue(reopened.reduceMotionEnabled)
+        reopened.reduceMotionEnabled = false
         XCTAssertTrue(reopened.hapticsEnabled)
-        reopened.hapticsEnabled = false
-        XCTAssertFalse(AppSettings(defaults: defaults).hapticsEnabled)
+        XCTAssertEqual(defaults.object(forKey: "interaction_haptics_enabled") as? Bool, true)
+        XCTAssertFalse(AppSettings(defaults: defaults).reduceMotionEnabled)
+    }
+
+    func testReduceMotionInvertsLegacyHapticsWithoutChangingTheme() throws {
+        let suite = "interaction-upgrade-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for previous in [true, false] {
+            defaults.set(previous, forKey: "interaction_haptics_enabled")
+            defaults.set(AppThemeMode.dark.rawValue, forKey: "app_theme_mode")
+            let settings = AppSettings(defaults: defaults)
+            XCTAssertEqual(settings.reduceMotionEnabled, !previous)
+            XCTAssertEqual(settings.hapticsEnabled, previous)
+            XCTAssertEqual(settings.themeMode, .dark)
+            settings.reduceMotionEnabled.toggle()
+            XCTAssertEqual(settings.hapticsEnabled, !previous)
+            XCTAssertEqual(AppSettings(defaults: defaults).themeMode, .dark)
+            settings.themeMode = .light
+            XCTAssertEqual(AppSettings(defaults: defaults).reduceMotionEnabled, previous)
+        }
     }
 
     func testSettingsObservationAndConcurrentAccess() throws {
@@ -987,7 +1011,7 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
         XCTAssertGreaterThan(UpdateChecker.compare("0.6.0", "0.5.78"), 0)
         XCTAssertEqual(UpdateChecker.compare("0.5.78-beta1", "0.5.78"), 0)
         XCTAssertTrue(UpdateChecker.isNewer("v0.5.79", than: "0.5.78"))
-        XCTAssertTrue(UpdateChecker.isNewer("v0.5.82", than: "0.5.81"))
+        XCTAssertTrue(UpdateChecker.isNewer("v0.5.87", than: "0.5.86"))
         XCTAssertFalse(UpdateChecker.isNewer("v0.5.78", than: "0.5.78"))
 
         let json = """

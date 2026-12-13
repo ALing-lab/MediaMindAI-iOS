@@ -92,9 +92,20 @@ public enum PlanSelection {
     public static func set(plan: ScrapePlan, ids: [String], on: Bool) -> ScrapePlan {
         var target = Set(ids)
         let byId = Dictionary(plan.actions.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        let linked = Dictionary(grouping: plan.actions.filter { $0.archiveVideoId != nil }, by: { $0.archiveVideoId! })
         var prevSize = -1
         while target.count != prevSize {
             prevSize = target.count
+            // 补集时不允许把字幕或 NFO 留在已取消的视频目标下。
+            for id in Array(target) {
+                guard let action = byId[id], let video = action.archiveVideoId,
+                      let related = linked[video] else { continue }
+                if action.kind == "file" && action.op == "move" {
+                    target.formUnion(related.filter { !on || $0.op != "artwork" }.map(\.id))
+                } else if on && (action.op == "move" || action.op == "artwork") {
+                    target.formUnion(related.filter { $0.kind == "file" && $0.op == "move" }.map(\.id))
+                }
+            }
             if on {
                 for id in Array(target) {
                     guard let a = byId[id] else { continue }
@@ -145,11 +156,29 @@ public enum PlanSelection {
         return out
     }
 
-    private static func selectingReferencedCategories(in actions: [PlanAction]) -> [PlanAction] {
+    /// 单季移动依赖作品目录，作品目录再依赖分类。仅从实际使用目录的操作向上展开。
+    fileprivate static func directoryRefs(from consumers: [PlanAction], in actions: [PlanAction]) -> Set<String> {
+        let parents = Dictionary(actions.compactMap { action -> (String, String)? in
+            guard action.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir, let ref = action.destRef else { return nil }
+            return (action.id, ref)
+        }, uniquingKeysWith: { first, _ in first })
+        var refs = Set(consumers.compactMap(\.destRef))
+        var pending = Array(refs)
+        while let id = pending.popLast() {
+            if let parent = parents[id], refs.insert(parent).inserted { pending.append(parent) }
+        }
+        return refs
+    }
+
+    static func selectingReferencedCategories(in actions: [PlanAction], reserved: Set<String> = []) -> [PlanAction] {
         guard actions.contains(where: { $0.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir }) else { return actions }
-        let activeRefs = Set(actions.filter { $0.selected && ($0.op == "move" || $0.op == "mkdir") }.compactMap(\.destRef))
+        let activeRefs = directoryRefs(from: actions.filter {
+            $0.selected && ($0.op == "move" || $0.op == "mkdir") &&
+                ($0.kind != AdaptiveDirectoryPlanner.kindCategoryMkdir || reserved.contains($0.id))
+        }, in: actions)
         return actions.map { action in
-            guard action.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir && executable(action) else { return action }
+            guard action.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir && executable(action)
+                && !reserved.contains(action.id) else { return action }
             var copy = action
             copy.selected = activeRefs.contains(action.id)
             return copy
@@ -248,12 +277,13 @@ extension ScrapePlan {
                 && ExecutionEngine.execOps.contains($0.op) && $0.op != "rename"
         }
         let disabled = Set(restricted.map(\.id))
-        let affectedCategories = Set(restricted.compactMap(\.destRef))
+        let affectedCategories = PlanSelection.directoryRefs(from: restricted, in: copy.actions)
         let remaining = copy.actions.filter {
             !$0.done && $0.enabled && $0.blocked == nil && !disabled.contains($0.id)
+                && ($0.kind != AdaptiveDirectoryPlanner.kindCategoryMkdir || reserved.contains($0.id))
         }
-        let remainingRefs = Set(remaining.compactMap(\.destRef))
-        let selectedRefs = Set(remaining.filter(\.selected).compactMap(\.destRef))
+        let remainingRefs = PlanSelection.directoryRefs(from: remaining, in: copy.actions)
+        let selectedRefs = PlanSelection.directoryRefs(from: remaining.filter(\.selected), in: copy.actions)
 
         var saved: [String: UnsubmittedActionSelection] = [:]
         for index in copy.actions.indices {

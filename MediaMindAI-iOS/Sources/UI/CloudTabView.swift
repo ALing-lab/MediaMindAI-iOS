@@ -938,9 +938,16 @@ private struct CloudDirectoryBrowserView: View {
                     archiveShortcut
                 }
             }
-                .padding(.leading, DirectoryRowLayout.iconAxis - DirectoryRowLayout.archiveIconWidth / 2)
-                .padding(.trailing, DirectoryRowLayout.iconAxis - 22)
-                .padding(.vertical, 4)
+            .padding(.horizontal, DirectoryRowLayout.sideInset)
+            .padding(.vertical, 4)
+
+            // Keep the boundary pinned below the archive shortcut, including during folder changes.
+            Rectangle()
+                .fill(colorScheme == .dark ? Color.white : Color.black)
+                .frame(height: 1)
+                .padding(.horizontal, DirectoryRowLayout.sideInset)
+                .accessibilityHidden(true)
+                .allowsHitTesting(false)
             if pathStack.count > 1 {
                 breadcrumbs
             }
@@ -1098,7 +1105,7 @@ private struct CloudDirectoryBrowserView: View {
                 }
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, DirectoryRowLayout.sideInset)
     }
 
     private static func visibleFoldersAndFiles(_ entries: [CloudEntry], hiding id: String?) -> [CloudEntry] {
@@ -1153,7 +1160,8 @@ private struct CloudDirectoryBrowserView: View {
                     refreshMarker(Group {
                         if entry.isDir { folderRow(entry) } else { entryLabel(entry) }
                     }, first: entry.id == visibleEntries.first?.id)
-                    .modifier(DirectoryRowLayout(isSelected: entry.isDir && selectedIds.contains(entry.fileId)))
+                    .modifier(DirectoryRowLayout(isSelected: entry.isDir && selectedIds.contains(entry.fileId),
+                                                 showsDivider: entry.id != visibleEntries.last?.id))
                 }
             }
         }
@@ -1164,30 +1172,35 @@ private struct CloudDirectoryBrowserView: View {
     }
 
     private struct DirectoryRowLayout: ViewModifier {
-        // 使用页面自身的安全区边缘定位，导航转场不会改变列间距。
-        static let iconAxis: CGFloat = 42
+        static let sideInset: CGFloat = 18
+        static let columnWidth: CGFloat = 48
+        static let iconToTextSpacing: CGFloat = 10
         let isSelected: Bool
+        let showsDivider: Bool
         @Environment(\.colorScheme) private var colorScheme
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
-        static let archiveIconWidth: CGFloat = 48
-        static let iconToTextSpacing: CGFloat = 10
+        @Environment(\.displayScale) private var displayScale
 
         func body(content: Content) -> some View {
-            let iconTrailingEdge = Self.iconAxis + Self.archiveIconWidth / 2
             content
-                .listRowInsets(EdgeInsets(top: 0, leading: iconTrailingEdge - DirectoryFolderIcon.width,
-                                          bottom: 0, trailing: Self.iconAxis - 22))
+                .listRowInsets(EdgeInsets(top: 0, leading: Self.sideInset, bottom: 0, trailing: Self.sideInset))
+                .listRowSeparator(.hidden)
                 .listRowBackground(
                     Color(uiColor: .systemBackground).overlay {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.055))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2)
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.065))
+                            .padding(.vertical, 3)
                             .opacity(isSelected ? 1 : 0)
                             .animation(reduceMotion ? nil : .smooth(duration: 0.18), value: isSelected)
+                            .overlay(alignment: .bottom) {
+                                if showsDivider {
+                                    Rectangle().fill(Color(uiColor: .separator))
+                                        .frame(height: 1 / max(1, displayScale))
+                                }
+                            }
+                            .padding(.horizontal, Self.sideInset)
                     }
                 )
-                .listRowSeparatorTint(Color(uiColor: .separator).opacity(0.55))
         }
     }
 
@@ -1287,7 +1300,7 @@ private struct CloudDirectoryBrowserView: View {
 
     private func archiveLabel(text: String, title: String) -> some View {
         HStack(spacing: DirectoryRowLayout.iconToTextSpacing) {
-            ArchiveFolderIcon(isOpen: usableArchiveTarget != nil, width: DirectoryRowLayout.archiveIconWidth)
+            ArchiveFolderIcon(isOpen: usableArchiveTarget != nil, width: DirectoryRowLayout.columnWidth)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(.caption2.weight(.medium))
@@ -1345,7 +1358,7 @@ private struct CloudDirectoryBrowserView: View {
                     Image(systemName: "ellipsis")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 44, height: 44)
+                        .frame(width: DirectoryRowLayout.columnWidth, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1412,7 +1425,7 @@ private struct CloudDirectoryBrowserView: View {
                     }
                 }
                 .frame(width: 18, height: 18)
-                .frame(width: 44, height: 44)
+                .frame(width: DirectoryRowLayout.columnWidth, height: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
@@ -1428,11 +1441,12 @@ private struct CloudDirectoryBrowserView: View {
         HStack(spacing: DirectoryRowLayout.iconToTextSpacing) {
             if entry.isDir {
                 DirectoryFolderIcon()
+                    .frame(width: DirectoryRowLayout.columnWidth)
             } else {
                 Image(systemName: MediaParser.isVideo(entry.fileName) ? "film" : "doc")
                     .font(.system(size: 16))
                     .foregroundStyle(Color(uiColor: .secondaryLabel))
-                    .frame(width: DirectoryFolderIcon.width)
+                    .frame(width: DirectoryRowLayout.columnWidth)
                     .accessibilityHidden(true)
             }
             VStack(alignment: .leading, spacing: 2) {

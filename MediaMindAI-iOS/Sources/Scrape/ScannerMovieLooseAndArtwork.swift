@@ -546,7 +546,7 @@ public enum ScannerMovieLooseAndArtwork {
         groups.append(PlanGroup(
             id: gid, kind: "tv", tmdbId: show.id, title: show.title, year: show.year, posterPath: show.posterPath,
             folderId: folder.fileId, folderName: folder.fileName, folderNewName: nil,
-            rating: show.rating, confidence: "中", note: "季文件夹（不改名）", warn: nil, actionIds: ids, genreIds: show.genreIds ?? []
+            rating: show.rating, confidence: "中", note: "独立季目录", warn: nil, actionIds: ids, genreIds: show.genreIds ?? []
         ))
         return videos.count
     }

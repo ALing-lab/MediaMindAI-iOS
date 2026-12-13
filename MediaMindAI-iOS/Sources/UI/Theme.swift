@@ -185,6 +185,8 @@ final class NativeSegmentPan: NSObject, UIGestureRecognizerDelegate {
     private weak var control: UISegmentedControl?
     private let pan = UIPanGestureRecognizer()
     private var grabOffset: CGFloat = 0
+    private var startX: CGFloat = 0
+    private var originIndex = 0
     private var generation = 0
     private var receivedNativeSelection = false
     private(set) var active = false
@@ -225,6 +227,10 @@ final class NativeSegmentPan: NSObject, UIGestureRecognizerDelegate {
         }
         // Capture the full touch, including a UIKit action sent before the pan begins.
         receivedNativeSelection = false
+        if let control {
+            startX = touch.location(in: control).x
+            originIndex = modelIndex
+        }
         return true
     }
 
@@ -255,7 +261,7 @@ final class NativeSegmentPan: NSObject, UIGestureRecognizerDelegate {
         let index = (rtl ? control.bounds.width - point.x : point.x) * units - 0.5
         if pan.state == .began {
             active = true
-            let travel = pan.translation(in: control).x * units * (rtl ? -1 : 1)
+            let travel = (point.x - startX) * units * (rtl ? -1 : 1)
             let offset = (preview?.position ?? CGFloat(modelIndex)) - (index - travel)
             grabOffset = abs(offset) <= 0.5 ? offset : 0
         }
@@ -264,8 +270,9 @@ final class NativeSegmentPan: NSObject, UIGestureRecognizerDelegate {
         case .began, .changed:
             preview?.move(position)
         case .ended, .cancelled:
-            let target = Int(PageTrackGeometry.index(at: point.x, width: control.bounds.width,
-                                                     count: control.numberOfSegments, rightToLeft: rtl).rounded())
+            let target = SwipeLanding.segment(position: position, origin: originIndex,
+                                               count: control.numberOfSegments, cell: 1 / units,
+                                               speed: pan.velocity(in: control).x * (rtl ? -1 : 1))
             let releasedInside = pan.state == .ended && control.bounds.contains(point)
             let ending = generation
             // UIKit can send valueChanged after the pan's ended action in the same event.
@@ -274,7 +281,7 @@ final class NativeSegmentPan: NSObject, UIGestureRecognizerDelegate {
                 self.active = false
                 guard control.window != nil, AppSettings.shared.hapticsEnabled else { return }
                 if releasedInside, control.isEnabled, !self.receivedNativeSelection,
-                   target < control.numberOfSegments {
+                   target >= 0, target < control.numberOfSegments {
                     if control.selectedSegmentIndex != target { control.selectedSegmentIndex = target }
                     if self.modelIndex != target { control.sendActions(for: .valueChanged) }
                 }
@@ -291,7 +298,6 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
     let label: String
     @Binding var selection: Value
     let values: [Value]
-    var supportsNativeDrag = false
     var dragPreview: NativeSegmentPan.Preview? = nil
     let title: (Value) -> String
 
@@ -317,9 +323,7 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
 
     func makeUIView(context: Context) -> UISegmentedControl {
         let control = UISegmentedControl(items: values.map(title))
-        if supportsNativeDrag || dragPreview != nil {
-            context.coordinator.pan = NativeSegmentPan(control: control, preview: dragPreview)
-        }
+        context.coordinator.pan = NativeSegmentPan(control: control, preview: dragPreview)
         control.addAction(UIAction { [weak control, coordinator = context.coordinator] _ in
             guard let control else { return }
             coordinator.selected(control.selectedSegmentIndex)
@@ -368,41 +372,85 @@ struct SettingSegments<Value: Hashable>: View {
     let label: String
     @Binding var selection: Value
     let values: [Value]
-    let supportsNativeDrag: Bool
     let title: (Value) -> String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var motion = PageMotion()
+    @State private var release = MediaPageMovement()
 
-    init(_ label: String, selection: Binding<Value>, values: [Value], supportsNativeDrag: Bool = false,
+    init(_ label: String, selection: Binding<Value>, values: [Value],
          title: @escaping (Value) -> String) {
         self.label = label
         _selection = selection
         self.values = values
-        self.supportsNativeDrag = supportsNativeDrag
         self.title = title
     }
 
     var body: some View {
         if AppSettings.shared.hapticsEnabled {
-            NativeSegments(label: label, selection: $selection, values: values, supportsNativeDrag: supportsNativeDrag, title: title)
+            NativeSegments(label: label, selection: $selection, values: values, title: title)
         } else {
             MotionSegments(pages: values, selection: $selection, motion: motion, title: title)
                 .accessibilityLabel(label)
                 .onReceive(motion.commands) { command in
                     switch command {
-                    case .scrub: break // The track already follows the finger.
+                    case .scrub(let position):
+                        release.reset()
+                        motion.releaseIndex = position
                     case .snap(let index):
+                        if let displayed = motion.releaseIndex, values.indices.contains(index) {
+                            selection = values[index]
+                            release.settle(from: displayed, to: CGFloat(index), animated: !reduceMotion,
+                                           onFrame: { motion.releaseIndex = $0 }) {
+                                motion.releaseIndex = nil
+                            }
+                            return
+                        }
                         withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) {
                             motion.index = nil
                             if values.indices.contains(index) { selection = values[index] }
                         }
                     }
                 }
+                .onDisappear {
+                    release.reset()
+                    motion.releaseIndex = nil
+                    motion.fingerIndex = nil
+                }
         }
     }
 }
 
+/// Distances are measured in points, in the logical direction of increasing page numbers.
+enum SwipeLanding {
+    static func segment(position: CGFloat, origin: Int, count: Int, cell: CGFloat, speed: CGFloat = 0) -> Int {
+        guard count > 1, cell > 0 else { return origin }
+        let delta = position - CGFloat(origin)
+        let distance = abs(delta) * cell
+        let threshold = min(40, cell * 0.24)
+        let flick = abs(speed) >= 350 && delta * speed > 0 && distance >= 14
+        guard distance >= threshold || flick else { return origin }
+        // Lower only the first crossing. A long drag still lands on the indicated segment.
+        let step = max(1, Int(abs(delta).rounded()))
+        return min(count - 1, max(0, origin + (delta < 0 ? -step : step)))
+    }
+
+    static func page(start: CGFloat, travel: CGFloat, width: CGFloat, speed: CGFloat) -> Int {
+        let resting = start >= 0.5 ? 1 : 0
+        guard width > 0 else { return resting }
+        let threshold = min(56, width * 0.16)
+        let flick = abs(speed) >= 350 && travel * speed > 0 && abs(travel) >= 18
+        if abs(travel) >= threshold || flick { return travel > 0 ? 1 : 0 }
+        return start + travel / width >= 0.5 ? 1 : 0
+    }
+}
+
 enum PageTrackGeometry {
+    static func hitsThumb(at x: CGFloat, position: CGFloat, width: CGFloat, count: Int, rightToLeft: Bool) -> Bool {
+        guard count > 1, width > 0 else { return false }
+        let middle = center(for: position, width: width, count: count, rightToLeft: rightToLeft)
+        return abs(x - middle) < width / (2 * CGFloat(count))
+    }
+
     static func index(at x: CGFloat, width: CGFloat, count: Int, rightToLeft: Bool) -> CGFloat {
         guard width > 0, count > 1 else { return 0 }
         let fraction = rightToLeft ? 1 - x / width : x / width
@@ -472,11 +520,13 @@ final class PageMotion {
     var index: CGFloat?
     var fingerIndex: CGFloat?
     var pressedIndex: Int?
-    let interpolatesRelease: Bool
+    let usesOuterPan: Bool
     var releaseIndex: CGFloat?
     var indicatorIndex: CGFloat? { fingerIndex ?? releaseIndex ?? index }
 
-    init(interpolatesRelease: Bool = false) { self.interpolatesRelease = interpolatesRelease }
+    init(usesOuterPan: Bool = false) {
+        self.usesOuterPan = usesOuterPan
+    }
     enum Command { case scrub(CGFloat), snap(Int) }
     let commands = PassthroughSubject<Command, Never>()
 }
@@ -486,7 +536,8 @@ final class PageMotion {
 struct QuietTrackInput: UIViewRepresentable {
     let count: Int
     var scrollable = false
-    var thumbPosition: (() -> CGFloat)? = nil
+    let thumbPosition: () -> CGFloat
+    let shortDragOrigin: Int
     let press: (Int?) -> Void
     let tap: (Int) -> Void
     let move: (CGFloat) -> Void
@@ -499,6 +550,7 @@ struct QuietTrackInput: UIViewRepresentable {
     final class Surface: UIView, UIGestureRecognizerDelegate {
         var input: QuietTrackInput
         private let pan = UIPanGestureRecognizer()
+        private var touchStart: CGFloat = 0
         private var holdOrigin = CGPoint.zero
         private var isScrubbingHold = false
         private var grabOffset: CGFloat = 0
@@ -531,7 +583,8 @@ struct QuietTrackInput: UIViewRepresentable {
 
         private func captureThumb(at x: CGFloat) {
             grabOffset = 0
-            guard let position = input.thumbPosition?(), bounds.width > 0 else { return }
+            guard bounds.width > 0 else { return }
+            let position = input.thumbPosition()
             let cellWidth = bounds.width / CGFloat(input.count)
             let logicalX = effectiveUserInterfaceLayoutDirection == .rightToLeft ? bounds.width - x : x
             let offset = position - (logicalX / cellWidth - 0.5)
@@ -544,6 +597,21 @@ struct QuietTrackInput: UIViewRepresentable {
             let rtl = effectiveUserInterfaceLayoutDirection == .rightToLeft
             let x = gesture.location(in: self).x + grabOffset * cellWidth * (rtl ? -1 : 1)
             return PageTrackGeometry.index(at: x, width: bounds.width, count: input.count, rightToLeft: rtl)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            if gestureRecognizer === pan { touchStart = touch.location(in: self).x }
+            return true
+        }
+
+        private func release(_ gesture: UIGestureRecognizer) {
+            let position = dragIndex(gesture)
+            let origin = input.shortDragOrigin
+            let vx = (gesture as? UIPanGestureRecognizer)?.velocity(in: self).x ?? 0
+            let speed = effectiveUserInterfaceLayoutDirection == .rightToLeft ? -vx : vx
+            let target = SwipeLanding.segment(position: position, origin: origin, count: input.count,
+                                              cell: bounds.width / CGFloat(input.count), speed: speed)
+            input.end(CGFloat(target))
         }
 
         @objc private func tapped(_ gesture: UITapGestureRecognizer) {
@@ -577,7 +645,7 @@ struct QuietTrackInput: UIViewRepresentable {
             case .ended:
                 input.press(nil)
                 if isScrubbingHold {
-                    input.end(dragIndex(gesture))
+                    release(gesture)
                 } else if let target = pressedIndex(at: gesture) {
                     input.tap(target)
                 }
@@ -593,10 +661,10 @@ struct QuietTrackInput: UIViewRepresentable {
         @objc private func track(_ gesture: UIPanGestureRecognizer) {
             switch gesture.state {
             case .began:
-                captureThumb(at: gesture.location(in: self).x - gesture.translation(in: self).x)
+                captureThumb(at: touchStart)
                 input.move(dragIndex(gesture))
             case .changed: input.move(dragIndex(gesture))
-            case .ended: input.end(dragIndex(gesture))
+            case .ended: release(gesture)
             case .cancelled: input.cancel()
             default: break
             }
@@ -605,7 +673,11 @@ struct QuietTrackInput: UIViewRepresentable {
         override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
             guard gesture === pan else { return true }
             let velocity = pan.velocity(in: self)
-            return !input.scrollable && abs(velocity.x) > abs(velocity.y)
+            guard abs(velocity.x) > abs(velocity.y) else { return false }
+            // On long season strips leave the unselected labels free for scrolling.
+            return !input.scrollable || PageTrackGeometry.hitsThumb(
+                at: touchStart, position: input.thumbPosition(), width: bounds.width, count: input.count,
+                rightToLeft: effectiveUserInterfaceLayoutDirection == .rightToLeft)
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
@@ -620,12 +692,6 @@ struct QuietTrackInput: UIViewRepresentable {
 struct PageTrackDrag: ViewModifier {
     let motion: PageMotion
     let count: Int
-    @Environment(\.layoutDirection) private var direction
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var trackSpace
-    @State private var width: CGFloat = 0
-    @GestureState private var dragging = false
-
     let scrollable: Bool
     let selectedIndex: Int
     let tap: (Int) -> Void
@@ -639,10 +705,11 @@ struct PageTrackDrag: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        if !AppSettings.shared.hapticsEnabled && count > 1 {
+        if count > 1 {
             content.overlay {
                 QuietTrackInput(count: count, scrollable: scrollable,
-                                thumbPosition: motion.interpolatesRelease ? { motion.indicatorIndex ?? CGFloat(selectedIndex) } : nil,
+                                thumbPosition: { motion.indicatorIndex ?? CGFloat(selectedIndex) },
+                                shortDragOrigin: selectedIndex,
                                 press: { motion.pressedIndex = $0 },
                                 tap: tap, move: scrub, end: finish,
                                 cancel: { finish(at: CGFloat(selectedIndex)) })
@@ -653,32 +720,8 @@ struct PageTrackDrag: ViewModifier {
                 finish(at: CGFloat(selectedIndex))
             }
         } else {
-            normalTrack(content)
+            content
         }
-    }
-
-    private func normalTrack(_ content: Content) -> some View {
-        content
-            .coordinateSpace(name: trackSpace)
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
-            .simultaneousGesture(DragGesture(minimumDistance: 4, coordinateSpace: .named(trackSpace))
-                .updating($dragging) { _, state, _ in state = true }
-                .onChanged { drag in
-                    guard width > 0, count > 1 else { return }
-                    // Decide the axis at the start; slowing down or reversing cannot interrupt tracking.
-                    if motion.fingerIndex == nil && abs(drag.translation.width) <= abs(drag.translation.height) { return }
-                    scrub(index(at: drag.location.x))
-                }
-                .onEnded { drag in finish(at: index(at: drag.location.x)) },
-                including: count > 1 && !scrollable ? .all : .subviews)
-            .onChange(of: dragging) { _, active in
-                if !active, let last = motion.fingerIndex { finish(at: last) }
-            }
-            .onDisappear { if let last = motion.fingerIndex { finish(at: last) } }
-    }
-
-    private func index(at x: CGFloat) -> CGFloat {
-        PageTrackGeometry.index(at: x, width: width, count: count, rightToLeft: direction == .rightToLeft)
     }
 
     private func scrub(_ index: CGFloat) {
@@ -693,15 +736,8 @@ struct PageTrackDrag: ViewModifier {
 
     private func finish(at index: CGFloat) {
         guard motion.fingerIndex != nil else { return }
-        if motion.interpolatesRelease {
-            motion.fingerIndex = nil
-            motion.commands.send(.snap(Int(index.rounded())))
-            return
-        }
-        withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) {
-            motion.fingerIndex = nil
-            motion.commands.send(.snap(Int(index.rounded())))
-        }
+        motion.fingerIndex = nil
+        motion.commands.send(.snap(Int(index.rounded())))
     }
 }
 
@@ -1014,7 +1050,7 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
                                 return min(CGFloat(pages.count - 1), max(0, offset / rect.width))
                             } action: { index in
                                 guard let index, motion.releaseIndex == nil else { return }
-                                if motion.interpolatesRelease, let fraction = scrollDriver.displayedFraction {
+                                if let fraction = scrollDriver.displayedFraction {
                                     motion.index = (direction == .rightToLeft ? 1 - fraction : fraction) * CGFloat(pages.count - 1)
                                 } else {
                                     motion.index = index
@@ -1041,7 +1077,7 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
                 }
                 .scrollTargetLayout()
                 .background {
-                    PageScrollMarker(driver: scrollDriver, usesOuterPan: motion.interpolatesRelease)
+                    PageScrollMarker(driver: scrollDriver, usesOuterPan: motion.usesOuterPan)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
@@ -1067,8 +1103,11 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
                 }
             }
             .simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { drag in
-                if abs(drag.translation.width) > abs(drag.translation.height) { requestedPage = nil }
-            }, including: motion.interpolatesRelease ? .subviews : .all)
+                if abs(drag.translation.width) > abs(drag.translation.height) {
+                    endInteractiveMove()
+                    requestedPage = nil
+                }
+            }, including: motion.usesOuterPan ? .subviews : .all)
             .frame(height: pagerHeight, alignment: .top)
             .onDisappear { endInteractiveMove() }
             .onReceive(motion.commands) { command in
@@ -1077,7 +1116,7 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
                     guard pages.count > 1 else { return }
                     scrubbing = true
                     requestedPage = nil
-                    if motion.interpolatesRelease, scrollDriver.displayedFraction != nil {
+                    if scrollDriver.displayedFraction != nil {
                         scrollDriver.release.reset()
                         moveDuringDrag(index)
                         return

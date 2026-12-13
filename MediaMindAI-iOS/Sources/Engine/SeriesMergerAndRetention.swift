@@ -19,7 +19,8 @@ public enum SeriesMerger {
         var out = plan
 
         // 1. 跨目录同剧多季归并：自动提级 Season XX 子目录 / 重定向缺失季 mkdir 至主剧集目录，避免多套一层外层目录
-        let tvGroups = doTv ? out.groups.filter { $0.kind == "tv" && $0.tmdbId != nil } : []
+        // 独立季不能充当作品父目录。归档时各季共享同一个作品目录。
+        let tvGroups = doTv ? out.groups.filter { $0.kind == "tv" && $0.tmdbId != nil && $0.standaloneSeason == nil } : []
         let byShow = Dictionary(grouping: tvGroups) { $0.tmdbId ?? -1 }.filter { $0.key > 0 && $0.value.count >= 2 }
         for (showId, list) in byShow {
             let primary = list[0]
@@ -213,7 +214,7 @@ public enum SeriesMerger {
         var extraFlags: [String] = []
 
         // 1. 同一 TMDB 剧集（即使分散在不同目录）统一合并到主作品卡
-        let tvGroups = mergeTv ? plan.groups.filter { $0.kind == "tv" && ($0.tmdbId ?? 0) > 0 } : []
+        let tvGroups = mergeTv ? plan.groups.filter { $0.kind == "tv" && ($0.tmdbId ?? 0) > 0 && $0.standaloneSeason == nil } : []
         let byShow = Dictionary(grouping: tvGroups) { $0.tmdbId ?? -1 }
         for (_, bucket) in byShow where bucket.count >= 2 {
             let primary = bucket[0]

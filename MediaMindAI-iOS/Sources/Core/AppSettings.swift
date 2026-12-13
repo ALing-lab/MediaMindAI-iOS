@@ -80,7 +80,7 @@ public final class AppSettings: @unchecked Sendable {
         }
     }
 
-    @ObservationIgnored private var storedHapticsEnabled = false
+    @ObservationIgnored private var storedHapticsEnabled: Bool
     public var hapticsEnabled: Bool {
         get { read(\.hapticsEnabled) { storedHapticsEnabled } }
         set {
@@ -89,6 +89,12 @@ public final class AppSettings: @unchecked Sendable {
                 defaults.set(newValue, forKey: "interaction_haptics_enabled")
             }
         }
+    }
+
+    // 沿用原触感偏好，反向显示和写入，不另存第二个开关。
+    var reduceMotionEnabled: Bool {
+        get { !hapticsEnabled }
+        set { hapticsEnabled = !newValue }
     }
 
     @ObservationIgnored private var storedEpisodeVersionGrouping = true
@@ -464,7 +470,7 @@ public final class AppSettings: @unchecked Sendable {
         self.defaults = defaults
         self.stored_themeMode = AppThemeMode(rawValue: defaults.string(forKey: "app_theme_mode") ?? "") ?? .system
         self.storedEpisodeVersionGrouping = defaults.object(forKey: "preview_episode_version_grouping") as? Bool ?? true
-        self.storedHapticsEnabled = defaults.bool(forKey: "interaction_haptics_enabled")
+        self.storedHapticsEnabled = defaults.object(forKey: "interaction_haptics_enabled") as? Bool ?? true
         self.stored_scanAutomatic = defaults.object(forKey: "scan_auto") as? Bool ?? true
         if let d = defaults.data(forKey: "global_default_policies_v2"),
            let p = try? JSONDecoder().decode(DefaultPolicies.self, from: d) {

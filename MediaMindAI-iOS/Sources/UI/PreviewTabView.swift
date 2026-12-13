@@ -1351,14 +1351,23 @@ private struct PreviewStatusCapsule: View {
         .frame(height: max(44, trackHeight))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("识别状态")
-        .modifier(PageTrackDrag(motion: motion, count: 2, selectedIndex: manualSelected ? 1 : 0) { onSelect($0 == 1) })
+        .modifier(PageTrackDrag(motion: motion, count: 2, selectedIndex: manualSelected ? 1 : 0) { select($0 == 1) })
+    }
+
+    private func select(_ manual: Bool) {
+        if motion.releaseIndex != nil {
+            motion.commands.send(.snap(manual ? 1 : 0))
+            return
+        }
+        guard manualSelected != manual else { return }
+        AppHaptics.segmentChanged()
+        onSelect(manual)
     }
 
     private func tabButton(manual: Bool, title: String, count: Int) -> some View {
         let selected = manualSelected == manual
         return Button {
-            if !selected { AppHaptics.segmentChanged() }
-            onSelect(manual)
+            select(manual)
         } label: {
             Text("\(title) (\(count))")
                 .lineLimit(1)
@@ -1419,12 +1428,18 @@ struct PlannedArchivePathsView: View {
     var body: some View {
         let destinations = LibraryDestination.verifiedPreviewDestinations(for: group, actions: actions, accountId: accountId,
                                                                           showManagedArchive: showManagedArchive)
+        let additions = actions.filter { $0.archiveVideoId != nil && $0.kind == "file" && $0.op == "move" && $0.selected && PlanSelection.executable($0) }.count
+        let skipped = actions.filter { $0.archiveVideoId != nil && $0.kind == "file" && $0.op == "skip" && $0.blocked != nil }.count
         if group.policyOverride?.renameOnly == true {
             Label("仅重命名，归档已停用", systemImage: "pencil")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         } else if !destinations.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
+                if showManagedArchive && (additions > 0 || skipped > 0) {
+                    Text("增量归档 · 补入 \(additions) 个视频 · 跳过 \(skipped) 个")
+                        .font(.caption.weight(.medium))
+                }
                 ForEach(destinations) { destination in
                     VStack(alignment: .leading, spacing: 2) {
                         Label {
@@ -1457,7 +1472,7 @@ struct PlannedArchivePathsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             } else if case .skipped(let reason) = group.archiveScanStatus {
-                Label(reason, systemImage: "folder")
+                Label(skipped > 0 ? "跳过 \(skipped) 个视频 · \(reason)" : reason, systemImage: "folder")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {

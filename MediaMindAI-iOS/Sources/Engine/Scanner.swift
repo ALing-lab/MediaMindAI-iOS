@@ -408,6 +408,7 @@ public enum Scanner {
         }
         plan = await DuplicateRetentionPlanner.apply(plan: plan, policies: global, drive: drive)
         plan = ManualConfirmation.applyGate(to: plan, standardSpec: false)
+        plan.actions = PlanSelection.selectingReferencedCategories(in: plan.actions)
         plan = applyingScanSwitches(to: plan, global: global)
         plan = EpisodeAssets.applyingPolicies(to: plan, global: global)
 
@@ -432,7 +433,7 @@ public enum Scanner {
                 disableIds.append(a.id)
             } else if a.op == "rename" && a.kind == "folder" && (!eff.organizeEnabled || !eff.renameFolders) {
                 disableIds.append(a.id)
-            } else if (!eff.organizeEnabled || !eff.seasonFolders) && a.season != nil && ((a.op == "mkdir" && a.kind == "folder") || (a.op == "rename" && a.kind == "folder") || (a.op == "move" && a.kind != "folder")) {
+            } else if (!eff.organizeEnabled || !eff.seasonFolders) && a.season != nil && a.archiveVideoId == nil && a.kind != AdaptiveDirectoryPlanner.kindAdaptiveMove && ((a.op == "mkdir" && a.kind == "folder") || (a.op == "rename" && a.kind == "folder") || (a.op == "move" && a.kind != "folder")) {
                 disableIds.append(a.id)
             } else if actionIds == nil && a.op == "artwork" && !eff.allowsArtwork(a) {
                 disableIds.append(a.id)
@@ -483,7 +484,6 @@ public enum Scanner {
 
         let archiveDrive = ScanSnapshotDrive(drive)
         var result = updated
-        var categoryRefs = Set([previousMove?.destRef].compactMap { $0 })
         for group in updated.groups where group.kind == "movie" || group.kind == "tv" || group.kind == "collection" {
             let sameFolder = replacedGroup?.folderId != nil && replacedGroup?.folderId == group.folderId
             // A file/season edit can leave a shared source folder with its original group.
@@ -499,21 +499,14 @@ public enum Scanner {
                 let action = result.actions[index]
                 let isMove = action.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove
                 let isFolder = action.op == "mkdir" && action.note?.hasPrefix("自适应目录：") == true
-                if (isMove || isFolder), let reference = action.destRef { categoryRefs.insert(reference) }
-                if workWasDeselected || (group.confirmRequired && (isMove || isFolder))
-                    || (sameFolder && isMove && previousMove?.selected == false) {
+                let seasonRename = action.op == "rename" && action.archiveTargetAccountId != nil
+                if workWasDeselected || (group.confirmRequired && (isMove || isFolder || seasonRename))
+                    || (sameFolder && (isMove || seasonRename) && previousMove?.selected == false) {
                     result.actions[index].selected = false
                 }
             }
         }
-        let needed = Set(result.actions.filter { $0.enabled && $0.selected && !$0.done }.compactMap(\.destRef))
-        for index in result.actions.indices {
-            let action = result.actions[index]
-            if action.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir && categoryRefs.contains(action.id)
-                && !action.done && !reserved.contains(action.id) {
-                result.actions[index].selected = needed.contains(action.id)
-            }
-        }
+        result.actions = PlanSelection.selectingReferencedCategories(in: result.actions, reserved: reserved)
         return result
     }
 
@@ -989,7 +982,8 @@ public enum ScanPlanUpdater {
                     }
                 }
                 let wholeDeselected = !oldActions.isEmpty && oldActions.allSatisfy { !$0.selected }
-                for oldMove in oldActions where oldMove.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove && !oldMove.selected {
+                for oldMove in oldActions where !oldMove.selected && (oldMove.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove
+                    || (oldMove.archiveVideoId != nil && oldMove.op == "move" && oldMove.kind == "file")) {
                     if let folderId = oldMove.fileId { deselectedArchiveFolders.insert(folderId) }
                 }
                 for index in plan.actions.indices {
@@ -1018,17 +1012,17 @@ public enum ScanPlanUpdater {
         let requireConfirmation = Set(plan.groups.filter(\.confirmRequired).map(\.id))
         for index in plan.actions.indices {
             let action = plan.actions[index]
-            let archiveDeselected = action.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove
+            let archiveDeselected = (action.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove
+                || (action.op == "rename" && action.archiveTargetAccountId != nil))
                 && (deselectedArchiveGroups.contains(action.groupId) || action.fileId.map { deselectedArchiveFolders.contains($0) } == true)
-            if unselected.contains(action.id) || requireConfirmation.contains(action.groupId) || archiveDeselected {
+            let incrementalDeselected = action.archiveVideoId.map {
+                deselectedArchiveGroups.contains(action.groupId) || deselectedArchiveFolders.contains(original($0))
+            } ?? false
+            if unselected.contains(action.id) || requireConfirmation.contains(action.groupId) || archiveDeselected || incrementalDeselected {
                 plan.actions[index].selected = false
             }
         }
-        let selectedDependencies = Set(plan.actions.filter { $0.selected && PlanSelection.executable($0) }.compactMap(\.destRef))
-        for index in plan.actions.indices where plan.actions[index].kind == AdaptiveDirectoryPlanner.kindCategoryMkdir
-            && !selectedDependencies.contains(plan.actions[index].id) {
-            plan.actions[index].selected = false
-        }
+        plan.actions = PlanSelection.selectingReferencedCategories(in: plan.actions)
         try Task.checkCancellation()
         guard try store.scanRevision(accountId: drive.accountId) == revision,
               !activePlans(drive.accountId, store: store).contains(where: { overlap(union, $0.roots, parents: parents, paths: drive.kind.idsArePaths) }) else {

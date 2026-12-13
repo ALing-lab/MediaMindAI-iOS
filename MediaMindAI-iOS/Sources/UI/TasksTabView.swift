@@ -10,6 +10,7 @@ private struct TaskContentPan: UIViewRepresentable {
         var motion: PageMotion?
         var selectedIndex = 0
         private var origin: CGFloat?
+        private var startX: CGFloat = 0
         private let pan = UIPanGestureRecognizer()
 
         override init(frame: CGRect) {
@@ -45,7 +46,9 @@ private struct TaskContentPan: UIViewRepresentable {
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             // The marker has the exact bounds of the segmented control, which tracks its own touches.
-            !bounds.contains(touch.location(in: self))
+            guard pan.numberOfTouches == 0, !bounds.contains(touch.location(in: self)) else { return false }
+            startX = touch.location(in: pan.view).x
+            return true
         }
 
         override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -61,17 +64,19 @@ private struct TaskContentPan: UIViewRepresentable {
 
         @objc private func dragged(_ pan: UIPanGestureRecognizer) {
             guard let list = pan.view, list.bounds.width > 0, let motion else { return }
-            let scale = (list.effectiveUserInterfaceLayoutDirection == .rightToLeft ? CGFloat(1) : -1) / list.bounds.width
+            let sign: CGFloat = list.effectiveUserInterfaceLayoutDirection == .rightToLeft ? 1 : -1
+            let travel = (pan.location(in: list).x - startX) * sign
             if pan.state == .began { origin = motion.indicatorIndex ?? CGFloat(selectedIndex) }
             guard let start = origin else { return }
-            let position = min(1, max(0, start + pan.translation(in: list).x * scale))
+            let position = min(1, max(0, start + travel / list.bounds.width))
             switch pan.state {
             case .began, .changed:
                 motion.commands.send(.scrub(position))
             case .ended:
                 origin = nil
-                let projected = position + pan.velocity(in: list).x * scale * 0.15
-                motion.commands.send(.snap(Int(min(1, max(0, projected)).rounded())))
+                let target = SwipeLanding.page(start: start, travel: travel, width: list.bounds.width,
+                                               speed: pan.velocity(in: list).x * sign)
+                motion.commands.send(.snap(target))
             case .cancelled, .failed:
                 origin = nil
                 motion.commands.send(.snap(selectedIndex))
@@ -124,7 +129,7 @@ struct TasksTabView: View {
     @State private var taskViewportHeight: CGFloat = 0
     @State private var pickerHeight: CGFloat = 0
     @State private var measuredPages: [TaskFilterTab: CGFloat] = [:]
-    @State private var taskMotion = PageMotion(interpolatesRelease: true)
+    @State private var taskMotion = PageMotion(usesOuterPan: true)
     @State private var engine = ExecutionEngine.shared
     @State private var store = PlanAndTaskStore.shared
     @State private var queue = TaskQueue.shared

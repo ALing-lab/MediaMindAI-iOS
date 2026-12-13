@@ -269,4 +269,74 @@ final class TabPageTransitionTests: XCTestCase {
         XCTAssertTrue(tabBar(in: home) === bar)
     }
 }
+
+final class SwipeLandingTests: XCTestCase {
+    func testShortSegmentDragsInBothDirectionsAndReturn() {
+        for cell: CGFloat in [94, 128, 178, 360] {
+            XCTAssertEqual(SwipeLanding.segment(position: 0.27, origin: 0, count: 3, cell: cell), 1)
+            XCTAssertEqual(SwipeLanding.segment(position: 0.73, origin: 1, count: 3, cell: cell), 0)
+            XCTAssertEqual(SwipeLanding.segment(position: 1.27, origin: 1, count: 3, cell: cell), 2)
+            XCTAssertEqual(SwipeLanding.segment(position: 1.04, origin: 1, count: 3, cell: cell), 1)
+            XCTAssertEqual(SwipeLanding.segment(position: 1.38, origin: 0, count: 3, cell: cell), 1)
+            XCTAssertEqual(SwipeLanding.segment(position: 1.8, origin: 0, count: 3, cell: cell), 2)
+        }
+    }
+
+    func testSeasonStripSeparatesDraggingFromBrowsing() {
+        for rtl in [false, true] {
+            for index in 0..<6 {
+                let x = PageTrackGeometry.center(for: CGFloat(index), width: 630, count: 6, rightToLeft: rtl)
+                for offset: CGFloat in [-49, 0, 49] {
+                    XCTAssertEqual(PageTrackGeometry.hitsThumb(at: x + offset, position: 2, width: 630,
+                                                               count: 6, rightToLeft: rtl), index == 2)
+                }
+            }
+        }
+        XCTAssertFalse(PageTrackGeometry.hitsThumb(at: 0, position: 0, width: 0, count: 0, rightToLeft: false))
+    }
+
+    func testQuarterCellThresholdAcrossFiltersAndSeasons() {
+        for count in [2, 3, 4, 6, 12] {
+            for origin in 0..<count {
+                for step in [-1, 1] {
+                    let next = min(count - 1, max(0, origin + step))
+                    for distance: CGFloat in [0.22, 0.25] {
+                        let position = CGFloat(origin) + distance * CGFloat(step)
+                        XCTAssertEqual(SwipeLanding.segment(position: position, origin: origin, count: count, cell: 105),
+                                       distance < 0.24 ? origin : next)
+                    }
+                }
+            }
+        }
+    }
+
+    func testSegmentFlickNeedsRealTravelInTheReleaseDirection() {
+        XCTAssertEqual(SwipeLanding.segment(position: 0.1, origin: 0, count: 2, cell: 180, speed: 500), 1)
+        XCTAssertEqual(SwipeLanding.segment(position: 0.1, origin: 0, count: 2, cell: 180, speed: -500), 0)
+        XCTAssertEqual(SwipeLanding.segment(position: 0.05, origin: 0, count: 2, cell: 180, speed: 900), 0)
+        XCTAssertEqual(SwipeLanding.segment(position: 0.85, origin: 1, count: 2, cell: 180, speed: -450), 0)
+    }
+
+    func testTaskAndNamingPagesUseShortDistanceWithFlickGuard() {
+        for width: CGFloat in [248, 320, 390, 428, 768, 1024] {
+            XCTAssertEqual(SwipeLanding.page(start: 0, travel: 56, width: width, speed: 0), 1)
+            XCTAssertEqual(SwipeLanding.page(start: 1, travel: -56, width: width, speed: 0), 0)
+            XCTAssertEqual(SwipeLanding.page(start: 0, travel: 20, width: width, speed: 0), 0)
+            XCTAssertEqual(SwipeLanding.page(start: 0, travel: 20, width: width, speed: 360), 1)
+            XCTAssertEqual(SwipeLanding.page(start: 1, travel: -20, width: width, speed: 450), 1)
+            XCTAssertEqual(SwipeLanding.page(start: 1, travel: -8, width: width, speed: -800), 1)
+            XCTAssertEqual(SwipeLanding.page(start: 0, travel: -80, width: width, speed: -400), 0)
+        }
+    }
+
+    func testInterruptedPageMotionCanReverseAndTrackMirrorsInRTL() {
+        XCTAssertEqual(SwipeLanding.page(start: 0.83, travel: -60, width: 390, speed: 0), 0)
+        XCTAssertEqual(SwipeLanding.page(start: 0.17, travel: 60, width: 390, speed: 0), 1)
+        for x in stride(from: CGFloat(0), through: 360, by: 3) {
+            let left = PageTrackGeometry.index(at: x, width: 360, count: 3, rightToLeft: false)
+            let right = PageTrackGeometry.index(at: 360 - x, width: 360, count: 3, rightToLeft: true)
+            XCTAssertEqual(left, right, accuracy: 0.0001)
+        }
+    }
+}
 #endif

@@ -234,8 +234,10 @@ public struct MediaDetailView: View {
         let mainNfo = actions.first {
             $0.op == "artwork" && ($0.kind == "tvshow_nfo" || $0.kind == "movie_nfo") && $0.enabled
         }
-        let showMainNfo = eff.scrapeEnabled && eff.writeNfo && (mainNfo != nil || g.tmdbId != nil)
-        let folderRename = g.folderNewName ?? g.folderName
+        let incremental = actions.contains { $0.archiveVideoId != nil }
+        let showMainNfo = eff.scrapeEnabled && eff.writeNfo && (mainNfo != nil || (g.tmdbId != nil && g.standaloneSeason == nil && !incremental))
+        let folderRename = g.standaloneSeason == nil ? (g.folderNewName ?? g.folderName)
+            : (LibraryDestination.selectedFolderRename(for: g, actions: actions)?.newName ?? g.folderName)
 
         return VStack(alignment: .leading, spacing: 10) {
             Text("基础信息与素材")
@@ -253,7 +255,7 @@ public struct MediaDetailView: View {
                         Text(folderRename)
                             .font(.subheadline.weight(.medium))
                             .lineLimit(2)
-                        if let newName = g.folderNewName, newName != g.folderName {
+                        if folderRename != g.folderName {
                             Text("原目录：\(g.folderName)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -606,7 +608,10 @@ public struct MediaDetailView: View {
                             .lineLimit(1)
                     }
 
-                    if g.kind == "tv" {
+                    if let reason = ep.archiveSkipReason {
+                        Label("保留源文件 · \(reason)", systemImage: "info.circle")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    } else if g.kind == "tv" {
                         Label(showEpNfo ? "集NFO已启用" : "集NFO已关闭", systemImage: "doc.text")
                             .font(.caption2)
                             .foregroundStyle(showEpNfo ? MMTheme.greenOk : .secondary)
@@ -646,6 +651,8 @@ public struct MediaDetailView: View {
 
     private func buildBaseArtworkItems(for g: PlanGroup, eff: EffectivePolicy, actions: [PlanAction]) -> [BaseArtworkItem] {
         guard eff.scrapeEnabled else { return [] }
+        if (g.standaloneSeason != nil || actions.contains(where: { $0.archiveVideoId != nil }))
+            && !actions.contains(where: { $0.op == "artwork" && $0.season == nil }) { return [] }
         var items: [BaseArtworkItem] = []
 
         if eff.downloadPoster && g.kind == "collection" {
@@ -771,7 +778,10 @@ public struct MediaDetailView: View {
 
             return sortedSeasons.map { s in
                 let tabTitle = s == 0 ? "特别篇" : "第 \(s) 季"
-                let folderName = StandardNaming.seasonDirName(s)
+                let incrementalPath = actions.first { $0.archiveVideoId != nil && $0.kind == "file" && $0.op == "move" && $0.season == s }?.destLabel
+                let folderName = incrementalPath.map { DrivePaths.nameOf($0) } ?? (g.standaloneSeason == s
+                    ? (LibraryDestination.selectedFolderRename(for: g, actions: actions)?.newName ?? g.folderName)
+                    : StandardNaming.seasonDirName(s))
                 let seasonPosterAct = actions.first {
                     $0.op == "artwork" && $0.kind == "image" && $0.season == s && $0.episode == nil
                     && $0.newName.lowercased().contains("poster")
@@ -788,7 +798,7 @@ public struct MediaDetailView: View {
                     seasonNumber: s,
                     movieTmdbId: nil,
                     folderName: folderName,
-                    posterFileName: posterFile,
+                    posterFileName: g.standaloneSeason == nil && !actions.contains(where: { $0.archiveVideoId != nil }) ? posterFile : seasonPosterAct?.newName,
                     posterUrl: seasonPosterAct?.pendingArtworkURL(quality: imageQuality),
                     nfoFileName: nil,
                     episodes: eps
@@ -872,6 +882,7 @@ public struct MediaDetailView: View {
         }
         return DetailEpisodeItem(
             id: fileAct.id,
+            archiveSkipReason: fileAct.archiveVideoId != nil ? fileAct.blocked : nil,
             season: fileAct.season,
             episode: fileAct.episode,
             metadataSeason: fileAct.metadataSeason ?? fileAct.season,
@@ -991,6 +1002,7 @@ private struct EpisodeNumberLabel: View, Equatable {
 
 private struct DetailEpisodeItem: Identifiable {
     let id: String
+    let archiveSkipReason: String?
     let season: Int?
     let episode: Int?
     let metadataSeason: Int?

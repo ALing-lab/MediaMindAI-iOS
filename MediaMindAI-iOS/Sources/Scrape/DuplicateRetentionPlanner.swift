@@ -109,7 +109,7 @@ public enum DuplicateRetentionPlanner {
 
         let groupById = Dictionary(stripped.groups.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
         let videoActions = baseActions.filter { a in
-            a.kind == "file" && !a.done && a.fileId != nil && a.parentId != nil
+            a.kind == "file" && !a.done && a.fileId != nil && a.parentId != nil && a.archiveVideoId == nil
                 && ["rename", "move", "skip"].contains(a.op)
                 && (groupById[a.groupId].map { ["movie", "tv"].contains($0.kind) && $0.tmdbId != nil } ?? false)
         }

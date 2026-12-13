@@ -246,6 +246,11 @@ public final class ExecutionEngine {
             if AdaptiveDirectoryPlanner.isManagedArchiveAction(action), action.archiveTargetAccountId != plan.accountId {
                 throw DriveError.invalidInput(AdaptiveDirectoryPlanner.unverifiedTargetMessage)
             }
+            if action.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove,
+               let group = plan.groups.first(where: { $0.id == action.groupId }),
+               let season = group.standaloneSeason, action.season != season {
+                throw DriveError.invalidInput("旧计划的单季归档缺少作品目录，请重新扫描后再执行")
+            }
             if action.op == "mkdir" && appliedDirectoryIds.contains(id) { visited.insert(id); return }
             guard visiting.insert(id).inserted else { throw DriveError.invalidInput("目录依赖循环，请重新扫描确认") }
             guard action.enabled && action.blocked == nil else { throw DriveError.invalidInput("所选操作依赖的目录已禁用或待确认，请检查策略") }
@@ -270,6 +275,16 @@ public final class ExecutionEngine {
             ordered.append(id)
         }
         for id in actionIds { try visit(id) }
+        for id in ordered {
+            guard let action = byId[id], let video = action.archiveVideoId, action.kind != "file",
+                  action.op == "move" || action.op == "artwork" else { continue }
+            guard plan.actions.contains(where: {
+                $0.groupId == action.groupId && $0.archiveVideoId == video && $0.kind == "file"
+                    && $0.op == "move" && (visited.contains($0.id) || $0.done || (plan.submittedActionIds ?? []).contains($0.id))
+            }) else {
+                throw DriveError.invalidInput("请将增量归档的字幕、分集素材与对应视频一起提交")
+            }
+        }
         var prepared = plan
         prepared.actions = plan.actions.map { byId[$0.id] ?? $0 }
         let renameFolders = try RenameOnlyScope.validate(plan: prepared, actions: ordered.compactMap { byId[$0] },
@@ -598,6 +613,7 @@ public final class ExecutionEngine {
 
     public nonisolated static func canRunConcurrently(_ action: PlanAction?) -> Bool {
         guard let a = action else { return false }
+        if a.archiveVideoId != nil && a.op == "move" && a.kind != "file" { return false }
         return (a.op == "rename" || a.op == "move" || a.op == "artwork") && !sequentialMoveKinds.contains(a.kind)
     }
 
@@ -904,6 +920,11 @@ public final class ExecutionEngine {
                     run.failed += 1
                     if let err { run.errors.append(err) }
                     syncPlanAction(actionId, done: false, error: err, recordInHistory: false)
+                    if let failed = planActions[actionId], failed.archiveVideoId != nil && (failed.op == "rename" || failed.op == "move") {
+                        for dep in ConflictPolicy.dependentActionIds(conflictAction: failed, allActions: Array(planActions.values)) {
+                            deferredByDep[dep] = "增量归档的前置操作未完成，已保留关联文件"
+                        }
+                    }
                 }
                 currentRun = run
             }
@@ -990,7 +1011,8 @@ public final class ExecutionEngine {
                     guard let safeParent = resolvedMoveParent else {
                         throw DriveError.invalidInput("缺少原父目录，无法记录可撤销移动操作")
                     }
-                    let newId = try await tx.move(action: act.id, id: fid, parent: safeParent, dest: dest)
+                    let newId = try await tx.move(action: act.id, id: fid, parent: safeParent, dest: dest,
+                        validateDestination: { try TVArchiveMerger.verifyMove(act, entries: $0) })
                     idRemap.record(old: fid, new: newId)
                     idRemap.record(old: rawFid, new: newId)
                     return (newId, nil)
@@ -1375,14 +1397,15 @@ public final class ExecutionEngine {
                                 }
                                 batchItems.append(BatchMoveItem(action: b.id, id: resolvedFid, parent: resolvedParent))
                             }
+                            let check = TVArchiveMerger.batchValidator(for: batch)
                             let initial: Result<[String: String], Error>
                             do {
                                 initial = .success(try await gate.withPermit(skipBackoff: skipDelaysForTest) {
-                                    try await tx.moveBatch(items: batchItems, dest: firstDest)
+                                    try await tx.moveBatch(items: batchItems, dest: firstDest, validateDestination: check)
                                 })
                             } catch { initial = .failure(error) }
                             let recovered = await recover(initial: initial, label: "批量移动 \(batchItems.count) 项") {
-                                try await tx.moveBatch(items: batchItems, dest: firstDest)
+                                try await tx.moveBatch(items: batchItems, dest: firstDest, validateDestination: check)
                             }
                             let movedByAction = try recovered.get()
                             await gate.onSuccess()
@@ -1736,7 +1759,8 @@ public final class ExecutionEngine {
             guard let safeParent = resolvedMoveParent else {
                 throw DriveError.invalidInput("缺少原父目录，无法记录可撤销移动操作")
             }
-            let newId = try await tx.move(action: act.id, id: fid, parent: safeParent, dest: dest)
+            let newId = try await tx.move(action: act.id, id: fid, parent: safeParent, dest: dest,
+                validateDestination: { try TVArchiveMerger.verifyMove(act, entries: $0) })
             idRemap.record(old: fid, new: newId)
             idRemap.record(old: rawFid, new: newId)
             return (newId, nil)

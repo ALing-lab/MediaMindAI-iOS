@@ -2047,6 +2047,451 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertFalse(plan.actions.contains { $0.season == 0 || $0.episode == 48 })
     }
 
+    private var seasonLibrary: DefaultPolicies {
+        var policies = DefaultPolicies()
+        policies.adaptiveDirectory = true
+        policies.adaptiveTargetAccountId = "mock-scrape-acct"
+        policies.adaptiveTargetDirId = "library"
+        policies.adaptiveTargetDirPath = "/A1"
+        return policies
+    }
+
+    private var varietyDirectory: String { "喜欢你我也是 (2019) {tmdb-124265}" }
+
+    private func archiveDir(_ id: String, _ name: String, _ parent: String) -> CloudEntry {
+        CloudEntry(fileId: id, fileName: name, isDir: true, parentFileId: parent)
+    }
+
+    @MainActor
+    private func singleSeasonPlan() async throws -> ScrapePlan {
+        let f = VarietyFixture()
+        return try await Scanner.scan(roots: [f.seasonRoot], drive: f.drive(f.clips), tmdbProvider: f.provider,
+                                      planAdaptiveArchive: false, preflightTmdb: false, persistResult: false)
+    }
+
+    @MainActor
+    func testStandaloneSeasonArchiveRescanUsesRealShowAndSeasonParents() async throws {
+        let f = VarietyFixture()
+        let drive = f.drive(f.clips)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PlanAndTaskStore(storageURL: dir)
+        let previous = AppSettings.shared.policies
+        let target = AppSettings.shared.archiveTargets[drive.accountId]
+        defer {
+            AppSettings.shared.policies = previous
+            AppSettings.shared.setArchiveTarget(target, for: drive.accountId)
+        }
+        AppSettings.shared.policies = DefaultPolicies()
+        AppSettings.shared.setArchiveTarget(.init(folderId: "library", displayPath: "/A1"), for: drive.accountId)
+        let first = try await ScanPlanUpdater.scan(roots: [f.seasonRoot], drive: drive, store: store,
+                                                    tmdbProvider: f.provider, preflightTmdb: false)
+        let again = try await ScanPlanUpdater.scan(roots: [f.seasonRoot], drive: drive, store: store,
+                                                    tmdbProvider: f.provider, preflightTmdb: false)
+        let matched = try await Scanner.replanGroup(plan: again, groupId: try XCTUnwrap(again.groups.first?.id),
+                                                     info: f.show, drive: drive, tmdbProvider: f.provider)
+        for plan in [first, again, matched] {
+            let group = try XCTUnwrap(plan.groups.first)
+            let move = try XCTUnwrap(plan.actions.first { $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove })
+            let show = try XCTUnwrap(PlanSelection.dependencyOf(move, all: plan.actions))
+            let category = try XCTUnwrap(PlanSelection.dependencyOf(show, all: plan.actions))
+            XCTAssertEqual(category.destParentId, "library")
+            XCTAssertEqual(category.newName, "剧集")
+            XCTAssertEqual(show.newName, varietyDirectory)
+            XCTAssertEqual(move.parentId, "show")
+            XCTAssertEqual(move.fileId, "season")
+            XCTAssertEqual(move.season, 3)
+            XCTAssertTrue([category, show, move].allSatisfy { $0.selected && $0.archiveTargetAccountId == drive.accountId })
+            XCTAssertEqual(plan.actions.filter { $0.op == "move" }.count, 1)
+            XCTAssertFalse(plan.actions.contains { $0.fileId == "show" || ($0.op == "mkdir" && $0.parentId == "season") })
+            let rename = try XCTUnwrap(LibraryDestination.selectedFolderRename(for: group, actions: plan.actions))
+            XCTAssertEqual(rename.newName, "Season 03")
+            let prepared = try ExecutionEngine.preparedExecution(plan: plan, actionIds: [move.id], appliedDirectoryIds: [])
+            XCTAssertEqual(prepared.actionIds, [category.id, show.id, move.id])
+            XCTAssertEqual(LibraryDestination.cardPreview(for: group, actions: plan.actions, plan: plan,
+                showManagedArchive: true, currentArchiveConfigured: true).paths, ["/A1/剧集/\(varietyDirectory)/Season 03"])
+            let off = PlanSelection.set(plan: plan, ids: [move.id], on: false)
+            XCTAssertFalse(off.actions.contains { $0.op == "mkdir" && $0.selected })
+            let on = PlanSelection.set(plan: off, ids: [move.id], on: true)
+            XCTAssertEqual(on.actions.filter { $0.op == "mkdir" && $0.selected }.count, 2)
+            var onlyNames = on
+            onlyNames.groups[0].policyOverride = PolicyOverride(renameOnly: true)
+            let restricted = onlyNames.applyingRenameOnly()
+            XCTAssertFalse(restricted.actions.contains { ($0.op == "move" || $0.op == "mkdir") && $0.selected })
+            XCTAssertEqual(restricted.restoringRenameOnlySelections().actions, onlyNames.actions)
+        }
+    }
+
+    @MainActor
+    func testStandaloneSeasonArchiveReusesVerifiedShowAndSkipsSameSeason() async throws {
+        let raw = try await singleSeasonPlan()
+        let category = archiveDir("tv", "剧集", "library")
+        let show = archiveDir("target", varietyDirectory, "tv")
+        var tree = ["library": [category], "tv": [show], "target": [archiveDir("one", "Season 01", "target")]]
+        let plan = await AdaptiveDirectoryPlanner.apply(plan: raw, policies: seasonLibrary, drive: MockScrapeDrive(tree: tree))
+        XCTAssertEqual(plan.actions.first { $0.op == "move" }?.destParentId, "target")
+        XCTAssertFalse(plan.actions.contains { $0.op == "mkdir" })
+        for duplicate in ["Season 3", "Season 03", "S03", "第三季"] {
+            tree["target"] = [archiveDir("other", duplicate, "target")]
+            tree["other"] = VarietyFixture().clips
+            let conflict = await AdaptiveDirectoryPlanner.apply(plan: plan, policies: seasonLibrary, drive: MockScrapeDrive(tree: tree))
+            XCTAssertEqual(conflict.actions.filter { $0.archiveVideoId != nil && $0.blocked != nil }.count, 10)
+            XCTAssertFalse(conflict.actions.contains { AdaptiveDirectoryPlanner.isManagedArchiveAction($0) })
+        }
+        tree["tv"] = [archiveDir("show", varietyDirectory, "tv")]
+        tree["show"] = [archiveDir("season", "Season 3", "show")]
+        let there = await AdaptiveDirectoryPlanner.apply(plan: raw, policies: seasonLibrary, drive: MockScrapeDrive(tree: tree))
+        XCTAssertFalse(there.actions.contains { $0.op == "move" || $0.op == "mkdir" })
+        XCTAssertEqual(there.groups.first?.archiveScanStatus, .alreadyInLibrary(parentPath: "A1/剧集/\(varietyDirectory)"))
+    }
+
+    @MainActor
+    func testStandaloneSeasonArchiveRespectsNamingAndDisabledRename() async throws {
+        let raw = try await singleSeasonPlan()
+        let drive = VarietyFixture().drive([])
+        for renameFolders in [true, false] {
+            var policy = seasonLibrary
+            policy.renameFolders = renameFolders
+            policy.seasonFolders = !renameFolders
+            policy.tvNaming.folderYearEnabled = false
+            let plan = await AdaptiveDirectoryPlanner.apply(plan: raw, policies: policy, drive: drive)
+            XCTAssertNil(plan.groups.first?.folderNewName)
+            let path = LibraryDestination.previewDestinations(for: plan.groups[0], actions: plan.actions)
+            XCTAssertEqual(path.first?.path, "/A1/剧集/喜欢你我也是 {tmdb-124265}/Season 3")
+            XCTAssertFalse(plan.actions.contains { $0.op == "rename" && $0.kind == "folder" })
+            let cleared = await AdaptiveDirectoryPlanner.apply(plan: plan, policies: DefaultPolicies(), drive: drive)
+            XCTAssertFalse(cleared.actions.contains { AdaptiveDirectoryPlanner.isManagedArchiveAction($0) })
+        }
+    }
+
+    @MainActor
+    func testStandaloneSeasonArchiveProtectsSourceAndAmbiguousDestinations() async throws {
+        let raw = try await singleSeasonPlan()
+        let category = archiveDir("tv", "剧集", "library")
+        let show = archiveDir("target", varietyDirectory, "tv")
+        let file = CloudEntry(fileId: "file", fileName: varietyDirectory, isDir: false, parentFileId: "tv")
+        for tree in [["library": [category], "tv": [show, show]], ["library": [category], "tv": [file]],
+                     ["show": [archiveDir("sibling", "Season 03", "show")]]] {
+            let plan = await AdaptiveDirectoryPlanner.apply(plan: raw, policies: seasonLibrary, drive: MockScrapeDrive(tree: tree))
+            XCTAssertFalse(plan.actions.contains { AdaptiveDirectoryPlanner.isManagedArchiveAction($0) })
+            XCTAssertNotNil(plan.groups.first?.archiveScanStatus)
+        }
+    }
+
+    @MainActor
+    func testStandaloneSeasonArchiveSharesOneShowAcrossTwoSelectedSeasons() async throws {
+        var raw = try await singleSeasonPlan()
+        let extra = PlanGroup(id: "g2", kind: "tv", tmdbId: 124265, title: "喜欢你我也是", year: "2019",
+            posterPath: nil, folderId: "s4", folderName: "Season 04", folderNewName: nil, rating: nil, confidence: nil,
+            note: nil, warn: nil, actionIds: [])
+        raw.groups.append(extra)
+        raw.scanParents = ["s4": "show", "season": "show"]
+        let merged = SeriesMerger.mergeIfEnabled(raw, enabled: true, appendTag: true)
+        let plan = await AdaptiveDirectoryPlanner.apply(plan: merged, policies: seasonLibrary, drive: VarietyFixture().drive([]))
+        let moves = plan.actions.filter { $0.op == "move" }
+        XCTAssertEqual(Set(moves.compactMap(\.fileId)), ["season", "s4"])
+        XCTAssertEqual(Set(moves.compactMap(\.destRef)).count, 1)
+        XCTAssertEqual(plan.actions.filter { $0.op == "mkdir" }.map(\.newName), ["剧集", varietyDirectory])
+        let off = PlanSelection.set(plan: plan, ids: [moves[0].id], on: false)
+        XCTAssertEqual(off.actions.filter { $0.op == "mkdir" && $0.selected }.count, 2)
+    }
+
+    @MainActor
+    func testStandaloneSeasonArchiveRejectsLegacyCategoryMoveAtExecution() async throws {
+        var raw = try await singleSeasonPlan()
+        let old = PlanAction(id: "old", op: "move", groupId: raw.groups[0].id, fileId: "season", parentId: "show",
+            oldName: varietyDirectory, newName: varietyDirectory, destParentId: "tv", destRef: nil, destLabel: "A1/剧集",
+            kind: AdaptiveDirectoryPlanner.kindAdaptiveMove, mediaKind: "tv", tmdbId: 124265, season: nil, episode: nil,
+            artworkUrl: nil, selected: true, done: false, error: nil, note: nil, archiveTargetAccountId: raw.accountId)
+        raw.actions.append(old)
+        XCTAssertThrowsError(try ExecutionEngine.preparedExecution(plan: raw, actionIds: [old.id], appliedDirectoryIds: []))
+        let fixed = await AdaptiveDirectoryPlanner.apply(plan: raw, policies: seasonLibrary, drive: VarietyFixture().drive([]))
+        XCTAssertFalse(fixed.actions.contains { $0.id == old.id })
+        XCTAssertEqual(fixed.actions.first { $0.op == "move" }?.destLabel, "A1/剧集/\(varietyDirectory)")
+    }
+
+    private func incrementalTree(source: [CloudEntry], target: [CloudEntry], showName: String? = nil) -> [String: [CloudEntry]] {
+        ["library": [archiveDir("tv", "剧集", "library")],
+         "tv": [archiveDir("target", showName ?? varietyDirectory, "tv")],
+         "target": [archiveDir("s03", "Season 03", "target")],
+         "s03": target,
+         "show": [archiveDir("season", "Season 3", "show")],
+         "season": source]
+    }
+
+    @MainActor
+    private func incrementalPlan(_ tree: [String: [CloudEntry]], whole: Bool = false,
+                                 policies: DefaultPolicies? = nil) async throws -> ScrapePlan {
+        let f = VarietyFixture()
+        let drive = MockScrapeDrive(tree: tree)
+        let root = whole ? PlanRoot(folderId: "show", name: "/测试/\(varietyDirectory)", parentId: "inbox") : f.seasonRoot
+        let global = policies ?? seasonLibrary
+        return try await Scanner.scan(roots: [root], drive: drive, tmdbProvider: f.provider,
+            policySnapshot: PlanPolicySnapshot(defaults: global, nfoFields: NfoFieldSelection()),
+            preflightTmdb: false, persistResult: false)
+    }
+
+    @MainActor
+    func testIncrementalWholeShowAddsFourSeasonsAroundExistingThird() async throws {
+        let f = VarietyFixture()
+        var tree = incrementalTree(source: [], target: [f.file("keep", "喜欢你我也是.S03E01.mkv", parent: "s03")],
+                                   showName: "旧片名 {tmdb-124265}")
+        let seasons = [1, 2, 4, 5]
+        tree["show"] = seasons.map { archiveDir("in\($0)", "Season \($0)", "show") }
+        for n in seasons {
+            tree["in\(n)"] = [f.file("v\(n)", "喜欢你我也是.S0\(n)E01.mkv", parent: "in\(n)")]
+        }
+        let plan = try await incrementalPlan(tree, whole: true)
+        let moves = plan.actions.filter { $0.op == "move" && $0.kind == "file" }
+        XCTAssertEqual(moves.compactMap(\.season).sorted(), seasons)
+        XCTAssertEqual(plan.actions.filter { $0.op == "mkdir" }.count, 4)
+        for move in moves {
+            let dir = try XCTUnwrap(PlanSelection.dependencyOf(move, all: plan.actions))
+            XCTAssertEqual(dir.destParentId, "target")
+            XCTAssertEqual(dir.newName, StandardNaming.seasonDirName(try XCTUnwrap(move.season)))
+            XCTAssertEqual(move.destLabel, "A1/剧集/旧片名 {tmdb-124265}/\(dir.newName)")
+            let prepared = try ExecutionEngine.preparedExecution(plan: plan, actionIds: [move.id], appliedDirectoryIds: [])
+            XCTAssertEqual(prepared.actionIds, [dir.id, move.id])
+        }
+        XCTAssertFalse(plan.actions.contains { $0.fileId == "show" || $0.fileId == "keep" || $0.op == "delete" || $0.kind == "tvshow_nfo" })
+        let paths = LibraryDestination.previewDestinations(for: plan.groups[0], actions: plan.actions)
+        XCTAssertEqual(paths.count, 4)
+        XCTAssertEqual(LibraryDestination.cardSummaryPath(paths.map(\.path)), "/A1/剧集/旧片名 {tmdb-124265}")
+    }
+
+    @MainActor
+    func testIncrementalSeasonOnlyAdds21To30WithoutTouchingEarlierEpisodes() async throws {
+        let f = VarietyFixture()
+        let source = (1...30).map { f.file("new\($0)", String(format: "喜欢你我也是.S03E%02d.1080p.mp4", $0)) }
+        let existing = (1...20).map { f.file("old\($0)", String(format: "喜欢你我也是.S03E%02d.4K.mkv", $0), parent: "s03") }
+        let tree = incrementalTree(source: source, target: existing)
+        for whole in [false, true] {
+            let plan = try await incrementalPlan(tree, whole: whole)
+            let moves = plan.actions.filter { $0.op == "move" && $0.kind == "file" && $0.selected }
+            XCTAssertEqual(moves.compactMap(\.episode).sorted(), Array(21...30))
+            XCTAssertTrue(moves.allSatisfy { $0.destParentId == "s03" && $0.archiveTargetAccountId == plan.accountId })
+            XCTAssertEqual(plan.actions.filter { $0.kind == "file" && $0.op == "skip" && $0.blocked != nil }.count, 20)
+            XCTAssertFalse(plan.actions.contains { $0.selected && ($0.op == "mkdir" || $0.kind == "folder" || ($0.episode ?? 21) < 21) })
+            let preview = LibraryDestination.previewDestinations(for: plan.groups[0], actions: plan.actions)
+            XCTAssertEqual(preview.map(\.path), ["/A1/剧集/\(varietyDirectory)/Season 03"])
+            let stored = try JSONDecoder().decode(ScrapePlan.self, from: JSONEncoder().encode(plan))
+            XCTAssertEqual(stored.actions.compactMap(\.archiveVideoId), plan.actions.compactMap(\.archiveVideoId))
+        }
+    }
+
+    @MainActor
+    func testIncrementalMixedSeasonsAndRangeOverlapStayIndependent() async throws {
+        let f = VarietyFixture()
+        var tree = incrementalTree(source: [f.file("overlap", "喜欢你我也是.S03E02-E04.mp4"),
+            f.file("add", "喜欢你我也是.S03E05.mp4")], target: [f.file("old", "喜欢你我也是.S03E03.mkv", parent: "s03")])
+        tree["show"]?.append(archiveDir("other", "Season 4", "show"))
+        tree["other"] = [f.file("v4", "喜欢你我也是.S04E01.mp4", parent: "other")]
+        let plan = try await incrementalPlan(tree, whole: true)
+        XCTAssertEqual(Set(plan.actions.filter { $0.op == "move" }.compactMap(\.fileId)), ["add", "v4"])
+        XCTAssertEqual(plan.actions.filter { $0.op == "mkdir" }.map(\.newName), ["Season 04"])
+        XCTAssertFalse(plan.actions.contains { $0.fileId == "overlap" && PlanSelection.executable($0) })
+    }
+
+    @MainActor
+    func testIncrementalSubtitlesAndNfoFollowOnlyNewEpisode() async throws {
+        let f = VarietyFixture()
+        let a = "喜欢你我也是.S03E21"
+        let b = "喜欢你我也是.S03E22"
+        let source = [f.file("v", a + ".mp4"), f.file("sub", a + ".zh.srt"), f.file("nfo", a + ".nfo"),
+            f.file("same", b + ".mp4"), f.file("skip", b + ".en.srt"), f.file("other", "说明.txt")]
+        let tree = incrementalTree(source: source, target: [f.file("stored", b + ".mkv", parent: "s03")])
+        let plan = try await incrementalPlan(tree)
+        let moves = plan.actions.filter { $0.op == "move" }
+        XCTAssertEqual(Set(moves.compactMap(\.fileId)), ["v", "sub", "nfo"])
+        XCTAssertTrue(moves.allSatisfy { $0.archiveVideoId == "v" && $0.destParentId == "s03" })
+        XCTAssertFalse(plan.actions.contains { $0.kind == "episode_nfo" || $0.fileId == "skip" })
+        let video = try XCTUnwrap(moves.first { $0.kind == "file" })
+        let off = PlanSelection.set(plan: plan, ids: [video.id], on: false)
+        XCTAssertFalse(off.actions.contains { $0.archiveVideoId == "v" && $0.selected && PlanSelection.executable($0) })
+        let sub = try XCTUnwrap(moves.first { $0.kind == "subtitle" })
+        XCTAssertThrowsError(try ExecutionEngine.preparedExecution(plan: plan, actionIds: [sub.id], appliedDirectoryIds: []))
+    }
+
+    @MainActor
+    func testIncrementalAmbiguityUnreadableOrUnknownSeasonProtectsLibrary() async throws {
+        let f = VarietyFixture()
+        var tree = incrementalTree(source: f.clips, target: [f.file("unknown", "没有编号.mp4", parent: "s03")])
+        for stage in 0...2 {
+            if stage == 1 { tree["target"]?.append(archiveDir("second", "第三季", "target")) }
+            if stage == 2 { tree["tv"]?.append(archiveDir("twice", "另一份 {tmdb-124265}", "tv")) }
+            let plan = try await incrementalPlan(tree)
+            XCTAssertFalse(plan.actions.contains { $0.op == "move" || $0.op == "mkdir" })
+            XCTAssertNotNil(plan.groups.first?.archiveScanStatus)
+        }
+    }
+
+    @MainActor
+    func testIncrementalDestinationRecheckedBeforeMoveAndNoFullScrapeOverwrite() async throws {
+        let f = VarietyFixture()
+        var policy = seasonLibrary
+        policy.fullScrape = true
+        let tree = incrementalTree(source: [f.file("v", "喜欢你我也是.S03E23.mp4")], target: [])
+        let plan = try await incrementalPlan(tree, policies: policy)
+        let video = try XCTUnwrap(plan.actions.first { $0.op == "move" && $0.kind == "file" })
+        XCTAssertNoThrow(try TVArchiveMerger.verifyMove(video, entries: []))
+        XCTAssertThrowsError(try TVArchiveMerger.verifyMove(video, entries: [f.file("late", "喜欢你我也是.S03E22-E24.mkv")]))
+        let asset = try XCTUnwrap(plan.actions.first { $0.kind == "episode_nfo" })
+        XCTAssertEqual(asset.destParentId, "s03")
+        XCTAssertFalse(asset.replaceExisting)
+        let downstream = ConflictPolicy.dependentActionIds(conflictAction: video, allActions: plan.actions)
+        XCTAssertTrue(downstream.contains(asset.id))
+    }
+
+    @MainActor
+    func testIncrementalRescanPreservesDeselectionAndNewLibraryFiles() async throws {
+        let f = VarietyFixture()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PlanAndTaskStore(storageURL: dir)
+        var tree = incrementalTree(source: Array(f.clips.prefix(3)), target: [])
+        let drive = MockScrapeDrive(tree: tree)
+        let old = AppSettings.shared.archiveTargets[drive.accountId]
+        defer { AppSettings.shared.setArchiveTarget(old, for: drive.accountId) }
+        AppSettings.shared.setArchiveTarget(.init(folderId: "library", displayPath: "/A1"), for: drive.accountId)
+        let first = try await ScanPlanUpdater.scan(roots: [f.seasonRoot], drive: drive, store: store, tmdbProvider: f.provider, preflightTmdb: false)
+        let disabled = try XCTUnwrap(first.actions.first { $0.op == "move" && $0.fileId == "42" })
+        let edited = PlanSelection.set(plan: first, ids: [disabled.id], on: false)
+        try store.saveEditedPlan(edited, original: first)
+        tree["s03"] = [f.file("arrived", "喜欢你我也是.S03E41.mkv", parent: "s03")]
+        let next = try await ScanPlanUpdater.scan(roots: [f.seasonRoot], drive: MockScrapeDrive(tree: tree),
+                                                   store: store, tmdbProvider: f.provider, preflightTmdb: false)
+        XCTAssertEqual(next.actions.filter { $0.op == "move" && $0.selected }.compactMap(\.fileId), ["43"])
+        XCTAssertFalse(next.actions.contains { $0.archiveVideoId == "42" && $0.selected && PlanSelection.executable($0) })
+    }
+
+    @MainActor
+    func testIncrementalVarietyPartsAndDisabledRenameRemainDistinct() async throws {
+        let f = VarietyFixture()
+        var policy = seasonLibrary
+        policy.renameFiles = false
+        let source = [f.file("v", "喜欢你我也是.S03E23.第12期下.mp4")]
+        let tree = incrementalTree(source: source, target: [f.file("up", "喜欢你我也是.S03E23.第12期上.mp4", parent: "s03")],
+                                   showName: "旧名 (2019) {124265}")
+        let plan = try await incrementalPlan(tree, policies: policy)
+        let move = try XCTUnwrap(plan.actions.first { $0.op == "move" })
+        XCTAssertEqual(move.newName, source[0].fileName)
+        XCTAssertEqual(move.destParentId, "s03")
+        XCTAssertFalse(plan.actions.contains { $0.op == "rename" && $0.selected })
+    }
+
+    private final class IncrementalCountingDrive: CloudDrive, @unchecked Sendable {
+        let kind: ProviderKind
+        let accountId = "mock-scrape-acct"
+        let rootId = "0"
+        let trashSupport: TrashSupport = .recycle
+        var tree: [String: [CloudEntry]]
+        var reads: [String] = []
+        var batches: [[String]] = []
+        var singleMoves = 0
+        init(_ entries: [String: [CloudEntry]], kind: ProviderKind) {
+            tree = entries
+            self.kind = kind
+        }
+        func list(folderId: String) async throws -> [CloudEntry] {
+            reads.append(folderId)
+            return tree[folderId] ?? []
+        }
+        func moveBatch(fileIds: [String], destParentId: String) async throws -> [String: String] {
+            batches.append(fileIds)
+            let ids = Set(fileIds)
+            let moved = (tree["season"] ?? []).filter { ids.contains($0.fileId) }
+            tree["season"]?.removeAll { ids.contains($0.fileId) }
+            tree[destParentId, default: []] += moved.map { entry in
+                CloudEntry(fileId: entry.fileId, fileName: entry.fileName, isDir: false, size: entry.size,
+                           parentFileId: destParentId, etag: entry.etag)
+            }
+            return Dictionary(uniqueKeysWithValues: moved.map { ($0.fileId, $0.fileId) })
+        }
+        func rename(fileId: String, newName: String) async throws -> String { throw DriveError.invalidInput("unexpected rename") }
+        func mkdir(parentId: String, name: String) async throws -> String { throw DriveError.invalidInput("unexpected mkdir") }
+        func move(fileId: String, destParentId: String) async throws -> String {
+            guard fileId == "show", let folder = tree["inbox"]?.first else { throw DriveError.invalidInput("unexpected single move") }
+            singleMoves += 1
+            tree["inbox"] = []
+            tree[destParentId, default: []].append(CloudEntry(fileId: fileId, fileName: folder.fileName,
+                isDir: true, parentFileId: destParentId))
+            return fileId
+        }
+        func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt { throw DriveError.invalidInput("unexpected upload") }
+        func trash(fileId: String) async throws -> String { throw DriveError.invalidInput("unexpected trash") }
+    }
+
+    @MainActor
+    func testIncrementalBatchRecheckUsesSameReadsAndStopsLateOverlap() async throws {
+        let f = VarietyFixture()
+        let source = (21...30).map { f.file("v\($0)", "喜欢你我也是.S03E\($0).mp4") }
+        let target = (1...20).map { f.file("old\($0)", String(format: "喜欢你我也是.S03E%02d.mkv", $0), parent: "s03") }
+        let tree = incrementalTree(source: source, target: target)
+        var policy = seasonLibrary
+        policy.renameFiles = false
+        let plan = try await incrementalPlan(tree, policies: policy)
+        let actions = plan.actions.filter { $0.op == "move" && $0.kind == "file" }
+        XCTAssertEqual(actions.count, 10)
+        let items = actions.map { BatchMoveItem(action: $0.id, id: $0.fileId!, parent: "season") }
+        let check = try XCTUnwrap(TVArchiveMerger.batchValidator(for: actions))
+        for kind in [ProviderKind.p123, .guangya] {
+            // 用同一批十集、相同分类和已经缓存的来源，分别比较归档规划与纯移动阶段。
+            for incremental in [false, true] {
+                var comparison = tree
+                comparison["inbox"] = [archiveDir("show", varietyDirectory, "inbox")]
+                comparison["show"] = [archiveDir("season", "Season 03", "show")]
+                if !incremental { comparison["tv"] = []; comparison["target"] = nil; comparison["s03"] = nil }
+                let counted = IncrementalCountingDrive(comparison, kind: kind)
+                let snapshot = ScanSnapshotDrive(counted)
+                let origin = PlanRoot(folderId: "show", name: "/来源/\(varietyDirectory)", parentId: "inbox")
+                let raw = try await Scanner.scan(roots: [origin], drive: snapshot, tmdbProvider: f.provider,
+                    policySnapshot: PlanPolicySnapshot(defaults: policy, nfoFields: NfoFieldSelection()),
+                    planAdaptiveArchive: false, preflightTmdb: false, persistResult: false)
+                counted.reads = []
+                let organized = await AdaptiveDirectoryPlanner.apply(plan: raw, policies: policy, drive: snapshot)
+                XCTAssertEqual(counted.reads, incremental ? ["library", "tv", "target", "s03"] : ["library", "tv"])
+                let moves = organized.actions.filter { $0.op == "move" && $0.selected }
+                XCTAssertEqual(moves.count, incremental ? 10 : 1)
+                if !incremental {
+                    let folder = try XCTUnwrap(moves.first)
+                    XCTAssertEqual(folder.fileId, "show")
+                    let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                    defer { try? FileManager.default.removeItem(at: temp) }
+                    let normal = ReversibleTransaction(taskId: "normal", drive: counted, wal: ReversibleWalStore(storageURL: temp))
+                    counted.reads = []
+                    _ = try await normal.move(action: folder.id, id: "show", parent: "inbox", dest: "tv")
+                    XCTAssertEqual(counted.reads, ["inbox", "tv", "tv"])
+                    XCTAssertEqual(counted.singleMoves, 1)
+                }
+            }
+            for mode in 0...2 {
+                let drive = IncrementalCountingDrive(tree, kind: kind)
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: url) }
+                let tx = ReversibleTransaction(taskId: "test", drive: drive, wal: ReversibleWalStore(storageURL: url))
+                if mode == 2 {
+                    drive.tree["s03"]?.append(f.file("late", "喜欢你我也是.S03E29.2160p.mkv", parent: "s03"))
+                    do {
+                        _ = try await tx.moveBatch(items: items, dest: "s03", validateDestination: check)
+                        XCTFail("late overlap")
+                    } catch {
+                        XCTAssertTrue(error.localizedDescription.contains("目标已包含"))
+                    }
+                    XCTAssertEqual(drive.reads, ["season", "s03"])
+                    XCTAssertTrue(drive.batches.isEmpty)
+                    XCTAssertEqual(drive.tree["season"]?.count, 10)
+                } else {
+                    let moved = try await tx.moveBatch(items: items, dest: "s03", validateDestination: mode == 0 ? nil : check)
+                    XCTAssertEqual(moved.count, 10)
+                    XCTAssertEqual(drive.reads, ["season", "s03", "s03"])
+                    XCTAssertEqual(drive.batches.count, 1)
+                    XCTAssertEqual(drive.tree["s03"]?.count, 30)
+                    XCTAssertTrue(drive.tree["season"]?.isEmpty == true)
+                }
+            }
+        }
+    }
+
     @MainActor
     func testVarietySeasonRootAndRematchDoNotCreateNestedSeason() async throws {
         let f = VarietyFixture()

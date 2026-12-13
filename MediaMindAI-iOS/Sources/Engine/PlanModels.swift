@@ -85,6 +85,12 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
     public var originalLanguage: String?
     var archiveScanStatus: ArchiveScanStatus? = nil
 
+    /// 仅完整季名代表独立季目录。「剧名 第三季」仍是作品目录。
+    var standaloneSeason: Int? {
+        guard kind == "tv", folderId != nil else { return nil }
+        return ScannerTreeEngine.seasonOfDir(folderName)
+    }
+
     public init(
         id: String,
         kind: String,
@@ -220,6 +226,8 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
     public internal(set) var replaceExisting: Bool
     public var folderPath: String?
     public var archiveTargetAccountId: String?
+    /// 增量归档绑定的源视频。字幕、分集素材、跳过项均使用同一标识，旧计划为 nil。
+    public var archiveVideoId: String?
     public var duplicateEvidence: DuplicateRetentionPlanner.Evidence?
 
     public init(
@@ -253,6 +261,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         artworkRenderConfig: ArtworkRenderConfig? = nil,
         artworkScanState: ArtworkScanState? = nil,
         archiveTargetAccountId: String? = nil,
+        archiveVideoId: String? = nil,
         duplicateEvidence: DuplicateRetentionPlanner.Evidence? = nil
     ) {
         self.id = id
@@ -273,6 +282,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         self.artworkUrl = artworkUrl
         self.artworkUrlQuality = artworkUrlQuality
         self.artworkScanState = artworkScanState
+        self.archiveVideoId = archiveVideoId
         self.archiveTargetAccountId = archiveTargetAccountId
         self.duplicateEvidence = duplicateEvidence
         self.artworkRenderConfig = artworkRenderConfig
@@ -291,7 +301,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         case id, op, groupId, fileId, parentId, oldName, newName, destParentId, destRef, destLabel
         case kind, mediaKind, tmdbId, season, episode, artworkUrl, selected, enabled, blocked, done, error, note
         case metadataSeason, metadataEpisode, replaceExisting, folderPath, artworkUrlQuality, artworkRenderConfig, artworkScanState, archiveTargetAccountId
-        case duplicateEvidence
+        case duplicateEvidence, archiveVideoId
     }
 
     public init(from decoder: Decoder) throws {
@@ -314,6 +324,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         self.artworkUrl = try c.decodeIfPresent(String.self, forKey: .artworkUrl)
         self.artworkUrlQuality = try c.decodeIfPresent(ImageQualityOption.self, forKey: .artworkUrlQuality)
         self.artworkScanState = try c.decodeIfPresent(ArtworkScanState.self, forKey: .artworkScanState)
+        self.archiveVideoId = try c.decodeIfPresent(String.self, forKey: .archiveVideoId)
         self.archiveTargetAccountId = try c.decodeIfPresent(String.self, forKey: .archiveTargetAccountId)
         self.duplicateEvidence = try c.decodeIfPresent(DuplicateRetentionPlanner.Evidence.self, forKey: .duplicateEvidence)
         self.artworkRenderConfig = try c.decodeIfPresent(ArtworkRenderConfig.self, forKey: .artworkRenderConfig)
@@ -517,7 +528,7 @@ public struct ScrapePlan: Identifiable, Codable, Sendable {
                     edited.actions[i].selected = false
                 }
                 if action.op == "artwork", let replace = replacementModes[action.groupId], action.artworkRenderConfig == nil {
-                    edited.actions[i].replaceExisting = replace
+                    edited.actions[i].replaceExisting = action.archiveVideoId == nil && replace
                 }
             }
         }
@@ -1169,6 +1180,6 @@ public extension PlanAction {
             metadataSeason: metadataSeason, metadataEpisode: metadataEpisode, replaceExisting: replaceExisting,
             folderPath: folderPath, artworkUrlQuality: artworkUrlQuality, artworkRenderConfig: artworkRenderConfig,
             artworkScanState: artworkScanState, archiveTargetAccountId: archiveTargetAccountId,
-            duplicateEvidence: duplicateEvidence)
+            archiveVideoId: archiveVideoId, duplicateEvidence: duplicateEvidence)
     }
 }

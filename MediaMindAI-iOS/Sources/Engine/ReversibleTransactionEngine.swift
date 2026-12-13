@@ -694,6 +694,7 @@ public final class ReversibleTransaction: @unchecked Sendable {
 
     public func move(action: String, id: String, parent: String, dest: String, operation: String = "move", workLabel: String? = nil,
                      expectedSource: RemoteSnapshot? = nil,
+                     validateDestination: (@Sendable ([CloudEntry]) throws -> Void)? = nil,
                      verifyBeforeMove: (@Sendable () async throws -> Void)? = nil) async throws -> String {
         if let existing = try known(action: action) { return try await replay(existing) }
         let current = try await snapshot(id: id, parent: parent).with(workLabel: workLabel)
@@ -702,6 +703,7 @@ public final class ReversibleTransaction: @unchecked Sendable {
         }
         let before = try retrySourceSnapshot(action: action, current: current)
         let destList = try await drive.list(folderId: dest)
+        try validateDestination?(destList)
         guard !destList.contains(where: { $0.fileId != id && $0.fileName.caseInsensitiveCompare(before.name) == .orderedSame }) else {
             throw DriveError.invalidInput("目标目录已有同名对象，未覆盖")
         }
@@ -715,10 +717,12 @@ public final class ReversibleTransaction: @unchecked Sendable {
     }
 
     /// 1:1 复刻 `ReversibleOperations.moveBatch`：先全量核对再统一写 WAL，异常后逐项核实已到达目标的项。
-    public func moveBatch(items: [BatchMoveItem], dest: String) async throws -> [String: String] {
+    public func moveBatch(items: [BatchMoveItem], dest: String,
+                          validateDestination: (@Sendable ([CloudEntry], Set<String>) throws -> Void)? = nil) async throws -> [String: String] {
         if items.count <= 1 {
             guard let one = items.first else { return [:] }
-            let movedId = try await move(action: one.action, id: one.id, parent: one.parent, dest: dest, operation: one.operation, workLabel: one.workLabel)
+            let movedId = try await move(action: one.action, id: one.id, parent: one.parent, dest: dest, operation: one.operation, workLabel: one.workLabel,
+                validateDestination: { try validateDestination?($0, [one.action]) })
             return [one.action: movedId]
         }
 
@@ -738,6 +742,8 @@ public final class ReversibleTransaction: @unchecked Sendable {
             parentLists[p] = try await drive.list(folderId: p)
         }
         let destList = try await drive.list(folderId: dest)
+        // 复用同名冲突检查已经取得的目录快照，只核对本次真正要写入的项。
+        try validateDestination?(destList, Set(pending.map(\.action)))
         let pendingIds = Set(pending.map(\.id))
         var destNames = Set(destList.filter { !pendingIds.contains($0.fileId) }.map { $0.fileName.lowercased() })
 

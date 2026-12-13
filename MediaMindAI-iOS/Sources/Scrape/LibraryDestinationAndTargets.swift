@@ -89,7 +89,7 @@ public enum LibraryDestination {
         return name.isEmpty ? nil : DrivePaths.join(parent: parentPath, name: name)
     }
 
-    private static func selectedFolderRename(for group: PlanGroup, actions: [PlanAction]) -> PlanAction? {
+    static func selectedFolderRename(for group: PlanGroup, actions: [PlanAction]) -> PlanAction? {
         guard let folderId = group.folderId else { return nil }
         return actions.first {
             $0.groupId == group.id && $0.op == "rename" && $0.kind == "folder" && $0.selected
@@ -111,6 +111,16 @@ public enum LibraryDestination {
         let folderRename = selectedFolderRename(for: group, actions: pending)
         var paths: [PreviewDestination] = []
         for action in pending {
+            if action.op == "move", action.kind == "file", action.archiveVideoId != nil,
+               let label = action.destLabel, !label.isEmpty {
+                let path = "/" + label.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                if let idx = paths.firstIndex(where: { $0.path == path }) {
+                    paths[idx].selected = paths[idx].selected || action.selected
+                } else {
+                    paths.append(PreviewDestination(path: path, selected: action.selected))
+                }
+                continue
+            }
             let name: String
             if action.op == "move" && (action.kind == kind || action.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove) {
                 name = folderRename?.newName ?? (group.folderName.isEmpty ? action.newName : group.folderName)
@@ -340,11 +350,16 @@ public enum EpisodeAssets {
         var usedExisting = Set<String>()
         for file in candidates {
             let move = sourceMove(file)
+            if file.archiveVideoId != nil && move == nil { continue }
             let parent = move?.destParentId ?? (move?.destRef == nil ? file.parentId : nil)
             let name = MediaParser.splitNameExt((file.op == "rename" && file.enabled && file.selected && file.blocked == nil) ? file.newName : file.oldName).0
             let specs: [(Bool, String, String)] = [(nfo, ".nfo", "episode_nfo"), (thumbnails, "-thumb.jpg", "image")]
             for (enabled, suffix, kind) in specs {
                 let targetName = name + suffix
+                if file.archiveVideoId != nil && groupActions.contains(where: {
+                    $0.archiveVideoId == file.archiveVideoId && $0.op == "move" && $0.kind == "companion"
+                        && $0.newName.caseInsensitiveCompare(targetName) == .orderedSame
+                }) { continue }
                 let stableId = "episode-\(file.id)-\(kind == "episode_nfo" ? "nfo" : "thumb")"
                 let matching = existing.filter { !usedExisting.contains($0.id) && $0.kind == kind && $0.season == file.season && $0.episode == file.episode }
                 let old = matching.first(where: { $0.id == stableId })
@@ -380,7 +395,8 @@ public enum EpisodeAssets {
                     note: kind == "episode_nfo" ? "写入单集 NFO" : "下载单集剧照",
                     metadataSeason: file.metadataSeason,
                     metadataEpisode: file.metadataEpisode,
-                    replaceExisting: fullScrape
+                    replaceExisting: file.archiveVideoId == nil && fullScrape,
+                    archiveTargetAccountId: move?.archiveTargetAccountId, archiveVideoId: file.archiveVideoId
                 ))
             }
         }

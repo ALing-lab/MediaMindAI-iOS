@@ -141,25 +141,24 @@ struct SettingsTabView: View {
         SettingsNavigationRow(title: title, value: value) { open(route) }
     }
 
-    private var hapticsPreference: Binding<Bool> {
-        Binding(get: { settings.hapticsEnabled }, set: { enabled in
-            guard enabled != settings.hapticsEnabled else { return }
+    private var reduceMotionPreference: Binding<Bool> {
+        Binding(get: { settings.reduceMotionEnabled }, set: { reduced in
+            guard reduced != settings.reduceMotionEnabled else { return }
             var transaction = Transaction(animation: nil)
             transaction.disablesAnimations = true
-            withTransaction(transaction) { settings.hapticsEnabled = enabled }
-            if enabled { AppHaptics.selectionChanged() }
+            withTransaction(transaction) { settings.reduceMotionEnabled = reduced }
+            if !reduced { AppHaptics.selectionChanged() }
         })
     }
 
     private var settingsList: some View {
         List {
-            Section("外观主题") {
-                HStack {
-                    SettingSegments("外观主题", selection: $settings.themeMode, values: AppThemeMode.allCases) { $0.label }
-                }
-                .frame(height: max(32, themeControlHeight))
-                .listRowBackground(Color.clear)
-                .listRowInsets(EdgeInsets())
+            Section("外观与交互") {
+                SettingSegments("外观主题", selection: $settings.themeMode, values: AppThemeMode.allCases) { $0.label }
+                    .frame(height: max(32, themeControlHeight))
+                    .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                SettingsSwitchRow(title: "减弱动态效果", isOn: reduceMotionPreference, style: QuietSwitchStyle())
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
             }
 
             Section("识别与网络") {
@@ -192,10 +191,6 @@ struct SettingsTabView: View {
                 Button("清除本地计划与缓存", role: .destructive) {
                     showClearConfirm = true
                 }
-            }
-
-            Section("交互") {
-                SettingsSwitchRow(title: "触感回馈", isOn: hapticsPreference, style: QuietSwitchStyle())
             }
 
             Section {
