@@ -310,6 +310,35 @@ final class SwipeLandingTests: XCTestCase {
         }
     }
 
+    func testMediaThumbUsesTravelFromEitherEdgeOfItsGrip() {
+        for rtl in [false, true] {
+            for origin in 0...1 {
+                let center = PageTrackGeometry.center(for: CGFloat(origin), width: 320, count: 2, rightToLeft: rtl)
+                let sign: CGFloat = (origin == 0) != rtl ? 1 : -1
+                for offset: CGFloat in [-76, 0, 76] {
+                    let x = center + offset
+                    for delta: CGFloat in [0, 40, 110, 0] {
+                        let position = PageTrackGeometry.dragPosition(startX: x, x: x + sign * delta,
+                            origin: origin, width: 320, count: 2, rightToLeft: rtl)
+                        XCTAssertEqual(abs(position - CGFloat(origin)), delta / 160, accuracy: 0.0001)
+                        let target = SwipeLanding.segment(position: position, origin: origin, count: 2, cell: 160)
+                        XCTAssertEqual(target, delta == 0 ? origin : 1 - origin)
+                    }
+                }
+            }
+        }
+    }
+
+    func testMediaReleaseHonorsNativeSelectionAndCancellation() {
+        for origin in 0...1 {
+            let next = 1 - origin
+            XCTAssertEqual(SwipeLanding.mediaSelection(origin: origin, fallback: next, native: nil, releasedInside: true), next)
+            XCTAssertEqual(SwipeLanding.mediaSelection(origin: origin, fallback: origin, native: next, releasedInside: true), next)
+            XCTAssertEqual(SwipeLanding.mediaSelection(origin: origin, fallback: next, native: origin, releasedInside: true), origin)
+            XCTAssertEqual(SwipeLanding.mediaSelection(origin: origin, fallback: next, native: next, releasedInside: false), origin)
+        }
+    }
+
     func testSegmentFlickNeedsRealTravelInTheReleaseDirection() {
         XCTAssertEqual(SwipeLanding.segment(position: 0.1, origin: 0, count: 2, cell: 180, speed: 500), 1)
         XCTAssertEqual(SwipeLanding.segment(position: 0.1, origin: 0, count: 2, cell: 180, speed: -500), 0)

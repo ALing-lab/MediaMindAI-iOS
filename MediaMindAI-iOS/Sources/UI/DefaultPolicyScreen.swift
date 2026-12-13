@@ -913,8 +913,6 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
     @ViewBuilder let page: (Bool, CGFloat) -> Page
     @Environment(\.layoutDirection) private var direction
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var card
-    @State private var trackFrame = CGRect.zero
     @State private var movement = MediaPageMovement()
     @State private var materialReveal = MediaPageMovement()
     @State private var materialScroll = MaterialScrollAnchor()
@@ -967,32 +965,27 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
                         .background { MaterialScrollMarker(anchor: materialScroll) }
                 }
             } else {
-                trackedControl(at: heldThumb ?? progress)
+                typeControl(at: progress)
                 Divider()
                 previewPages(at: progress)
+                    .background {
+                        // Only the examples own card paging. A drag starting on the
+                        // segmented control stays there even if it crosses the divider.
+                        PolicyMediaCardPan(rtl: direction == .rightToLeft, visiblePosition: { progress }) { position, state in
+                            switch state {
+                            case .began, .changed: trackPreview(position)
+                            case .ended: settlePreview(onTV: tv(at: position))
+                            case .cancelled, .failed: applySelection(dragOrigin ?? isTV)
+                            default: break
+                            }
+                        }
+                    }
             }
         }
         .padding(.horizontal, hasMaterialCards ? 0 : 16)
         .padding(.vertical, hasMaterialCards ? 0 : 12)
-        .coordinateSpace(name: card)
         .onChange(of: usesNativeControl) { _, _ in resetInteraction() }
         .onDisappear { resetInteraction() }
-        .background {
-            if !hasMaterialCards {
-                PolicyMediaCardPan(trackFrame: trackFrame, rtl: direction == .rightToLeft, visiblePosition: { progress }) { position, state in
-                    switch state {
-                    case .began, .changed:
-                        track(position, fromCard: true)
-                    case .ended:
-                        settle(onTV: tv(at: position), fromCard: true)
-                    case .cancelled, .failed:
-                        applySelection(dragOrigin ?? isTV)
-                    default:
-                        break
-                    }
-                }
-            }
-        }
     }
 
     private func resetInteraction() {
@@ -1005,11 +998,6 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
         if let namingPreferences, namingPreferences.wrappedValue != isTV {
             namingPreferences.wrappedValue = isTV
         }
-    }
-
-    private func trackedControl(at position: CGFloat) -> some View {
-        typeControl(at: position)
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(card)) } action: { trackFrame = $0 }
     }
 
     private func previewPages(at position: CGFloat) -> some View {
@@ -1033,17 +1021,10 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
 
     @ViewBuilder private func typeControl(at position: CGFloat) -> some View {
         if usesNativeControl {
-            NativeSegments(label: "媒体类型", selection: Binding(get: { heldThumb.map { tv(at: $0) } ?? isTV }, set: { value in
-                if dragOrigin != nil && heldThumb == nil {
-                    // Keep the interactive preview until the native pan ends, whichever callback arrives first.
-                    isTV = value
-                    showNamingPreferences(for: value)
-                } else {
-                    applySelection(value)
-                }
-            }), values: pageOrder,
-                           dragPreview: .init(position: progress, move: { track($0) },
-                                              finish: { applySelection(isTV) })) { $0 ? "剧集" : "电影" }
+            NativeSegments(label: "媒体类型",
+                           selection: Binding(get: { heldThumb.map { tv(at: $0) } ?? isTV },
+                                              set: { applySelection($0) }),
+                           values: pageOrder, commitOnRelease: true) { $0 ? "剧集" : "电影" }
         } else {
             HStack(spacing: 0) {
                 ForEach(pageOrder, id: \.self) { tv in
@@ -1070,21 +1051,24 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
             .overlay {
                 QuietTrackInput(count: 2, thumbPosition: { progress },
                                 shortDragOrigin: Int(index(for: dragOrigin ?? isTV)),
-                                press: { pressedIndex = $0 }, tap: { tapSegment(pageOrder[$0]) }, move: { track($0) },
-                                end: { settle(onTV: tv(at: $0)) }, cancel: { applySelection(dragOrigin ?? isTV) })
+                                press: { pressedIndex = $0 }, tap: { tapSegment(pageOrder[$0]) },
+                                move: trackPreview,
+                                end: { settlePreview(onTV: tv(at: $0)) }, cancel: { applySelection(dragOrigin ?? isTV) })
                     .accessibilityHidden(true)
                     .onDisappear { pressedIndex = nil }
             }
         }
     }
 
-    private func track(_ position: CGFloat, fromCard: Bool = false) {
+    // The quiet thumb and the naming examples share one continuous position.
+    // In native mode only a swipe on the examples can reach this method.
+    private func trackPreview(_ position: CGFloat) {
         let next = min(1, max(0, position))
         guard dragOrigin == nil || movement.position != next else { return }
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            if fromCard && !hasMaterialCards && AppSettings.shared.hapticsEnabled && !reduceMotion {
+            if usesNativeControl && !reduceMotion {
                 if heldThumb == nil { heldThumb = index(for: isTV) }
             } else {
                 heldThumb = nil
@@ -1109,9 +1093,9 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
         finishSelection(onTV: tv, timing: .segmentTap)
     }
 
-    private func settle(onTV tv: Bool, fromCard: Bool = false) {
+    private func settlePreview(onTV tv: Bool) {
         if tv != (dragOrigin ?? isTV) { AppHaptics.segmentChanged() }
-        guard fromCard, heldThumb != nil, !reduceMotion, AppSettings.shared.hapticsEnabled else {
+        guard heldThumb != nil, !reduceMotion, AppSettings.shared.hapticsEnabled else {
             applySelection(tv)
             return
         }
@@ -1383,7 +1367,6 @@ private struct MaterialPageLayout: Layout {
 /// pan that began inside this card, including an outward swipe on the end page.
 private struct PolicyMediaCardPan: UIViewRepresentable {
     typealias Handler = (CGFloat, UIGestureRecognizer.State) -> Void
-    let trackFrame: CGRect
     let rtl: Bool
     let visiblePosition: () -> CGFloat
     let update: Handler
@@ -1428,17 +1411,14 @@ private struct PolicyMediaCardPan: UIViewRepresentable {
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             guard pan.numberOfTouches == 0, let input, let window else { return false }
             let point = touch.location(in: self)
-            let frame = input.trackFrame
-            guard bounds.contains(point), frame.width > 0 else { return false }
-            // The control owns both native and quiet track drags. This recognizer owns the card.
-            guard !frame.contains(point) else { return false }
+            guard bounds.width > 0, bounds.contains(point) else { return false }
             var hit = touch.view
             while let view = hit {
                 if view is UISegmentedControl { return false }
                 hit = view.superview
             }
             startX = touch.location(in: window).x
-            progressPerPoint = (input.rtl ? 1 : -1) / frame.width
+            progressPerPoint = (input.rtl ? 1 : -1) / bounds.width
             return true
         }
 

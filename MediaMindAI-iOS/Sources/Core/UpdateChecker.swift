@@ -33,7 +33,7 @@ public enum UpdateResult: Equatable, Sendable {
 }
 
 public enum UpdateChecker {
-    public static let currentVersion: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.5.87"
+    public static let currentVersion: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.5.88"
     public static let releasesPageUrl = "https://github.com/ALing-lab/MediaMindAI-iOS/releases"
     public static let defaultLatestUrl = "https://api.github.com/repos/ALing-lab/MediaMindAI-iOS/releases/latest"
 
