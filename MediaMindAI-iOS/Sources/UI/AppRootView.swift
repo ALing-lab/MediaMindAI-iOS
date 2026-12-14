@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 public enum MainTab: String, CaseIterable, Identifiable {
     case cloud, tasks, settings
@@ -33,7 +34,6 @@ enum MainRoute: Hashable {
     case settings(SettingsRoute)
     indirect case task(TaskDetailRoute)
     case preview(String)
-    case folder(CloudFolderRoute)
 }
 
 public struct AppRootView: View {
@@ -41,37 +41,50 @@ public struct AppRootView: View {
     @State private var path: [MainRoute] = []
     @State private var taskFilter: TasksTabView.TaskFilterTab = .active
     @State private var showCloudHelp = false
-    @State private var cloudDirectory: CloudDirectoryRequest?
+    @State private var directories: [CloudFolderRoute] = []
     @State private var selectedTab: MainTab = .cloud
     @State private var scanManager = BackgroundScanManager.shared
     public init() {}
 
     public var body: some View {
-        mainContent
-            .modifier(CloudDirectoryCover(request: $cloudDirectory))
-            .overlay(alignment: .bottom) {
-                if !showingPreview {
-                    floatingScanBanner.padding(.bottom, bannerInset)
+        // 文件来源是栈底，账号根目录和子目录都是同一种系统目的地。
+        NavigationStack(path: $directories) {
+            mainContent
+                .toolbar(.hidden, for: .navigationBar)
+                .navigationDestination(for: CloudFolderRoute.self) { folder in
+                    folder.page(close: {
+                        if directories.last == folder { directories.removeAll() }
+                    }) { next in
+                        guard directories.last == folder else { return }
+                        directories = next
+                    }
+                    .toolbar(.visible, for: .navigationBar)
+                    .tint(Color(uiColor: .label))
                 }
+        }
+        .overlay(alignment: .bottom) {
+            if !showingPreview {
+                floatingScanBanner.padding(.bottom, bannerInset)
             }
-            .confirmationDialog("待执行计划的默认规则不同，请选择合并后的规则", isPresented: Binding(
-                get: { !scanManager.policyOptions.isEmpty },
-                set: { if !$0 { scanManager.dismissPolicyOptions() } }
-            ), titleVisibility: .visible) {
-                ForEach(scanManager.policyOptions) { option in
-                    Button(option.title) { scanManager.choosePolicy(option.id) }
-                }
-                Button("取消更新", role: .cancel) { scanManager.cancelPolicyChoice() }
-            } message: { Text("仅影响待执行计划，历史任务和云盘文件不会修改。作品自定义将继续保留。") }
-            .animation(.easeInOut(duration: 0.22), value: scanManager.isScanning)
-            .onChange(of: scanManager.finishedSummary) { _, summary in
-                if summary != nil, !showingPreview {
-                    showTaskCenter()
-                }
+        }
+        .confirmationDialog("待执行计划的默认规则不同，请选择合并后的规则", isPresented: Binding(
+            get: { !scanManager.policyOptions.isEmpty },
+            set: { if !$0 { scanManager.dismissPolicyOptions() } }
+        ), titleVisibility: .visible) {
+            ForEach(scanManager.policyOptions) { option in
+                Button(option.title) { scanManager.choosePolicy(option.id) }
             }
-            .onChange(of: selectedTab) { _, tab in
-                if tab == .tasks, scanManager.finishedSummary != nil { scanManager.dismissBanner() }
+            Button("取消更新", role: .cancel) { scanManager.cancelPolicyChoice() }
+        } message: { Text("仅影响待执行计划，历史任务和云盘文件不会修改。作品自定义将继续保留。") }
+        .animation(.easeInOut(duration: 0.22), value: scanManager.isScanning)
+        .onChange(of: scanManager.finishedSummary) { _, summary in
+            if summary != nil, !showingPreview {
+                showTaskCenter()
             }
+        }
+        .onChange(of: selectedTab) { _, tab in
+            if tab == .tasks, scanManager.finishedSummary != nil { scanManager.dismissBanner() }
+        }
     }
 
     private var showingPreview: Bool {
@@ -80,13 +93,12 @@ public struct AppRootView: View {
     }
 
     private var bannerInset: CGFloat {
-        if cloudDirectory != nil { return 64 }
-        if case .folder = path.last { return 64 }
+        if !directories.isEmpty { return 64 }
         return sizeClass == .regular || !path.isEmpty ? 24 : 100
     }
 
     private func showTaskCenter() {
-        cloudDirectory = nil
+        directories.removeAll()
         path.removeAll()
         selectedTab = .tasks
         taskFilter = .active
@@ -101,42 +113,49 @@ public struct AppRootView: View {
     @ViewBuilder
     private var mainContent: some View {
         if sizeClass == .regular {
-            NavigationSplitView {
-                List(selection: Binding<MainTab?>(get: { selectedTab }, set: { value in
-                    guard let value, value != selectedTab else { return }
-                    path.removeAll()
-                    selectedTab = value
-                })) {
-                    ForEach(MainTab.allCases) { tab in
-                        Label(tab.label, systemImage: tab.icon).tag(tab)
-                    }
-                }
-                .softTopScrollEdge()
-                .navigationTitle("")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .principal) {
-                        (Text("Media").foregroundColor(.primary)
-                         + Text("M").foregroundColor(MMTheme.accent)
-                         + Text("ind AI").foregroundColor(.primary))
-                            .font(.system(size: 25, weight: .heavy, design: .rounded))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.7)
-                            .accessibilityLabel("MediaMind AI")
-                    }
-                }
-            } detail: {
-                NavigationStack(path: $path) {
-                    homeScreen(selectedTab)
-                        .navigationDestination(for: MainRoute.self, destination: destination)
-                }
-                .sheet(isPresented: $showCloudHelp) { CloudHelpSheet() }
-            }
+            // 分栏有自己的导航栈，隔离导航环境，目录仍覆盖整个窗口。
+            SplitHome(content: wideHome)
+                .ignoresSafeArea()
         } else {
             TabPageContainer(home: AnyView(tabs), first: path.first, atFirst: path.count == 1,
                              onBack: returnHome, makePage: pageStack)
                 .ignoresSafeArea()
         }
+    }
+
+    private var wideHome: some View {
+        NavigationSplitView {
+            List(selection: Binding<MainTab?>(get: { selectedTab }, set: { value in
+                guard let value, value != selectedTab else { return }
+                path.removeAll()
+                selectedTab = value
+            })) {
+                ForEach(MainTab.allCases) { tab in
+                    Label(tab.label, systemImage: tab.icon).tag(tab)
+                }
+            }
+            .softTopScrollEdge()
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    (Text("Media").foregroundColor(.primary)
+                     + Text("M").foregroundColor(MMTheme.accent)
+                     + Text("ind AI").foregroundColor(.primary))
+                        .font(.system(size: 25, weight: .heavy, design: .rounded))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .accessibilityLabel("MediaMind AI")
+                }
+            }
+        } detail: {
+            NavigationStack(path: $path) {
+                homeScreen(selectedTab)
+                    .navigationDestination(for: MainRoute.self, destination: destination)
+            }
+            .sheet(isPresented: $showCloudHelp) { CloudHelpSheet() }
+        }
+        .environment(\.openCloudDirectory, openDirectory)
     }
 
     // 每个标签只管理自己的标题和工具栏。推入子页不会改变主页导航状态。
@@ -201,7 +220,7 @@ public struct AppRootView: View {
                     .onDisappear { visibility(false) }
                     .navigationDestination(for: MainRoute.self, destination: destination)
             }
-            .environment(\.openCloudDirectory, { cloudDirectory = $0 })
+            .environment(\.openCloudDirectory, openDirectory)
             .tint(MMTheme.accent)
             .toggleStyle(AppSwitchStyle())
         )
@@ -217,17 +236,13 @@ public struct AppRootView: View {
     }
 
     private func openFromHome(_ route: MainRoute) {
-        guard path.isEmpty else { return }
+        guard path.isEmpty, directories.isEmpty else { return }
         path.append(route)
     }
 
     private func openDirectory(_ request: CloudDirectoryRequest) {
-        guard path.isEmpty, cloudDirectory == nil else { return }
-        if sizeClass == .regular {
-            cloudDirectory = request
-        } else {
-            path = CloudFolderRoute.initial(request).map(MainRoute.folder)
-        }
+        guard directories.isEmpty, path.isEmpty || request.archiveSelection != nil else { return }
+        directories = CloudFolderRoute.initial(request)
     }
 
     @ViewBuilder
@@ -242,12 +257,6 @@ public struct AppRootView: View {
             CompletedTaskDetailScreen(run: detail.run)
         case .preview(let planID):
             PreviewTabView(planId: planID, onReturn: returnHome) { taskFilter = .active }
-        case .folder(let folder):
-            folder.page(close: { path.removeAll() }) { next in
-                guard path.last == route else { return }
-                path = next.map(MainRoute.folder)
-            }
-            .tint(Color(uiColor: .label))
         }
     }
 
@@ -338,5 +347,19 @@ public struct AppRootView: View {
             .padding(.horizontal, 16)
             .transition(.move(edge: .bottom).combined(with: .opacity))
         }
+    }
+}
+
+
+// 保持分栏和手机标签页一样拥有独立的导航环境。
+private struct SplitHome<Content: View>: UIViewControllerRepresentable {
+    let content: Content
+
+    func makeUIViewController(context: Context) -> UIHostingController<Content> {
+        UIHostingController(rootView: content)
+    }
+
+    func updateUIViewController(_ host: UIHostingController<Content>, context: Context) {
+        host.rootView = content
     }
 }

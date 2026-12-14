@@ -97,16 +97,11 @@ final class TabPageTransitionTests: XCTestCase {
     }
 
     func testDirectoryBackDirectionPreservesVerticalScrolling() {
-        for edge in [false, true] {
-            XCTAssertTrue(TabPageMotion.beginsBackSwipe(velocity: CGPoint(x: 200, y: 30), directoryEdge: edge))
-            for v in [CGPoint.zero, CGPoint(x: -210, y: 0), CGPoint(x: 35, y: 120),
-                      CGPoint(x: 10, y: -150), CGPoint(x: 95, y: 95)] {
-                XCTAssertFalse(TabPageMotion.beginsBackSwipe(velocity: v, directoryEdge: edge))
-            }
+        XCTAssertTrue(TabPageMotion.beginsBackSwipe(velocity: CGPoint(x: 200, y: 30)))
+        for v in [CGPoint.zero, CGPoint(x: -210, y: 0), CGPoint(x: 35, y: 120),
+                  CGPoint(x: 10, y: -150), CGPoint(x: 95, y: 95), CGPoint(x: 125, y: -100)] {
+            XCTAssertFalse(TabPageMotion.beginsBackSwipe(velocity: v))
         }
-        let diagonal = CGPoint(x: 125, y: -100)
-        XCTAssertTrue(TabPageMotion.beginsBackSwipe(velocity: diagonal, directoryEdge: true))
-        XCTAssertFalse(TabPageMotion.beginsBackSwipe(velocity: diagonal, directoryEdge: false))
     }
 
     func testDirectoryPullbackCancelsEvenAfterPausingPastThreshold() {
@@ -134,76 +129,42 @@ final class TabPageTransitionTests: XCTestCase {
         }
     }
 
-    func testSubdirectoryTracksEarlyWithoutCommittingTheBackSwipe() {
-        var motion = DirectoryListMotion()
-        for x: CGFloat in [0, 1, 3, 3.9] {
-            XCTAssertEqual(motion.leadingOffset(CGPoint(x: x, y: 1), scale: 3), 0)
-        }
-        for x: CGFloat in [4, 5, 8, 12, 15, 26, 9, 4, 0, -5, 8] {
-            XCTAssertEqual(motion.leadingOffset(CGPoint(x: x, y: 1), scale: 3), min(12, max(0, x - 3)))
-            XCTAssertFalse(TabPageMotion.shouldReturn(distance: x, speed: 1200, width: 390))
-        }
-        for scale: CGFloat in [2, 3] {
-            var previous: CGFloat = 0
-            var updates = 0
-            for i in 0...2000 {
-                let x = CGFloat(i) / 10
-                let offset = motion.leadingOffset(CGPoint(x: x, y: 0), scale: scale)
-                if offset != previous { updates += 1 }
-                previous = offset
-            }
-            XCTAssertEqual(previous, 12)
-            XCTAssertEqual(updates, Int(12 * scale))
+    func testLegacyDirectoryReturnAcceptsQuarterWidthOrFlick() {
+        for width: CGFloat in [320, 390, 428, 768, 1024] {
+            let target = min(width / 4, 150)
+            XCTAssertFalse(DirectoryListMotion.shouldGoUp(distance: target - 1, speed: 0, width: width))
+            XCTAssertTrue(DirectoryListMotion.shouldGoUp(distance: target, speed: 0, width: width))
+            XCTAssertTrue(DirectoryListMotion.shouldGoUp(distance: 24, speed: 900, width: width))
         }
     }
 
-    func testSubdirectoryScrollCannotBecomeLeadingMotion() {
-        for start in [CGPoint(x: 1, y: 5), CGPoint(x: 1, y: -6), CGPoint(x: -5, y: 1),
-                      CGPoint(x: 4, y: 4)] {
-            var motion = DirectoryListMotion()
-            XCTAssertEqual(motion.leadingOffset(start, scale: 2), 0)
-            XCTAssertTrue(motion.rejected)
-            XCTAssertEqual(motion.leadingOffset(CGPoint(x: 100, y: 8), scale: 2), 0)
-        }
+    func testLegacyDirectoryRejectsJitterAndReverse() {
+        XCTAssertFalse(DirectoryListMotion.shouldGoUp(distance: 23, speed: 1200, width: 390))
+        XCTAssertFalse(DirectoryListMotion.shouldGoUp(distance: 200, speed: -200, width: 390))
+        XCTAssertFalse(DirectoryListMotion.shouldGoUp(distance: 200, speed: 0, width: 0))
     }
 
-    @MainActor
-    func testDirectoryPanSharesOnlyTheRootList() throws {
-        let request = CloudDirectoryRequest(account: DriveAccount(provider: .webdav, label: "目录"),
-                                            favorite: nil, onFavoritesChanged: {})
-        let first = MainRoute.folder(try XCTUnwrap(CloudFolderRoute.initial(request).first))
-        let home = AnyView(Color.black)
-        let host = TabPageContainer.Controller(home: home)
-        var visible: ((Bool) -> Void)?
-        func present(atRoot: Bool) {
-            let state = TabPageContainer(home: home, first: first, atFirst: atRoot, onBack: {},
-                                         makePage: { _, report in visible = report; return home })
-            host.update(state, reduceMotion: true)
+    func testEveryDriveKeepsRootAndFavoriteInOneNavigationPath() throws {
+        for provider in ProviderKind.allCases {
+            let account = DriveAccount(provider: provider, label: provider.label)
+            let favorite = FavoriteCloudFolder(accountId: account.id, provider: provider,
+                accountLabel: account.label, folderId: provider.idsArePaths ? "/TV" : "42",
+                folderName: "TV", pathLabel: "TV")
+            let request = CloudDirectoryRequest(account: account, favorite: favorite, onFavoritesChanged: {})
+            var path = CloudFolderRoute.initial(request)
+            let root = try XCTUnwrap(path.first)
+            let child = try XCTUnwrap(path.last)
+            XCTAssertNotEqual(child, root)
+            XCTAssertEqual(path.count, 2)
+            // 新会话的回调不得与旧路径匹配。
+            XCTAssertNotEqual(CloudFolderRoute.initial(request).last, child)
+            path.removeLast()
+            XCTAssertEqual(path, [root])
+            path.removeLast()
+            XCTAssertTrue(path.isEmpty)
+            let direct = CloudDirectoryRequest(account: account, favorite: nil, onFavoritesChanged: {})
+            XCTAssertEqual(CloudFolderRoute.initial(direct).count, 1)
         }
-        present(atRoot: true)
-        visible?(true)
-        let front = try XCTUnwrap(host.children.last?.view)
-        let pan = try XCTUnwrap(front.gestureRecognizers?.first { $0.delegate === host })
-        let list = UIScrollView(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
-        front.addSubview(list)
-        func sharesScroll() -> Bool {
-            host.gestureRecognizer(pan, shouldRecognizeSimultaneouslyWith: list.panGestureRecognizer)
-        }
-        list.contentSize = CGSize(width: 390, height: 1600)
-        XCTAssertTrue(sharesScroll())
-        XCTAssertFalse(host.gestureRecognizer(pan, shouldRecognizeSimultaneouslyWith: UITapGestureRecognizer()))
-        list.contentSize.width = 780
-        XCTAssertFalse(sharesScroll())
-        list.contentSize.width = 390
-        visible?(false)
-        XCTAssertFalse(sharesScroll())
-        visible?(true)
-        present(atRoot: false)
-        XCTAssertFalse(sharesScroll())
-        present(atRoot: true)
-        XCTAssertTrue(sharesScroll())
-        list.removeFromSuperview()
-        XCTAssertFalse(sharesScroll())
     }
 
     @MainActor

@@ -1,6 +1,5 @@
 import SwiftUI
 import UIKit
-import UIKit.UIGestureRecognizerSubclass
 import Observation
 
 /// 全局后台非阻塞扫描管理器：扫描期间不锁屏、不阻塞切页或浏览其他目录，顶部轻量浮条实时展示进度与取消入口。
@@ -156,36 +155,6 @@ extension EnvironmentValues {
     }
 }
 
-/// 归档选择和宽屏目录的独立覆盖层。
-struct CloudDirectoryCover: ViewModifier {
-    @Binding var request: CloudDirectoryRequest?
-    @State private var rootSwipe = CloudRootSwipe()
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func body(content: Content) -> some View {
-        let covered = request != nil && !reduceMotion
-        let drag = rootSwipe.offset
-        ZStack {
-            content
-                .environment(\.openCloudDirectory, { self.request = $0 })
-                .visualEffect { effect, proxy in
-                    effect.offset(x: covered ? -max(0, proxy.size.width - drag) / 3 : 0)
-                }
-                .allowsHitTesting(request == nil)
-                .accessibilityHidden(request != nil)
-            if let request {
-                CloudFolderNavigation(request: request, rootSwipe: $rootSwipe) { self.request = nil }
-                    .transition(reduceMotion ? .identity : .move(edge: .trailing))
-                    .zIndex(1)
-            }
-        }
-        .animation(reduceMotion ? nil : .smooth(duration: 0.32), value: request != nil)
-        .onChange(of: request != nil) { _, presented in
-            if !presented { rootSwipe = CloudRootSwipe() }
-        }
-    }
-}
-
 private struct CloudFolderLocation: Hashable {
     let id: String
     let name: String
@@ -244,76 +213,14 @@ struct CloudFolderRoute: Hashable {
     }
 }
 
-/// Lock direction once so a vertical scroll cannot become a back gesture midway.
-struct CloudRootSwipe {
-    private(set) var horizontal: Bool?
-    private(set) var offset: CGFloat = 0
-    private var direction = DirectorySwipeDirection()
-
-    mutating func update(_ translation: CGSize, width: CGFloat) {
-        if horizontal == nil {
-            horizontal = translation.width > abs(translation.height) * 1.4
-        }
-        guard horizontal == true else { return }
-        offset = min(width, max(0, translation.width))
-        direction.track(offset)
-    }
-
-    func shouldClose(translation: CGSize, projectedX: CGFloat, width: CGFloat) -> Bool {
-        let distance = translation.width
-        var finalDirection = direction
-        finalDirection.track(distance)
-        guard horizontal == true, !finalDirection.returningToOrigin, width > 0, distance >= 32,
-              distance > abs(translation.height) * 1.2 else { return false }
-        // A short flick can finish the gesture. Pulling back towards the origin cancels it.
-        return projectedX >= min(width / 3, 180)
-    }
-}
-
+/// 独立弹窗中的归档选择器。主应用内的选择器与普通目录共用 AppRootView 的栈。
 struct CloudFolderNavigation: View {
-    let request: CloudDirectoryRequest
     let close: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var root: CloudFolderRoute
     @State private var path: [CloudFolderRoute]
-    @State private var viewportWidth: CGFloat = 0
-    @GestureState private var draggingRoot = false
-    @Binding private var rootSwipe: CloudRootSwipe
 
-    private var canSwipeBack: Bool { path.isEmpty && request.archiveSelection == nil }
-
-    private var rootBackGesture: some Gesture {
-        DragGesture(minimumDistance: 14, coordinateSpace: .global)
-            .updating($draggingRoot) { _, active, _ in active = true }
-            .onChanged { drag in
-                guard canSwipeBack, rootSwipe.horizontal != false else { return }
-                rootSwipe.update(drag.translation, width: viewportWidth)
-            }
-            .onEnded { drag in
-                if canSwipeBack, rootSwipe.shouldClose(translation: drag.translation,
-                    projectedX: drag.predictedEndTranslation.width, width: viewportWidth) {
-                    // 退出转场会移动整屏，同时归零拖动位移，避免多滑一段。
-                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.32)) {
-                        rootSwipe = CloudRootSwipe()
-                        close()
-                    }
-                } else {
-                    resetRootSwipe()
-                }
-            }
-    }
-
-    private func resetRootSwipe() {
-        guard rootSwipe.horizontal != nil else { return }
-        withAnimation(reduceMotion ? nil : .smooth(duration: 0.24)) {
-            rootSwipe = CloudRootSwipe()
-        }
-    }
-
-    init(request: CloudDirectoryRequest, rootSwipe: Binding<CloudRootSwipe> = .constant(CloudRootSwipe()),
-         close: @escaping () -> Void) {
-        self.request = request
-        _rootSwipe = rootSwipe
+    init(request: CloudDirectoryRequest, close: @escaping () -> Void) {
         self.close = close
         let routes = CloudFolderRoute.initial(request)
         _root = State(initialValue: routes[0])
@@ -323,26 +230,15 @@ struct CloudFolderNavigation: View {
     var body: some View {
         NavigationStack(path: $path) {
             page(root)
-                .simultaneousGesture(rootBackGesture, including: canSwipeBack ? .all : .subviews)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button(action: close) {
-                            Image(systemName: "chevron.left")
-                                .foregroundStyle(Color(uiColor: .label))
-                        }
-                            .accessibilityLabel(request.archiveSelection == nil ? "返回文件来源" : "返回整理策略")
+                        Button(action: close) { Image(systemName: "chevron.left") }
+                            .accessibilityLabel("返回整理策略")
                     }
                 }
                 .navigationDestination(for: CloudFolderRoute.self, destination: page)
         }
         .tint(Color(uiColor: .label))
-        .background(Color(uiColor: .systemBackground).ignoresSafeArea())
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewportWidth = $0 }
-        .offset(x: canSwipeBack && !reduceMotion ? rootSwipe.offset : 0)
-        .onChange(of: draggingRoot) { _, active in
-            // GestureState also resets on interruptions that never deliver onEnded.
-            if !active { resetRootSwipe() }
-        }
     }
 
     private func page(_ route: CloudFolderRoute) -> some View {
@@ -858,36 +754,60 @@ private struct DirectoryCaptionRoll: Layout {
     }
 }
 
-struct DirectoryListMotion {
+/// 保留最近一次明确的拖动方向。回拖后即使停住，也不会因为仍超过阈值而退出。
+struct DirectorySwipeDirection {
+    private var pivot: CGFloat = 0
+    private(set) var returningToOrigin = false
+
+    mutating func track(_ distance: CGFloat) {
+        let x = max(0, distance)
+        if returningToOrigin {
+            pivot = min(pivot, x)
+            guard x - pivot >= 16 else { return }
+        } else {
+            pivot = max(pivot, x)
+            guard pivot - x >= 16 else { return }
+        }
+        returningToOrigin.toggle()
+        pivot = x
+    }
+}
+
+private extension UIGestureRecognizer {
+    func isVerticalListPan(inside surface: UIView?) -> Bool {
+        guard let surface, let list = view as? UIScrollView, list.isDescendant(of: surface),
+              self === list.panGestureRecognizer else { return false }
+        return list.contentSize.width <= list.bounds.width + 1
+    }
+}
+
+enum DirectoryListMotion {
     static func shouldRefresh(translation: CGPoint, overscroll: CGFloat) -> Bool {
         overscroll >= 50 && translation.y > 50 && translation.y > abs(translation.x)
     }
 
-    // 在系统判定横滑之前，只让子目录先走一小段。纵滑、左滑一旦锁定就不再改向。
-    private var rightward: Bool?
-    var rejected: Bool { rightward == false }
-    mutating func leadingOffset(_ delta: CGPoint, scale: CGFloat) -> CGFloat {
-        if rightward == nil {
-            guard max(abs(delta.x), abs(delta.y)) >= 4 else { return 0 }
-            rightward = delta.x > abs(delta.y) * 1.4
-        }
-        guard rightward == true else { return 0 }
-        let points = min(12, max(0, delta.x - 3))
-        let pixels = max(1, scale)
-        return (points * pixels).rounded() / pixels
+    // 仅供没有系统全屏返回的旧版使用。短甩可完成，回拉和微小抖动不能退出。
+    static func shouldGoUp(distance: CGFloat, speed: CGFloat, width: CGFloat) -> Bool {
+        guard width > 0, distance >= 24, speed > -180 else { return false }
+        return distance + speed * 0.16 >= min(width / 4, 150)
     }
 }
 
-/// 只观察 List 自己的滚动手势，不在列表上再装一个会参与横滑竞争的 DragGesture。
-/// 放在首行（或空目录提示）内，随该行离开窗口时解除监听。
-private struct QuietDirectoryRefresh: UIViewRepresentable {
+/// 首行和空目录共用一个挂点。只配置现有识别器，不在列表上另装横滑手势。
+private struct DirectoryListObserver: UIViewRepresentable {
+    let quiet: Bool
     let refresh: () -> Void
 
-    func makeUIView(context: Context) -> Marker { Marker() }
+    func makeUIView(context: Context) -> Marker {
+        let marker = Marker()
+        marker.quiet = quiet
+        return marker
+    }
     func updateUIView(_ marker: Marker, context: Context) { marker.refresh = refresh }
     static func dismantleUIView(_ marker: Marker, coordinator: ()) { marker.detach() }
 
     final class Marker: UIView {
+        var quiet = false
         var refresh: (() -> Void)?
         private weak var list: UIScrollView?
 
@@ -896,13 +816,24 @@ private struct QuietDirectoryRefresh: UIViewRepresentable {
             detach()
             guard window != nil else { return }
             var ancestor = superview
-            while let view = ancestor {
-                if let scroll = view as? UIScrollView {
-                    list = scroll
-                    scroll.panGestureRecognizer.addTarget(self, action: #selector(released(_:)))
-                    break
+            while let view = ancestor, !(view is UIScrollView) { ancestor = view.superview }
+            guard let scroll = ancestor as? UIScrollView else { return }
+            if quiet {
+                list = scroll
+                scroll.panGestureRecognizer.addTarget(self, action: #selector(released(_:)))
+            }
+            // 让和归档区相同的系统返回先判断方向，纵滑仍由 List 处理。
+            if #available(iOS 26.0, *) {
+                var responder: UIResponder? = scroll
+                while let current = responder {
+                    if let nav = current as? UINavigationController {
+                        if let pop = nav.interactiveContentPopGestureRecognizer {
+                            scroll.panGestureRecognizer.require(toFail: pop)
+                        }
+                        break
+                    }
+                    responder = current.next
                 }
-                ancestor = view.superview
             }
         }
 
@@ -920,119 +851,33 @@ private struct QuietDirectoryRefresh: UIViewRepresentable {
     }
 }
 
-/// 子目录优先使用系统交互式返回。系统没有接手的列表横滑只在松手时退一级。
-private struct DirectoryListBackSwipe: UIViewControllerRepresentable {
+/// iOS 17 / 18 用同一兼容手势补齐内容区右滑，松手后只关闭当前导航页。
+private struct LegacyDirectoryBackSwipe: UIViewControllerRepresentable {
     let goUp: () -> Void
 
     func makeUIViewController(context: Context) -> Controller { Controller() }
 
     func updateUIViewController(_ controller: Controller, context: Context) {
         controller.goUp = goUp
-        controller.reduceMotion = context.environment.accessibilityReduceMotion
     }
 
     static func dismantleUIViewController(_ controller: Controller, coordinator: ()) {
         controller.detach()
     }
 
-    // 复用原有后备手势读取起步位移，不提前认领触摸，也不修改系统返回手势。
-    final class ListPan: UIPanGestureRecognizer {
-        var followsFinger = false
-        private var motion = DirectoryListMotion()
-        private var start: CGPoint?
-        private var offset: CGFloat = 0
-        private var scale: CGFloat = 1
-        private static let animationKey = "MediaMind.directoryLead"
-
-        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-            super.touchesBegan(touches, with: event)
-            guard followsFinger, touches.count == 1, let touch = touches.first,
-                  let surface = view, touch.location(in: surface).x > surface.safeAreaInsets.left + 24
-            else { return }
-            scale = surface.traitCollection.displayScale
-            start = touch.location(in: nil)
-        }
-
-        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-            super.touchesMoved(touches, with: event)
-            guard let start, let point = touches.first?.location(in: nil),
-                  state == .possible || state == .began || state == .changed else { return }
-            let delta = CGPoint(x: point.x - start.x, y: point.y - start.y)
-            let next = motion.leadingOffset(delta, scale: scale)
-            if motion.rejected { self.start = nil }
-            guard next != offset, let layer = view?.layer else { return }
-            if offset == 0 { layer.removeAnimation(forKey: Self.animationKey) }
-            move(layer, to: next)
-        }
-
-        // 拖动期间只提交实际变化的像素，不逐帧创建动画，也不覆盖 UIKit 自己的变换。
-        private func move(_ layer: CALayer, to next: CGFloat, settling: Bool = false) {
-            let previous = layer.sublayerTransform
-            guard CATransform3DEqualToTransform(previous, CATransform3DMakeTranslation(offset, 0, 0)) else {
-                offset = 0
-                start = nil
-                return
-            }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            layer.sublayerTransform = CATransform3DMakeTranslation(next, 0, 0)
-            CATransaction.commit()
-            offset = next
-            if settling {
-                let animation = CABasicAnimation(keyPath: "sublayerTransform")
-                animation.fromValue = NSValue(caTransform3D: previous)
-                animation.duration = 0.10
-                layer.add(animation, forKey: Self.animationKey)
-            }
-        }
-
-        @objc func handOff() {
-            start = nil
-            guard offset > 0, let layer = view?.layer else { return }
-            move(layer, to: 0, settling: true)
-        }
-
-        override func reset() {
-            handOff()
-            motion = DirectoryListMotion()
-            super.reset()
-        }
-
-        func clearOffset() {
-            start = nil
-            guard let layer = view?.layer else { return }
-            if offset > 0 { move(layer, to: 0) }
-            layer.removeAnimation(forKey: Self.animationKey)
-        }
-    }
-
     final class Controller: UIViewController, UIGestureRecognizerDelegate {
         var goUp: (() -> Void)?
-        var reduceMotion = false {
-            didSet {
-                guard oldValue != reduceMotion else { return }
-                pan?.followsFinger = !reduceMotion
-                if reduceMotion { pan?.clearOffset() }
-            }
-        }
         private var direction = DirectorySwipeDirection()
-        private var pan: ListPan?
-        private weak var contentPop: UIGestureRecognizer?
+        private var pan: UIPanGestureRecognizer?
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
             guard pan == nil, let nav = navigationController else { return }
-            let gesture = ListPan(target: self, action: #selector(drag(_:)))
-            gesture.followsFinger = !reduceMotion
+            let gesture = UIPanGestureRecognizer(target: self, action: #selector(drag(_:)))
             gesture.maximumNumberOfTouches = 1
             gesture.delegate = self
             nav.view.addGestureRecognizer(gesture)
             if let edge = nav.interactivePopGestureRecognizer { gesture.require(toFail: edge) }
-            if #available(iOS 26.0, *), let content = nav.interactiveContentPopGestureRecognizer {
-                gesture.require(toFail: content)
-                content.addTarget(gesture, action: #selector(ListPan.handOff))
-                contentPop = content
-            }
             pan = gesture
         }
 
@@ -1042,12 +887,7 @@ private struct DirectoryListBackSwipe: UIViewControllerRepresentable {
         }
 
         func detach() {
-            if let pan {
-                contentPop?.removeTarget(pan, action: #selector(ListPan.handOff))
-                pan.clearOffset()
-                pan.view?.removeGestureRecognizer(pan)
-            }
-            contentPop = nil
+            if let pan { pan.view?.removeGestureRecognizer(pan) }
             pan = nil
         }
 
@@ -1058,7 +898,7 @@ private struct DirectoryListBackSwipe: UIViewControllerRepresentable {
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let pan, let nav = navigationController, nav.transitionCoordinator == nil else { return false }
-            return TabPageMotion.beginsBackSwipe(velocity: pan.velocity(in: nav.view), directoryEdge: false)
+            return TabPageMotion.beginsBackSwipe(velocity: pan.velocity(in: nav.view))
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
@@ -1072,8 +912,8 @@ private struct DirectoryListBackSwipe: UIViewControllerRepresentable {
             direction.track(distance)
             guard pan.state == .ended, !direction.returningToOrigin,
                   navigationController?.transitionCoordinator == nil,
-                  TabPageMotion.shouldReturn(distance: distance, speed: pan.velocity(in: pan.view).x,
-                                             width: view.bounds.width) else { return }
+                  DirectoryListMotion.shouldGoUp(distance: distance, speed: pan.velocity(in: pan.view).x,
+                                                 width: view.bounds.width) else { return }
             goUp?()
         }
     }
@@ -1088,6 +928,7 @@ private struct CloudDirectoryBrowserView: View {
     let browse: ([CloudFolderLocation]) -> Void
     let takePreloaded: (String) -> [CloudEntry]?
     let openResolved: (ArchiveFolderRoute) -> Void
+    @Environment(\.dismiss) private var dismissDirectory
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var rowAnimation: Animation? { reduceMotion ? nil : .smooth(duration: 0.26) }
 
@@ -1192,17 +1033,15 @@ private struct CloudDirectoryBrowserView: View {
                 .padding(.horizontal, 16)
             }
             directoryList
-                .background {
-                    if pathStack.count > 1, archiveSelection == nil {
-                        DirectoryListBackSwipe {
-                            withAnimation(reduceMotion ? nil : .default) {
-                                browse(Array(pathStack.dropLast()))
-                            }
-                        }
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                    }
+        }
+        .background {
+            if #unavailable(iOS 26.0) {
+                LegacyDirectoryBackSwipe {
+                    dismissDirectory()
                 }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
         }
         .background(Color(uiColor: .systemBackground))
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -1360,10 +1199,10 @@ private struct CloudDirectoryBrowserView: View {
     }
 
     @ViewBuilder
-    private func refreshMarker<V: View>(_ view: V, first: Bool) -> some View {
-        if first && !settings.hapticsEnabled {
+    private func listMarker<V: View>(_ view: V, first: Bool) -> some View {
+        if first {
             view.background {
-                QuietDirectoryRefresh {
+                DirectoryListObserver(quiet: !settings.hapticsEnabled) {
                     Task { @MainActor in
                         guard !settings.hapticsEnabled, !loading, !isOpeningArchive else { return }
                         await loadCurrent()
@@ -1385,11 +1224,11 @@ private struct CloudDirectoryBrowserView: View {
                     .padding(.vertical, 20)
                     .listRowSeparator(.hidden)
             } else if visibleEntries.isEmpty && errorMsg == nil {
-                refreshMarker(ContentUnavailableView("空目录", systemImage: "folder"), first: true)
+                listMarker(ContentUnavailableView("空目录", systemImage: "folder"), first: true)
                     .listRowSeparator(.hidden)
             } else {
                 ForEach(visibleEntries) { entry in
-                    refreshMarker(Group {
+                    listMarker(Group {
                         if entry.isDir { folderRow(entry) } else { entryLabel(entry) }
                     }, first: entry.id == visibleEntries.first?.id)
                     .modifier(DirectoryRowLayout(isSelected: entry.isDir && selectedIds.contains(entry.fileId)))
