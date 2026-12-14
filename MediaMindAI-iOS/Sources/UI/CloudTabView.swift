@@ -943,9 +943,9 @@ private struct CloudDirectoryBrowserView: View {
 
             // Keep the boundary pinned below the archive shortcut, including during folder changes.
             Rectangle()
-                .fill(colorScheme == .dark ? Color.white : Color.black)
+                .fill(Color(white: colorScheme == .dark ? 0.70 : 0.82))
                 .frame(height: 1)
-                .padding(.horizontal, DirectoryRowLayout.sideInset)
+                .frame(maxWidth: .infinity)
                 .accessibilityHidden(true)
                 .allowsHitTesting(false)
             if pathStack.count > 1 {
@@ -1160,8 +1160,7 @@ private struct CloudDirectoryBrowserView: View {
                     refreshMarker(Group {
                         if entry.isDir { folderRow(entry) } else { entryLabel(entry) }
                     }, first: entry.id == visibleEntries.first?.id)
-                    .modifier(DirectoryRowLayout(isSelected: entry.isDir && selectedIds.contains(entry.fileId),
-                                                 showsDivider: entry.id != visibleEntries.last?.id))
+                    .modifier(DirectoryRowLayout(isSelected: entry.isDir && selectedIds.contains(entry.fileId)))
                 }
             }
         }
@@ -1175,11 +1174,10 @@ private struct CloudDirectoryBrowserView: View {
         static let sideInset: CGFloat = 18
         static let columnWidth: CGFloat = 48
         static let iconToTextSpacing: CGFloat = 10
+        static let minimumHeight: CGFloat = 54
         let isSelected: Bool
-        let showsDivider: Bool
         @Environment(\.colorScheme) private var colorScheme
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
-        @Environment(\.displayScale) private var displayScale
 
         func body(content: Content) -> some View {
             content
@@ -1189,15 +1187,9 @@ private struct CloudDirectoryBrowserView: View {
                     Color(uiColor: .systemBackground).overlay {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.065))
-                            .padding(.vertical, 3)
+                            .padding(.vertical, 4)
                             .opacity(isSelected ? 1 : 0)
                             .animation(reduceMotion ? nil : .smooth(duration: 0.18), value: isSelected)
-                            .overlay(alignment: .bottom) {
-                                if showsDivider {
-                                    Rectangle().fill(Color(uiColor: .separator))
-                                        .frame(height: 1 / max(1, displayScale))
-                                }
-                            }
                             .padding(.horizontal, Self.sideInset)
                     }
                 )
@@ -1425,7 +1417,7 @@ private struct CloudDirectoryBrowserView: View {
                     }
                 }
                 .frame(width: 18, height: 18)
-                .frame(width: DirectoryRowLayout.columnWidth, height: 44)
+                .frame(width: DirectoryRowLayout.columnWidth, height: DirectoryRowLayout.minimumHeight)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
@@ -1461,8 +1453,8 @@ private struct CloudDirectoryBrowserView: View {
             }
             Spacer(minLength: 4)
         }
-        .padding(.vertical, 4)
-        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, minHeight: DirectoryRowLayout.minimumHeight, alignment: .leading)
     }
 
     private func requestArchiveSetup() {
