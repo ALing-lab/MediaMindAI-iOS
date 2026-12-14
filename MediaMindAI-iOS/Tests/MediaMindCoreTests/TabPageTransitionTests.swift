@@ -96,6 +96,74 @@ final class TabPageTransitionTests: XCTestCase {
         XCTAssertTrue(TabPageMotion.shouldReturn(distance: 210, speed: 0, width: width))
     }
 
+    func testDirectoryBackDirectionPreservesVerticalScrolling() {
+        for edge in [false, true] {
+            XCTAssertTrue(TabPageMotion.beginsBackSwipe(velocity: CGPoint(x: 200, y: 30), directoryEdge: edge))
+            for v in [CGPoint.zero, CGPoint(x: -210, y: 0), CGPoint(x: 35, y: 120),
+                      CGPoint(x: 10, y: -150), CGPoint(x: 95, y: 95)] {
+                XCTAssertFalse(TabPageMotion.beginsBackSwipe(velocity: v, directoryEdge: edge))
+            }
+        }
+        let diagonal = CGPoint(x: 125, y: -100)
+        XCTAssertTrue(TabPageMotion.beginsBackSwipe(velocity: diagonal, directoryEdge: true))
+        XCTAssertFalse(TabPageMotion.beginsBackSwipe(velocity: diagonal, directoryEdge: false))
+    }
+
+    func testDirectoryPullbackCancelsEvenAfterPausingPastThreshold() {
+        var direction = DirectorySwipeDirection()
+        for x: CGFloat in [10, 100, 240, 235, 238] {
+            direction.track(x)
+            XCTAssertFalse(direction.returningToOrigin)
+        }
+        for x: CGFloat in [215, 190, 190, 195] {
+            direction.track(x)
+            XCTAssertTrue(direction.returningToOrigin)
+        }
+        direction.track(230)
+        XCTAssertFalse(direction.returningToOrigin)
+        direction.track(0)
+        XCTAssertTrue(direction.returningToOrigin)
+    }
+
+    @MainActor
+    func testDirectoryPanSharesOnlyTheRootList() throws {
+        let request = CloudDirectoryRequest(account: DriveAccount(provider: .webdav, label: "目录"),
+                                            favorite: nil, onFavoritesChanged: {})
+        let first = MainRoute.folder(try XCTUnwrap(CloudFolderRoute.initial(request).first))
+        let home = AnyView(Color.black)
+        let host = TabPageContainer.Controller(home: home)
+        var visible: ((Bool) -> Void)?
+        func present(atRoot: Bool) {
+            let state = TabPageContainer(home: home, first: first, atFirst: atRoot, onBack: {},
+                                         makePage: { _, report in visible = report; return home })
+            host.update(state, reduceMotion: true)
+        }
+        present(atRoot: true)
+        visible?(true)
+        let front = try XCTUnwrap(host.children.last?.view)
+        let pan = try XCTUnwrap(front.gestureRecognizers?.first { $0.delegate === host })
+        let list = UIScrollView(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
+        front.addSubview(list)
+        func sharesScroll() -> Bool {
+            host.gestureRecognizer(pan, shouldRecognizeSimultaneouslyWith: list.panGestureRecognizer)
+        }
+        list.contentSize = CGSize(width: 390, height: 1600)
+        XCTAssertTrue(sharesScroll())
+        XCTAssertFalse(host.gestureRecognizer(pan, shouldRecognizeSimultaneouslyWith: UITapGestureRecognizer()))
+        list.contentSize.width = 780
+        XCTAssertFalse(sharesScroll())
+        list.contentSize.width = 390
+        visible?(false)
+        XCTAssertFalse(sharesScroll())
+        visible?(true)
+        present(atRoot: false)
+        XCTAssertFalse(sharesScroll())
+        present(atRoot: true)
+        XCTAssertTrue(sharesScroll())
+        list.removeFromSuperview()
+        XCTAssertFalse(sharesScroll())
+    }
+
     @MainActor
     func testCoveredCornerPixelsAreIndependentOfHomeColor() async throws {
         let host = TabPageContainer.Controller(home: AnyView(Color.black))

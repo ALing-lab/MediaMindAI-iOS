@@ -41,6 +41,38 @@ enum TabPageMotion {
         guard width > 0, distance >= 32, speed > -180 else { return false }
         return distance + speed * 0.16 >= min(width / 3, 180)
     }
+
+    static func beginsBackSwipe(velocity: CGPoint, directoryEdge: Bool) -> Bool {
+        // 从目录左缘起手时允许少许斜向位移，纵向滚动和下拉仍交给列表。
+        velocity.x > abs(velocity.y) * (directoryEdge ? 1.1 : 1.4)
+    }
+}
+
+/// 保留最近一次明确的拖动方向。回拖后即使停住，也不会因为仍超过阈值而退出。
+struct DirectorySwipeDirection {
+    private var pivot: CGFloat = 0
+    private(set) var returningToOrigin = false
+
+    mutating func track(_ distance: CGFloat) {
+        let x = max(0, distance)
+        if returningToOrigin {
+            pivot = min(pivot, x)
+            guard x - pivot >= 16 else { return }
+        } else {
+            pivot = max(pivot, x)
+            guard pivot - x >= 16 else { return }
+        }
+        returningToOrigin.toggle()
+        pivot = x
+    }
+}
+
+extension UIGestureRecognizer {
+    func isVerticalListPan(inside surface: UIView?) -> Bool {
+        guard let surface, let list = view as? UIScrollView, list.isDescendant(of: surface),
+              self === list.panGestureRecognizer else { return false }
+        return list.contentSize.width <= list.bounds.width + 1
+    }
 }
 
 /// TabView 一直挂在底层控制器上。二级页是它的同级视图，
@@ -75,6 +107,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
         private var onBack: (() -> Void)?
         private var edgeStart = false
         private var dragOrigin: CGFloat = 0
+        private var directoryDirection = DirectorySwipeDirection()
 
         private lazy var backPan: UIPanGestureRecognizer = {
             let pan = UIPanGestureRecognizer(target: self, action: #selector(drag(_:)))
@@ -275,14 +308,28 @@ struct TabPageContainer: UIViewControllerRepresentable {
             return true
         }
 
+        private var atDirectoryRoot: Bool {
+            guard case .folder = route else { return false }
+            return atFirst && rootVisible && !isAnimating
+        }
+
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            let v = backPan.velocity(in: view)
-            return atFirst && rootVisible && !isAnimating && v.x > abs(v.y) * 1.4
+            guard atFirst, rootVisible, !isAnimating else { return false }
+            return TabPageMotion.beginsBackSwipe(velocity: backPan.velocity(in: view),
+                                                 directoryEdge: atDirectoryRoot && edgeStart)
+        }
+
+        // List 的滚动识别器可能先开始。只与当前目录内的纵向滚动共存，
+        // 不让两者再建立等待失败的依赖，也不接管子目录的系统返回。
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            gestureRecognizer === backPan && atDirectoryRoot && other.isVerticalListPan(inside: backPan.view)
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
-            guard edgeStart, atFirst, rootVisible, let surface = backPan.view else { return false }
+            guard edgeStart, atFirst, rootVisible, let surface = backPan.view,
+                  !(atDirectoryRoot && other.isVerticalListPan(inside: surface)) else { return false }
             return other is UIPanGestureRecognizer && other.view?.isDescendant(of: surface) == true
         }
 
@@ -290,6 +337,8 @@ struct TabPageContainer: UIViewControllerRepresentable {
             let width = view.bounds.width
             guard atFirst, rootVisible, !isAnimating, width > 0 else { return }
             let distance = pan.translation(in: view).x
+            if pan.state == .began { directoryDirection = DirectorySwipeDirection() }
+            if atDirectoryRoot { directoryDirection.track(distance) }
             switch pan.state {
             case .began:
                 // 识别手势前已积累的距离不参与位移，第一帧仍贴合窗口。
@@ -299,7 +348,8 @@ struct TabPageContainer: UIViewControllerRepresentable {
                     setProgress(TabPageMotion.dragProgress(translation: distance, origin: dragOrigin, width: width))
                 }
             case .ended:
-                if TabPageMotion.shouldReturn(distance: distance, speed: pan.velocity(in: view).x, width: width) {
+                if !directoryDirection.returningToOrigin,
+                   TabPageMotion.shouldReturn(distance: distance, speed: pan.velocity(in: view).x, width: width) {
                     onBack?()
                 } else {
                     animate(to: 1)

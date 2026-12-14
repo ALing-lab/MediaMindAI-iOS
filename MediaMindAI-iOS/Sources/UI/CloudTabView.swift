@@ -247,6 +247,7 @@ struct CloudFolderRoute: Hashable {
 struct CloudRootSwipe {
     private(set) var horizontal: Bool?
     private(set) var offset: CGFloat = 0
+    private var direction = DirectorySwipeDirection()
 
     mutating func update(_ translation: CGSize, width: CGFloat) {
         if horizontal == nil {
@@ -254,11 +255,14 @@ struct CloudRootSwipe {
         }
         guard horizontal == true else { return }
         offset = min(width, max(0, translation.width))
+        direction.track(offset)
     }
 
     func shouldClose(translation: CGSize, projectedX: CGFloat, width: CGFloat) -> Bool {
         let distance = translation.width
-        guard horizontal == true, width > 0, distance >= 32,
+        var finalDirection = direction
+        finalDirection.track(distance)
+        guard horizontal == true, !finalDirection.returningToOrigin, width > 0, distance >= 32,
               distance > abs(translation.height) * 1.2 else { return false }
         // A short flick can finish the gesture. Pulling back towards the origin cancels it.
         return projectedX >= min(width / 3, 180)
@@ -853,6 +857,76 @@ private struct DirectoryCaptionRoll: Layout {
     }
 }
 
+/// 子目录优先使用系统交互式返回。系统没有接手的列表横滑只在松手时退一级。
+private struct DirectoryListBackSwipe: UIViewControllerRepresentable {
+    let goUp: () -> Void
+
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        controller.goUp = goUp
+    }
+
+    static func dismantleUIViewController(_ controller: Controller, coordinator: ()) {
+        controller.detach()
+    }
+
+    final class Controller: UIViewController, UIGestureRecognizerDelegate {
+        var goUp: (() -> Void)?
+        private var direction = DirectorySwipeDirection()
+        private var pan: UIPanGestureRecognizer?
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            guard pan == nil, let nav = navigationController else { return }
+            let gesture = UIPanGestureRecognizer(target: self, action: #selector(drag(_:)))
+            gesture.maximumNumberOfTouches = 1
+            gesture.delegate = self
+            nav.view.addGestureRecognizer(gesture)
+            if let edge = nav.interactivePopGestureRecognizer { gesture.require(toFail: edge) }
+            if #available(iOS 26.0, *), let content = nav.interactiveContentPopGestureRecognizer {
+                gesture.require(toFail: content)
+            }
+            pan = gesture
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            detach()
+        }
+
+        func detach() {
+            if let pan { pan.view?.removeGestureRecognizer(pan) }
+            pan = nil
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            view.window != nil && view.bounds.contains(touch.location(in: view))
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan, let nav = navigationController, nav.transitionCoordinator == nil else { return false }
+            return TabPageMotion.beginsBackSwipe(velocity: pan.velocity(in: nav.view), directoryEdge: false)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            other.isVerticalListPan(inside: gestureRecognizer.view)
+        }
+
+        @objc private func drag(_ pan: UIPanGestureRecognizer) {
+            if pan.state == .began { direction = DirectorySwipeDirection() }
+            let distance = pan.translation(in: pan.view).x
+            direction.track(distance)
+            guard pan.state == .ended, !direction.returningToOrigin,
+                  navigationController?.transitionCoordinator == nil,
+                  TabPageMotion.shouldReturn(distance: distance, speed: pan.velocity(in: pan.view).x,
+                                             width: view.bounds.width) else { return }
+            goUp?()
+        }
+    }
+}
+
 private struct CloudDirectoryBrowserView: View {
     let account: DriveAccount
     let pathStack: [CloudFolderLocation]
@@ -943,7 +1017,7 @@ private struct CloudDirectoryBrowserView: View {
 
             // Keep the boundary pinned below the archive shortcut, including during folder changes.
             Rectangle()
-                .fill(Color(white: colorScheme == .dark ? 0.70 : 0.82))
+                .fill(Color(white: colorScheme == .dark ? 0.18 : 0.90))
                 .frame(height: 1)
                 .frame(maxWidth: .infinity)
                 .accessibilityHidden(true)
@@ -966,6 +1040,17 @@ private struct CloudDirectoryBrowserView: View {
                 .padding(.horizontal, 16)
             }
             directoryList
+                .background {
+                    if pathStack.count > 1, archiveSelection == nil {
+                        DirectoryListBackSwipe {
+                            withAnimation(reduceMotion ? nil : .default) {
+                                browse(Array(pathStack.dropLast()))
+                            }
+                        }
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    }
+                }
         }
         .background(Color(uiColor: .systemBackground))
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -1174,7 +1259,7 @@ private struct CloudDirectoryBrowserView: View {
         static let sideInset: CGFloat = 18
         static let columnWidth: CGFloat = 48
         static let iconToTextSpacing: CGFloat = 10
-        static let minimumHeight: CGFloat = 54
+        static let minimumHeight: CGFloat = 60
         let isSelected: Bool
         @Environment(\.colorScheme) private var colorScheme
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1187,7 +1272,7 @@ private struct CloudDirectoryBrowserView: View {
                     Color(uiColor: .systemBackground).overlay {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.065))
-                            .padding(.vertical, 4)
+                            .padding(.vertical, 3)
                             .opacity(isSelected ? 1 : 0)
                             .animation(reduceMotion ? nil : .smooth(duration: 0.18), value: isSelected)
                             .padding(.horizontal, Self.sideInset)
@@ -1385,6 +1470,20 @@ private struct CloudDirectoryBrowserView: View {
         }
     }
 
+    // 普通按钮允许拖出后回到热区松手。这里仅在系统识别为轻点时触发，
+    // 不另加零距离拖动，以免抢走 List 的滚动或导航栈的返回手势。
+    private struct DirectoryTapStyle: PrimitiveButtonStyle {
+        @Environment(\.isEnabled) private var isEnabled
+
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+                .contentShape(Rectangle())
+                .onTapGesture { if isEnabled { configuration.trigger() } }
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { if isEnabled { configuration.trigger() } }
+        }
+    }
+
     private func folderRow(_ entry: CloudEntry) -> some View {
         let isSelected = selectedIds.contains(entry.fileId)
         let restricted = archiveSelection != nil && archivePickerTarget(folder: entry).isInDuplicateRetentionZone
@@ -1393,9 +1492,9 @@ private struct CloudDirectoryBrowserView: View {
                 browse(pathStack + [.init(id: entry.fileId, name: entry.fileName)])
                 AppHaptics.navigationRowOpened()
             } label: {
-                entryLabel(entry).contentShape(Rectangle())
+                entryLabel(entry)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(DirectoryTapStyle())
 
             Button {
                 if isSelected { selectedIds.remove(entry.fileId) }
@@ -1418,9 +1517,8 @@ private struct CloudDirectoryBrowserView: View {
                 }
                 .frame(width: 18, height: 18)
                 .frame(width: DirectoryRowLayout.columnWidth, height: DirectoryRowLayout.minimumHeight)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(DirectoryTapStyle())
             .accessibilityLabel(isSelected ? "取消勾选 \(entry.fileName)" : "勾选 \(entry.fileName)")
             .accessibilityAddTraits(isSelected ? [.isSelected] : [])
         }
@@ -1453,7 +1551,7 @@ private struct CloudDirectoryBrowserView: View {
             }
             Spacer(minLength: 4)
         }
-        .padding(.vertical, 7)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, minHeight: DirectoryRowLayout.minimumHeight, alignment: .leading)
     }
 
