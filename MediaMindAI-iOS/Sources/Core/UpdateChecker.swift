@@ -33,7 +33,7 @@ public enum UpdateResult: Equatable, Sendable {
 }
 
 public enum UpdateChecker {
-    public static let currentVersion: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.5.90"
+    public static let currentVersion: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.5.91"
     public static let releasesPageUrl = "https://github.com/ALing-lab/MediaMindAI-iOS/releases"
     public static let defaultLatestUrl = "https://api.github.com/repos/ALing-lab/MediaMindAI-iOS/releases/latest"
 
@@ -59,7 +59,7 @@ public enum UpdateChecker {
         return 0
     }
 
-    /// 语义化版本比较（支持带 `v` 前缀，如 `v0.5.91` > `0.5.90`）。
+    /// 语义化版本比较（支持带 `v` 前缀，如 `v0.5.91` > `0.5.91`）。
     public static func isNewer(_ remote: String, than current: String) -> Bool {
         compare(remote, current) > 0
     }

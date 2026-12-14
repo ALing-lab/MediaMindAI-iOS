@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 import Observation
 
 /// 全局后台非阻塞扫描管理器：扫描期间不锁屏、不阻塞切页或浏览其他目录，顶部轻量浮条实时展示进度与取消入口。
@@ -857,6 +858,68 @@ private struct DirectoryCaptionRoll: Layout {
     }
 }
 
+struct DirectoryListMotion {
+    static func shouldRefresh(translation: CGPoint, overscroll: CGFloat) -> Bool {
+        overscroll >= 50 && translation.y > 50 && translation.y > abs(translation.x)
+    }
+
+    // 在系统判定横滑之前，只让子目录先走一小段。纵滑、左滑一旦锁定就不再改向。
+    private var rightward: Bool?
+    var rejected: Bool { rightward == false }
+    mutating func leadingOffset(_ delta: CGPoint, scale: CGFloat) -> CGFloat {
+        if rightward == nil {
+            guard max(abs(delta.x), abs(delta.y)) >= 4 else { return 0 }
+            rightward = delta.x > abs(delta.y) * 1.4
+        }
+        guard rightward == true else { return 0 }
+        let points = min(12, max(0, delta.x - 3))
+        let pixels = max(1, scale)
+        return (points * pixels).rounded() / pixels
+    }
+}
+
+/// 只观察 List 自己的滚动手势，不在列表上再装一个会参与横滑竞争的 DragGesture。
+/// 放在首行（或空目录提示）内，随该行离开窗口时解除监听。
+private struct QuietDirectoryRefresh: UIViewRepresentable {
+    let refresh: () -> Void
+
+    func makeUIView(context: Context) -> Marker { Marker() }
+    func updateUIView(_ marker: Marker, context: Context) { marker.refresh = refresh }
+    static func dismantleUIView(_ marker: Marker, coordinator: ()) { marker.detach() }
+
+    final class Marker: UIView {
+        var refresh: (() -> Void)?
+        private weak var list: UIScrollView?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            detach()
+            guard window != nil else { return }
+            var ancestor = superview
+            while let view = ancestor {
+                if let scroll = view as? UIScrollView {
+                    list = scroll
+                    scroll.panGestureRecognizer.addTarget(self, action: #selector(released(_:)))
+                    break
+                }
+                ancestor = view.superview
+            }
+        }
+
+        func detach() {
+            list?.panGestureRecognizer.removeTarget(self, action: #selector(released(_:)))
+            list = nil
+        }
+
+        @objc private func released(_ pan: UIPanGestureRecognizer) {
+            guard pan.state == .ended, let list, window != nil,
+                  DirectoryListMotion.shouldRefresh(translation: pan.translation(in: list),
+                      overscroll: -list.contentOffset.y - list.adjustedContentInset.top) else { return }
+            refresh?()
+        }
+    }
+}
+
 /// 子目录优先使用系统交互式返回。系统没有接手的列表横滑只在松手时退一级。
 private struct DirectoryListBackSwipe: UIViewControllerRepresentable {
     let goUp: () -> Void
@@ -865,27 +928,110 @@ private struct DirectoryListBackSwipe: UIViewControllerRepresentable {
 
     func updateUIViewController(_ controller: Controller, context: Context) {
         controller.goUp = goUp
+        controller.reduceMotion = context.environment.accessibilityReduceMotion
     }
 
     static func dismantleUIViewController(_ controller: Controller, coordinator: ()) {
         controller.detach()
     }
 
+    // 复用原有后备手势读取起步位移，不提前认领触摸，也不修改系统返回手势。
+    final class ListPan: UIPanGestureRecognizer {
+        var followsFinger = false
+        private var motion = DirectoryListMotion()
+        private var start: CGPoint?
+        private var offset: CGFloat = 0
+        private var scale: CGFloat = 1
+        private static let animationKey = "MediaMind.directoryLead"
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesBegan(touches, with: event)
+            guard followsFinger, touches.count == 1, let touch = touches.first,
+                  let surface = view, touch.location(in: surface).x > surface.safeAreaInsets.left + 24
+            else { return }
+            scale = surface.traitCollection.displayScale
+            start = touch.location(in: nil)
+        }
+
+        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesMoved(touches, with: event)
+            guard let start, let point = touches.first?.location(in: nil),
+                  state == .possible || state == .began || state == .changed else { return }
+            let delta = CGPoint(x: point.x - start.x, y: point.y - start.y)
+            let next = motion.leadingOffset(delta, scale: scale)
+            if motion.rejected { self.start = nil }
+            guard next != offset, let layer = view?.layer else { return }
+            if offset == 0 { layer.removeAnimation(forKey: Self.animationKey) }
+            move(layer, to: next)
+        }
+
+        // 拖动期间只提交实际变化的像素，不逐帧创建动画，也不覆盖 UIKit 自己的变换。
+        private func move(_ layer: CALayer, to next: CGFloat, settling: Bool = false) {
+            let previous = layer.sublayerTransform
+            guard CATransform3DEqualToTransform(previous, CATransform3DMakeTranslation(offset, 0, 0)) else {
+                offset = 0
+                start = nil
+                return
+            }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.sublayerTransform = CATransform3DMakeTranslation(next, 0, 0)
+            CATransaction.commit()
+            offset = next
+            if settling {
+                let animation = CABasicAnimation(keyPath: "sublayerTransform")
+                animation.fromValue = NSValue(caTransform3D: previous)
+                animation.duration = 0.10
+                layer.add(animation, forKey: Self.animationKey)
+            }
+        }
+
+        @objc func handOff() {
+            start = nil
+            guard offset > 0, let layer = view?.layer else { return }
+            move(layer, to: 0, settling: true)
+        }
+
+        override func reset() {
+            handOff()
+            motion = DirectoryListMotion()
+            super.reset()
+        }
+
+        func clearOffset() {
+            start = nil
+            guard let layer = view?.layer else { return }
+            if offset > 0 { move(layer, to: 0) }
+            layer.removeAnimation(forKey: Self.animationKey)
+        }
+    }
+
     final class Controller: UIViewController, UIGestureRecognizerDelegate {
         var goUp: (() -> Void)?
+        var reduceMotion = false {
+            didSet {
+                guard oldValue != reduceMotion else { return }
+                pan?.followsFinger = !reduceMotion
+                if reduceMotion { pan?.clearOffset() }
+            }
+        }
         private var direction = DirectorySwipeDirection()
-        private var pan: UIPanGestureRecognizer?
+        private var pan: ListPan?
+        private weak var contentPop: UIGestureRecognizer?
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
             guard pan == nil, let nav = navigationController else { return }
-            let gesture = UIPanGestureRecognizer(target: self, action: #selector(drag(_:)))
+            let gesture = ListPan(target: self, action: #selector(drag(_:)))
+            gesture.followsFinger = !reduceMotion
             gesture.maximumNumberOfTouches = 1
             gesture.delegate = self
             nav.view.addGestureRecognizer(gesture)
             if let edge = nav.interactivePopGestureRecognizer { gesture.require(toFail: edge) }
             if #available(iOS 26.0, *), let content = nav.interactiveContentPopGestureRecognizer {
                 gesture.require(toFail: content)
+                content.addTarget(gesture, action: #selector(ListPan.handOff))
+                contentPop = content
             }
             pan = gesture
         }
@@ -896,12 +1042,18 @@ private struct DirectoryListBackSwipe: UIViewControllerRepresentable {
         }
 
         func detach() {
-            if let pan { pan.view?.removeGestureRecognizer(pan) }
+            if let pan {
+                contentPop?.removeTarget(pan, action: #selector(ListPan.handOff))
+                pan.clearOffset()
+                pan.view?.removeGestureRecognizer(pan)
+            }
+            contentPop = nil
             pan = nil
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            view.window != nil && view.bounds.contains(touch.location(in: view))
+            view.window != nil && navigationController?.transitionCoordinator == nil
+                && view.bounds.contains(touch.location(in: view))
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -1198,33 +1350,28 @@ private struct CloudDirectoryBrowserView: View {
         return entries.filter { !$0.isDir || $0.fileId != id }
     }
 
-    @Namespace private var listViewport
-    @State private var pulledPastRefreshThreshold = false
-
     @ViewBuilder
     private var directoryList: some View {
         if settings.hapticsEnabled {
             directoryRows.refreshable { if !isOpeningArchive { await loadCurrent() } }
         } else {
             directoryRows
-                .coordinateSpace(name: listViewport)
-                .simultaneousGesture(DragGesture(minimumDistance: 12).onEnded { drag in
-                    defer { pulledPastRefreshThreshold = false }
-                    guard pulledPastRefreshThreshold, drag.translation.height > 50,
-                          drag.translation.height > abs(drag.translation.width),
-                          !loading, !isOpeningArchive else { return }
-                    Task { await loadCurrent() }
-                })
         }
     }
 
     @ViewBuilder
     private func refreshMarker<V: View>(_ view: V, first: Bool) -> some View {
         if first && !settings.hapticsEnabled {
-            let space = listViewport
-            view.onGeometryChange(for: Bool.self) {
-                $0.frame(in: .named(space)).minY >= 50
-            } action: { pulledPastRefreshThreshold = $0 }
+            view.background {
+                QuietDirectoryRefresh {
+                    Task { @MainActor in
+                        guard !settings.hapticsEnabled, !loading, !isOpeningArchive else { return }
+                        await loadCurrent()
+                    }
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
         } else {
             view
         }

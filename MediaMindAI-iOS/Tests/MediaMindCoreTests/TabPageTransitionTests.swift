@@ -125,6 +125,48 @@ final class TabPageTransitionTests: XCTestCase {
         XCTAssertTrue(direction.returningToOrigin)
     }
 
+    func testQuietDirectoryRefreshNeedsRealVerticalOverscroll() {
+        XCTAssertTrue(DirectoryListMotion.shouldRefresh(translation: CGPoint(x: 8, y: 110), overscroll: 50))
+        XCTAssertFalse(DirectoryListMotion.shouldRefresh(translation: CGPoint(x: 8, y: 110), overscroll: 49))
+        for translation in [CGPoint(x: 140, y: 70), CGPoint(x: -90, y: 52), CGPoint(x: 2, y: -120),
+                            CGPoint(x: 0, y: 50), CGPoint(x: 20, y: 0), CGPoint(x: 60, y: 60)] {
+            XCTAssertFalse(DirectoryListMotion.shouldRefresh(translation: translation, overscroll: 80))
+        }
+    }
+
+    func testSubdirectoryTracksEarlyWithoutCommittingTheBackSwipe() {
+        var motion = DirectoryListMotion()
+        for x: CGFloat in [0, 1, 3, 3.9] {
+            XCTAssertEqual(motion.leadingOffset(CGPoint(x: x, y: 1), scale: 3), 0)
+        }
+        for x: CGFloat in [4, 5, 8, 12, 15, 26, 9, 4, 0, -5, 8] {
+            XCTAssertEqual(motion.leadingOffset(CGPoint(x: x, y: 1), scale: 3), min(12, max(0, x - 3)))
+            XCTAssertFalse(TabPageMotion.shouldReturn(distance: x, speed: 1200, width: 390))
+        }
+        for scale: CGFloat in [2, 3] {
+            var previous: CGFloat = 0
+            var updates = 0
+            for i in 0...2000 {
+                let x = CGFloat(i) / 10
+                let offset = motion.leadingOffset(CGPoint(x: x, y: 0), scale: scale)
+                if offset != previous { updates += 1 }
+                previous = offset
+            }
+            XCTAssertEqual(previous, 12)
+            XCTAssertEqual(updates, Int(12 * scale))
+        }
+    }
+
+    func testSubdirectoryScrollCannotBecomeLeadingMotion() {
+        for start in [CGPoint(x: 1, y: 5), CGPoint(x: 1, y: -6), CGPoint(x: -5, y: 1),
+                      CGPoint(x: 4, y: 4)] {
+            var motion = DirectoryListMotion()
+            XCTAssertEqual(motion.leadingOffset(start, scale: 2), 0)
+            XCTAssertTrue(motion.rejected)
+            XCTAssertEqual(motion.leadingOffset(CGPoint(x: 100, y: 8), scale: 2), 0)
+        }
+    }
+
     @MainActor
     func testDirectoryPanSharesOnlyTheRootList() throws {
         let request = CloudDirectoryRequest(account: DriveAccount(provider: .webdav, label: "目录"),
