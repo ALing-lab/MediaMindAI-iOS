@@ -1,4 +1,5 @@
 #if !SWIFT_PACKAGE
+import AVFoundation
 import XCTest
 import UIKit
 import SwiftUI
@@ -169,6 +170,61 @@ final class TabPageTransitionTests: XCTestCase {
             XCTAssertTrue(path.isEmpty)
             let direct = CloudDirectoryRequest(account: account, favorite: nil, onFavoritesChanged: {})
             XCTAssertEqual(CloudFolderRoute.initial(direct).count, 1)
+        }
+    }
+
+    @MainActor
+    func testSplashTimingInBothMotionModes() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let settings = AppSettings.shared
+        let original = (settings.themeMode, settings.reduceMotionEnabled)
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            settings.themeMode = original.0
+            settings.reduceMotionEnabled = original.1
+        }
+
+        func findPlayer(_ view: UIView) -> AVPlayer? {
+            if let layer = view.layer as? AVPlayerLayer { return layer.player }
+            for child in view.subviews {
+                if let player = findPlayer(child) { return player }
+            }
+            return nil
+        }
+
+        for (theme, name) in [(AppThemeMode.light, "light"), (.dark, "dark")] {
+            let url = try XCTUnwrap(Bundle.main.url(forResource: "splash_" + name, withExtension: "mp4"))
+            XCTAssertNotNil(UIImage(named: "wordmark_" + name, in: .main, compatibleWith: nil))
+            let duration = try await AVURLAsset(url: url).load(.duration)
+            XCTAssertEqual(duration.seconds, 2.6, accuracy: 0.001)
+            XCTAssertEqual(SplashView.homeFadeDuration, 0.6)
+            XCTAssertEqual(SplashView.wordmarkDipDuration, 0.1)
+            XCTAssertEqual(SplashView.wordmarkExitDuration, 0.3)
+            XCTAssertEqual(SplashView.wordmarkDipFraction, 0.0075)
+            XCTAssertEqual(SplashView.wordmarkLiftFraction - SplashView.wordmarkDipFraction, 0.06, accuracy: 0.00001)
+            let dipStart = duration.seconds + SplashView.homeFadeDuration
+            let fadeStart = dipStart + SplashView.wordmarkDipDuration
+            XCTAssertEqual(dipStart, 3.2, accuracy: 0.001)
+            XCTAssertEqual(fadeStart, 3.3, accuracy: 0.001)
+            XCTAssertEqual(fadeStart + SplashView.wordmarkExitDuration, 3.6, accuracy: 0.001)
+
+            for reduced in [false, true] {
+                settings.themeMode = theme
+                settings.reduceMotionEnabled = reduced
+                let host = UIHostingController(rootView: SplashView {})
+                window.rootViewController = host
+                window.isHidden = false
+                window.layoutIfNeeded()
+                for _ in 0..<30 where findPlayer(host.view) == nil {
+                    try await Task.sleep(for: .milliseconds(16))
+                }
+                let player = try XCTUnwrap(findPlayer(host.view))
+                XCTAssertEqual((player.currentItem?.asset as? AVURLAsset)?.url, url)
+                XCTAssertTrue(player.isMuted)
+                window.rootViewController = nil
+            }
         }
     }
 

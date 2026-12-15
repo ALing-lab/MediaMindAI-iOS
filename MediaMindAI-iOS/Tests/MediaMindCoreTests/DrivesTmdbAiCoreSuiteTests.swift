@@ -1024,7 +1024,7 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
         XCTAssertGreaterThan(UpdateChecker.compare("0.6.0", "0.5.78"), 0)
         XCTAssertEqual(UpdateChecker.compare("0.5.78-beta1", "0.5.78"), 0)
         XCTAssertTrue(UpdateChecker.isNewer("v0.5.79", than: "0.5.78"))
-        XCTAssertTrue(UpdateChecker.isNewer("v0.5.94", than: "0.5.93"))
+        XCTAssertTrue(UpdateChecker.isNewer("v0.5.100", than: "0.5.99"))
         XCTAssertFalse(UpdateChecker.isNewer("v0.5.78", than: "0.5.78"))
 
         let json = """

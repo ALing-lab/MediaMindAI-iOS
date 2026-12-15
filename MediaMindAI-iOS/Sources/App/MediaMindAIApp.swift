@@ -2,7 +2,6 @@ import SwiftUI
 
 @main
 struct MediaMindAIApp: App {
-    @ReduceDecorativeMotion private var reduceMotion
     @State private var showSplash = true
     @State private var settings = AppSettings.shared
 
@@ -33,14 +32,12 @@ struct MediaMindAIApp: App {
             ZStack {
                 AppRootView()
                     .tint(MMTheme.accent)
+                    .allowsHitTesting(!showSplash)
+                    .accessibilityHidden(showSplash)
                 if showSplash {
-                    SplashView {
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) {
-                            showSplash = false
-                        }
-                    }
-                    .transition(.opacity)
-                    .zIndex(10)
+                    SplashView { showSplash = false }
+                        .transition(.identity)
+                        .zIndex(10)
                 }
             }
             .toggleStyle(AppSwitchStyle())
