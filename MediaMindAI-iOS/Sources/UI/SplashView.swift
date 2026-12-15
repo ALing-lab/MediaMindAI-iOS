@@ -1,37 +1,19 @@
 import SwiftUI
 import AVFoundation
 
-// 片尾换成透明字标时，位置和透明度必须与视频最后一帧一致。
-enum SplashPhase {
-    case playing, revealingHome, dipping, exiting
-
-    var next: (phase: Self, duration: TimeInterval)? {
-        switch self {
-        case .playing: return (.revealingHome, 0.6)
-        case .revealingHome: return (.dipping, 0.1)
-        case .dipping: return (.exiting, 0.3)
-        case .exiting: return nil
-        }
-    }
-
-    var wordmarkOffset: CGFloat {
-        switch self {
-        case .playing, .revealingHome: return 0
-        case .dipping: return 0.0075
-        case .exiting: return -0.06
-        }
-    }
-
-    var wordmarkOpacity: Double { self == .exiting ? 0 : 1 }
+enum SplashTransition {
+    static let duration: TimeInterval = 0.6
+    static let dip = (offset: CGFloat(0.0075), duration: 0.1)
+    static let rise = (offset: CGFloat(-0.06), duration: duration - dip.duration)
 }
 
-/// 双 M 停留 0.1 秒，后层淡出和前层扶正 1.2 秒，退行展开 2 秒，主页渐显 0.6 秒，字标下沉 0.1 秒再上滑淡出 0.3 秒。减弱动态效果不改变开屏。
+/// 双 M 停留 0.3 秒，淡去与扶正 1.2 秒，退行展开 1.9 秒，开屏与主页交叉淡化 0.6 秒。
 public struct SplashView: View {
     public let onDone: @MainActor () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
-    @State private var phase = SplashPhase.playing
+    @State private var revealingHome = false
     @State private var finished = false
 
     public init(onDone: @escaping @MainActor () -> Void) {
@@ -60,10 +42,10 @@ public struct SplashView: View {
             let size = proxy.size
             let width = min(size.width, size.height * 1.6)
             ZStack {
-                bgColor.opacity(phase == .playing ? 1 : 0)
+                bgColor
                 ZStack {
-                    if let url, phase == .playing {
-                        SplashVideoPlayerView(url: url) { advance(from: .playing) }
+                    if let url, !revealingHome {
+                        SplashVideoPlayerView(url: url) { revealHome() }
                             .id(url)
                             .transition(.identity)
                     } else {
@@ -76,11 +58,20 @@ public struct SplashView: View {
                     }
                 }
                 .frame(width: width, height: width / 1.6)
-                .opacity(phase.wordmarkOpacity)
-                .offset(y: size.height * phase.wordmarkOffset)
+                .keyframeAnimator(initialValue: CGFloat.zero, trigger: revealingHome) { content, offset in
+                    content.offset(y: size.height * offset)
+                } keyframes: { _ in
+                    let dip = SplashTransition.dip
+                    let rise = SplashTransition.rise
+                    CubicKeyframe(dip.offset, duration: dip.duration, startVelocity: 0, endVelocity: 0)
+                    CubicKeyframe(rise.offset, duration: rise.duration, startVelocity: 0, endVelocity: 0)
+                }
                 .position(x: size.width / 2, y: size.height / 2)
             }
         }
+        // 背景和字标整体淡出，底下的真实主页和底栏同步显现。
+        .compositingGroup()
+        .opacity(revealingHome ? 0 : 1)
         .ignoresSafeArea()
         .contentShape(Rectangle())
         .onTapGesture(perform: finish)
@@ -98,13 +89,12 @@ public struct SplashView: View {
         }
     }
 
-    private func advance(from current: SplashPhase) {
-        guard !finished, phase == current else { return }
-        guard let next = current.next else { finish(); return }
-        withAnimation(.easeInOut(duration: next.duration), completionCriteria: .logicallyComplete) {
-            phase = next.phase
+    private func revealHome() {
+        guard !finished, !revealingHome else { return }
+        withAnimation(.easeInOut(duration: SplashTransition.duration)) {
+            revealingHome = true
         } completion: {
-            advance(from: next.phase)
+            finish()
         }
     }
 

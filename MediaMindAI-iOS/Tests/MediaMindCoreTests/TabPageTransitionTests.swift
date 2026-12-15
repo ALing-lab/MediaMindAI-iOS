@@ -173,20 +173,14 @@ final class TabPageTransitionTests: XCTestCase {
         }
     }
 
-    func testSplashHandoffKeepsWordmarkStillUntilHomeIsVisible() throws {
-        // 1284 × 2778 录屏中曾在换层时提前上移约 166 像素。
-        let home = try XCTUnwrap(SplashPhase.playing.next)
-        let dip = try XCTUnwrap(home.phase.next)
-        let exit = try XCTUnwrap(dip.phase.next)
-        XCTAssertNil(exit.phase.next)
-        XCTAssertEqual(home.duration, 0.6)
+    func testSplashMotionFitsOneCrossfade() {
+        let dip = SplashTransition.dip
+        let rise = SplashTransition.rise
+        XCTAssertEqual(SplashTransition.duration, 0.6)
         XCTAssertEqual(dip.duration, 0.1)
-        XCTAssertEqual(exit.duration, 0.3)
-        XCTAssertEqual(home.phase.wordmarkOffset, SplashPhase.playing.wordmarkOffset)
-        XCTAssertEqual(home.phase.wordmarkOffset, 0)
-        XCTAssertEqual(dip.phase.wordmarkOffset, 0.0075)
-        XCTAssertEqual(exit.phase.wordmarkOffset, -0.06)
-        XCTAssertEqual([home.phase, dip.phase, exit.phase].map(\.wordmarkOpacity), [1, 1, 0])
+        XCTAssertEqual(dip.offset, 0.0075)
+        XCTAssertEqual(rise.offset, -0.06)
+        XCTAssertEqual(dip.duration + rise.duration, SplashTransition.duration)
     }
 
     @MainActor
@@ -214,14 +208,14 @@ final class TabPageTransitionTests: XCTestCase {
             let url = try XCTUnwrap(Bundle.main.url(forResource: "splash_" + name, withExtension: "mp4"))
             XCTAssertNotNil(UIImage(named: "wordmark_" + name, in: .main, compatibleWith: nil))
             let duration = try await AVURLAsset(url: url).load(.duration)
-            XCTAssertEqual(duration.seconds, 3.3, accuracy: 0.001)
-            let steps = [SplashPhase.playing, .revealingHome, .dipping].compactMap { $0.next?.duration }
-            XCTAssertEqual(duration.seconds + steps.reduce(0, +), 4.3, accuracy: 0.001)
+            XCTAssertEqual(duration.seconds, 3.4, accuracy: 0.001)
+            XCTAssertEqual(duration.seconds + SplashTransition.duration, 4, accuracy: 0.001)
 
             for reduced in [false, true] {
                 settings.themeMode = theme
                 settings.reduceMotionEnabled = reduced
-                let host = UIHostingController(rootView: SplashView {})
+                var completions = 0
+                let host = UIHostingController(rootView: SplashView { completions += 1 }.background(Color.gray))
                 window.rootViewController = host
                 window.isHidden = false
                 window.layoutIfNeeded()
@@ -231,10 +225,13 @@ final class TabPageTransitionTests: XCTestCase {
                 let player = try XCTUnwrap(findPlayer(host.view))
                 XCTAssertEqual((player.currentItem?.asset as? AVURLAsset)?.url, url)
                 XCTAssertTrue(player.isMuted)
-                // 触发真实换层，在主页渐显期间检查整屏中心线仍穿过字标。
+                // 触发真实换层，检查交接首帧居中、转场未提前结束、双重通知只完成一次。
                 player.pause()
                 let item = try XCTUnwrap(player.currentItem)
-                NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: item)
+                let start = CACurrentMediaTime()
+                for _ in 0..<2 {
+                    NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: item)
+                }
                 for _ in 0..<30 where findPlayer(host.view) != nil {
                     try await Task.sleep(for: .milliseconds(16))
                 }
@@ -253,6 +250,12 @@ final class TabPageTransitionTests: XCTestCase {
                 let bytes = image.bitsPerPixel / 8
                 let green = stride(from: min(1, bytes - 1), to: image.width * bytes, by: bytes).map { Int(pixels[$0]) }
                 XCTAssertGreaterThan((green.max() ?? 0) - (green.min() ?? 0), 80)
+                XCTAssertEqual(completions, 0)
+                for _ in 0..<60 where completions == 0 {
+                    try await Task.sleep(for: .milliseconds(16))
+                }
+                XCTAssertEqual(completions, 1)
+                XCTAssertEqual(CACurrentMediaTime() - start, SplashTransition.duration, accuracy: 0.15)
                 window.rootViewController = nil
             }
         }
