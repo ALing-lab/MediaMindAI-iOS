@@ -98,7 +98,7 @@ def check_mark(path):
     print(f"片尾 M 与 e 的亮度差 {gap:.1f} Y")
     if errors[0] > 1 or max(errors[1:]) > 0.5:
         sys.exit("M 笔画边缘不平直")
-    if not 23 <= gap <= 30:
+    if not 19 <= gap <= 25:
         sys.exit("M 与相邻文字的亮度差偏离目标")
 
 
