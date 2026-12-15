@@ -173,6 +173,22 @@ final class TabPageTransitionTests: XCTestCase {
         }
     }
 
+    func testSplashHandoffKeepsWordmarkStillUntilHomeIsVisible() throws {
+        // 1284 × 2778 录屏中曾在换层时提前上移约 166 像素。
+        let home = try XCTUnwrap(SplashPhase.playing.next)
+        let dip = try XCTUnwrap(home.phase.next)
+        let exit = try XCTUnwrap(dip.phase.next)
+        XCTAssertNil(exit.phase.next)
+        XCTAssertEqual(home.duration, 0.6)
+        XCTAssertEqual(dip.duration, 0.1)
+        XCTAssertEqual(exit.duration, 0.3)
+        XCTAssertEqual(home.phase.wordmarkOffset, SplashPhase.playing.wordmarkOffset)
+        XCTAssertEqual(home.phase.wordmarkOffset, 0)
+        XCTAssertEqual(dip.phase.wordmarkOffset, 0.0075)
+        XCTAssertEqual(exit.phase.wordmarkOffset, -0.06)
+        XCTAssertEqual([home.phase, dip.phase, exit.phase].map(\.wordmarkOpacity), [1, 1, 0])
+    }
+
     @MainActor
     func testSplashTimingInBothMotionModes() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -198,17 +214,9 @@ final class TabPageTransitionTests: XCTestCase {
             let url = try XCTUnwrap(Bundle.main.url(forResource: "splash_" + name, withExtension: "mp4"))
             XCTAssertNotNil(UIImage(named: "wordmark_" + name, in: .main, compatibleWith: nil))
             let duration = try await AVURLAsset(url: url).load(.duration)
-            XCTAssertEqual(duration.seconds, 2.6, accuracy: 0.001)
-            XCTAssertEqual(SplashView.homeFadeDuration, 0.6)
-            XCTAssertEqual(SplashView.wordmarkDipDuration, 0.1)
-            XCTAssertEqual(SplashView.wordmarkExitDuration, 0.3)
-            XCTAssertEqual(SplashView.wordmarkDipFraction, 0.0075)
-            XCTAssertEqual(SplashView.wordmarkLiftFraction - SplashView.wordmarkDipFraction, 0.06, accuracy: 0.00001)
-            let dipStart = duration.seconds + SplashView.homeFadeDuration
-            let fadeStart = dipStart + SplashView.wordmarkDipDuration
-            XCTAssertEqual(dipStart, 3.2, accuracy: 0.001)
-            XCTAssertEqual(fadeStart, 3.3, accuracy: 0.001)
-            XCTAssertEqual(fadeStart + SplashView.wordmarkExitDuration, 3.6, accuracy: 0.001)
+            XCTAssertEqual(duration.seconds, 3.3, accuracy: 0.001)
+            let steps = [SplashPhase.playing, .revealingHome, .dipping].compactMap { $0.next?.duration }
+            XCTAssertEqual(duration.seconds + steps.reduce(0, +), 4.3, accuracy: 0.001)
 
             for reduced in [false, true] {
                 settings.themeMode = theme
@@ -223,6 +231,28 @@ final class TabPageTransitionTests: XCTestCase {
                 let player = try XCTUnwrap(findPlayer(host.view))
                 XCTAssertEqual((player.currentItem?.asset as? AVURLAsset)?.url, url)
                 XCTAssertTrue(player.isMuted)
+                // 触发真实换层，在主页渐显期间检查整屏中心线仍穿过字标。
+                player.pause()
+                let item = try XCTUnwrap(player.currentItem)
+                NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: item)
+                for _ in 0..<30 where findPlayer(host.view) != nil {
+                    try await Task.sleep(for: .milliseconds(16))
+                }
+                XCTAssertNil(findPlayer(host.view))
+                let bounds = host.view.bounds
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1
+                format.opaque = true
+                format.preferredRange = .standard
+                let strip = UIGraphicsImageRenderer(size: CGSize(width: bounds.width, height: 1), format: format)
+                let line = strip.image { _ in
+                    host.view.drawHierarchy(in: bounds.offsetBy(dx: 0, dy: -bounds.midY), afterScreenUpdates: true)
+                }
+                let image = try XCTUnwrap(line.cgImage)
+                let pixels = try XCTUnwrap(image.dataProvider?.data) as Data
+                let bytes = image.bitsPerPixel / 8
+                let green = stride(from: min(1, bytes - 1), to: image.width * bytes, by: bytes).map { Int(pixels[$0]) }
+                XCTAssertGreaterThan((green.max() ?? 0) - (green.min() ?? 0), 80)
                 window.rootViewController = nil
             }
         }

@@ -1,13 +1,37 @@
 import SwiftUI
 import AVFoundation
 
-/// 双 M 展开 2.6 秒，主页渐显 0.6 秒，字标下沉 0.1 秒再上滑淡出 0.3 秒。减弱动态效果不改变开屏。
+// 片尾换成透明字标时，位置和透明度必须与视频最后一帧一致。
+enum SplashPhase {
+    case playing, revealingHome, dipping, exiting
+
+    var next: (phase: Self, duration: TimeInterval)? {
+        switch self {
+        case .playing: return (.revealingHome, 0.6)
+        case .revealingHome: return (.dipping, 0.1)
+        case .dipping: return (.exiting, 0.3)
+        case .exiting: return nil
+        }
+    }
+
+    var wordmarkOffset: CGFloat {
+        switch self {
+        case .playing, .revealingHome: return 0
+        case .dipping: return 0.0075
+        case .exiting: return -0.06
+        }
+    }
+
+    var wordmarkOpacity: Double { self == .exiting ? 0 : 1 }
+}
+
+/// 双 M 停留 0.1 秒，后层淡出和前层扶正 1.2 秒，退行展开 2 秒，主页渐显 0.6 秒，字标下沉 0.1 秒再上滑淡出 0.3 秒。减弱动态效果不改变开屏。
 public struct SplashView: View {
     public let onDone: @MainActor () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
-    @State private var revealing = false
+    @State private var phase = SplashPhase.playing
     @State private var finished = false
 
     public init(onDone: @escaping @MainActor () -> Void) {
@@ -30,23 +54,16 @@ public struct SplashView: View {
         return Bundle.main.url(forResource: name, withExtension: "mp4")
     }
 
-    static let homeFadeDuration = 0.6
-    static let wordmarkDipDuration = 0.1
-    static let wordmarkExitDuration = 0.3
-    static let wordmarkDipFraction: CGFloat = 0.0075
-    static let wordmarkLiftFraction: CGFloat = wordmarkDipFraction + 0.06
-
     public var body: some View {
         let url = videoURL
         GeometryReader { proxy in
             let size = proxy.size
             let width = min(size.width, size.height * 1.6)
             ZStack {
-                bgColor.opacity(revealing ? 0 : 1)
-                    .animation(.easeInOut(duration: Self.homeFadeDuration), value: revealing)
+                bgColor.opacity(phase == .playing ? 1 : 0)
                 ZStack {
-                    if let url, !revealing {
-                        SplashVideoPlayerView(url: url, onEnded: revealHome)
+                    if let url, phase == .playing {
+                        SplashVideoPlayerView(url: url) { advance(from: .playing) }
                             .id(url)
                             .transition(.identity)
                     } else {
@@ -59,12 +76,9 @@ public struct SplashView: View {
                     }
                 }
                 .frame(width: width, height: width / 1.6)
-                // 两段位移叠加，回升时抵消下沉量，保持原来的退场终点。
-                .offset(y: revealing ? size.height * Self.wordmarkDipFraction : 0)
-                .animation(.easeInOut(duration: Self.wordmarkDipDuration).delay(Self.homeFadeDuration), value: revealing)
-                .opacity(revealing ? 0 : 1)
-                .offset(y: revealing ? -size.height * Self.wordmarkLiftFraction : 0)
-                .position(x: size.width / 2, y: size.height * 0.40)
+                .opacity(phase.wordmarkOpacity)
+                .offset(y: size.height * phase.wordmarkOffset)
+                .position(x: size.width / 2, y: size.height / 2)
             }
         }
         .ignoresSafeArea()
@@ -84,14 +98,13 @@ public struct SplashView: View {
         }
     }
 
-    private func revealHome() {
-        guard !finished, !revealing else { return }
-        let exit = Animation.easeInOut(duration: Self.wordmarkExitDuration)
-            .delay(Self.homeFadeDuration + Self.wordmarkDipDuration)
-        withAnimation(exit, completionCriteria: .logicallyComplete) {
-            revealing = true
+    private func advance(from current: SplashPhase) {
+        guard !finished, phase == current else { return }
+        guard let next = current.next else { finish(); return }
+        withAnimation(.easeInOut(duration: next.duration), completionCriteria: .logicallyComplete) {
+            phase = next.phase
         } completion: {
-            finish()
+            advance(from: next.phase)
         }
     }
 
