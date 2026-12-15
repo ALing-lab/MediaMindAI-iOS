@@ -884,6 +884,7 @@ private struct TaskExecutionLogSheet: View {
     }
 
     var body: some View {
+        let shownEntries = self.shownEntries
         ZStack(alignment: .top) {
             Color(.systemGroupedBackground).ignoresSafeArea()
 
@@ -901,20 +902,12 @@ private struct TaskExecutionLogSheet: View {
                 HStack(alignment: .center, spacing: 18) {
                     ForEach(TaskLogTab.allCases, id: \.self) { tab in
                         let isOn = selectedTab == tab
-                        Button {
-                            guard !isOn else { return }
-                            AppHaptics.segmentChanged()
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                selectedTab = tab
-                            }
-                        } label: {
+                        DiscreteTabButton(value: tab, selection: $selectedTab) {
                             Text(tab.rawValue)
                                 .modifier(DiscreteSegmentTitle(selected: isOn))
                                 .font(isOn ? .headline.bold() : .subheadline)
                                 .foregroundStyle(isOn ? .primary : .secondary)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(isOn ? .isSelected : [])
                     }
                     Spacer()
                     Text("任务 ID：\(run.id)")

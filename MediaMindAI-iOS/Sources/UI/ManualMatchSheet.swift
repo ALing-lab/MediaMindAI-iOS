@@ -81,7 +81,7 @@ public struct ManualMatchSheet: View {
     @State private var kind: String = "movie"
     @State private var year: String = ""
     @State private var busy: Bool = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ReduceDecorativeMotion private var reduceMotion
     @State private var lookupMessage: String?
     @State private var searched: Bool = false
     @State private var results: [MatchInfo] = []
@@ -185,9 +185,10 @@ public struct ManualMatchSheet: View {
 
                     HStack(spacing: 8) {
                         TextField("片名或作品编号", text: $query)
+                            .submitLabel(.search)
                             .textFieldStyle(.roundedBorder)
                             .disabled(busy || applying)
-                            .onSubmit { Task { await runSearch() } }
+                            .onSubmit { if canSearch { busy = true } }
 
                         TextField("年份", text: Binding(
                             get: { year },
@@ -199,7 +200,7 @@ public struct ManualMatchSheet: View {
                         .disabled(busy || applying)
 
                         Button {
-                            Task { await runSearch() }
+                            busy = true
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "magnifyingglass")
@@ -207,7 +208,7 @@ public struct ManualMatchSheet: View {
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(busy || applying || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(!canSearch)
                     }
 
                     if !useGroupMode && needsEpisode && kind == "tv" {
@@ -328,6 +329,7 @@ public struct ManualMatchSheet: View {
                         .disabled(applying)
                 }
             }
+            .viewRequest($busy, perform: runSearch)
             .onAppear { setupInitialState() }
             .onChange(of: query) { _, _ in clearSearchResults() }
             .onChange(of: year) { _, _ in clearSearchResults() }
@@ -405,7 +407,7 @@ public struct ManualMatchSheet: View {
             if kind == "movie" && !grp.files.isEmpty {
                 let isExpanded = expandedMovieGroups.contains(grp.key)
                 Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
+                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.2)) {
                         if isExpanded {
                             expandedMovieGroups.remove(grp.key)
                         } else {
@@ -466,6 +468,8 @@ public struct ManualMatchSheet: View {
     private func resultRow(_ info: MatchInfo) -> some View {
         let isSelected = selected?.id == info.id && selected?.kind == info.kind
         Button {
+            guard !isSelected else { return }
+            AppHaptics.selectionChanged()
             selected = info
         } label: {
             HStack(alignment: .top, spacing: 12) {
@@ -511,7 +515,8 @@ public struct ManualMatchSheet: View {
             )
         }
         .buttonStyle(.plain)
-        .disabled(applying)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .disabled(applying || busy)
     }
 
     private func setupInitialState() {
@@ -538,6 +543,10 @@ public struct ManualMatchSheet: View {
         }
     }
 
+    private var canSearch: Bool {
+        !busy && !applying && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private func clearSearchResults() {
         selected = nil
         results = []
@@ -548,16 +557,17 @@ public struct ManualMatchSheet: View {
     @MainActor
     private func runSearch() async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !busy, !applying else { return }
+        guard !trimmed.isEmpty, !applying else { return }
         lookupMessage = nil
-        busy = true
         selected = nil
+        results = []
         errorText = nil
-        defer { busy = false; searched = true }
+        defer { if !Task.isCancelled { searched = true } }
 
         if let externalID = ManualExternalID(query: trimmed) {
-            results = []
-            guard let hit = await externalID.match(kind: kind, client: .shared) else {
+            let match = await externalID.match(kind: kind, client: .shared)
+            guard !Task.isCancelled else { return }
+            guard let hit = match else {
                 lookupMessage = "未查到此编号对应的作品，请核对编号或稍后重试。"
                 return
             }
@@ -584,6 +594,7 @@ public struct ManualMatchSheet: View {
 
         if let idStr = directIdStr, let tmdbId = Int(idStr), tmdbId > 0 {
             let hit = (kind == "tv") ? await TmdbClient.shared.tvDetails(id: tmdbId) : await TmdbClient.shared.movieDetails(id: tmdbId)
+            guard !Task.isCancelled else { return }
             if let hit {
                 results = [hit]
                 selected = hit
@@ -592,13 +603,14 @@ public struct ManualMatchSheet: View {
         }
 
         let yearInt = year.count == 4 ? Int(year) : nil
-        results = (kind == "tv")
+        let matches = (kind == "tv")
             ? await TmdbClient.shared.searchTv(query: trimmed, year: yearInt)
             : await TmdbClient.shared.searchMovie(query: trimmed, year: yearInt)
+        if !Task.isCancelled { results = matches }
     }
 
     private func confirmSelection() {
-        guard let chosen = selected else { return }
+        guard !busy, !applying, validInputs, let chosen = selected else { return }
         if useGroupMode, let onApplyGroups {
             let overrides = targetGroups.map { g -> GroupMatchOverride in
                 let st = groupInputs[g.key] ?? GroupInputState()

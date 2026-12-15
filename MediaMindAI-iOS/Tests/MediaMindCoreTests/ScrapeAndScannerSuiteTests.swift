@@ -206,6 +206,140 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertTrue(reloaded.tasks.isEmpty)
     }
 
+    @MainActor
+    func testCleanupKeepsReferencedPlansHistoryAndPausedRecoveryAfterRestart() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PlanAndTaskStore(storageURL: dir)
+        let url = dir.appendingPathComponent("queue.json")
+        let queue = TaskQueue(storageURL: url)
+        let plan = makeSamplePlan()
+        func other(_ id: String) -> ScrapePlan {
+            ScrapePlan(id: id, accountId: plan.accountId, provider: plan.provider, createdAt: Date(),
+                       roots: plan.roots, groups: plan.groups, actions: plan.actions, flags: [])
+        }
+        let paused = other("paused")
+        let waiting = other("queued")
+        for p in [plan, paused, other("unsubmitted"), waiting] { store.savePlan(p) }
+        _ = store.markExecutionStarted(plan, requested: ["a1"], runId: "history")
+        store.saveTask(sampleRun(total: 1, completed: 1, succeeded: 1))
+        var pausedRun = TaskRun(id: "suspended", planId: paused.id, accountId: paused.accountId,
+            provider: paused.provider, sourceLabel: "", status: "paused", total: 2, completed: 0,
+            succeeded: 0, failed: 0, message: "", startedAt: Date(), finishedAt: nil, errors: [])
+        pausedRun.executionSnapshot = paused
+        store.saveTask(pausedRun)
+        store.markFoldersOrganized(accountId: plan.accountId, folderIds: ["keep"])
+        queue.enqueue(plan: waiting)
+        XCTAssertEqual(queue.items.count, 1)
+        let preserved = ["tasks.json", "organized_history.json"].map { dir.appendingPathComponent($0) }
+        let old = try preserved.map { try Data(contentsOf: $0) }
+        try store.clearPendingWork(queue: queue)
+        let restored = PlanAndTaskStore(storageURL: dir)
+        XCTAssertEqual(try preserved.map { try Data(contentsOf: $0) }, old)
+        XCTAssertTrue(TaskQueue(storageURL: url).items.isEmpty)
+        XCTAssertTrue(restored.pendingPlans.isEmpty)
+        XCTAssertEqual(Set(restored.plans.map(\.id)), [plan.id, paused.id])
+        XCTAssertEqual(restored.tasks.first?.executionSnapshot?.id, paused.id)
+        XCTAssertTrue(restored.isFolderOrganized(accountId: plan.accountId, folderId: "keep"))
+        XCTAssertEqual(restored.reservedActionIds(planId: plan.id), ["a1"])
+    }
+
+    @MainActor
+    func testCleanupRejectsUnreadableStorageAndRestoresQueueOnFailure() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PlanAndTaskStore(storageURL: dir)
+        let url = dir.appendingPathComponent("queue.json")
+        let queue = TaskQueue(storageURL: url)
+        let plan = makeSamplePlan()
+        store.savePlan(plan)
+        queue.enqueue(plan: plan)
+        let before = queue.items
+        XCTAssertThrowsError(try queue.clearPending { throw CocoaError(.fileWriteOutOfSpace) })
+        XCTAssertEqual(TaskQueue(storageURL: url).items, before)
+        XCTAssertEqual(queue.items, before)
+        for name in ["tasks.json", "plans.json", "queue.json"] {
+            let file = dir.appendingPathComponent(name)
+            let original = try? Data(contentsOf: file)
+            let damaged = Data("[{".utf8)
+            try damaged.write(to: file)
+            XCTAssertThrowsError(try PlanAndTaskStore(storageURL: dir).clearPendingWork(queue: TaskQueue(storageURL: url)))
+            XCTAssertEqual(try Data(contentsOf: file), damaged)
+            if let original { try original.write(to: file) } else { try FileManager.default.removeItem(at: file) }
+        }
+        var newer = plan
+        newer.flags.append("changed-with-same-id")
+        let diskPlan = dir.appendingPathComponent("plans.json")
+        let changed = try JSONEncoder().encode([newer])
+        try changed.write(to: diskPlan)
+        XCTAssertThrowsError(try store.clearPendingWork(queue: queue))
+        XCTAssertEqual(try Data(contentsOf: diskPlan), changed)
+        XCTAssertEqual(TaskQueue(storageURL: url).items, before)
+        XCTAssertEqual(PlanAndTaskStore(storageURL: dir).plans.first?.id, plan.id)
+    }
+
+    @MainActor
+    func testSinglePlanAndAccountUseTheSamePendingRulesAsTaskList() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PlanAndTaskStore(storageURL: dir)
+        let plan = makeSamplePlan()
+        let other = ScrapePlan(id: "other", accountId: "other-account", provider: plan.provider, createdAt: Date(),
+                               roots: plan.roots, groups: plan.groups, actions: plan.actions, flags: [])
+        store.savePlan(plan)
+        store.savePlan(other)
+        XCTAssertEqual(store.pendingPlans.count, 2)
+        XCTAssertEqual(store.pendingPlans(accountId: plan.accountId).map(\.id), [plan.id])
+        XCTAssertEqual(store.pendingPlan(id: plan.id)?.actions, store.pendingPlans.last?.actions)
+        store.cancelPendingPlan(id: plan.id)
+        XCTAssertNil(store.pendingPlan(id: plan.id))
+        XCTAssertNil(store.pendingPlan(id: "missing"))
+        XCTAssertTrue(store.pendingPlans(accountId: plan.accountId).isEmpty)
+        XCTAssertEqual(store.pendingPlans.map(\.id), [other.id])
+    }
+
+    @MainActor
+    func testLoginOnlyPublishesAccountAfterSecretCommitAndKeepsRenamedLabel() throws {
+        let suite = "login-tests-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var writable = false
+        var writes = 0
+        let store = AccountStore(defaults: defaults) { _, _ in
+            writes += 1
+            return writable
+        }
+        XCTAssertThrowsError(try store.upsert(provider: .guangya, label: "初次", secret: "test"))
+        XCTAssertTrue(store.accounts.isEmpty)
+        XCTAssertNil(store.activeAccountId)
+        writable = true
+        let account = try store.upsert(provider: .guangya, label: "初次", extra: ["sub": "one"], secret: "test")
+        store.rename(id: account.id, label: "自定名称")
+        let again = try store.upsert(provider: .guangya, label: "再次", secret: "test", dedupeSub: "one")
+        XCTAssertEqual(again.id, account.id)
+        XCTAssertEqual(again.label, "自定名称")
+        writable = false
+        XCTAssertThrowsError(try store.upsert(provider: .guangya, label: "旧页", extra: ["sub": "changed"], secret: "test", targetId: account.id))
+        XCTAssertThrowsError(try store.upsert(provider: .p123, label: "错盘", secret: "test", targetId: account.id))
+        XCTAssertThrowsError(try store.upsert(provider: .webdav, label: "已移除", secret: "test", targetId: "gone"))
+        XCTAssertEqual(writes, 4)
+        XCTAssertEqual(store.accounts, [again])
+        XCTAssertEqual(AccountStore(defaults: defaults).accounts, [again])
+    }
+
+    func testStorageTallyReadsOnlyRequestedFilesAndToleratesMissingFiles() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for (name, bytes) in [("plans.json", 23), ("tasks.json", 444), ("task_queue.json", 11)] {
+            try Data(repeating: 0, count: bytes).write(to: dir.appendingPathComponent(name))
+        }
+        XCTAssertEqual(AppDirs.storedSize(in: dir, files: ["plans.json", "task_queue.json"]), 34)
+        XCTAssertEqual(AppDirs.storedSize(in: dir, files: ["tasks.json", "organized_history.json"]), 444)
+        XCTAssertEqual(AppDirs.storedSize(in: dir, files: ["last_crash.txt"]), 0)
+        XCTAssertEqual(AppDirs.directorySize(dir), 478)
+    }
+
     func testMovieVarietyAndCollectionFiltersAreExclusive() {
         let movie = makeSamplePlan().groups[0]
         var variety = movie

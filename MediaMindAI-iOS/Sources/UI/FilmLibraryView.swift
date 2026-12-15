@@ -26,7 +26,6 @@ public struct FilmLibraryView: View {
 
     @State private var store = PlanAndTaskStore.shared
     @State private var search = ""
-    @State private var showSearch = false
     @State private var kindFilter: LibraryKindFilter = .all
 
     public init() {}
@@ -41,8 +40,9 @@ public struct FilmLibraryView: View {
             let latestSuccessRun = planRuns.first(where: { $0.isSuccessful || $0.succeeded > 0 })
             let completedDate = latestSuccessRun?.finishedAt ?? latestSuccessRun?.startedAt ?? plan.createdAt
 
+            let byGroup = Dictionary(grouping: plan.actions, by: \.groupId)
             for grp in plan.groups where grp.kind != "unmatched" {
-                let grpActions = plan.actions.filter { $0.groupId == grp.id }
+                guard let grpActions = byGroup[grp.id] else { continue }
                 let doneOrganize = grpActions.contains { ($0.op == "rename" || $0.op == "move" || $0.op == "mkdir") && $0.done }
                 let doneScrape = grpActions.contains { $0.op == "artwork" && $0.done }
                 guard doneOrganize || doneScrape else { continue }
@@ -77,7 +77,7 @@ public struct FilmLibraryView: View {
         return records.sorted { $0.completedAt > $1.completedAt }
     }
 
-    private var filteredRecords: [CompletedWorkRecord] {
+    private func filter(_ completedRecords: [CompletedWorkRecord]) -> [CompletedWorkRecord] {
         let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return completedRecords.filter { rec in
             switch kindFilter {
@@ -95,6 +95,8 @@ public struct FilmLibraryView: View {
     }
 
     public var body: some View {
+        let completedRecords = self.completedRecords
+        let filteredRecords = filter(completedRecords)
         VStack(spacing: 0) {
             if !completedRecords.isEmpty {
                 SettingSegments("分类筛选", selection: $kindFilter, values: LibraryKindFilter.allCases) { $0.rawValue }
@@ -238,6 +240,7 @@ public struct FilmLibraryView: View {
 public struct CrashReportView: View {
     @State private var report: String? = CrashReporter.readReport()
     @State private var copied = false
+    @State private var clearFailed = false
 
     public init() {}
 
@@ -256,6 +259,7 @@ public struct CrashReportView: View {
         }
         .softTopScrollEdge()
         .navigationTitle("崩溃日志")
+        .alert("崩溃报告未能删除，请稍后重试。", isPresented: $clearFailed) { Button("好") {} }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if let report {
@@ -266,9 +270,9 @@ public struct CrashReportView: View {
                         #endif
                         copied = true
                     }
-                    Button("清空", role: .destructive) {
-                        CrashReporter.clear()
-                        self.report = nil
+                    ConfirmedButton("清空", message: "删除本机崩溃报告，无法撤销。") {
+                        clearFailed = !CrashReporter.clear()
+                        if !clearFailed { self.report = nil }
                     }
                 }
             }

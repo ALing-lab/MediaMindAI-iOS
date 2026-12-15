@@ -158,12 +158,80 @@ final class TabPageTransitionTests: XCTestCase {
             XCTAssertEqual(path.count, 2)
             // 新会话的回调不得与旧路径匹配。
             XCTAssertNotEqual(CloudFolderRoute.initial(request).last, child)
-            path.removeLast()
+            let navigate: CloudFolderRoute.Navigate = { route, next in
+                if path.last == route { path = next }
+            }
+            child.back(using: navigate)
             XCTAssertEqual(path, [root])
-            path.removeLast()
+            child.back(using: navigate)
+            XCTAssertEqual(path, [root])
+            root.back(using: navigate)
             XCTAssertTrue(path.isEmpty)
             let direct = CloudDirectoryRequest(account: account, favorite: nil, onFavoritesChanged: {})
             XCTAssertEqual(CloudFolderRoute.initial(direct).count, 1)
+        }
+    }
+
+    @MainActor
+    func testAccountEntryPreservesHomeAndDirectoryNavigationBars() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let app = UIHostingController(rootView: AppRootView())
+        app.traitOverrides.horizontalSizeClass = .compact
+        window.rootViewController = app
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil }
+
+        func container(in controller: UIViewController) -> TabPageContainer.Controller? {
+            if let host = controller as? TabPageContainer.Controller { return host }
+            for child in controller.children {
+                if let host = container(in: child) { return host }
+            }
+            return nil
+        }
+        func bar(in view: UIView, title: String) -> UINavigationBar? {
+            guard !view.isHidden, view.alpha > 0 else { return nil }
+            if let nav = view as? UINavigationBar, nav.topItem?.title == title { return nav }
+            for child in view.subviews {
+                if let match = bar(in: child, title: title) { return match }
+            }
+            return nil
+        }
+        func visibleBar(in view: UIView, title: String) async throws -> UINavigationBar {
+            for _ in 0..<30 {
+                window.layoutIfNeeded()
+                if let nav = bar(in: view, title: title) { return nav }
+                try await Task.sleep(for: .milliseconds(16))
+            }
+            return try XCTUnwrap(bar(in: view, title: title), "缺少原生导航栏 \(title)")
+        }
+
+        let homeBar = try await visibleBar(in: app.view, title: "文件来源")
+        let host = try XCTUnwrap(container(in: app))
+        XCTAssertNil(host.navigationController, "标签和子页不能再套进隐藏顶栏的外层栈")
+        let home = try XCTUnwrap(host.children.first as? UIHostingController<AnyView>)
+        // 随机账号没有密钥，验证导航和凭据缺失界面，不请求真实云盘。
+        let account = DriveAccount(provider: .p123, label: "测试账号")
+        let favorite = FavoriteCloudFolder(accountId: account.id, provider: account.provider,
+            accountLabel: account.label, folderId: "42", folderName: "测试子目录", pathLabel: "测试子目录")
+        let path = CloudFolderRoute.initial(.init(account: account, favorite: favorite, onFavoritesChanged: {}))
+        var state = TabPageContainer(home: home.rootView, first: nil, atFirst: false,
+                                     onBack: {}, makePage: { _, _ in AnyView(EmptyView()) })
+        for depth in [1, 2, 1, 0, 1, 0] {
+            state.directories = Array(path.prefix(depth))
+            host.update(state, reduceMotion: true)
+            let current = try XCTUnwrap(host.children.last?.view)
+            let title = ["文件来源", account.label, favorite.folderName][depth]
+            let nav = try await visibleBar(in: current, title: title)
+            XCTAssertEqual(host.children.count, depth + 1)
+            XCTAssertTrue(home === host.children.first)
+            if depth == 0 {
+                XCTAssertTrue(nav === homeBar)
+                XCTAssertTrue(home.view.isUserInteractionEnabled)
+            } else {
+                XCTAssertFalse(home.view.isUserInteractionEnabled)
+                XCTAssertEqual(current.gestureRecognizers?.filter { $0 is UIPanGestureRecognizer }.count, 1)
+            }
         }
     }
 
@@ -427,6 +495,25 @@ final class SwipeLandingTests: XCTestCase {
             XCTAssertEqual(SwipeLanding.page(start: 1, travel: -8, width: width, speed: -800), 1)
             XCTAssertEqual(SwipeLanding.page(start: 0, travel: -80, width: width, speed: -400), 0)
         }
+    }
+
+    func testPageStepHasOneMirroredThresholdAndIgnoresTinyOrReversedFlicks() {
+        for width: CGFloat in [248, 320, 390, 428, 768, 1024] {
+            let threshold = min(56, width * 0.16)
+            for sign in [-1, 1] {
+                let factor = CGFloat(sign)
+                func step(_ distance: CGFloat, _ speed: CGFloat = 0) -> Int {
+                    SwipeLanding.pageStep(travel: distance * factor, width: width, speed: speed * factor)
+                }
+                XCTAssertEqual(step(threshold - 0.1), 0)
+                XCTAssertEqual(step(threshold), sign)
+                XCTAssertEqual(step(width * 2), sign)
+                XCTAssertEqual(step(17, 900), 0)
+                XCTAssertEqual(step(18, -900), 0)
+                XCTAssertEqual(step(18, 350), sign)
+            }
+        }
+        XCTAssertEqual(SwipeLanding.pageStep(travel: 100, width: 0, speed: 800), 0)
     }
 
     func testInterruptedPageMotionCanReverseAndTrackMirrorsInRTL() {

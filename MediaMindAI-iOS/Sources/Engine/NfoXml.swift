@@ -56,6 +56,12 @@ public enum ImageBytes {
         return false
     }
 
+    static func isCachedArtwork(_ file: URL) -> Bool {
+        guard allowedExts.contains(file.pathExtension) else { return false }
+        let digest = file.deletingPathExtension().lastPathComponent
+        return digest.utf8.count == 64 && digest.allSatisfy(\.isHexDigit)
+    }
+
     public static func safeExt(url: String) -> String {
         let stripped = url.split(separator: "?", maxSplits: 1).first.map(String.init) ?? url
         let noFrag = stripped.split(separator: "#", maxSplits: 1).first.map(String.init) ?? stripped

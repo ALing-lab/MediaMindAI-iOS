@@ -1,12 +1,13 @@
 import SwiftUI
 import AVFoundation
 
-/// 1:1 复刻自 Android `MainActivity.kt` 双 M 深浅色全屏视频开屏动画（AVPlayerLayer center-crop + 12 秒看门狗 + 播放完成/后台/点击自动淡出）。
+/// 减弱动态效果时直接显示静态字标。两种模式都可轻点跳过。
 public struct SplashView: View {
     public let onDone: @MainActor () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @ReduceDecorativeMotion private var reduceMotion
     @State private var finished = false
 
     public init(onDone: @escaping @MainActor () -> Void) {
@@ -30,29 +31,28 @@ public struct SplashView: View {
     }
 
     public var body: some View {
+        let url = reduceMotion ? nil : videoUrl
         ZStack {
             bgColor.ignoresSafeArea()
-            if let url = videoUrl {
+            if let url {
                 SplashVideoPlayerView(url: url, onEnded: finish)
                     .ignoresSafeArea()
             } else {
-                // 资源缺失时的平滑品牌字标兜底
-                VStack(spacing: 16) {
-                    Image(isDark ? "wordmark_dark" : "wordmark_light")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: 220)
-                }
-                .task {
-                    try? await Task.sleep(nanoseconds: 900_000_000)
-                    finish()
-                }
+                Image(isDark ? "wordmark_dark" : "wordmark_light")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 220)
             }
         }
         .contentShape(Rectangle())
-        .onTapGesture { finish() }
-        .task {
-            try? await Task.sleep(nanoseconds: 12_000_000_000)
+        .onTapGesture(perform: finish)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("跳过开屏")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { finish() }
+        .task(id: url) {
+            do { try await Task.sleep(for: url == nil ? .milliseconds(900) : .seconds(12)) }
+            catch { return }
             finish()
         }
         .onChange(of: scenePhase) { _, phase in

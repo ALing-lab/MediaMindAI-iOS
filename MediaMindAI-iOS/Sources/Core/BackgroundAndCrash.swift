@@ -38,9 +38,7 @@ public final class BackgroundTaskManager {
 /// 1:1 对标 Android `CrashReporter.kt`：捕获未处理异常并落盘到本地诊断文件，下次启动可在设置页查看并复制反馈。
 public enum CrashReporter {
     private static var crashFileUrl: URL {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let folder = dir.appendingPathComponent("MediaMindAI", isDirectory: true)
+        let folder = AppDirs.supportRoot
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         return folder.appendingPathComponent("last_crash.txt")
     }
@@ -68,9 +66,8 @@ public enum CrashReporter {
         return txt
     }
 
-    public static func clear() {
-        try? FileManager.default.removeItem(at: crashFileUrl)
-    }
+    @discardableResult
+    public static func clear() -> Bool { AppDirs.removeIfPresent(crashFileUrl) }
 }
 
 /// 1:1 复刻自 Android `HostMatch.kt`：严格域名与子域名后缀匹配，避免子串误判。
@@ -93,10 +90,11 @@ public enum AppDirs {
     public struct Usage: Equatable, Sendable {
         public let tmdbCache: Int64
         public let imgCache: Int64
+        public let aiCache: Int64
         public let plans: Int64
         public let logs: Int64
         public let history: Int64
-        public var total: Int64 { tmdbCache + imgCache + plans + logs + history }
+        public var total: Int64 { tmdbCache + imgCache + aiCache + plans + logs + history }
     }
 
     public static var supportRoot: URL {
@@ -112,9 +110,30 @@ public enum AppDirs {
 
     public static var tmdbCacheDir: URL { cachesRoot.appendingPathComponent("tmdb", isDirectory: true) }
     public static var imgCacheDir: URL { cachesRoot.appendingPathComponent("MediaMindAI/img_cache", isDirectory: true) }
+    static var aiCacheDir: URL { cachesRoot.appendingPathComponent("MediaMindAI/ai_cache", isDirectory: true) }
     public static var plansDir: URL { supportRoot.appendingPathComponent("plans", isDirectory: true) }
     public static var logsDir: URL { supportRoot.appendingPathComponent("logs", isDirectory: true) }
     public static var historyDir: URL { supportRoot.appendingPathComponent("history", isDirectory: true) }
+
+    static func removeIfPresent(_ url: URL) -> Bool {
+        do { try FileManager.default.removeItem(at: url); return true }
+        catch CocoaError.fileNoSuchFile { return true }
+        catch { return false }
+    }
+
+    /// 各缓存只移除本类文件，保留目录供下一次写入。一项失败不影响其余项。
+    static func clearFiles(in dir: URL, matching matches: (URL) -> Bool) -> Bool {
+        do {
+            guard try dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else { return false }
+            var success = true
+            let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            for file in files where !file.hasDirectoryPath && matches(file) {
+                if !removeIfPresent(file) { success = false }
+            }
+            return success
+        } catch CocoaError.fileReadNoSuchFile { return true }
+        catch { return false }
+    }
 
     public static func directorySize(_ dir: URL) -> Int64 {
         let fm = FileManager.default
@@ -123,6 +142,7 @@ public enum AppDirs {
         }
         var total: Int64 = 0
         for case let fileURL as URL in enumerator {
+            if Task.isCancelled { break }
             guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
                   vals.isRegularFile == true else { continue }
             total += Int64(vals.fileSize ?? 0)
@@ -130,13 +150,25 @@ public enum AppDirs {
         return total
     }
 
+    // 与旧版分目录保存的数据一并统计，根目录的 JSON 存档不在子目录中。
+    static func storedSize(in root: URL, files: [String]) -> Int64 {
+        files.reduce(0) { total, name in
+            let size = try? root.appendingPathComponent(name).resourceValues(forKeys: [.fileSizeKey]).fileSize
+            return total + Int64(size ?? 0)
+        }
+    }
+
+    static func measuredUsage() async -> Usage { usage() }
+
     public static func usage() -> Usage {
-        Usage(
+        let root = supportRoot
+        return Usage(
             tmdbCache: directorySize(tmdbCacheDir),
             imgCache: directorySize(imgCacheDir),
-            plans: directorySize(plansDir),
-            logs: directorySize(logsDir),
-            history: directorySize(historyDir)
+            aiCache: directorySize(aiCacheDir),
+            plans: directorySize(plansDir) + storedSize(in: root, files: ["plans.json", "task_queue.json"]),
+            logs: directorySize(logsDir) + storedSize(in: root, files: ["last_crash.txt"]),
+            history: directorySize(historyDir) + storedSize(in: root, files: ["organized_history.json", "tasks.json"])
         )
     }
 

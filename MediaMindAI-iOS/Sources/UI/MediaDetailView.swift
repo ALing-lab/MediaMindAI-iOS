@@ -14,6 +14,9 @@ public struct MediaDetailView: View {
 
     @State private var planStore = PlanAndTaskStore.shared
     @State private var settings = AppSettings.shared
+    @Environment(\.layoutDirection) private var direction
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var cardWidth: CGFloat = 0
     @State private var currentPageIndex: Int = 0
     @State private var pageSlideForward: Bool = true
     @State private var seasonMetas: [Int: SeasonMeta] = [:]
@@ -337,20 +340,19 @@ public struct MediaDetailView: View {
         safeIndex: Int
     ) -> some View {
         let page = pageList[safeIndex]
+        func select(_ index: Int) {
+            guard pageList.indices.contains(index), index != safeIndex else { return }
+            AppHaptics.segmentChanged()
+            pageSlideForward = index > safeIndex
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) { currentPageIndex = index }
+        }
         return VStack(alignment: .leading, spacing: 10) {
             // 顶部页码选择条 + 左滑提示
             HStack {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(Array(pageList.enumerated()), id: \.element.id) { idx, item in
-                            Button {
-                                guard idx != safeIndex else { return }
-                                AppHaptics.segmentChanged()
-                                pageSlideForward = idx > safeIndex
-                                withAnimation(.easeInOut(duration: 0.28)) {
-                                    currentPageIndex = idx
-                                }
-                            } label: {
+                            Button { select(idx) } label: {
                                 Text(item.tabTitle)
                                     .modifier(DiscreteSegmentTitle(selected: idx == safeIndex, style: .caption))
                                     .font(.caption.weight(idx == safeIndex ? .semibold : .regular))
@@ -363,6 +365,7 @@ public struct MediaDetailView: View {
                                     .foregroundStyle(idx == safeIndex ? .white : .primary)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityAddTraits(idx == safeIndex ? .isSelected : [])
                         }
                     }
                 }
@@ -430,26 +433,16 @@ public struct MediaDetailView: View {
             }
             .clipped()
             .contentShape(Rectangle())
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { cardWidth = $0 }
             .simultaneousGesture(
-                DragGesture(minimumDistance: 28, coordinateSpace: .global)
+                DragGesture(minimumDistance: 12, coordinateSpace: .global)
                     .onEnded { value in
-                        guard pageList.count > 1, value.startLocation.x > 32 else { return }
-                        let dx = value.translation.width
-                        let dy = value.translation.height
-                        guard abs(dx) > abs(dy) * 1.4, abs(dx) > 44 else { return }
-                        if dx < 0, safeIndex + 1 < pageList.count {
-                            AppHaptics.segmentChanged()
-                            pageSlideForward = true
-                            withAnimation(.easeInOut(duration: 0.28)) {
-                                currentPageIndex = safeIndex + 1
-                            }
-                        } else if dx > 0, safeIndex > 0 {
-                            AppHaptics.segmentChanged()
-                            pageSlideForward = false
-                            withAnimation(.easeInOut(duration: 0.28)) {
-                                currentPageIndex = safeIndex - 1
-                            }
-                        }
+                        guard pageList.count > 1, value.startLocation.x > 32,
+                              abs(value.translation.width) > abs(value.translation.height) * 1.4 else { return }
+                        let sign: CGFloat = direction == .rightToLeft ? 1 : -1
+                        let step = SwipeLanding.pageStep(travel: value.translation.width * sign, width: cardWidth,
+                                                         speed: value.velocity.width * sign)
+                        select(safeIndex + step)
                     }
             )
 

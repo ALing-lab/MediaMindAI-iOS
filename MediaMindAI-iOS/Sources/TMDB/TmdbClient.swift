@@ -127,13 +127,7 @@ public actor TmdbClient {
 
     public init(session: URLSession? = nil, cacheDirectory: URL? = nil) {
         self.customSession = session
-        if let dir = cacheDirectory {
-            self.cacheDir = dir
-        } else {
-            let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-                ?? FileManager.default.temporaryDirectory
-            self.cacheDir = caches.appendingPathComponent("tmdb", isDirectory: true)
-        }
+        self.cacheDir = cacheDirectory ?? AppDirs.tmdbCacheDir
     }
 
     // MARK: - 1. 缓存管理与故障熔断重置
@@ -145,11 +139,12 @@ public actor TmdbClient {
         negSearchCache.removeAll()
     }
 
-    public func clearCache() {
+    @discardableResult
+    public func clearCache() -> Bool {
         memCache.removeAll()
         negSearchCache.removeAll()
         resetFailures()
-        try? FileManager.default.removeItem(at: cacheDir)
+        return AppDirs.clearFiles(in: cacheDir) { $0.pathExtension == "json" }
     }
 
     public func clearMemoryCache() {

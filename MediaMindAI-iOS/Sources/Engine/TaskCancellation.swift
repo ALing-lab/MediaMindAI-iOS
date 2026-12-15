@@ -123,8 +123,9 @@ public final class TaskCancellation: @unchecked Sendable {
         control: TaskControl,
         drive: any CloudDrive,
         substitutionActions: [String: PlanAction] = [:],
-        journal: OperationJournal = .shared
+        journal: OperationJournal? = nil
     ) async -> TaskControl {
+        let journal = journal ?? .shared
         guard applyingTasks.insert(control.taskId).inserted else { return controls[control.taskId] ?? control }
         defer { applyingTasks.remove(control.taskId) }
         var next = control

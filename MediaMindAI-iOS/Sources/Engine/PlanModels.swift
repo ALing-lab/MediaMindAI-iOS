@@ -381,7 +381,7 @@ struct UnsubmittedActionSelection: Codable, Hashable, Sendable {
     let selected: Bool
 }
 
-public struct ScrapePlan: Identifiable, Codable, Sendable {
+public struct ScrapePlan: Identifiable, Codable, Equatable, Sendable {
     public let id: String
     public let accountId: String
     public let provider: String
@@ -712,7 +712,7 @@ struct BatchScrapeEdit: Identifiable {
     }
 }
 
-public struct TaskRun: Identifiable, Codable, Sendable {
+public struct TaskRun: Identifiable, Codable, Equatable, Sendable {
     public let id: String
     public let planId: String
     public let accountId: String
@@ -807,6 +807,20 @@ public enum TaskRunHistory {
     }
 }
 
+/// 仅在用户确认清理时核对存档。加载异常时的空列表不能当作首次使用。
+func verifyArchive<Item: Decodable & Equatable>(_ items: [Item], at url: URL,
+                                                 restore: (inout [Item]) -> Void = { _ in }) throws {
+    do {
+        var saved = try JSONDecoder().decode([Item].self, from: Data(contentsOf: url))
+        restore(&saved)
+        guard saved == items else {
+            throw DriveError.invalidInput("存档已变化，请重新打开应用后核对")
+        }
+    } catch CocoaError.fileReadNoSuchFile where items.isEmpty {
+        return
+    }
+}
+
 /// 本地计划、任务与已整理目录历史持久化存储（主线程隔离，避免 SwiftUI 并发数据竞争）。
 @MainActor
 @Observable
@@ -825,6 +839,10 @@ public final class PlanAndTaskStore {
         self.baseDir = storageURL ?? appSupport.appendingPathComponent("MediaMindAI", isDirectory: true)
         try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
         load()
+        Self.pauseInterrupted(&tasks)
+    }
+
+    private static func pauseInterrupted(_ tasks: inout [TaskRun]) {
         // A saved running attempt has no live worker when the store opens after a restart or upgrade.
         for index in tasks.indices where tasks[index].status == "running" {
             tasks[index].status = "paused"
@@ -925,13 +943,11 @@ public final class PlanAndTaskStore {
 
     public func saveEditedPlan(_ edited: ScrapePlan, original: ScrapePlan) throws {
         guard edited.id == original.id, let current = plans.first(where: { $0.id == original.id }),
-              pendingPlans.contains(where: { $0.id == original.id }) else { throw DriveError.invalidInput("计划已被合并或开始执行，请重新打开预览") }
-        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
-        guard try encoder.encode(pendingProjection(current)) == encoder.encode(original) else { throw DriveError.invalidInput("计划已更新，本次旧识别结果未覆盖新计划，请重新打开预览") }
+              let pending = pendingEntry(current) else { throw DriveError.invalidInput("计划已被合并或开始执行，请重新打开预览") }
+        guard pending == original else { throw DriveError.invalidInput("计划已更新，本次旧识别结果未覆盖新计划，请重新打开预览") }
         guard !reintroducesSubmittedSource(edited, current: current) else { throw DriveError.invalidInput("识别结果包含已提交的源文件，请从历史任务重试该文件，或重新打开预览识别剩余文件") }
         let next = plansReplacing(mergingPendingPlan(edited.consolidatingLegacyTaskPolicy(), into: current))
-        let data = try encoder.encode(next)
-        try data.write(to: plansFile, options: .atomic)
+        try JSONEncoder().encode(next).write(to: plansFile, options: .atomic)
         plans = next
     }
 
@@ -945,7 +961,7 @@ public final class PlanAndTaskStore {
     }
 
     public func savePendingPlan(_ edited: ScrapePlan) {
-        guard let current = plans.first(where: { $0.id == edited.id }), pendingPlans.contains(where: { $0.id == edited.id }) else { return }
+        guard let current = plans.first(where: { $0.id == edited.id }), pendingEntry(current) != nil else { return }
         guard !reintroducesSubmittedSource(edited, current: current) else { return }
         savePlan(mergingPendingPlan(edited, into: current))
     }
@@ -968,16 +984,25 @@ public final class PlanAndTaskStore {
         return next.applyingRenameOnly()
     }
 
-    public var pendingPlans: [ScrapePlan] {
-        plans.compactMap { plan in
-            guard plan.reviewDisposition != "cancelled" else { return nil }
-            if plan.reviewDisposition == "started" && legacyUnmatchedGroupIds(in: plan).isEmpty { return nil }
-            guard !tasks.contains(where: { $0.planId == plan.id && ($0.status == "running" || $0.status == "paused") }),
-                  !TaskQueue.shared.items.contains(where: { $0.planId == plan.id }) else { return nil }
-            if plan.reviewDisposition == nil && tasks.contains(where: { $0.planId == plan.id && !$0.hasNoEffectiveOperations }) { return nil }
-            let projected = pendingProjection(plan)
-            return projected.groups.isEmpty ? nil : projected
+    private func pendingEntry(_ plan: ScrapePlan) -> ScrapePlan? {
+        guard plan.reviewDisposition != "cancelled",
+              !TaskQueue.shared.items.contains(where: { $0.planId == plan.id }) else { return nil }
+        for task in tasks where task.planId == plan.id {
+            if task.status == "running" || task.status == "paused" { return nil }
+            if plan.reviewDisposition == nil && !task.hasNoEffectiveOperations { return nil }
         }
+        let projected = pendingProjection(plan)
+        return projected.groups.isEmpty ? nil : projected
+    }
+
+    public var pendingPlans: [ScrapePlan] { plans.compactMap(pendingEntry) }
+
+    func pendingPlan(id: String) -> ScrapePlan? {
+        plans.first { $0.id == id }.flatMap(pendingEntry)
+    }
+
+    func pendingPlans(accountId: String) -> [ScrapePlan] {
+        plans.compactMap { $0.accountId == accountId ? pendingEntry($0) : nil }
     }
 
     public func markExecutionStarted(_ plan: ScrapePlan, requested: [String], runId: String) -> ScrapePlan {
@@ -1041,7 +1066,7 @@ public final class PlanAndTaskStore {
     }
 
     public func cancelPendingPlan(id: String) {
-        guard var plan = pendingPlans.first(where: { $0.id == id }) else { return }
+        guard var plan = pendingPlan(id: id) else { return }
         plan.reviewDisposition = "cancelled"
         savePlan(plan)
     }
@@ -1084,13 +1109,27 @@ public final class PlanAndTaskStore {
         try? FileManager.default.removeItem(at: historyFile)
     }
 
-    public func clearAllCache() {
-        plans.removeAll()
-        tasks.removeAll()
-        organizedFolderKeys.removeAll()
-        try? FileManager.default.removeItem(at: plansFile)
-        try? FileManager.default.removeItem(at: tasksFile)
-        try? FileManager.default.removeItem(at: historyFile)
+    /// 只清待办。历史、暂停恢复和撤销依赖的计划必须保留。
+    func clearPendingWork(queue: TaskQueue) throws {
+        try verifyArchive(plans, at: plansFile)
+        try verifyArchive(tasks, at: tasksFile, restore: Self.pauseInterrupted)
+        let protected = Set(tasks.map(\.planId))
+        let suspended = Set(tasks.lazy.filter { $0.status == "paused" || $0.status == "running" }.map(\.planId))
+        let kept = plans.compactMap { plan -> ScrapePlan? in
+            if suspended.contains(plan.id) { return plan }
+            guard protected.contains(plan.id) || plan.executionRunIds?.isEmpty == false
+                    || plan.submittedActionIds?.isEmpty == false || plan.actions.contains(where: \.done) else { return nil }
+            // 部分执行过的计划还有未提交作品时，只关闭待办入口。
+            guard plan.reviewDisposition != "cancelled", !pendingProjection(plan).groups.isEmpty else { return plan }
+            var copy = plan
+            copy.reviewDisposition = "cancelled"
+            return copy
+        }
+        let data = try JSONEncoder().encode(kept)
+        try queue.clearPending {
+            try data.write(to: plansFile, options: .atomic)
+        }
+        plans = kept
     }
 }
 

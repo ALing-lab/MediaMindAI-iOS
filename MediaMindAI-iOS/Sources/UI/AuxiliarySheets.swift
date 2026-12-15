@@ -67,6 +67,7 @@ public struct LicensesView: View {
                         ScrollView {
                             Text(f.content)
                                 .font(.caption.monospaced())
+                                .appCopyable(f.content)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding()
                         }

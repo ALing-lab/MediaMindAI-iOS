@@ -55,6 +55,8 @@ struct TabPageContainer: UIViewControllerRepresentable {
     let atFirst: Bool
     let onBack: () -> Void
     let makePage: (MainRoute, @escaping (Bool) -> Void) -> AnyView
+    var directories: [CloudFolderRoute] = []
+    var navigate: CloudFolderRoute.Navigate = { _, _ in }
 
     func makeUIViewController(context: Context) -> Controller {
         Controller(home: home)
@@ -68,8 +70,22 @@ struct TabPageContainer: UIViewControllerRepresentable {
         private let viewport = UIView()
         private let home: UIHostingController<AnyView>
         private let pageBacking = UIView()
-        private var page: UIHostingController<AnyView>?
-        private var route: MainRoute?
+        private typealias Host = UIHostingController<AnyView>
+        private enum Level: Hashable {
+            case detail(MainRoute)
+            case folder(CloudFolderRoute)
+        }
+        private var levels: [Level] = []
+        private var hosts: [Level: Host] = [:]
+        private var page: Host?
+        private var background: Host
+        private var popping = false
+        private var navigate: CloudFolderRoute.Navigate = { _, _ in }
+        private var inDirectory: Bool {
+            if case .folder = levels.last { return true }
+            return false
+        }
+        private var direction = DirectorySwipeDirection()
         private let movement = MediaPageMovement()
         private var isAnimating: Bool { movement.position != nil }
         private var lastWidth: CGFloat = 0
@@ -88,7 +104,9 @@ struct TabPageContainer: UIViewControllerRepresentable {
         }()
 
         init(home: AnyView) {
-            self.home = UIHostingController(rootView: home)
+            let root = UIHostingController(rootView: home)
+            self.home = root
+            background = root
             super.init(nibName: nil, bundle: nil)
         }
 
@@ -151,62 +169,102 @@ struct TabPageContainer: UIViewControllerRepresentable {
 
         func update(_ state: TabPageContainer, reduceMotion: Bool) {
             loadViewIfNeeded()
-            onBack = state.onBack
-            atFirst = state.atFirst
             self.reduceMotion = reduceMotion
+            onBack = state.onBack
+            navigate = state.navigate
+            atFirst = state.atFirst
 
-            guard let first = state.first else {
+            var next = state.first.map { [Level.detail($0)] } ?? []
+            next.append(contentsOf: state.directories.map(Level.folder))
+            if next != levels && isAnimating {
+                movement.reset()
+                settle(popping ? 0 : 1)
+            }
+            if next.isEmpty {
                 home.rootView = state.home
-                guard route != nil else { return }
-                route = nil
-                page?.view.endEditing(true)
-                animate(to: 0)
-                return
+            } else if let first = state.first, state.directories.isEmpty {
+                let content = state.makePage(first) { [weak self] visible in
+                    guard let self, self.levels.first == .detail(first) else { return }
+                    self.rootVisible = visible
+                    if !visible, !self.inDirectory, !self.isAnimating { self.setProgress(1) }
+                }
+                if let host = hosts[.detail(first)] {
+                    host.rootView = content
+                } else {
+                    rootVisible = false
+                    hosts[.detail(first)] = Host(rootView: content)
+                }
             }
-
-            let content = state.makePage(first) { [weak self] visible in
-                guard let self, self.route == first else { return }
-                self.rootVisible = visible
-                if !visible, !self.isAnimating { self.setProgress(1) }
-            }
-            if route == first, let page {
-                page.rootView = content
-                return
-            }
-
-            // 只在首层目的地变更时建立前景。更深层的推入和返回由其 NavigationStack 管理。
-            removePage()
-            route = first
-            let host = UIHostingController(rootView: content)
-            page = host
-            home.view.isUserInteractionEnabled = false
-            home.view.accessibilityElementsHidden = true
+            guard levels != next else { return }
+            let previous = page ?? home
+            popping = next.isEmpty || next.count < levels.count && levels.starts(with: next)
+            levels = next
+            let target = host(at: next.last)
+            guard previous !== target else { finishTransition(); return }
+            previous.view.endEditing(true)
             UIView.performWithoutAnimation {
-                mount(host)
-                host.view.accessibilityViewIsModal = true
-                host.view.clipsToBounds = true
-                host.view.layer.cornerCurve = .continuous
-                host.view.addGestureRecognizer(backPan)
+                place(popping ? previous : target, over: popping ? target : previous)
                 view.layoutIfNeeded()
                 matchWindowCorners()
-                setProgress(0)
+                // 已经右滑的页面从当前帧继续退场。
+                if !popping { setProgress(0) }
             }
-            animate(to: 1)
+            animate(to: popping ? 0 : 1)
         }
 
-        private func removePage() {
-            movement.reset()
-            guard let page else { return }
-            page.view.removeGestureRecognizer(backPan)
-            page.willMove(toParent: nil)
-            page.view.removeFromSuperview()
-            page.removeFromParent()
-            self.page = nil
-            rootVisible = false
-            pageBacking.isHidden = true
-            home.view.transform = .identity
-            home.view.isUserInteractionEnabled = true
-            home.view.accessibilityElementsHidden = false
+        // 收藏或归档直达深层时，只在实际显示或回拖预览时建立中间目录。
+        private func host(at level: Level?) -> Host {
+            guard let level else { return home }
+            if let existing = hosts[level] { return existing }
+            guard case .folder(let route) = level else { return home }
+            let host = Host(rootView: route.screen(navigate: navigate))
+            hosts[level] = host
+            return host
+        }
+
+        private func place(_ front: Host, over back: Host) {
+            if back.parent == nil { mount(back) }
+            if front.parent == nil { mount(front) }
+            background = back
+            page = front
+            back.view.isHidden = false
+            back.view.isUserInteractionEnabled = false
+            back.view.accessibilityElementsHidden = true
+            front.view.isHidden = false
+            front.view.accessibilityViewIsModal = true
+            front.view.clipsToBounds = true
+            front.view.layer.cornerCurve = .continuous
+            viewport.bringSubviewToFront(back.view)
+            viewport.bringSubviewToFront(pageBacking)
+            viewport.bringSubviewToFront(front.view)
+        }
+
+        private func finishTransition() {
+            popping = false
+            let current = host(at: levels.last)
+            page = current === home ? nil : current
+            if let owner = backPan.view, owner !== page?.view { owner.removeGestureRecognizer(backPan) }
+            if let page, backPan.view == nil { page.view.addGestureRecognizer(backPan) }
+            let retained = Set(levels)
+            for (level, host) in hosts where !retained.contains(level) {
+                host.willMove(toParent: nil)
+                host.viewIfLoaded?.removeFromSuperview()
+                host.removeFromParent()
+                hosts[level] = nil
+            }
+            background = levels.dropLast().last.flatMap { hosts[$0] } ?? home
+            for host in hosts.values where host !== page { host.view.isHidden = host !== background }
+            home.view.isUserInteractionEnabled = page == nil
+            home.view.accessibilityElementsHidden = page != nil
+            current.view.isUserInteractionEnabled = true
+            current.view.accessibilityElementsHidden = false
+            current.view.transform = .identity
+            pageBacking.isHidden = page == nil
+            if page != nil {
+                viewport.bringSubviewToFront(background.view)
+                viewport.bringSubviewToFront(pageBacking)
+                viewport.bringSubviewToFront(current.view)
+            }
         }
 
         override func viewDidLayoutSubviews() {
@@ -217,14 +275,10 @@ struct TabPageContainer: UIViewControllerRepresentable {
             lastWidth = width
             // 转屏或分屏时丢弃旧宽度下的位移，避免露出底层空隙。
             guard page != nil else { return }
-            guard route != nil else { removePage(); return }
-            movement.reset()
-            let wasVisible = rootVisible
-            rootVisible = false
             backPan.isEnabled = false
             backPan.isEnabled = true
-            rootVisible = wasVisible
-            settle(1)
+            movement.reset()
+            settle(popping ? 0 : 1)
         }
 
         func setProgress(_ progress: CGFloat) {
@@ -233,7 +287,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
             UIView.performWithoutAnimation {
                 // 子页始终保持完整圆角。底色和位移在同一帧提交，不改变 TabView。
                 pageBacking.isHidden = !frame.aligned
-                home.view.transform = CGAffineTransform(translationX: frame.home, y: 0)
+                background.view.transform = CGAffineTransform(translationX: frame.home, y: 0)
                 page?.view.transform = CGAffineTransform(translationX: frame.page, y: 0)
             }
         }
@@ -253,22 +307,23 @@ struct TabPageContainer: UIViewControllerRepresentable {
 
         private func settle(_ target: CGFloat) {
             setProgress(target)
-            if target == 0 {
-                removePage()
-            } else {
-                page?.view.isUserInteractionEnabled = true
-            }
+            finishTransition()
+        }
+
+        private var canGoBack: Bool {
+            !isAnimating && !popping && (inDirectory || (atFirst && rootVisible))
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            guard atFirst, rootVisible, !isAnimating, let page else { return false }
+            guard canGoBack, let page else { return false }
+            if inDirectory { return true }
             edgeStart = touch.location(in: view).x <= view.safeAreaInsets.left + 24
             if edgeStart { return true }
 
             // 屏幕边缘优先返回；内容区保留开关、分段、策略分页及预览横滑。
+            guard !touch.startsInControl else { return false }
             var hit = touch.view
             while let current = hit, current !== page.view {
-                if current is UISwitch || current is UISegmentedControl || current is UISlider { return false }
                 if let scroll = current as? UIScrollView,
                    scroll.contentSize.width > scroll.bounds.width + 1,
                    scroll.contentOffset.x > -scroll.adjustedContentInset.left + 1 {
@@ -279,30 +334,56 @@ struct TabPageContainer: UIViewControllerRepresentable {
             return true
         }
 
+        func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldRequireFailureOf other: UIGestureRecognizer) -> Bool {
+            !inDirectory && !edgeStart && other is TwoPagePan.Pan
+        }
+
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            atFirst && rootVisible && !isAnimating && TabPageMotion.beginsBackSwipe(velocity: backPan.velocity(in: view))
+            canGoBack && TabPageMotion.beginsBackSwipe(velocity: backPan.velocity(in: view))
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
-            guard edgeStart, atFirst, rootVisible, let surface = backPan.view else { return false }
+            guard canGoBack, let surface = backPan.view else { return false }
+            if inDirectory {
+                guard let list = other.view as? UIScrollView, list.isDescendant(of: surface) else { return false }
+                return other === list.panGestureRecognizer && list.contentSize.width <= list.bounds.width + 1
+            }
+            guard edgeStart else { return false }
             return other is UIPanGestureRecognizer && other.view?.isDescendant(of: surface) == true
         }
 
         @objc private func drag(_ pan: UIPanGestureRecognizer) {
             let width = view.bounds.width
-            guard atFirst, rootVisible, !isAnimating, width > 0 else { return }
+            guard canGoBack, let page, width > 0 else { return }
             let distance = pan.translation(in: view).x
-            switch pan.state {
-            case .began:
-                // 识别手势前已积累的距离不参与位移，第一帧仍贴合窗口。
+            if pan.state == .began {
+                direction = DirectorySwipeDirection()
                 dragOrigin = distance
+                let below = host(at: levels.dropLast().last)
+                if background !== below {
+                    UIView.performWithoutAnimation {
+                        place(page, over: below)
+                        view.layoutIfNeeded()
+                        setProgress(1)
+                    }
+                }
+            }
+            if inDirectory { direction.track(distance) }
+            switch pan.state {
             case .changed:
                 if !reduceMotion {
                     setProgress(TabPageMotion.dragProgress(translation: distance, origin: dragOrigin, width: width))
                 }
             case .ended:
-                if TabPageMotion.shouldReturn(distance: distance, speed: pan.velocity(in: view).x, width: width) {
+                let speed = pan.velocity(in: view).x
+                if case .folder(let route) = levels.last {
+                    if !direction.returningToOrigin && DirectoryListMotion.shouldGoUp(distance: distance, speed: speed, width: width) {
+                        route.back(using: navigate)
+                    } else {
+                        animate(to: 1)
+                    }
+                } else if TabPageMotion.shouldReturn(distance: distance, speed: speed, width: width) {
                     onBack?()
                 } else {
                     animate(to: 1)

@@ -1,4 +1,5 @@
 import SwiftUI
+import Observation
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -11,14 +12,14 @@ public struct TmdbSettingsView: View {
 
     @FocusState private var activeInput: Input?
     @State private var settings = AppSettings.shared
-    @State private var apiKey = KeychainStore.tmdbApiKey
-    @State private var savedHint = false
-    @State private var testingApi = false
-    @State private var apiTestMsg: String?
-    @State private var apiTestOk = false
-    @State private var testingImg = false
-    @State private var imgTestMsg: String?
-    @State private var imgTestOk = false
+    @State private var apiKey = ""
+    @State private var saved: Bool?
+    private struct ConnectionTest {
+        var busy = false
+        var result: Result<String, Error>?
+    }
+    @State private var apiTest = ConnectionTest()
+    @State private var imageTest = ConnectionTest()
 
     public init() {}
 
@@ -29,15 +30,20 @@ public struct TmdbSettingsView: View {
                     .focused($activeInput, equals: .apiKey)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .onChange(of: apiKey) { _, _ in saved = nil }
                 Button("保存密钥") {
-                    AppHaptics.selectionChanged()
-                    KeychainStore.tmdbApiKey = apiKey
-                    savedHint = true
+                    let ok = KeychainStore.APIKey.tmdb.store(apiKey)
+                    saved = ok
+                    if ok {
+                        AppHaptics.selectionChanged()
+                        apiTest = ConnectionTest()
+                        SettingsSummary.shared.hasTmdbKey = !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    }
                 }
-                if savedHint {
-                    Text("已安全保存至系统 Keychain（支持自动识别 v3 api_key 与 v4 Bearer JWT）")
-                        .font(.caption)
-                        .foregroundStyle(MMTheme.greenOk)
+                if let saved {
+                    let success = SettingsSummary.shared.hasTmdbKey ? "已保存至系统钥匙串" : "已清除本机 TMDB 密钥"
+                    Text(saved ? success : "保存失败，请解锁设备后重试。")
+                        .font(.caption).foregroundStyle(saved ? MMTheme.greenOk : MMTheme.redErr)
                 }
             } header: {
                 Text("TMDB 密钥")
@@ -127,41 +133,18 @@ public struct TmdbSettingsView: View {
             }
 
             Section("连通性测试") {
-                Button {
-                    AppHaptics.selectionChanged()
-                    Task { await runApiTest() }
-                } label: {
-                    HStack {
-                        if testingApi { ProgressView().padding(.trailing, 6) }
-                        Label(testingApi ? "正在测试 API…" : "测试 TMDB API 连通性", systemImage: "antenna.radiowaves.left.and.right")
-                    }
-                }
-                .disabled(testingApi)
-
-                if let apiTestMsg {
-                    Text(apiTestMsg)
-                        .font(.footnote)
-                        .foregroundStyle(apiTestOk ? MMTheme.greenOk : MMTheme.redErr)
-                }
-
-                Button {
-                    AppHaptics.selectionChanged()
-                    Task { await runImageTest() }
-                } label: {
-                    HStack {
-                        if testingImg { ProgressView().padding(.trailing, 6) }
-                        Label(testingImg ? "正在测试图片下载…" : "测试海报图片与镜像回退", systemImage: "photo")
-                    }
-                }
-                .disabled(testingImg)
-
-                if let imgTestMsg {
-                    Text(imgTestMsg)
-                        .font(.footnote)
-                        .foregroundStyle(imgTestOk ? MMTheme.greenOk : MMTheme.redErr)
-                }
+                connectionButton(image: false)
+                connectionButton(image: true)
             }
         }
+        // Form 会回收滑出屏幕的行，连接测试跟随页面生命周期。
+        .viewRequest($apiTest.busy) { await testConnection(image: false) }
+        .viewRequest($imageTest.busy) { await testConnection(image: true) }
+        .onChange(of: settings.tmdbNetConfig) {
+            apiTest = ConnectionTest()
+            imageTest = ConnectionTest()
+        }
+        .onAppear { apiKey = KeychainStore.tmdbApiKey }
         .onChange(of: activeInput) { _, field in
             if field != nil { AppHaptics.navigationRowOpened() }
         }
@@ -170,35 +153,36 @@ public struct TmdbSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    private func runApiTest() async {
-        testingApi = true
-        apiTestMsg = nil
-        defer { testingApi = false }
-        await TmdbNet.shared.apply(settings.tmdbNetConfig)
-        let res = await TmdbClient.shared.test()
-        switch res {
-        case .success(let msg):
-            apiTestOk = true
-            apiTestMsg = msg
-        case .failure(let err):
-            apiTestOk = false
-            apiTestMsg = err.localizedDescription
-        }
+    private func testConnection(image: Bool) async {
+        let config = settings.tmdbNetConfig
+        await TmdbNet.shared.apply(config)
+        guard !Task.isCancelled else { return }
+        let response = image ? await TmdbClient.shared.testImage() : await TmdbClient.shared.test()
+        guard !Task.isCancelled, config == settings.tmdbNetConfig else { return }
+        if image { imageTest.result = response } else { apiTest.result = response }
     }
 
-    private func runImageTest() async {
-        testingImg = true
-        imgTestMsg = nil
-        defer { testingImg = false }
-        await TmdbNet.shared.apply(settings.tmdbNetConfig)
-        let res = await TmdbClient.shared.testImage()
-        switch res {
-        case .success(let msg):
-            imgTestOk = true
-            imgTestMsg = msg
-        case .failure(let err):
-            imgTestOk = false
-            imgTestMsg = err.localizedDescription
+    @ViewBuilder
+    private func connectionButton(image: Bool) -> some View {
+        let state = image ? $imageTest : $apiTest
+        let busy = state.wrappedValue.busy
+        let title = image ? "测试海报图片与镜像回退" : "测试 TMDB API 连通性"
+        let progress = image ? "正在测试图片下载…" : "正在测试 API…"
+        Button {
+            AppHaptics.selectionChanged()
+            state.wrappedValue = ConnectionTest(busy: true)
+        } label: {
+            HStack {
+                if busy { ProgressView().padding(.trailing, 6) }
+                Label(busy ? progress : title, systemImage: image ? "photo" : "antenna.radiowaves.left.and.right")
+            }
+        }
+        .disabled(busy)
+        if let result = state.wrappedValue.result {
+            switch result {
+            case .success(let message): Text(message).font(.footnote).foregroundStyle(MMTheme.greenOk)
+            case .failure(let error): Text(error.localizedDescription).font(.footnote).foregroundStyle(MMTheme.redErr)
+            }
         }
     }
 }
@@ -210,21 +194,20 @@ public struct DiagnosticLogView: View {
     @State private var activity = NetLog.Activity()
     @State private var onlyErrors = false
     @State private var searchQuery = ""
-    @State private var showSearch = false
     @State private var exportHint: String?
+    @State private var exporting = false
 
     public init() {}
 
     private var filteredEntries: [NetLog.Entry] {
-        let base = onlyErrors ? entries.filter { $0.level == "ERR" } : entries
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return base.reversed() }
-        return base.filter {
-            $0.tag.lowercased().contains(q) || $0.message.lowercased().contains(q)
-        }.reversed()
+        return entries.reversed().filter {
+            (!onlyErrors || $0.level == "ERR") && (q.isEmpty || $0.tag.lowercased().contains(q) || $0.message.lowercased().contains(q))
+        }
     }
 
     public var body: some View {
+        let filteredEntries = self.filteredEntries
         VStack(spacing: 0) {
             List {
             Section {
@@ -242,9 +225,7 @@ public struct DiagnosticLogView: View {
                         .foregroundStyle(MMTheme.redErr)
                 }
                 if let exportHint {
-                    Text(exportHint)
-                        .font(.caption)
-                        .foregroundStyle(MMTheme.greenOk)
+                    Text(exportHint).font(.caption).foregroundStyle(.secondary)
                 }
             } header: {
                 Text("调试日志设置（共 \(entries.count) 条）")
@@ -275,18 +256,19 @@ public struct DiagnosticLogView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Button("导出并复制") {
-                    Task { await exportAndCopy() }
-                }
-                Button("清空", role: .destructive) {
+                Button(exporting ? "正在导出…" : "导出并复制") { exporting = true }.disabled(exporting)
+                ConfirmedButton("清空", message: "删除本机诊断日志，保留崩溃报告。") {
                     Task {
-                        await NetLog.shared.clear()
+                        let ok = await NetLog.shared.clear()
                         entries = []
-                        exportHint = "日志已清空"
+                        activity = await NetLog.shared.currentActivity()
+                        exportHint = ok ? "日志已清空" : "内存日志已清空，磁盘日志未完全清除。"
                     }
                 }
+                .disabled(exporting)
             }
         }
+        .viewRequest($exporting, perform: exportAndCopy)
         .task {
             entries = await NetLog.shared.snapshot()
             activity = await NetLog.shared.currentActivity()
@@ -295,77 +277,136 @@ public struct DiagnosticLogView: View {
 
     private func exportAndCopy() async {
         let header = "MediaMind AI iOS \(UpdateChecker.currentVersion) · Exported \(Date())"
-        let outUrl = FileManager.default.temporaryDirectory.appendingPathComponent("mediamind-diagnostic.log")
-        do {
-            let file = try await NetLog.shared.exportTo(fileUrl: outUrl, header: header)
-            let text: String
-            if let loaded = try? String(contentsOf: file, encoding: .utf8) {
-                text = loaded
-            } else {
-                text = await NetLog.shared.exportText()
+        let text = await NetLog.shared.diagnosticText(header: header)
+        guard !Task.isCancelled else { return }
+        #if canImport(UIKit)
+        UIPasteboard.general.string = text
+        #endif
+        exportHint = "已合并崩溃报告并脱敏复制到剪贴板（\(AppDirs.formatSize(Int64(text.utf8.count)))）"
+    }
+}
+
+/// 两个设置入口共用清理范围，保留任务历史、重试依赖与目录记忆。
+struct PlanCleanupButton: View {
+    let includingCaches: Bool
+    var didFinish: () -> Void = {}
+    @State private var busy = false
+    @State private var result: String?
+
+    var body: some View {
+        let extra = includingCaches ? "同时清除 TMDB、图片和 AI 缓存。" : ""
+        ConfirmedButton(includingCaches ? "清除本地计划与缓存" : "清除本地扫描计划与排队",
+                        message: "移除所有账号的待执行计划和排队项。\(extra)保留任务历史、暂停任务、恢复资料和目录记忆。不会修改云端文件。") {
+            guard !busy else { return }
+            let scan = BackgroundScanManager.shared
+            guard !scan.isScanning, scan.policyOptions.isEmpty,
+                  !ExecutionEngine.shared.isRunning, !ExecutionEngine.shared.isRollingBack else {
+                result = "请等待扫描、执行或撤销结束后重试。"
+                return
             }
-            #if canImport(UIKit)
-            UIPasteboard.general.string = text
-            #endif
-            exportHint = "已合并崩溃报告并脱敏复制到剪贴板（\(AppDirs.formatSize(Int64(text.utf8.count)))）"
-        } catch {
-            exportHint = "导出失败：\(error.localizedDescription)"
+            do {
+                try PlanAndTaskStore.shared.clearPendingWork(queue: .shared)
+                PlanStore.shared.reset()
+            } catch {
+                result = "清理未完成，请检查本地存档和存储空间。\(error.localizedDescription)"
+                return
+            }
+            busy = true
+            Task {
+                var message = "待执行计划与排队项已清除。任务历史和暂停任务已保留。"
+                if includingCaches {
+                    let media = await Self.clearMediaCache()
+                    let ai = await AiRecognizerClient.shared.clearCache()
+                    message += media && ai ? "指定缓存已清除。" : "部分缓存未能清除。"
+                }
+                didFinish()
+                busy = false
+                result = message
+            }
+        }
+        .disabled(busy)
+        if busy {
+            ProgressView("正在清理本机数据…")
+        } else if let result {
+            Text(result).font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    static func clearMediaCache() async -> Bool {
+        let metadata = await TmdbClient.shared.clearCache()
+        await ArtworkFetcher.shared.clearMemoryCache()
+        let images = await TmdbImageLoader.shared.clearCache(includingArtwork: true)
+        return metadata && images
+    }
+}
+
+/// 设置主页在二级页下方保持挂载，两个页面只共享统计结果，不缓存密钥。
+@MainActor @Observable
+final class SettingsSummary {
+    static let shared = SettingsSummary()
+    var usage: AppDirs.Usage?
+    var hasTmdbKey = !KeychainStore.tmdbApiKey.isEmpty
+}
+
+extension View {
+    func measureStorage(revision: Int) -> some View {
+        task(id: revision, priority: .utility) { @MainActor in
+            let measured = await AppDirs.measuredUsage()
+            if !Task.isCancelled { SettingsSummary.shared.usage = measured }
         }
     }
 }
 
-/// 1:1 复刻自 Android `AppDirs.usage()` 缓存与存储占用管理页。
 public struct StorageCacheView: View {
-    @State private var usage = AppDirs.usage()
+    @State private var revision = 0
     @State private var statusHint: String?
 
     public init() {}
 
     public var body: some View {
         List {
-            Section("本机磁盘占用（总计 \(AppDirs.formatSize(usage.total))）") {
-                LabeledContent("TMDB 元数据缓存", value: AppDirs.formatSize(usage.tmdbCache))
-                LabeledContent("海报与图片缓存", value: AppDirs.formatSize(usage.imgCache))
-                LabeledContent("扫描计划文件", value: AppDirs.formatSize(usage.plans))
-                LabeledContent("滚动诊断日志", value: AppDirs.formatSize(usage.logs))
-                LabeledContent("历史记忆数据", value: AppDirs.formatSize(usage.history))
+            if let usage = SettingsSummary.shared.usage {
+                Section("本机主要数据（合计 \(AppDirs.formatSize(usage.total))）") {
+                    LabeledContent("TMDB 元数据缓存", value: AppDirs.formatSize(usage.tmdbCache))
+                    LabeledContent("海报与图片缓存", value: AppDirs.formatSize(usage.imgCache))
+                    LabeledContent("AI 识别缓存", value: AppDirs.formatSize(usage.aiCache))
+                    LabeledContent("扫描计划与排队", value: AppDirs.formatSize(usage.plans))
+                    LabeledContent("诊断与崩溃日志", value: AppDirs.formatSize(usage.logs))
+                    LabeledContent("任务历史与目录记忆", value: AppDirs.formatSize(usage.history))
+                }
+            } else {
+                ProgressView("统计存储用量…")
             }
 
             if let statusHint {
                 Section {
-                    Text(statusHint).font(.footnote).foregroundStyle(MMTheme.greenOk)
+                    Text(statusHint).font(.footnote).foregroundStyle(.secondary)
                 }
             }
 
             Section("分项清理") {
-                Button("清除 TMDB 与图片缓存") {
+                ConfirmedButton("清除 TMDB 与图片缓存", message: "仅删除本机元数据和图片缓存。下次查看时可能需要重新下载。") {
                     Task {
-                        await TmdbClient.shared.clearCache()
-                        await ArtworkFetcher.shared.clearMemoryCache()
-                        await TmdbImageLoader.shared.clearCache()
-                        try? FileManager.default.removeItem(at: AppDirs.imgCacheDir)
-                        usage = AppDirs.usage()
-                        statusHint = "已清理 TMDB 与图片缓存"
+                        let ok = await PlanCleanupButton.clearMediaCache()
+                        revision += 1
+                        statusHint = ok ? "已清理 TMDB 与图片缓存" : "部分缓存未能清除。"
                     }
                 }
-                Button("清除本地扫描计划与排队") {
-                    PlanAndTaskStore.shared.clearAllCache()
-                    PlanStore.shared.reset()
-                    TaskQueue.shared.clear()
-                    usage = AppDirs.usage()
-                    statusHint = "已清理本地计划与任务队列"
+                PlanCleanupButton(includingCaches: false) {
+                    revision += 1
+                    statusHint = nil
                 }
-                Button("清空全部诊断日志", role: .destructive) {
+                ConfirmedButton("清空全部诊断日志", message: "删除本机诊断日志与崩溃报告，无法撤销。") {
                     Task {
-                        await NetLog.shared.clear()
-                        CrashReporter.clear()
-                        usage = AppDirs.usage()
-                        statusHint = "已清空诊断日志与崩溃报告"
+                        let logs = await NetLog.shared.clear()
+                        let crash = CrashReporter.clear()
+                        revision += 1
+                        statusHint = logs && crash ? "已清空诊断日志与崩溃报告" : "部分日志或报告未能清除。"
                     }
                 }
             }
         }
-        .onAppear { usage = AppDirs.usage() }
+        .measureStorage(revision: revision)
         .softTopScrollEdge()
         .navigationTitle("存储与缓存")
         .navigationBarTitleDisplayMode(.inline)
@@ -376,7 +417,6 @@ public struct StorageCacheView: View {
 public struct HistoryManageView: View {
     @State private var store = HistoryStore.shared
     @State private var settings = AppSettings.shared
-    @State private var showClearConfirm = false
 
     public init() {}
 
@@ -413,9 +453,7 @@ public struct HistoryManageView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .padding(.vertical, 2)
-                        .swipeActions(allowsFullSwipe: settings.hapticsEnabled) {
-                            Button("删除", role: .destructive) { store.deleteRun(id: run.id) }
-                        }
+                        .removalSwipe { store.deleteRun(id: run.id) }
                     }
                 }
             }
@@ -427,9 +465,7 @@ public struct HistoryManageView: View {
                             Text(rec.matchedTitle).font(.subheadline.weight(.medium))
                             Text("\(rec.folderName) · \(rec.actionCount) 项").font(.caption).foregroundStyle(.secondary)
                         }
-                        .swipeActions(allowsFullSwipe: settings.hapticsEnabled) {
-                            Button("删除", role: .destructive) { store.remove(id: rec.id) }
-                        }
+                        .removalSwipe { store.remove(id: rec.id) }
                     }
                 }
             }
@@ -440,16 +476,13 @@ public struct HistoryManageView: View {
         .toolbar {
             if !store.runs.isEmpty || !store.records.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("清空", role: .destructive) { showClearConfirm = true }
+                    ConfirmedButton("清空", question: "清空全部历史记忆？",
+                                    message: "删除本机的整理记忆与目录索引，保留任务记录和云端文件。") {
+                        store.clear()
+                        PlanAndTaskStore.shared.clearOrganizedFolders()
+                    }
                 }
             }
-        }
-        .confirmationDialog("清空全部历史记忆？", isPresented: $showClearConfirm, titleVisibility: .visible) {
-            Button("确认清空", role: .destructive) {
-                store.clear()
-                PlanAndTaskStore.shared.clearOrganizedFolders()
-            }
-            Button("取消", role: .cancel) {}
         }
     }
 }
@@ -585,10 +618,8 @@ public struct AboutView: View {
                 .accessibilityLabel("检查更新")
             }
         }
-        .task(id: checking) {
-            guard checking else { return }
+        .viewRequest($checking) {
             release = nil
-            defer { checking = false }
             let result = await UpdateChecker.check()
             guard !Task.isCancelled else { return }
             switch result {

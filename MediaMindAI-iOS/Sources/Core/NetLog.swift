@@ -62,13 +62,7 @@ public actor NetLog {
     private static let longTokenRegex = try! NSRegularExpression(pattern: #"[A-Za-z0-9_\-]{48,}"#)
 
     public init(logDirectory: URL? = nil) {
-        if let dir = logDirectory {
-            self.logDir = dir
-        } else {
-            let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-                ?? FileManager.default.temporaryDirectory
-            self.logDir = support.appendingPathComponent("MediaMindAI/logs", isDirectory: true)
-        }
+        self.logDir = logDirectory ?? AppDirs.logsDir
     }
 
     /// 统一脱敏日志文本，防止 AI / TMDB / 网盘令牌与密码泄露。
@@ -211,11 +205,13 @@ public actor NetLog {
 
     public func recent() -> [String] { ringLines }
 
-    public func clear() {
+    @discardableResult
+    public func clear() -> Bool {
         entries.removeAll()
         ringLines.removeAll()
-        try? FileManager.default.removeItem(at: logFileURL())
-        try? FileManager.default.removeItem(at: rotatedLogFileURL())
+        resetActivity()
+        let current = AppDirs.removeIfPresent(logFileURL())
+        return AppDirs.removeIfPresent(rotatedLogFileURL()) && current
     }
 
     public func exportText() -> String {
@@ -223,9 +219,8 @@ public actor NetLog {
     }
 
     /// 导出完整诊断日志（设备头 + 滚动文件日志或内存环形缓冲 + 最近崩溃报告，全文二次脱敏）。
-    public func exportTo(fileUrl: URL, header: String) throws -> URL {
+    func diagnosticText(header: String) -> String {
         let fm = FileManager.default
-        try fm.createDirectory(at: fileUrl.deletingLastPathComponent(), withIntermediateDirectories: true)
         var parts: [String] = [header, ""]
         let cur = logFileURL()
         let old = rotatedLogFileURL()
@@ -243,8 +238,12 @@ public actor NetLog {
         if let crash = CrashReporter.readReport(), !crash.isEmpty {
             parts.append("\n===== 最近的崩溃报告 =====\n\(crash)")
         }
-        let sanitized = Self.sanitize(parts.joined(separator: "\n"))
-        try AtomicFileIO.writeText(sanitized, to: fileUrl)
+        return Self.sanitize(parts.joined(separator: "\n"))
+    }
+
+    public func exportTo(fileUrl: URL, header: String) throws -> URL {
+        try FileManager.default.createDirectory(at: fileUrl.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try AtomicFileIO.writeText(diagnosticText(header: header), to: fileUrl)
         return fileUrl
     }
 }

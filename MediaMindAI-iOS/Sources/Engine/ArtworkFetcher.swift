@@ -32,13 +32,7 @@ public actor ArtworkFetcher {
     private let cacheDir: URL
 
     public init(cacheDir: URL? = nil) {
-        if let cacheDir {
-            self.cacheDir = cacheDir
-        } else {
-            let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-                ?? FileManager.default.temporaryDirectory
-            self.cacheDir = base.appendingPathComponent("MediaMindAI/img_cache", isDirectory: true)
-        }
+        self.cacheDir = cacheDir ?? AppDirs.imgCacheDir
         try? FileManager.default.createDirectory(at: self.cacheDir, withIntermediateDirectories: true)
     }
 

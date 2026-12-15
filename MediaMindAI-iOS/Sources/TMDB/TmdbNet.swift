@@ -452,7 +452,7 @@ public actor TmdbImageLoader {
                 let bytes = try await TmdbNet.shared.downloadImageWithFallback(urlStr: clean, config: cfg, bypassCache: bypassCache)
                 try Task.checkCancellation()
                 guard TmdbNet.looksLikeImage(bytes) else { return nil }
-                await self.store(data: bytes, for: clean)
+                self.store(data: bytes, for: clean)
                 return bytes
             } catch is CancellationError {
                 return nil
@@ -490,16 +490,13 @@ public actor TmdbImageLoader {
         mem.removeAll()
     }
 
-    public func clearCache() {
-        for (_, entry) in inFlight {
-            entry.task.cancel()
-        }
+    @discardableResult
+    public func clearCache(includingArtwork: Bool = false) -> Bool {
+        for entry in inFlight.values { entry.task.cancel() }
         inFlight.removeAll()
         mem.removeAll()
-        if let files = try? FileManager.default.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: nil) {
-            for f in files where f.lastPathComponent.hasPrefix("thumb_") {
-                try? FileManager.default.removeItem(at: f)
-            }
+        return AppDirs.clearFiles(in: cacheDir) { file in
+            file.lastPathComponent.hasPrefix("thumb_") || (includingArtwork && ImageBytes.isCachedArtwork(file))
         }
     }
 

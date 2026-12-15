@@ -27,7 +27,7 @@ public enum PolicyCategory: String, CaseIterable, Identifiable, Sendable {
 /// - 「恢复本页默认值」仅重置当前策略分类，不动其他分类
 public struct DefaultPolicyScreen: View {
     @State private var settings = AppSettings.shared
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ReduceDecorativeMotion private var reduceMotion
     @State private var categoryMotion = PageMotion()
     @State private var category: PolicyCategory
     @State private var organizeIsTv: Bool = false
@@ -105,7 +105,7 @@ public struct DefaultPolicyScreen: View {
                         case .episode: episodeSections
                         }
                         Section {
-                            Button("恢复本页默认值", role: .destructive) {
+                            ConfirmedButton("恢复本页默认值", message: "仅重置「\(page.title)」，保留其他策略。") {
                                 resetCategory(page)
                             }
                                 .frame(maxWidth: .infinity, alignment: .center)
@@ -220,7 +220,7 @@ public struct DefaultPolicyScreen: View {
                         .foregroundStyle(.orange)
                 }
                 if target != nil {
-                    Button("清除归档目录设置", role: .destructive) {
+                    ConfirmedButton("清除归档目录设置", message: "只清除当前账号的归档设置，云端文件保留。") {
                         settings.setArchiveTarget(nil, for: account.id)
                     }
                 }
@@ -594,7 +594,6 @@ public struct DefaultPolicyScreen: View {
 struct FilmPolicyScreen: View {
     @Environment(\.dismiss) private var dismiss
     @State private var overrides: FilmOverride
-    @State private var showRestoreConfirmation = false
     @State private var saveError: String?
 
     private let title: String
@@ -684,8 +683,8 @@ struct FilmPolicyScreen: View {
                         Label("含旧版自定义", systemImage: "slider.horizontal.3")
                             .foregroundStyle(.secondary)
                     }
-                    Button("恢复本计划默认", role: .destructive) {
-                        showRestoreConfirmation = true
+                    ConfirmedButton("恢复本计划默认", message: "此作品将使用计划保存的命名和刮削规则。已确认的识别与剧集组会保留。") {
+                        apply(FilmOverride())
                     }
                 }
             }
@@ -697,13 +696,6 @@ struct FilmPolicyScreen: View {
             ToolbarItem(placement: .confirmationAction) {
                 Button("完成") { dismiss() }
             }
-        }
-        .confirmationDialog("恢复本计划默认", isPresented: $showRestoreConfirmation, titleVisibility: .visible) {
-            Button("恢复默认", role: .destructive) {
-                apply(FilmOverride())
-            }
-        } message: {
-            Text("此作品将使用计划保存的命名和刮削规则。已确认的识别与剧集组会保留。")
         }
         .alert("作品设置未保存", isPresented: Binding(
             get: { saveError != nil },
@@ -876,6 +868,7 @@ public struct NfoFieldsSheet: View {
     @ViewBuilder
     private func fieldCard(_ label: String, isOn: Binding<Bool>) -> some View {
         Button {
+            AppHaptics.selectionChanged()
             isOn.wrappedValue.toggle()
         } label: {
             HStack(spacing: 8) {
@@ -891,7 +884,9 @@ public struct NfoFieldsSheet: View {
             .background(Color(uiColor: .systemBackground))
             .clipShape(RoundedRectangle(cornerRadius: 12))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TapOnlyStyle())
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(isOn.wrappedValue ? .isSelected : [])
     }
 }
 
@@ -971,13 +966,9 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
                     .background {
                         // Only the examples own card paging. A drag starting on the
                         // segmented control stays there even if it crosses the divider.
-                        PolicyMediaCardPan(rtl: direction == .rightToLeft, visiblePosition: { progress }) { position, state in
-                            switch state {
-                            case .began, .changed: trackPreview(position)
-                            case .ended: settlePreview(onTV: tv(at: position))
-                            case .cancelled, .failed: applySelection(dragOrigin ?? isTV)
-                            default: break
-                            }
+                        TwoPagePan(area: .card, position: { progress }, move: trackPreview) { target in
+                            if let target { settlePreview(onTV: tv(at: CGFloat(target))) }
+                            else { applySelection(dragOrigin ?? isTV) }
                         }
                     }
             }
@@ -1065,9 +1056,7 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
     private func trackPreview(_ position: CGFloat) {
         let next = min(1, max(0, position))
         guard dragOrigin == nil || movement.position != next else { return }
-        var transaction = Transaction(animation: nil)
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
+        withoutViewAnimation {
             if usesNativeControl && !reduceMotion {
                 if heldThumb == nil { heldThumb = index(for: isTV) }
             } else {
@@ -1359,93 +1348,6 @@ private struct MaterialPageLayout: Layout {
         for page in subviews {
             page.place(at: CGPoint(x: bounds.midX, y: bounds.minY), anchor: .top,
                        proposal: ProposedViewSize(width: bounds.width, height: nil))
-        }
-    }
-}
-
-/// The form gets vertical pans. Its ancestor policy pager waits for a horizontal
-/// pan that began inside this card, including an outward swipe on the end page.
-private struct PolicyMediaCardPan: UIViewRepresentable {
-    typealias Handler = (CGFloat, UIGestureRecognizer.State) -> Void
-    let rtl: Bool
-    let visiblePosition: () -> CGFloat
-    let update: Handler
-
-    func makeUIView(context: Context) -> Marker {
-        let marker = Marker()
-        marker.isUserInteractionEnabled = false
-        return marker
-    }
-
-    func updateUIView(_ marker: Marker, context: Context) { marker.input = self }
-    static func dismantleUIView(_ marker: Marker, coordinator: ()) { marker.detach() }
-
-    final class Marker: UIView, UIGestureRecognizerDelegate {
-        var input: PolicyMediaCardPan?
-        private var startX: CGFloat = 0
-        private var startProgress: CGFloat = 0
-        private var progressPerPoint: CGFloat = 0
-        private lazy var pan: UIPanGestureRecognizer = {
-            let pan = UIPanGestureRecognizer(target: self, action: #selector(moved(_:)))
-            pan.maximumNumberOfTouches = 1
-            pan.delegate = self
-            return pan
-        }()
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            detach()
-            guard window != nil else { return }
-            var ancestor = superview
-            while let view = ancestor {
-                if let scroll = view as? UIScrollView {
-                    scroll.addGestureRecognizer(pan)
-                    return
-                }
-                ancestor = view.superview
-            }
-        }
-
-        func detach() { pan.view?.removeGestureRecognizer(pan) }
-
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            guard pan.numberOfTouches == 0, let input, let window else { return false }
-            let point = touch.location(in: self)
-            guard bounds.width > 0, bounds.contains(point) else { return false }
-            var hit = touch.view
-            while let view = hit {
-                if view is UISegmentedControl { return false }
-                hit = view.superview
-            }
-            startX = touch.location(in: window).x
-            progressPerPoint = (input.rtl ? 1 : -1) / bounds.width
-            return true
-        }
-
-        override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            let v = pan.velocity(in: self)
-            guard abs(v.x) > abs(v.y), let input else { return false }
-            startProgress = input.visiblePosition()
-            return true
-        }
-
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
-                               shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
-            guard let scroll = other.view as? UIScrollView, other === scroll.panGestureRecognizer else { return false }
-            return isDescendant(of: scroll)
-        }
-
-        @objc private func moved(_ sender: UIPanGestureRecognizer) {
-            guard let window else { return }
-            let travel = sender.location(in: window).x - startX
-            if sender.state == .ended {
-                let sign: CGFloat = progressPerPoint < 0 ? -1 : 1
-                let target = SwipeLanding.page(start: startProgress, travel: travel * sign,
-                                               width: 1 / abs(progressPerPoint), speed: sender.velocity(in: window).x * sign)
-                input?.update(CGFloat(target), sender.state)
-            } else {
-                input?.update(startProgress + travel * progressPerPoint, sender.state)
-            }
         }
     }
 }

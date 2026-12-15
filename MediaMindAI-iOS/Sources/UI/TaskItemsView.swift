@@ -15,7 +15,6 @@ public struct TaskItemsView: View {
     @State private var store = PlanAndTaskStore.shared
     @State private var filter: Filter = .all
     @State private var query = ""
-    @State private var showSearch = false
     @State private var selectedFailedIds: Set<String> = []
     @State private var retryHint: String?
     @State private var showRetryConfirm = false
@@ -30,6 +29,8 @@ public struct TaskItemsView: View {
     }
 
     public var body: some View {
+        let linkedPlan = self.linkedPlan
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let allActions = linkedPlan?.actions.filter { $0.op != "unmatched" } ?? []
         let failedActions = allActions.filter { !$0.done && $0.error != nil }
         let failedSet = Set(failedActions.map(\.id))
@@ -42,7 +43,6 @@ public struct TaskItemsView: View {
             case .pending: statusOk = !act.done && act.error == nil
             }
             guard statusOk else { return false }
-            let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !q.isEmpty else { return true }
             return act.newName.lowercased().contains(q) || act.oldName.lowercased().contains(q)
         }
@@ -95,7 +95,7 @@ public struct TaskItemsView: View {
                     let isChecked = activeSelection.contains(act.id)
                     HStack(alignment: .top, spacing: 10) {
                         if isFailed, let plan = linkedPlan {
-                            Button {
+                            SelectionButton(selected: isChecked, name: act.newName.isEmpty ? act.oldName : act.newName, square: true) {
                                 selectedFailedIds = FailedRetry.toggle(
                                     selected: activeSelection,
                                     ids: [act.id],
@@ -103,12 +103,7 @@ public struct TaskItemsView: View {
                                     failed: failedSet,
                                     plan: plan
                                 )
-                            } label: {
-                                Image(systemName: isChecked ? "checkmark.square.fill" : "square")
-                                    .foregroundStyle(isChecked ? MMTheme.accent : .secondary)
                             }
-                            .buttonStyle(.plain)
-                            .padding(.top, 2)
                         }
 
                         VStack(alignment: .leading, spacing: 3) {
@@ -148,7 +143,7 @@ public struct TaskItemsView: View {
         }
         .alert("重试选中的失败项？", isPresented: $showRetryConfirm) {
             Button("确认重试") {
-                if let plan = linkedPlan {
+                if let plan = self.linkedPlan {
                     let failed = Set(plan.actions.filter { !$0.done && $0.error != nil }.map(\.id))
                     retrySelected(plan: plan, selectedIds: pendingRetryIds.intersection(failed))
                 }

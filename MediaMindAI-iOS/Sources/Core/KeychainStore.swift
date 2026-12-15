@@ -6,65 +6,66 @@ import Security
 public enum KeychainStore {
     private static let service = "com.tamu.mediamind.ios"
 
+    private static func query(_ key: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service,
+         kSecAttrAccount as String: key]
+    }
+
     @discardableResult
     public static func save(_ value: String, forKey key: String) -> Bool {
-        guard let data = value.data(using: .utf8) else { return false }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key,
+        let attributes: [String: Any] = [
+            kSecValueData as String: Data(value.utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
-        SecItemDelete(query as CFDictionary)
-        var add = query
-        add[kSecValueData as String] = data
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+        let item = query(key)
+        // 更新失败时保留原凭据，只有首次写入才新增。
+        let status = SecItemUpdate(item as CFDictionary, attributes as CFDictionary)
+        guard status == errSecItemNotFound else { return status == errSecSuccess }
+        return SecItemAdd(item.merging(attributes) { _, new in new } as CFDictionary, nil) == errSecSuccess
     }
 
     public static func load(forKey key: String) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
+        var item = query(key)
+        item[kSecReturnData as String] = true
+        item[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else { return nil }
+        guard SecItemCopyMatching(item as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return nil }
         return String(data: data, encoding: .utf8)
     }
 
     @discardableResult
     public static func delete(forKey key: String) -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key,
-        ]
-        let status = SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(query(key) as CFDictionary)
         return status == errSecSuccess || status == errSecItemNotFound
     }
 
     // MARK: - 业务密钥便捷读写
 
-    public static var tmdbApiKey: String {
-        get { load(forKey: "tmdb_api_key") ?? "" }
-        set {
-            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { delete(forKey: "tmdb_api_key") } else { save(trimmed, forKey: "tmdb_api_key") }
+    enum APIKey: String {
+        case tmdb = "tmdb_api_key"
+        case ai = "ai_api_key"
+
+        @discardableResult
+        func store(_ input: String) -> Bool {
+            let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+            return value.isEmpty ? KeychainStore.delete(forKey: rawValue) : KeychainStore.save(value, forKey: rawValue)
         }
+    }
+
+    public static var tmdbApiKey: String {
+        get { load(forKey: APIKey.tmdb.rawValue) ?? "" }
+        set { APIKey.tmdb.store(newValue) }
     }
 
     public static var aiApiKey: String {
-        get { load(forKey: "ai_api_key") ?? "" }
-        set {
-            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { delete(forKey: "ai_api_key") } else { save(trimmed, forKey: "ai_api_key") }
-        }
+        get { load(forKey: APIKey.ai.rawValue) ?? "" }
+        set { APIKey.ai.store(newValue) }
     }
 
-    public static func saveAccountSecret(_ secret: String, accountId: String) {
+    @discardableResult
+    public static func saveAccountSecret(_ secret: String, accountId: String) -> Bool {
         save(secret, forKey: "acct_secret_\(accountId)")
     }
 

@@ -40,6 +40,7 @@ public struct AppRootView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var path: [MainRoute] = []
     @State private var taskFilter: TasksTabView.TaskFilterTab = .active
+    @ReduceDecorativeMotion private var reduceMotion
     @State private var showCloudHelp = false
     @State private var directories: [CloudFolderRoute] = []
     @State private var selectedTab: MainTab = .cloud
@@ -47,21 +48,7 @@ public struct AppRootView: View {
     public init() {}
 
     public var body: some View {
-        // 文件来源是栈底，账号根目录和子目录都是同一种系统目的地。
-        NavigationStack(path: $directories) {
-            mainContent
-                .toolbar(.hidden, for: .navigationBar)
-                .navigationDestination(for: CloudFolderRoute.self) { folder in
-                    folder.page(close: {
-                        if directories.last == folder { directories.removeAll() }
-                    }) { next in
-                        guard directories.last == folder else { return }
-                        directories = next
-                    }
-                    .toolbar(.visible, for: .navigationBar)
-                    .tint(Color(uiColor: .label))
-                }
-        }
+        mainContent
         .overlay(alignment: .bottom) {
             if !showingPreview {
                 floatingScanBanner.padding(.bottom, bannerInset)
@@ -76,7 +63,7 @@ public struct AppRootView: View {
             }
             Button("取消更新", role: .cancel) { scanManager.cancelPolicyChoice() }
         } message: { Text("仅影响待执行计划，历史任务和云盘文件不会修改。作品自定义将继续保留。") }
-        .animation(.easeInOut(duration: 0.22), value: scanManager.isScanning)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: scanManager.isScanning)
         .onChange(of: scanManager.finishedSummary) { _, summary in
             if summary != nil, !showingPreview {
                 showTaskCenter()
@@ -110,17 +97,19 @@ public struct AppRootView: View {
         selectedTab = tab
     }
 
-    @ViewBuilder
+    // 主页、策略页和目录使用同级宿主，外层不接管任何页面的导航栏。
     private var mainContent: some View {
-        if sizeClass == .regular {
-            // 分栏有自己的导航栈，隔离导航环境，目录仍覆盖整个窗口。
-            SplitHome(content: wideHome)
-                .ignoresSafeArea()
-        } else {
-            TabPageContainer(home: AnyView(tabs), first: path.first, atFirst: path.count == 1,
-                             onBack: returnHome, makePage: pageStack)
-                .ignoresSafeArea()
-        }
+        let wide = sizeClass == .regular
+        return TabPageContainer(home: wide ? AnyView(wideHome) : AnyView(tabs),
+                                first: wide ? nil : path.first, atFirst: path.count == 1,
+                                onBack: returnHome, makePage: pageStack,
+                                directories: directories, navigate: navigate)
+            .ignoresSafeArea()
+    }
+
+    private func navigate(from route: CloudFolderRoute, to next: [CloudFolderRoute]) {
+        guard directories.last == route else { return }
+        directories = next
     }
 
     private var wideHome: some View {
@@ -128,7 +117,7 @@ public struct AppRootView: View {
             List(selection: Binding<MainTab?>(get: { selectedTab }, set: { value in
                 guard let value, value != selectedTab else { return }
                 path.removeAll()
-                selectedTab = value
+                selectMainTab(value)
             })) {
                 ForEach(MainTab.allCases) { tab in
                     Label(tab.label, systemImage: tab.icon).tag(tab)
@@ -156,6 +145,8 @@ public struct AppRootView: View {
             .sheet(isPresented: $showCloudHelp) { CloudHelpSheet() }
         }
         .environment(\.openCloudDirectory, openDirectory)
+        .tint(MMTheme.accent)
+        .toggleStyle(AppSwitchStyle())
     }
 
     // 每个标签只管理自己的标题和工具栏。推入子页不会改变主页导航状态。
@@ -260,6 +251,18 @@ public struct AppRootView: View {
         }
     }
 
+    private var dismissScanBanner: some View {
+        Button(action: scanManager.dismissBanner) {
+            Image(systemName: "xmark")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 32, height: 32)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("关闭扫描提示")
+    }
+
     @ViewBuilder
     private var floatingScanBanner: some View {
         if scanManager.isScanning {
@@ -307,14 +310,7 @@ public struct AppRootView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(MMTheme.accent)
                 .buttonStyle(.plain)
-                Button {
-                    scanManager.dismissBanner()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
+                dismissScanBanner
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -332,14 +328,7 @@ public struct AppRootView: View {
                     .foregroundStyle(MMTheme.redErr)
                     .lineLimit(2)
                 Spacer(minLength: 6)
-                Button {
-                    scanManager.dismissBanner()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
+                dismissScanBanner
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -347,19 +336,5 @@ public struct AppRootView: View {
             .padding(.horizontal, 16)
             .transition(.move(edge: .bottom).combined(with: .opacity))
         }
-    }
-}
-
-
-// 保持分栏和手机标签页一样拥有独立的导航环境。
-private struct SplitHome<Content: View>: UIViewControllerRepresentable {
-    let content: Content
-
-    func makeUIViewController(context: Context) -> UIHostingController<Content> {
-        UIHostingController(rootView: content)
-    }
-
-    func updateUIViewController(_ host: UIHostingController<Content>, context: Context) {
-        host.rootView = content
     }
 }

@@ -87,8 +87,8 @@ struct SettingsTabView: View {
     @ScaledMetric(relativeTo: .subheadline) private var themeControlHeight: CGFloat = 32
     @State private var settings = AppSettings.shared
     @State private var retention = RetentionZoneStore.shared
-    @State private var engineRetainedCount: Int = RetentionZoneEngine.shared.retainedRecords().count
-    @State private var showClearConfirm = false
+    @State private var engineRetainedCount = 0
+    @State private var revision = 0
 
     init(open: @escaping (SettingsRoute) -> Void) {
         self.open = open
@@ -99,21 +99,6 @@ struct SettingsTabView: View {
             Color(.systemGroupedBackground).ignoresSafeArea()
             TopAmbientGlow()
             settingsList.softTopScrollEdge()
-        }
-        .confirmationDialog("清除全部本地计划、TMDB 与图片缓存？", isPresented: $showClearConfirm, titleVisibility: .visible) {
-            Button("确认清除", role: .destructive) {
-                PlanAndTaskStore.shared.clearAllCache()
-                PlanStore.shared.reset()
-                TaskQueue.shared.clear()
-                Task {
-                    await TmdbClient.shared.clearCache()
-                    await ArtworkFetcher.shared.clearMemoryCache()
-                    await TmdbImageLoader.shared.clearCache()
-                    try? FileManager.default.removeItem(at: AppDirs.imgCacheDir)
-                    await AiRecognizerClient.shared.clearCache()
-                }
-            }
-            Button("取消", role: .cancel) {}
         }
     }
 
@@ -144,9 +129,7 @@ struct SettingsTabView: View {
     private var reduceMotionPreference: Binding<Bool> {
         Binding(get: { settings.reduceMotionEnabled }, set: { reduced in
             guard reduced != settings.reduceMotionEnabled else { return }
-            var transaction = Transaction(animation: nil)
-            transaction.disablesAnimations = true
-            withTransaction(transaction) { settings.reduceMotionEnabled = reduced }
+            withoutViewAnimation { settings.reduceMotionEnabled = reduced }
             if !reduced { AppHaptics.selectionChanged() }
         })
     }
@@ -162,7 +145,7 @@ struct SettingsTabView: View {
             }
 
             Section("识别与网络") {
-                settingsRow(.tmdb, "TMDB 网络与密钥", value: KeychainStore.tmdbApiKey.isEmpty ? "未配置" : "已配置")
+                settingsRow(.tmdb, "TMDB 网络与密钥", value: SettingsSummary.shared.hasTmdbKey ? "已配置" : "未配置")
                 settingsRow(.ai, "AI 智能识别", value: settings.aiEnabled ? AiProviderPreset.of(settings.aiProviderId).label : "关闭")
                 settingsRow(.diagnostics, "AI 蒸馏规则与识别诊断")
             }
@@ -184,13 +167,11 @@ struct SettingsTabView: View {
             Section("安全与数据") {
                 settingsRow(.history, "历史记忆", value: settings.rememberHistory ? "已开启" : "已关闭")
                 settingsRow(.retention, "保留区（暂存待处理文件）", value: "\(retention.items.count + engineRetainedCount) 项")
-                settingsRow(.storage, "存储与缓存", value: AppDirs.formatSize(AppDirs.sizeBytes()))
+                settingsRow(.storage, "存储与缓存", value: SettingsSummary.shared.usage.map { AppDirs.formatSize($0.total) } ?? "统计中…")
                 settingsRow(.library, "影视库总览")
                 settingsRow(.logs, "诊断日志（已脱敏）")
                 settingsRow(.crashes, "崩溃日志")
-                Button("清除本地计划与缓存", role: .destructive) {
-                    showClearConfirm = true
-                }
+                PlanCleanupButton(includingCaches: true) { revision += 1 }
             }
 
             Section {
@@ -198,6 +179,7 @@ struct SettingsTabView: View {
             }
         }
         .scrollContentBackground(.hidden)
+        .measureStorage(revision: revision)
         .onAppear { engineRetainedCount = RetentionZoneEngine.shared.retainedRecords().count }
     }
 }
@@ -210,7 +192,6 @@ private struct RetentionZoneView: View {
     @State private var missingBackupItem: RetentionItem?
     @State private var engineRecords: [RetentionZoneEngine.Record] = []
     @State private var cleanupSummary: String?
-    @State private var confirmClearManualRecords = false
 
     private enum AccountScope: Hashable {
         case account(String)
@@ -297,11 +278,7 @@ private struct RetentionZoneView: View {
                     }
                     ForEach(group.manual) { item in
                         manualRow(item, accountAvailable: group.account != nil)
-                            .swipeActions(allowsFullSwipe: AppSettings.shared.hapticsEnabled) {
-                                if busyId == nil {
-                                    Button("移除记录", role: .destructive) { store.remove(id: item.id) }
-                                }
-                            }
+                            .removalSwipe("移除记录", enabled: busyId == nil) { store.remove(id: item.id) }
                     }
                 } header: {
                     Text(group.title)
@@ -319,18 +296,11 @@ private struct RetentionZoneView: View {
         .toolbar {
             if !store.items.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("清空手动暂存记录", role: .destructive) { confirmClearManualRecords = true }
+                    ConfirmedButton("清空手动暂存记录", question: "清空所有账号的手动暂存记录？",
+                                    message: "云端文件仍会保留，清空后无法在这里查看或还原这些文件。") { store.clear() }
                         .disabled(busyId != nil)
                 }
             }
-        }
-        .alert("清空所有账号的手动暂存记录？", isPresented: $confirmClearManualRecords) {
-            Button("清空记录", role: .destructive) {
-                store.clear()
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("云端文件仍会保留，清空后无法在这里查看或还原这些文件。")
         }
         .sheet(item: $missingBackupItem) { item in
             MissingBackupChoiceSheet(
@@ -373,6 +343,16 @@ private struct RetentionZoneView: View {
             .background(tint.opacity(0.13), in: Capsule())
     }
 
+    private func cleanupButton(_ name: String, provider: String, action: @escaping () async -> Void) -> some View {
+        let permanent = provider == ProviderKind.webdav.rawValue
+        let consequence = permanent ? "核验通过后将永久删除云端文件，无法撤销。" : "仅在核验通过且网盘支持安全清理时处理云端文件。"
+        return ConfirmedButton(permanent ? "核验并永久删除" : "核验并清理", message: "「\(name)」\n\(consequence)") {
+            Task { await action() }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+    }
+
     private func automaticRow(_ record: RetentionZoneEngine.Record, accountAvailable: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -393,11 +373,7 @@ private struct RetentionZoneView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                Button(record.provider == ProviderKind.webdav.rawValue ? "核验并永久删除" : "核验并清理", role: .destructive) {
-                    Task { await cleanupEngineRecords([record]) }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                cleanupButton(record.originalName, provider: record.provider) { await cleanupEngineRecord(record) }
             }
             .disabled(busyId != nil || !accountAvailable)
         }
@@ -426,89 +402,75 @@ private struct RetentionZoneView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                Button(item.provider == ProviderKind.webdav.rawValue ? "核验并永久删除" : "核验并清理", role: .destructive) {
-                    Task { await deleteCloud(item: item) }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                cleanupButton(item.fileName, provider: item.provider) { await deleteCloud(item: item) }
             }
             .disabled(busyId != nil || !accountAvailable || item.retainedEntry == nil)
         }
         .padding(.vertical, 4)
     }
 
-    private func restore(item: RetentionItem, fallbackParentId: String?) async {
-        guard let acct = resolveAccount(for: item.accountId),
-              let drive = try? AccountStore.shared.buildDrive(for: acct) else {
+    private func withDrive(accountId: String, id: String, perform: (any CloudDrive) async -> Void) async {
+        guard busyId == nil else { return }
+        guard let account = resolveAccount(for: accountId),
+              let drive = try? AccountStore.shared.buildDrive(for: account) else {
             statusHint = "该保留项所属云盘账号已删除或不可用"
             return
         }
-        busyId = item.id
+        busyId = id
         defer { busyId = nil }
-        do {
-            try await CloudRetentionZone.restoreFromCloud(item: item, drive: drive, fallbackParentId: fallbackParentId)
-            statusHint = "已还原：\(item.fileName)"
-        } catch {
-            if case CloudRetentionZone.RestoreError.missingDestination = error, fallbackParentId == nil {
+        await perform(drive)
+    }
+
+    private func restore(item: RetentionItem, fallbackParentId: String?) async {
+        await withDrive(accountId: item.accountId, id: item.id) { drive in
+            do {
+                try await CloudRetentionZone.restoreFromCloud(item: item, drive: drive, fallbackParentId: fallbackParentId)
+                statusHint = "已还原：\(item.fileName)"
+            } catch CloudRetentionZone.RestoreError.missingDestination where fallbackParentId == nil {
                 missingBackupItem = item
                 statusHint = "原目录不可用，请选择备选还原位置"
-            } else {
+            } catch {
                 statusHint = "还原失败：\(error.localizedDescription)"
             }
         }
     }
 
     private func restoreEngineRecord(_ rec: RetentionZoneEngine.Record) async {
-        guard let acct = resolveAccount(for: rec.accountId),
-              let drive = try? AccountStore.shared.buildDrive(for: acct) else {
-            statusHint = "该保留记录所属云盘账号已删除或不可用"
-            return
-        }
-        busyId = rec.recordId
-        defer { busyId = nil }
-        do {
-            _ = try await RetentionZoneEngine.shared.restoreRecord(recordId: rec.recordId, drive: drive)
-            engineRecords = RetentionZoneEngine.shared.retainedRecords()
-            statusHint = "已安全还原：\(rec.originalName)"
-        } catch {
-            statusHint = "还原失败：\(error.localizedDescription)"
+        await withDrive(accountId: rec.accountId, id: rec.recordId) { drive in
+            do {
+                _ = try await RetentionZoneEngine.shared.restoreRecord(recordId: rec.recordId, drive: drive)
+                engineRecords = RetentionZoneEngine.shared.retainedRecords()
+                statusHint = "已安全还原：\(rec.originalName)"
+            } catch {
+                statusHint = "还原失败：\(error.localizedDescription)"
+            }
         }
     }
 
-    private func cleanupEngineRecords(_ recs: [RetentionZoneEngine.Record]) async {
-        guard let firstRec = recs.first else { return }
-        guard let acct = resolveAccount(for: firstRec.accountId),
-              let drive = try? AccountStore.shared.buildDrive(for: acct) else {
-            statusHint = "该保留记录所属云盘账号已删除或不可用"
-            return
-        }
-        busyId = firstRec.recordId
-        defer { busyId = nil }
-        let protected = RetentionZoneEngine.shared.cleanupProtectedTaskIds(records: recs)
-        let checks = await RetentionZoneEngine.shared.verifyForCleanup(records: recs, drive: drive, activeTaskIds: protected)
-        do {
-            let outcome = try await RetentionZoneEngine.shared.cleanupVerified(checks: checks, drive: drive)
-            engineRecords = RetentionZoneEngine.shared.retainedRecords()
-            let counts = "清理结果（\(outcome.modeLabel)） 已清理 \(outcome.cleaned) / 跳过 \(outcome.skipped) / 失败 \(outcome.failed)"
-            cleanupSummary = ([counts] + outcome.details).joined(separator: "\n")
-        } catch {
-            cleanupSummary = "清理中止：\(error.localizedDescription)"
+    private func cleanupEngineRecord(_ rec: RetentionZoneEngine.Record) async {
+        await withDrive(accountId: rec.accountId, id: rec.recordId) { drive in
+            let engine = RetentionZoneEngine.shared
+            let protected = engine.cleanupProtectedTaskIds(records: [rec])
+            let checks = await engine.verifyForCleanup(records: [rec], drive: drive, activeTaskIds: protected)
+            do {
+                let outcome = try await engine.cleanupVerified(checks: checks, drive: drive)
+                engineRecords = engine.retainedRecords()
+                let counts = "清理结果（\(outcome.modeLabel)） 已清理 \(outcome.cleaned) / 跳过 \(outcome.skipped) / 失败 \(outcome.failed)"
+                cleanupSummary = ([counts] + outcome.details).joined(separator: "\n")
+            } catch {
+                cleanupSummary = "清理中止：\(error.localizedDescription)"
+            }
         }
     }
 
     private func deleteCloud(item: RetentionItem) async {
-        guard let acct = resolveAccount(for: item.accountId),
-              let drive = try? AccountStore.shared.buildDrive(for: acct) else {
-            statusHint = "该保留项所属云盘账号已删除或不可用"
-            return
-        }
-        busyId = item.id
-        defer { busyId = nil }
-        do {
-            try await CloudRetentionZone.deleteFromCloud(item: item, drive: drive)
-            statusHint = "已从云端清理：\(item.fileName)"
-        } catch {
-            statusHint = "云端清理失败：\(error.localizedDescription)"
+        await withDrive(accountId: item.accountId, id: item.id) { drive in
+            do {
+                try await CloudRetentionZone.deleteFromCloud(item: item, drive: drive)
+                statusHint = "已从云端清理：\(item.fileName)"
+            } catch {
+                statusHint = "云端清理失败：\(error.localizedDescription)"
+            }
         }
     }
 }
@@ -529,7 +491,7 @@ private struct AiDiagnosticsAndRulesView: View {
                 LabeledContent("传输/接口错误", value: "\(snapshot.transportErrors)")
                 LabeledContent("单次扫盘预算耗尽", value: "\(snapshot.budgetExhausted)")
                 LabeledContent("AI 平均响应耗时", value: "\(snapshot.avgLatencyMs) ms")
-                Button("重置统计") {
+                ConfirmedButton("重置统计", message: "清空本次运行的识别统计和最近事件，保留本地规则与识别缓存。") {
                     Task {
                         await AiRecognitionDiagnostics.shared.reset()
                         snapshot = await AiRecognitionDiagnostics.shared.snapshot()
@@ -559,11 +521,6 @@ private struct AiDiagnosticsAndRulesView: View {
             snapshot = await AiRecognitionDiagnostics.shared.snapshot()
             ruleCount = await AiRuleDistiller.shared.count()
         }
-        .onAppear {
-            Task {
-                ruleCount = await AiRuleDistiller.shared.count()
-            }
-        }
     }
 }
 
@@ -576,9 +533,7 @@ private struct DistilledRulesLibraryView: View {
 
     @State private var rules: [DistilledRule] = []
     @State private var searchQuery = ""
-    @State private var showSearch = false
     @State private var typeFilter: TypeFilter = .all
-    @State private var showClearConfirm = false
 
     private var filteredRules: [DistilledRule] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -600,6 +555,7 @@ private struct DistilledRulesLibraryView: View {
     }
 
     var body: some View {
+        let filteredRules = self.filteredRules
         VStack(spacing: 0) {
             if !rules.isEmpty {
                 SettingSegments("类型筛选", selection: $typeFilter, values: TypeFilter.allCases) { $0.rawValue }
@@ -645,14 +601,9 @@ private struct DistilledRulesLibraryView: View {
                                 }
                             }
                             .padding(.vertical, 2)
-                            .swipeActions(allowsFullSwipe: AppSettings.shared.hapticsEnabled) {
-                                Button("删除", role: .destructive) {
-                                    rules.removeAll { $0.id == r.id }
-                                    Task {
-                                        await AiRuleDistiller.shared.delete(id: r.id)
-                                        rules = await AiRuleDistiller.shared.allRules()
-                                    }
-                                }
+                            .removalSwipe {
+                                rules.removeAll { $0.id == r.id }
+                                Task { await AiRuleDistiller.shared.delete(id: r.id) }
                             }
                         }
                     }
@@ -671,24 +622,16 @@ private struct DistilledRulesLibraryView: View {
         .toolbar {
             if !rules.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("清空", role: .destructive) {
-                        showClearConfirm = true
+                    ConfirmedButton("清空", question: "清空全部蒸馏规则？",
+                                    message: "将删除当前已沉淀的 \(rules.count) 条本地规则，后续扫描遇到对应混淆片名时会重新识别。") {
+                        Task {
+                            await AiRuleDistiller.shared.clear()
+                            rules = []
+                            searchQuery = ""
+                        }
                     }
                 }
             }
-        }
-        .alert("清空全部蒸馏规则？", isPresented: $showClearConfirm) {
-            Button("取消", role: .cancel) {}
-            Button("全部清空", role: .destructive) {
-                Task {
-                    await AiRuleDistiller.shared.clear()
-                    rules = []
-                    searchQuery = ""
-                    showSearch = false
-                }
-            }
-        } message: {
-            Text("将删除当前已沉淀的 \(rules.count) 条本地规则，后续扫描遇到对应混淆片名时会重新识别。")
         }
         .task {
             rules = await AiRuleDistiller.shared.allRules()
@@ -698,10 +641,29 @@ private struct DistilledRulesLibraryView: View {
 
 private struct AiSettingsView: View {
     @State private var settings = AppSettings.shared
-    @State private var apiKey = KeychainStore.aiApiKey
+    @Environment(\.scenePhase) private var scenePhase
+    @FocusState private var editingKey: Bool
+    @State private var apiKey = ""
+    @State private var savedKey: String?
+    @State private var keySaveFailed = false
     @State private var testing = false
     @State private var testMsg: String?
     @State private var circuitErr: String?
+    // 在输入完成、测试和离开时提交，避免逐字符写入钥匙串。
+    @discardableResult
+    private func saveKey() -> Bool {
+        guard let savedKey else { return false }
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        keySaveFailed = key != savedKey && !KeychainStore.APIKey.ai.store(key)
+        if !keySaveFailed { self.savedKey = key }
+        return !keySaveFailed
+    }
+
+    private var invalidProxy: Bool {
+        (settings.aiProxyType == AiRecognizerConfig.proxyHttp || settings.aiProxyType == AiRecognizerConfig.proxySocks)
+            && (settings.aiProxyHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !(1...65535).contains(settings.aiProxyPort))
+    }
+
     @State private var proxyPortText: String = AppSettings.shared.aiProxyPort > 0 ? "\(AppSettings.shared.aiProxyPort)" : ""
 
     var body: some View {
@@ -758,7 +720,12 @@ private struct AiSettingsView: View {
                 SecureField("API Key（本地 Ollama 可留空）", text: $apiKey)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .onChange(of: apiKey) { _, v in KeychainStore.aiApiKey = v }
+                    .focused($editingKey)
+                    .onSubmit { saveKey() }
+                    .onChange(of: editingKey) { _, focused in if !focused { saveKey() } }
+                if keySaveFailed {
+                    Text("钥匙串保存失败，请解锁设备后重试。").font(.caption).foregroundStyle(MMTheme.redErr)
+                }
             }
 
             Section("AI 网络代理") {
@@ -787,7 +754,7 @@ private struct AiSettingsView: View {
                             let port = Int(digits) ?? 0
                             settings.aiProxyPort = (1...65535).contains(port) ? port : 0
                         }
-                    if settings.aiProxyHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !(1...65535).contains(settings.aiProxyPort) {
+                    if invalidProxy {
                         Text("请填写有效的代理主机与端口（1–65535）").font(.caption).foregroundStyle(MMTheme.redErr)
                     }
                 }
@@ -795,30 +762,22 @@ private struct AiSettingsView: View {
 
             Section {
                 Button {
-                    Task {
-                        testing = true
-                        testMsg = nil
-                        let res = await AiRecognizerClient.shared.testConnection()
-                        circuitErr = await AiRecognitionCache.shared.lastError()
-                        testing = false
-                        switch res {
-                        case .success(let ok): testMsg = ok
-                        case .failure(let err): testMsg = "连接失败：\(err.localizedDescription)"
-                        }
-                    }
+                    guard saveKey() else { return }
+                    AppHaptics.selectionChanged()
+                    testing = true
                 } label: {
                     HStack {
                         if testing { ProgressView().padding(.trailing, 6) }
                         Text(testing ? "正在测试连接…" : "测试 AI 连接")
                     }
                 }
-                .disabled(testing || AiRecognizerConfig.validateBaseUrl(settings.aiBaseUrl) != nil || ((settings.aiProxyType == AiRecognizerConfig.proxyHttp || settings.aiProxyType == AiRecognizerConfig.proxySocks) && (settings.aiProxyHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !(1...65535).contains(settings.aiProxyPort))))
+                .disabled(AiRecognizerConfig.validateBaseUrl(settings.aiBaseUrl) != nil || invalidProxy)
 
-                Button("重置熔断并清空 AI 缓存") {
+                ConfirmedButton("重置熔断并清空 AI 缓存", message: "仅清理 AI 识别缓存并恢复连接尝试，保留密钥与本地规则。") {
                     Task {
-                        await AiRecognizerClient.shared.clearCache()
+                        let ok = await AiRecognizerClient.shared.clearCache()
                         circuitErr = nil
-                        testMsg = "已重置 AI 熔断状态并清空磁盘/内存缓存"
+                        testMsg = ok ? "已重置 AI 熔断状态并清空磁盘/内存缓存" : "部分 AI 缓存未能清除，熔断状态已重置。"
                     }
                 }
 
@@ -830,7 +789,26 @@ private struct AiSettingsView: View {
                 }
             }
         }
+        .disabled(testing)
+        .viewRequest($testing) {
+            testMsg = nil
+            let result = await AiRecognizerClient.shared.testConnection()
+            let latestError = await AiRecognitionCache.shared.lastError()
+            guard !Task.isCancelled else { return }
+            circuitErr = latestError
+            switch result {
+            case .success(let ok): testMsg = ok
+            case .failure(let err): testMsg = "连接失败：\(err.localizedDescription)"
+            }
+        }
         .softTopScrollEdge()
+        .onAppear {
+            guard savedKey == nil else { return }
+            apiKey = KeychainStore.aiApiKey
+            savedKey = apiKey
+        }
+        .onChange(of: scenePhase) { _, phase in if phase != .active { saveKey() } }
+        .onDisappear { saveKey() }
         .navigationTitle("AI 智能识别")
         .navigationBarTitleDisplayMode(.inline)
         .task {

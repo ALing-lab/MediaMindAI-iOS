@@ -213,39 +213,51 @@ struct CloudFolderRoute: Hashable {
     }
 }
 
-/// 独立弹窗中的归档选择器。主应用内的选择器与普通目录共用 AppRootView 的栈。
+extension CloudFolderRoute {
+    typealias Navigate = (Self, [Self]) -> Void
+
+    func back(using navigate: Navigate) {
+        navigate(self, Self.routes(Array(trail.dropLast()), in: session))
+    }
+
+    /// 每个目录只使用自己原生的标题和工具栏。手势和顶部按钮走同一路径。
+    @MainActor
+    func screen(navigate: @escaping Navigate) -> AnyView {
+        let previous = trail.dropLast().last?.name
+            ?? (session.request.archiveSelection == nil ? "文件来源" : "整理策略")
+        return AnyView(NavigationStack {
+            page(close: { navigate(self, []) }, navigate: { navigate(self, $0) })
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button { back(using: navigate) } label: {
+                            Image(systemName: "chevron.backward").fontWeight(.semibold)
+                        }
+                        .accessibilityLabel("返回" + previous)
+                    }
+                }
+                .accessibilityAction(.escape) { back(using: navigate) }
+        }.tint(Color(uiColor: .label)))
+    }
+}
+
+/// 独立弹窗中的归档选择器也复用同一套目录转场。
 struct CloudFolderNavigation: View {
     let close: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var root: CloudFolderRoute
     @State private var path: [CloudFolderRoute]
 
     init(request: CloudDirectoryRequest, close: @escaping () -> Void) {
         self.close = close
-        let routes = CloudFolderRoute.initial(request)
-        _root = State(initialValue: routes[0])
-        _path = State(initialValue: Array(routes.dropFirst()))
+        _path = State(initialValue: CloudFolderRoute.initial(request))
     }
 
     var body: some View {
-        NavigationStack(path: $path) {
-            page(root)
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button(action: close) { Image(systemName: "chevron.left") }
-                            .accessibilityLabel("返回整理策略")
-                    }
-                }
-                .navigationDestination(for: CloudFolderRoute.self, destination: page)
+        TabPageContainer(home: AnyView(Color(uiColor: .systemBackground)), first: nil, atFirst: false,
+                         onBack: close, makePage: { _, _ in AnyView(EmptyView()) },
+                         directories: path) { route, next in
+            guard path.last == route else { return }
+            if next.isEmpty { close() } else { path = next }
         }
-        .tint(Color(uiColor: .label))
-    }
-
-    private func page(_ route: CloudFolderRoute) -> some View {
-        route.page(close: close) { next in
-            guard (path.last ?? root) == route else { return }
-            withAnimation(reduceMotion ? nil : .default) { path = Array(next.dropFirst()) }
-        }
+        .ignoresSafeArea()
     }
 }
 
@@ -266,15 +278,8 @@ private struct CloudAccountAction {
 private struct CloudAccountMenuButton: UIViewRepresentable {
     let actions: [CloudAccountAction]
 
-    final class MenuButton: UIButton {
+    final class MenuButton: FeedbackMenuButton {
         var actions: [CloudAccountAction] = []
-
-        override func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
-                                             willDisplayMenuFor configuration: UIContextMenuConfiguration,
-                                             animator: UIContextMenuInteractionAnimating?) {
-            super.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: animator)
-            AppHaptics.navigationRowOpened()
-        }
     }
 
     func makeUIView(context: Context) -> MenuButton {
@@ -299,6 +304,7 @@ private struct CloudAccountMenuButton: UIViewRepresentable {
     }
 
     func updateUIView(_ button: MenuButton, context: Context) {
+        button.isEnabled = context.environment.isEnabled
         button.actions = actions
     }
 }
@@ -354,24 +360,13 @@ struct CloudTabView: View {
     @State private var renameTarget: DriveAccount? = nil
     @State private var renameDraft: String = "" 
     @State private var pingStatusByAccount: [String: String] = [:]
-    @State private var pingingAccountId: String? = nil
+    @State private var pingingAccounts: Set<String> = []
 
     var body: some View {
         ZStack(alignment: .top) {
             Color(.systemGroupedBackground).ignoresSafeArea()
 
-            // 顶部柔和渐变光晕
-            LinearGradient(
-                colors: [
-                    MMTheme.accent.opacity(0.22),
-                    MMTheme.accent.opacity(0.06),
-                    Color.clear
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .frame(height: 170)
-            .ignoresSafeArea(edges: [.top, .horizontal])
+            TopAmbientGlow(height: 170)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
@@ -394,23 +389,14 @@ struct CloudTabView: View {
             }
         }
         .softTopScrollEdge()
-        .sensoryFeedback(.impact(weight: .light, intensity: 0.55), trigger: showAddAccount) { _, opened in
-            opened && AppSettings.shared.hapticsEnabled
-        }
         .sheet(isPresented: $showAddAccount) {
             AddAccountSheet()
         }
         .sheet(item: $reloginTarget) { acct in
             NavigationStack {
-                Group {
-                    switch acct.provider {
-                    case .p123:
-                        Pan123LoginView(targetAccountId: acct.id) { reloginTarget = nil }
-                    case .guangya:
-                        GuangyaLoginView(targetAccountId: acct.id) { reloginTarget = nil }
-                    case .webdav:
-                        WebDavLoginView(targetAccountId: acct.id) { reloginTarget = nil }
-                    }
+                ProviderLoginForm(provider: acct.provider, targetAccountId: acct.id) {
+                    pingStatusByAccount[acct.id] = nil
+                    reloginTarget = nil
                 }
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
@@ -426,6 +412,7 @@ struct CloudTabView: View {
         ) {
             Button("删除账号", role: .destructive) {
                 if let acct = deleteTarget {
+                    pingingAccounts.remove(acct.id)
                     store.remove(id: acct.id)
                     favorites.removeAll { $0.accountId == acct.id }
                     CloudFavoritesStore.save(favorites)
@@ -435,7 +422,7 @@ struct CloudTabView: View {
             }
             Button("取消", role: .cancel) { deleteTarget = nil }
         } message: {
-            Text("仅移除本机保存的登录凭据，不会删除云盘中的任何文件。")
+            Text("从本机移除账号、登录凭据和该账号的收藏，不会删除云盘中的文件。")
         }
         .alert(
             "自定义账号名称",
@@ -443,14 +430,10 @@ struct CloudTabView: View {
         ) {
             TextField("输入账号备注名（如：光鸭主号）", text: $renameDraft)
             Button("保存") {
-                if let acct = renameTarget {
-                    let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        store.rename(id: acct.id, label: trimmed)
-                    }
-                }
+                if let acct = renameTarget { store.rename(id: acct.id, label: renameDraft) }
                 renameTarget = nil
             }
+            .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("取消", role: .cancel) {
                 renameTarget = nil
             }
@@ -473,13 +456,7 @@ struct CloudTabView: View {
 
     private func tabHeaderButton(title: String, tab: SourceTab) -> some View {
         let selected = activeTab == tab
-        return Button {
-            guard !selected else { return }
-            AppHaptics.segmentChanged()
-            withAnimation(.easeInOut(duration: 0.18)) {
-                activeTab = tab
-            }
-        } label: {
+        return DiscreteTabButton(value: tab, selection: $activeTab) {
             VStack(spacing: 6) {
                 Text(title)
                     .modifier(DiscreteSegmentTitle(selected: selected))
@@ -490,7 +467,6 @@ struct CloudTabView: View {
                     .frame(width: 22, height: 3)
             }
         }
-        .buttonStyle(.plain)
     }
 
     // MARK: - 我的设备
@@ -524,6 +500,9 @@ struct CloudTabView: View {
                     .buttonStyle(.plain)
 
                     accountMenu(for: acct)
+                        .viewRequest(Binding(get: { pingingAccounts.contains(acct.id) }, set: { busy in
+                            if !busy { pingingAccounts.remove(acct.id) }
+                        })) { await testConnection(for: acct) }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 16)
@@ -535,6 +514,7 @@ struct CloudTabView: View {
 
             // 添加文件来源卡片
             Button {
+                AppHaptics.navigationRowOpened()
                 showAddAccount = true
             } label: {
                 HStack(spacing: 14) {
@@ -570,9 +550,12 @@ struct CloudTabView: View {
                 renameTarget = account
             },
             CloudAccountAction("检测连接", "antenna.radiowaves.left.and.right") {
-                Task { await testConnection(for: account) }
+                pingingAccounts.insert(account.id)
             },
-            CloudAccountAction("重新登录", "arrow.triangle.2.circlepath") { reloginTarget = account },
+            CloudAccountAction("重新登录", "arrow.triangle.2.circlepath") {
+                pingingAccounts.remove(account.id)
+                reloginTarget = account
+            },
             CloudAccountAction("删除账号", "trash", destructive: true) { deleteTarget = account }
         ]
         if AppSettings.shared.hapticsEnabled {
@@ -602,9 +585,8 @@ struct CloudTabView: View {
 
     private var favoritesSection: some View {
         VStack(spacing: 12) {
-            let validFavs = favorites.filter { fav in
-                store.accounts.contains(where: { $0.id == fav.accountId })
-            }
+            let accounts = Dictionary(store.accounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let validFavs = favorites.filter { accounts[$0.accountId] != nil }
             if validFavs.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "star")
@@ -626,7 +608,7 @@ struct CloudTabView: View {
                 )
             } else {
                 ForEach(validFavs) { fav in
-                    if let acct = store.accounts.first(where: { $0.id == fav.accountId }) {
+                    if let acct = accounts[fav.accountId] {
                         HStack(spacing: 12) {
                             Button {
                                 open(account: acct, favorite: fav)
@@ -656,14 +638,17 @@ struct CloudTabView: View {
                             .buttonStyle(.plain)
 
                             Button {
+                                AppHaptics.selectionChanged()
                                 favorites.removeAll { $0.id == fav.id }
                                 CloudFavoritesStore.save(favorites)
                             } label: {
                                 Image(systemName: "star.fill")
                                     .foregroundStyle(MMTheme.accent)
-                                    .frame(width: 32, height: 32)
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("取消收藏 \(fav.folderName)")
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 14)
@@ -678,7 +663,7 @@ struct CloudTabView: View {
     }
 
     private func accountSubtitle(_ acct: DriveAccount) -> String {
-        if pingingAccountId == acct.id { return "正在检测连接…" }
+        if pingingAccounts.contains(acct.id) { return "正在检测连接…" }
         if let custom = pingStatusByAccount[acct.id] { return custom }
         if acct.provider == .webdav, let url = acct.extra["baseUrl"] ?? acct.extra["url"], !url.isEmpty {
             return "已连接 · \(url)"
@@ -694,13 +679,13 @@ struct CloudTabView: View {
     }
 
     private func testConnection(for acct: DriveAccount) async {
-        pingingAccountId = acct.id
-        defer { if pingingAccountId == acct.id { pingingAccountId = nil } }
         do {
             let drive = try store.buildDrive(for: acct)
             let ok = await drive.ping()
+            guard !Task.isCancelled, store.get(id: acct.id) == acct else { return }
             pingStatusByAccount[acct.id] = ok ? "已连接 · 探测正常" : "连接失败，请尝试重新登录"
         } catch {
+            guard !Task.isCancelled else { return }
             pingStatusByAccount[acct.id] = "连接失败：\(error.localizedDescription)"
         }
     }
@@ -773,20 +758,12 @@ struct DirectorySwipeDirection {
     }
 }
 
-private extension UIGestureRecognizer {
-    func isVerticalListPan(inside surface: UIView?) -> Bool {
-        guard let surface, let list = view as? UIScrollView, list.isDescendant(of: surface),
-              self === list.panGestureRecognizer else { return false }
-        return list.contentSize.width <= list.bounds.width + 1
-    }
-}
-
 enum DirectoryListMotion {
     static func shouldRefresh(translation: CGPoint, overscroll: CGFloat) -> Bool {
         overscroll >= 50 && translation.y > 50 && translation.y > abs(translation.x)
     }
 
-    // 仅供没有系统全屏返回的旧版使用。短甩可完成，回拉和微小抖动不能退出。
+    // 所有目录共用同一距离。短甩可完成，回拉和微小抖动不能退出。
     static func shouldGoUp(distance: CGFloat, speed: CGFloat, width: CGFloat) -> Bool {
         guard width > 0, distance >= 24, speed > -180 else { return false }
         return distance + speed * 0.16 >= min(width / 4, 150)
@@ -795,46 +772,22 @@ enum DirectoryListMotion {
 
 /// 首行和空目录共用一个挂点。只配置现有识别器，不在列表上另装横滑手势。
 private struct DirectoryListObserver: UIViewRepresentable {
-    let quiet: Bool
     let refresh: () -> Void
 
-    func makeUIView(context: Context) -> Marker {
-        let marker = Marker()
-        marker.quiet = quiet
-        return marker
-    }
+    func makeUIView(context: Context) -> Marker { Marker() }
     func updateUIView(_ marker: Marker, context: Context) { marker.refresh = refresh }
     static func dismantleUIView(_ marker: Marker, coordinator: ()) { marker.detach() }
 
     final class Marker: UIView {
-        var quiet = false
         var refresh: (() -> Void)?
         private weak var list: UIScrollView?
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
             detach()
-            guard window != nil else { return }
-            var ancestor = superview
-            while let view = ancestor, !(view is UIScrollView) { ancestor = view.superview }
-            guard let scroll = ancestor as? UIScrollView else { return }
-            if quiet {
-                list = scroll
-                scroll.panGestureRecognizer.addTarget(self, action: #selector(released(_:)))
-            }
-            // 让和归档区相同的系统返回先判断方向，纵滑仍由 List 处理。
-            if #available(iOS 26.0, *) {
-                var responder: UIResponder? = scroll
-                while let current = responder {
-                    if let nav = current as? UINavigationController {
-                        if let pop = nav.interactiveContentPopGestureRecognizer {
-                            scroll.panGestureRecognizer.require(toFail: pop)
-                        }
-                        break
-                    }
-                    responder = current.next
-                }
-            }
+            guard window != nil, let scroll = enclosingScrollView else { return }
+            list = scroll
+            scroll.panGestureRecognizer.addTarget(self, action: #selector(released(_:)))
         }
 
         func detach() {
@@ -851,74 +804,6 @@ private struct DirectoryListObserver: UIViewRepresentable {
     }
 }
 
-/// iOS 17 / 18 用同一兼容手势补齐内容区右滑，松手后只关闭当前导航页。
-private struct LegacyDirectoryBackSwipe: UIViewControllerRepresentable {
-    let goUp: () -> Void
-
-    func makeUIViewController(context: Context) -> Controller { Controller() }
-
-    func updateUIViewController(_ controller: Controller, context: Context) {
-        controller.goUp = goUp
-    }
-
-    static func dismantleUIViewController(_ controller: Controller, coordinator: ()) {
-        controller.detach()
-    }
-
-    final class Controller: UIViewController, UIGestureRecognizerDelegate {
-        var goUp: (() -> Void)?
-        private var direction = DirectorySwipeDirection()
-        private var pan: UIPanGestureRecognizer?
-
-        override func viewDidAppear(_ animated: Bool) {
-            super.viewDidAppear(animated)
-            guard pan == nil, let nav = navigationController else { return }
-            let gesture = UIPanGestureRecognizer(target: self, action: #selector(drag(_:)))
-            gesture.maximumNumberOfTouches = 1
-            gesture.delegate = self
-            nav.view.addGestureRecognizer(gesture)
-            if let edge = nav.interactivePopGestureRecognizer { gesture.require(toFail: edge) }
-            pan = gesture
-        }
-
-        override func viewDidDisappear(_ animated: Bool) {
-            super.viewDidDisappear(animated)
-            detach()
-        }
-
-        func detach() {
-            if let pan { pan.view?.removeGestureRecognizer(pan) }
-            pan = nil
-        }
-
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            view.window != nil && navigationController?.transitionCoordinator == nil
-                && view.bounds.contains(touch.location(in: view))
-        }
-
-        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let pan, let nav = navigationController, nav.transitionCoordinator == nil else { return false }
-            return TabPageMotion.beginsBackSwipe(velocity: pan.velocity(in: nav.view))
-        }
-
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
-                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-            other.isVerticalListPan(inside: gestureRecognizer.view)
-        }
-
-        @objc private func drag(_ pan: UIPanGestureRecognizer) {
-            if pan.state == .began { direction = DirectorySwipeDirection() }
-            let distance = pan.translation(in: pan.view).x
-            direction.track(distance)
-            guard pan.state == .ended, !direction.returningToOrigin,
-                  navigationController?.transitionCoordinator == nil,
-                  DirectoryListMotion.shouldGoUp(distance: distance, speed: pan.velocity(in: pan.view).x,
-                                                 width: view.bounds.width) else { return }
-            goUp?()
-        }
-    }
-}
-
 private struct CloudDirectoryBrowserView: View {
     let account: DriveAccount
     let pathStack: [CloudFolderLocation]
@@ -928,8 +813,7 @@ private struct CloudDirectoryBrowserView: View {
     let browse: ([CloudFolderLocation]) -> Void
     let takePreloaded: (String) -> [CloudEntry]?
     let openResolved: (ArchiveFolderRoute) -> Void
-    @Environment(\.dismiss) private var dismissDirectory
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ReduceDecorativeMotion private var reduceMotion
     private var rowAnimation: Animation? { reduceMotion ? nil : .smooth(duration: 0.26) }
 
     @State private var store = AccountStore.shared
@@ -1025,7 +909,7 @@ private struct CloudDirectoryBrowserView: View {
                     Spacer()
                     Button("重试") {
                         AppHaptics.selectionChanged()
-                        Task { await loadCurrent() }
+                        Task { if !loading { await loadCurrent() } }
                     }
                         .font(.caption.weight(.medium))
                         .frame(minWidth: 44, minHeight: 44)
@@ -1033,15 +917,6 @@ private struct CloudDirectoryBrowserView: View {
                 .padding(.horizontal, 16)
             }
             directoryList
-        }
-        .background {
-            if #unavailable(iOS 26.0) {
-                LegacyDirectoryBackSwipe {
-                    dismissDirectory()
-                }
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-            }
         }
         .background(Color(uiColor: .systemBackground))
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -1105,14 +980,13 @@ private struct CloudDirectoryBrowserView: View {
                     .accessibilityLabel(isCurrentFavorited ? "取消收藏当前目录" : "收藏当前目录")
                 }
                 Button {
-                    Task { await loadCurrent() }
+                    Task { if !loading { await loadCurrent() } }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .foregroundStyle(MMTheme.accent)
                 }
                 .accessibilityLabel("刷新当前目录")
-                .disabled(isOpeningArchive)
-
+                .disabled(isOpeningArchive || loading)
             }
         }
         .task {
@@ -1125,6 +999,8 @@ private struct CloudDirectoryBrowserView: View {
             await openArchiveTarget(target)
         }
         .onDisappear {
+            loadEpoch += 1
+            loading = false
             favoriteCheck?.cancel()
             checkingFavorite = false
             archiveOpenRequest = nil
@@ -1192,7 +1068,7 @@ private struct CloudDirectoryBrowserView: View {
     @ViewBuilder
     private var directoryList: some View {
         if settings.hapticsEnabled {
-            directoryRows.refreshable { if !isOpeningArchive { await loadCurrent() } }
+            directoryRows.refreshable { if !loading && !isOpeningArchive { await loadCurrent() } }
         } else {
             directoryRows
         }
@@ -1200,9 +1076,9 @@ private struct CloudDirectoryBrowserView: View {
 
     @ViewBuilder
     private func listMarker<V: View>(_ view: V, first: Bool) -> some View {
-        if first {
+        if first && !settings.hapticsEnabled {
             view.background {
-                DirectoryListObserver(quiet: !settings.hapticsEnabled) {
+                DirectoryListObserver {
                     Task { @MainActor in
                         guard !settings.hapticsEnabled, !loading, !isOpeningArchive else { return }
                         await loadCurrent()
@@ -1248,7 +1124,7 @@ private struct CloudDirectoryBrowserView: View {
         static let minimumHeight: CGFloat = 60
         let isSelected: Bool
         @Environment(\.colorScheme) private var colorScheme
-        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @ReduceDecorativeMotion private var reduceMotion
 
         func body(content: Content) -> some View {
             content
@@ -1456,20 +1332,6 @@ private struct CloudDirectoryBrowserView: View {
         }
     }
 
-    // 普通按钮允许拖出后回到热区松手。这里仅在系统识别为轻点时触发，
-    // 不另加零距离拖动，以免抢走 List 的滚动或导航栈的返回手势。
-    private struct DirectoryTapStyle: PrimitiveButtonStyle {
-        @Environment(\.isEnabled) private var isEnabled
-
-        func makeBody(configuration: Configuration) -> some View {
-            configuration.label
-                .contentShape(Rectangle())
-                .onTapGesture { if isEnabled { configuration.trigger() } }
-                .accessibilityAddTraits(.isButton)
-                .accessibilityAction { if isEnabled { configuration.trigger() } }
-        }
-    }
-
     private func folderRow(_ entry: CloudEntry) -> some View {
         let isSelected = selectedIds.contains(entry.fileId)
         let restricted = archiveSelection != nil && archivePickerTarget(folder: entry).isInDuplicateRetentionZone
@@ -1480,9 +1342,10 @@ private struct CloudDirectoryBrowserView: View {
             } label: {
                 entryLabel(entry)
             }
-            .buttonStyle(DirectoryTapStyle())
+            .buttonStyle(TapOnlyStyle())
 
             Button {
+                AppHaptics.selectionChanged()
                 if isSelected { selectedIds.remove(entry.fileId) }
                 else if archiveSelection != nil { selectedIds = [entry.fileId] }
                 else { selectedIds.insert(entry.fileId) }
@@ -1504,7 +1367,7 @@ private struct CloudDirectoryBrowserView: View {
                 .frame(width: 18, height: 18)
                 .frame(width: DirectoryRowLayout.columnWidth, height: DirectoryRowLayout.minimumHeight)
             }
-            .buttonStyle(DirectoryTapStyle())
+            .buttonStyle(TapOnlyStyle())
             .accessibilityLabel(isSelected ? "取消勾选 \(entry.fileName)" : "勾选 \(entry.fileName)")
             .accessibilityAddTraits(isSelected ? [.isSelected] : [])
         }
@@ -1642,6 +1505,7 @@ private struct CloudDirectoryBrowserView: View {
     }
 
     private func toggleFavoriteCurrent() {
+        AppHaptics.selectionChanged()
         let cur = currentFolder
         if let idx = favorites.firstIndex(where: { $0.accountId == account.id && $0.folderId == cur.id }) {
             favorites.remove(at: idx)
@@ -1670,6 +1534,7 @@ private struct CloudDirectoryBrowserView: View {
     private func loadCurrent(preloaded: [CloudEntry]? = nil) async {
         loadEpoch += 1
         let epoch = loadEpoch
+        defer { if epoch == loadEpoch { loading = false } }
         loading = true
         errorMsg = nil
         do {
@@ -1680,6 +1545,7 @@ private struct CloudDirectoryBrowserView: View {
                 let drive = try store.buildDrive(for: account)
                 list = try await drive.list(folderId: currentFolder.id)
             }
+            guard !Task.isCancelled, epoch == loadEpoch else { return }
             let sorted = await Self.sortedEntries(list, foldersOnly: archiveSelection != nil,
                                                   excluding: archiveSelection?.sourceId)
             guard !Task.isCancelled, epoch == loadEpoch else { return }
@@ -1688,15 +1554,10 @@ private struct CloudDirectoryBrowserView: View {
             if !selectedIds.isEmpty {
                 selectedIds.formIntersection(visibleEntries.lazy.filter(\.isDir).map(\.fileId))
             }
-            loading = false
-        } catch is CancellationError {
-            if epoch == loadEpoch { loading = false }
-        } catch let urlErr as URLError where urlErr.code == .cancelled {
-            if epoch == loadEpoch { loading = false }
         } catch {
-            guard epoch == loadEpoch else { return }
+            guard !Task.isCancelled, epoch == loadEpoch, !(error is CancellationError),
+                  (error as? URLError)?.code != .cancelled else { return }
             errorMsg = error.localizedDescription
-            loading = false
         }
     }
 
@@ -1862,7 +1723,7 @@ private struct ArchiveDestinationRows: View {
 struct ArchiveFolderIcon: View {
     let isOpen: Bool
     let width: CGFloat
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ReduceDecorativeMotion private var reduceMotion
 
     var body: some View {
         let drawingSize = CGSize(width: 42, height: 36)

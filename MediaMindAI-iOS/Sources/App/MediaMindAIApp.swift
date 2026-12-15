@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct MediaMindAIApp: App {
+    @ReduceDecorativeMotion private var reduceMotion
     @State private var showSplash = true
     @State private var settings = AppSettings.shared
 
@@ -34,7 +35,7 @@ struct MediaMindAIApp: App {
                     .tint(MMTheme.accent)
                 if showSplash {
                     SplashView {
-                        withAnimation(.easeOut(duration: 0.25)) {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) {
                             showSplash = false
                         }
                     }

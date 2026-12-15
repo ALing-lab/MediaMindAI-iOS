@@ -317,7 +317,8 @@ public enum DrivePaths {
 public final class AccountStore {
     public static let shared = AccountStore()
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+    private let writeSecret: (String, String) -> Bool
     private let listKey = "mm_drive_accounts_v1"
     private let activeKey = "mm_active_account_id"
 
@@ -330,7 +331,9 @@ public final class AccountStore {
         accounts.first(where: { $0.id == activeAccountId }) ?? accounts.first
     }
 
-    private init() {
+    init(defaults: UserDefaults = .standard, writeSecret: @escaping (String, String) -> Bool = KeychainStore.saveAccountSecret) {
+        self.defaults = defaults
+        self.writeSecret = writeSecret
         load()
     }
 
@@ -349,34 +352,25 @@ public final class AccountStore {
     }
 
     @discardableResult
-    public func upsert(provider: ProviderKind, label: String, extra: [String: String] = [:], secret: String, targetId: String? = nil, dedupeSub: String? = nil) -> DriveAccount {
-        if let tid = targetId, let idx = accounts.firstIndex(where: { $0.id == tid }) {
-            if accounts[idx].extra["customLabel"] != "1" {
-                accounts[idx].label = label
-            }
-            accounts[idx].extra.merge(extra) { _, new in new }
-            KeychainStore.saveAccountSecret(secret, accountId: tid)
-            persist()
-            activeAccountId = tid
-            return accounts[idx]
+    public func upsert(provider: ProviderKind, label: String, extra: [String: String] = [:], secret: String,
+                       targetId: String? = nil, dedupeSub: String? = nil) throws -> DriveAccount {
+        let index: Int?
+        if let targetId {
+            index = accounts.firstIndex { $0.id == targetId && $0.provider == provider }
+            guard index != nil else { throw DriveError.invalidInput("原账号已变化，请重新选择账号") }
+        } else if let sub = dedupeSub, !sub.isEmpty {
+            index = accounts.firstIndex { $0.provider == provider && $0.extra["sub"] == sub }
+        } else {
+            index = nil
         }
-        if let sub = dedupeSub, !sub.isEmpty,
-           let idx = accounts.firstIndex(where: { $0.provider == provider && $0.extra["sub"] == sub }) {
-            if accounts[idx].extra["customLabel"] != "1" {
-                accounts[idx].label = label
-            }
-            accounts[idx].extra.merge(extra) { _, new in new }
-            KeychainStore.saveAccountSecret(secret, accountId: accounts[idx].id)
-            persist()
-            activeAccountId = accounts[idx].id
-            return accounts[idx]
-        }
-        let acct = DriveAccount(provider: provider, label: label, extra: extra)
-        accounts.append(acct)
-        KeychainStore.saveAccountSecret(secret, accountId: acct.id)
+        var account = index.map { accounts[$0] } ?? DriveAccount(provider: provider, label: label)
+        if account.extra["customLabel"] != "1" { account.label = label }
+        account.extra.merge(extra) { _, new in new }
+        guard writeSecret(secret, account.id) else { throw DriveError.invalidInput("系统钥匙串保存失败，请解锁设备后重试") }
+        if let index { accounts[index] = account } else { accounts.append(account) }
         persist()
-        activeAccountId = acct.id
-        return acct
+        activeAccountId = account.id
+        return account
     }
 
     public func get(id: String) -> DriveAccount? {
@@ -425,9 +419,9 @@ public final class AccountStore {
             guard !secret.isEmpty, let creds = GuangyaDrive.decodeCreds(secret) else {
                 throw DriveError.unauthorized("光鸭账号凭据缺失或损坏，请重新登录")
             }
-            raw = GuangyaDrive(accountId: account.id, initialCreds: creds) { updated in
+            raw = GuangyaDrive(accountId: account.id, initialCreds: creds, onCredsUpdated: { updated in
                 KeychainStore.saveAccountSecret(GuangyaDrive.encodeCreds(updated), accountId: account.id)
-            }
+            })
         case .webdav:
             let baseUrl = account.extra["baseUrl"] ?? account.extra["url"] ?? ""
             let user = account.extra["user"] ?? ""

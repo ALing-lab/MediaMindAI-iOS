@@ -183,13 +183,7 @@ public actor AiRecognitionCache {
     private let cacheDir: URL
 
     public init(cacheDir: URL? = nil) {
-        if let cacheDir {
-            self.cacheDir = cacheDir
-        } else {
-            let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-                ?? FileManager.default.temporaryDirectory
-            self.cacheDir = base.appendingPathComponent("MediaMindAI/ai_cache", isDirectory: true)
-        }
+        self.cacheDir = cacheDir ?? AppDirs.aiCacheDir
     }
 
     public nonisolated static func nowMs() -> Int64 {
@@ -267,14 +261,11 @@ public actor AiRecognitionCache {
         mem.removeAll()
     }
 
-    public func clearAll() {
+    @discardableResult
+    public func clearAll() -> Bool {
         mem.removeAll()
         resetCircuit()
-        if let files = try? FileManager.default.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: nil) {
-            for f in files where f.pathExtension == "json" {
-                try? FileManager.default.removeItem(at: f)
-            }
-        }
+        return AppDirs.clearFiles(in: cacheDir) { $0.pathExtension == "json" }
     }
 
     private func putMem(key: String, entry: CacheEntry) {
@@ -360,7 +351,8 @@ public actor AiRecognizerClient {
         }
     }
 
-    public func clearCache() async {
+    @discardableResult
+    public func clearCache() async -> Bool {
         await AiRecognitionCache.shared.clearAll()
     }
 

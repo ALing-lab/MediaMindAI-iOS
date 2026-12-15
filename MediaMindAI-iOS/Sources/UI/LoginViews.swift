@@ -46,16 +46,41 @@ public struct AddAccountSheet: View {
                 }
             }
             .navigationDestination(item: $selectedProvider) { kind in
-                switch kind {
-                case .p123:
-                    Pan123LoginView(onSuccess: { dismiss() })
-                case .guangya:
-                    GuangyaLoginView(onSuccess: { dismiss() })
-                case .webdav:
-                    WebDavLoginView(onSuccess: { dismiss() })
-                }
+                ProviderLoginForm(provider: kind) { dismiss() }
             }
         }
+    }
+}
+
+struct ProviderLoginForm: View {
+    let provider: ProviderKind
+    var targetAccountId: String? = nil
+    let onSuccess: () -> Void
+
+    var body: some View {
+        switch provider {
+        case .p123: Pan123LoginView(targetAccountId: targetAccountId, onSuccess: onSuccess)
+        case .guangya: GuangyaLoginView(targetAccountId: targetAccountId, onSuccess: onSuccess)
+        case .webdav: WebDavLoginView(targetAccountId: targetAccountId, onSuccess: onSuccess)
+        }
+    }
+}
+
+private struct LoginButton: View {
+    @Binding var busy: Bool
+    var title = "登录"
+    var progress = "登录中…"
+
+    var body: some View {
+        Button { busy = true } label: {
+            HStack {
+                Spacer()
+                if busy { ProgressView().padding(.trailing, 6) }
+                Text(busy ? progress : title).fontWeight(.semibold)
+                Spacer()
+            }
+        }
+        .disabled(busy)
     }
 }
 
@@ -132,7 +157,7 @@ public struct GuangyaLoginView: View {
                         .focused($focusedField, equals: .code)
                         .disabled(submitting)
                     Button {
-                        Task { await requestSms() }
+                        sending = true
                     } label: {
                         Text(countdown > 0 ? "\(countdown)s" : (sending ? "发送中…" : "获取验证码"))
                             .monospacedDigit()
@@ -158,22 +183,15 @@ public struct GuangyaLoginView: View {
             }
 
             Section {
-                Button {
-                    Task { await submitLogin() }
-                } label: {
-                    HStack {
-                        Spacer()
-                        if submitting { ProgressView().padding(.trailing, 6) }
-                        Text(submitting ? "登录中…" : "登录").fontWeight(.semibold)
-                        Spacer()
-                    }
-                }
-                .disabled(sending || submitting || challenge == nil || smsCode.trimmingCharacters(in: .whitespaces).count < 4)
+                LoginButton(busy: $submitting)
+                    .disabled(sending || challenge == nil || smsCode.trimmingCharacters(in: .whitespaces).count < 4)
             }
         }
         .softTopScrollEdge()
         .navigationTitle("光鸭云盘登录")
         .navigationBarTitleDisplayMode(.inline)
+        .viewRequest($sending, perform: requestSms)
+        .viewRequest($submitting, perform: submitLogin)
         .task(id: resendAfter) {
             guard let deadline = resendAfter else { return }
             while !Task.isCancelled {
@@ -199,23 +217,23 @@ public struct GuangyaLoginView: View {
     }
 
     private func requestSms() async {
-        guard !sending, !submitting, countdown == 0 else { return }
+        guard !submitting, countdown == 0 else { return }
         let requestedPhone: String
         do {
             requestedPhone = try GuangyaDrive.validatedSmsPhone(phone)
         } catch {
+            guard !Task.isCancelled else { return }
             errorMsg = error.localizedDescription
             focusedField = .phone
             return
         }
         focusedField = nil
-        sending = true
         errorMsg = nil
         let codeBeforeSend = smsCode
         status = "正在发送短信验证码…"
-        defer { sending = false }
         do {
             let res = try await GuangyaDrive.sendSmsCode(rawPhone: requestedPhone, deviceId: smsDeviceId, captchaToken: captchaToken)
+            guard !Task.isCancelled else { return }
             guard res.phone == requestedPhone, (try? GuangyaDrive.validatedSmsPhone(phone)) == requestedPhone else {
                 status = "请核对号码后重新获取验证码"
                 return
@@ -227,34 +245,34 @@ public struct GuangyaLoginView: View {
             status = "验证码已发送，请查收短信"
             focusedField = .code
         } catch let cap as GyCaptchaRequiredError {
+            guard !Task.isCancelled else { return }
             showCaptcha = true
             errorMsg = cap.message
             status = "需要人机验证"
         } catch {
+            guard !Task.isCancelled else { return }
             errorMsg = error.localizedDescription
             status = "发送失败"
         }
     }
 
     private func submitLogin() async {
-        guard !sending, !submitting else { return }
+        guard !sending else { return }
         guard let ch = challenge, (try? GuangyaDrive.validatedSmsPhone(phone)) == ch.phone else {
             errorMsg = "请为当前号码获取验证码后再登录"
             return
         }
-        submitting = true
         errorMsg = nil
         status = "正在校验验证码并验证账号…"
-        defer { submitting = false }
         do {
             let creds = try await GuangyaDrive.verifySmsLogin(challenge: ch, code: smsCode)
+            try Task.checkCancellation()
             let probe = GuangyaDrive(accountId: "validate", initialCreds: creds)
-            guard await probe.ping() else {
-                errorMsg = "凭据验证失败（根目录探测未通过），请重试"
-                return
-            }
+            let verified = await probe.ping()
+            try Task.checkCancellation()
+            guard verified else { throw DriveError.unauthorized("凭据验证失败（根目录探测未通过），请重试") }
             let suffix = creds.sub.isEmpty ? "账号" : String(creds.sub.suffix(4))
-            AccountStore.shared.upsert(
+            try AccountStore.shared.upsert(
                 provider: .guangya,
                 label: "光鸭 · \(suffix)",
                 extra: creds.sub.isEmpty ? [:] : ["sub": creds.sub],
@@ -265,6 +283,7 @@ public struct GuangyaLoginView: View {
             status = "登录成功"
             onSuccess()
         } catch {
+            guard !Task.isCancelled else { return }
             errorMsg = error.localizedDescription
             status = "登录失败"
         }
@@ -291,57 +310,43 @@ public struct Pan123LoginView: View {
             Section(footer: Text("手机号不带 +86；密码不会保存在本机。")) {
                 TextField("手机号或邮箱", text: $passport)
                     .keyboardType(.emailAddress)
+                    .textContentType(.username)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                SecureField("密码", text: $password)
+                SecureField("密码", text: $password).textContentType(.password)
             }
             if let errorMsg {
                 Section { Text(errorMsg).foregroundStyle(MMTheme.redErr).font(.footnote) }
             }
             Section {
-                Button {
-                    Task { await loginPassword() }
-                } label: {
-                    HStack {
-                        Spacer()
-                        if busy { ProgressView().padding(.trailing, 6) }
-                        Text(busy ? "登录中…" : "登录").fontWeight(.semibold)
-                        Spacer()
-                    }
-                }
-                .disabled(busy || passport.isEmpty || password.isEmpty)
+                LoginButton(busy: $busy)
+                    .disabled(passport.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty)
             }
         }
+        .disabled(busy)
+        .viewRequest($busy, perform: loginPassword)
         .softTopScrollEdge()
         .navigationTitle("123 云盘登录")
         .navigationBarTitleDisplayMode(.inline)
     }
 
     private func loginPassword() async {
-        busy = true
         errorMsg = nil
-        defer { busy = false }
         do {
             let token = try await Pan123Drive.loginPassport(passport, password: password)
+            try Task.checkCancellation()
             password = ""
-            await verifyAndSave(token: token, labelSuffix: String(passport.suffix(4)))
-        } catch {
-            errorMsg = error.localizedDescription
-        }
-    }
-
-    private func verifyAndSave(token: String, labelSuffix: String) async {
-        let probe = Pan123Drive(accountId: "validate", token: token)
-        if await probe.ping() {
-            AccountStore.shared.upsert(
-                provider: .p123,
-                label: "123 · \(labelSuffix.isEmpty ? "账号" : labelSuffix)",
-                secret: token,
-                targetId: targetAccountId
-            )
+            let probe = Pan123Drive(accountId: "validate", token: token)
+            let verified = await probe.ping()
+            try Task.checkCancellation()
+            guard verified else { throw DriveError.unauthorized("Token 探测失败，请重新登录") }
+            let suffix = String(passport.suffix(4))
+            try AccountStore.shared.upsert(provider: .p123, label: "123 · \(suffix.isEmpty ? "账号" : suffix)",
+                                           secret: token, targetId: targetAccountId)
             onSuccess()
-        } else {
-            errorMsg = "Token 探测失败，请重新登录"
+        } catch {
+            guard !Task.isCancelled else { return }
+            errorMsg = error.localizedDescription
         }
     }
 }
@@ -393,9 +398,10 @@ public struct WebDavLoginView: View {
                     .foregroundStyle(addrInfo.error ? MMTheme.redErr : .secondary)
 
                 TextField("用户名", text: $username)
+                    .textContentType(.username)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                SecureField("密码", text: $password)
+                SecureField("密码", text: $password).textContentType(.password)
                 TextField("显示名称（可选，如 家里 NAS）", text: $label)
             } header: {
                 Text("WebDAV 服务器")
@@ -450,19 +456,12 @@ public struct WebDavLoginView: View {
             }
 
             Section {
-                Button {
-                    Task { await connect() }
-                } label: {
-                    HStack {
-                        Spacer()
-                        if busy { ProgressView().padding(.trailing, 6) }
-                        Text(busy ? "正在验证连接…" : "验证并保存").fontWeight(.semibold)
-                        Spacer()
-                    }
-                }
-                .disabled(!canSubmit)
+                LoginButton(busy: $busy, title: "验证并保存", progress: "正在验证连接…")
+                    .disabled(!canSubmit)
             }
         }
+        .disabled(busy)
+        .viewRequest($busy, perform: connect)
         .softTopScrollEdge()
         .navigationTitle("WebDAV 配置")
         .navigationBarTitleDisplayMode(.inline)
@@ -478,7 +477,7 @@ public struct WebDavLoginView: View {
                 trustSelfSigned = true
                 certPin = cert.fingerprint
                 pendingUntrusted = nil
-                Task { await connect() }
+                busy = true
             }
             Button("取消", role: .cancel) {
                 pendingUntrusted = nil
@@ -489,37 +488,39 @@ public struct WebDavLoginView: View {
     }
 
     private func connect() async {
-        busy = true
         errorMsg = nil
         testStatus = nil
-        defer { busy = false }
         let trimmedUrl = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let pin = trustSelfSigned ? CertPinning.normalize(certPin) : nil
+            let user = username.trimmingCharacters(in: .whitespacesAndNewlines)
+            let secret = password
             let probe = try WebDavDrive(
                 accountId: "validate",
                 baseUrl: trimmedUrl,
-                username: username.trimmingCharacters(in: .whitespacesAndNewlines),
-                password: password,
+                username: user,
+                password: secret,
                 pinnedFingerprint: pin
             )
             let count = try await probe.check()
-            testStatus = "连接成功（根目录共 \(count) 项）"
+            try Task.checkCancellation()
             let host = URL(string: trimmedUrl)?.host ?? "WebDAV"
             let title = label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "WebDAV · \(host)" : label.trimmingCharacters(in: .whitespacesAndNewlines)
-            AccountStore.shared.upsert(
+            try AccountStore.shared.upsert(
                 provider: .webdav,
                 label: title,
                 extra: [
                     "baseUrl": trimmedUrl,
-                    "user": username.trimmingCharacters(in: .whitespacesAndNewlines),
+                    "user": user,
                     "certPin": pin ?? "",
                 ],
-                secret: password,
+                secret: secret,
                 targetId: targetAccountId
             )
+            testStatus = "连接成功（根目录共 \(count) 项）"
             onSuccess()
         } catch let untrusted as CertPinning.UntrustedCertError {
+            guard !Task.isCancelled else { return }
             if trustSelfSigned {
                 pendingUntrusted = untrusted
                 errorMsg = "需要确认并固定服务器证书指纹"
@@ -527,6 +528,7 @@ public struct WebDavLoginView: View {
                 errorMsg = "服务器使用自签名证书（\(untrusted.host)）。如需信任请打开上方「信任自签名 HTTPS 证书」开关后重试。"
             }
         } catch {
+            guard !Task.isCancelled else { return }
             errorMsg = "连接失败：\(error.localizedDescription)"
         }
     }

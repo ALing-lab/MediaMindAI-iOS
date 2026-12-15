@@ -8,7 +8,7 @@ public struct PreviewTabView: View {
     private let onReturn: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.layoutDirection) private var layoutDirection
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ReduceDecorativeMotion private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ScaledMetric(relativeTo: .footnote) private var expandedCapsuleHeight: CGFloat = 32
     @ScaledMetric(relativeTo: .footnote) private var capsuleFontSize: CGFloat = 13
@@ -53,11 +53,12 @@ public struct PreviewTabView: View {
     @State private var showingNamingConflicts = false
     @State private var showRenameScope = false
     @State private var renameScopeError: String?
+    @State private var parking = false
     @State private var batchSelectedManualIds: Set<String> = []
     @State private var errorMsg: String?
 
     private var activePlan: ScrapePlan? {
-        planStore.pendingPlans.first { $0.id == planId }
+        planStore.pendingPlan(id: planId)
     }
 
     private var compactCapsuleHeight: CGFloat { max(27, expandedCapsuleHeight - 5) }
@@ -181,6 +182,8 @@ public struct PreviewTabView: View {
 
     private var previewScreen: some View {
         previewPageContent
+            .disabled(parking)
+            .overlay { if parking { ProgressView("正在移入保留区…").padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)) } }
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(item: $detailGroup) { group in
                 previewDetail(for: group)
@@ -207,6 +210,7 @@ public struct PreviewTabView: View {
                         applyEpisodeStrategy(group: grp, strategy: EpisodeStrategy.fromId(grp.episodeStrategy), episodeGroupId: gid)
                     }
                 )
+                .interactiveDismissDisabled(strategyApplying)
             }
             .sheet(item: $filmPolicyRequest) { request in
                 NavigationStack {
@@ -450,19 +454,8 @@ public struct PreviewTabView: View {
 
     private func searchKeyboardBar(categories: [String]) -> some View {
         HStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("搜索片名、目录、年份或 TMDB ID", text: $searchQuery)
-                    .focused($searchFocused).submitLabel(.search)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .onSubmit(endSearchEditing)
-                if !searchQuery.isEmpty {
-                    Button { searchQuery = "" } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                    }
-                    .accessibilityLabel("清空搜索")
-                }
-            }
+            AppSearchField(prompt: "搜索片名、目录、年份或 TMDB ID", text: $searchQuery,
+                           focus: $searchFocused, submitted: endSearchEditing)
             .font(.subheadline).padding(.horizontal, 12).padding(.vertical, 10)
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
             if !manualTab, !categories.isEmpty {
@@ -507,6 +500,7 @@ public struct PreviewTabView: View {
 
     private func openPreviewDetail(_ group: PlanGroup) {
         guard detailGroup == nil else { return }
+        AppHaptics.navigationRowOpened()
         let wasEditingSearch = searchFocused
         endSearchEditing()
         if wasEditingSearch {
@@ -918,11 +912,22 @@ public struct PreviewTabView: View {
             errorMsg = "原网盘账号或登录信息已变化，请重新扫描并确认"
             return
         }
-        let targets = actions.filter { ($0.fileId ?? "").isEmpty == false }
-        guard !targets.isEmpty else {
+        guard !parking else { return }
+        let targets = actions.filter { !$0.done && ($0.fileId ?? "").isEmpty == false }
+        guard !targets.isEmpty, let current = activePlan, current.accountId == plan.accountId,
+              current.groups.contains(where: { $0.id == group.id }) else {
+            errorMsg = "计划已变化或没有可移动的文件，请重新打开预览"
             return
         }
+        let submitted = Set(current.submittedActionIds ?? [])
+        guard current.actions.filter({ $0.groupId == group.id && !$0.done && !submitted.contains($0.id) && ($0.fileId ?? "").isEmpty == false }) == targets else {
+            errorMsg = "文件列表已变化，请重新确认"
+            return
+        }
+        parking = true
+        errorMsg = nil
         Task {
+            defer { parking = false }
             var movedIds: [String] = []
             for act in targets {
                 guard let fid = act.fileId, !fid.isEmpty else { continue }
@@ -950,7 +955,8 @@ public struct PreviewTabView: View {
 
     private func toggleGroup(groupId: String, selected: Bool) {
         guard let plan = activePlan else { return }
-        let ids = PlanSelection.groupIds(plan: plan, groupId: groupId).filter { !(plan.submittedActionIds ?? []).contains($0) }
+        let submitted = Set(plan.submittedActionIds ?? [])
+        let ids = PlanSelection.groupIds(plan: plan, groupId: groupId).filter { !submitted.contains($0) }
         PlanAndTaskStore.shared.savePendingPlan(PlanSelection.set(plan: plan, ids: ids, on: selected))
     }
 
@@ -1527,7 +1533,7 @@ private struct EpisodeDetailReveal: Layout {
 }
 
 private struct MediaGroupCardRow: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ReduceDecorativeMotion private var reduceMotion
     @State private var seasonMotion = PageMotion()
     let group: PlanGroup
     let actions: [PlanAction]
@@ -1535,6 +1541,7 @@ private struct MediaGroupCardRow: View {
     let moviePreview: PreviewVersions.MoviePreview?
     let isManualMode: Bool
     let reviewSource: () -> ManualMatchSource
+    private var selectionName: String { group.title.isEmpty ? group.folderName : group.title }
     let isBatchSelected: Bool
     let onToggleBatchManual: () -> Void
     let onToggleGroup: (Bool) -> Void
@@ -1827,19 +1834,10 @@ private struct MediaGroupCardRow: View {
 
                 VStack(alignment: .trailing, spacing: 6) {
                     if isManualMode {
-                        Button {
-                            onToggleBatchManual()
-                        } label: {
-                            Image(systemName: isBatchSelected ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(isBatchSelected ? MMTheme.accent : .secondary)
-                                .font(.title3)
-                        }
-                        .buttonStyle(.plain)
+                        SelectionButton(selected: isBatchSelected, name: selectionName, action: onToggleBatchManual)
 
                         if group.kind == "unmatched" {
-                            Button("保留区") {
-                                onParkRetention()
-                            }
+                            ConfirmedButton("移入保留区", message: "将「\(selectionName)」对应的源文件移动到当前云盘的保留区。可在设置中还原。", action: onParkRetention)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .buttonStyle(.borderless)
@@ -1848,14 +1846,7 @@ private struct MediaGroupCardRow: View {
                         let execs = actions.filter { PlanSelection.executable($0) }
                         if !execs.isEmpty {
                             let allOn = execs.allSatisfy(\.selected)
-                            Button {
-                                onToggleGroup(!allOn)
-                            } label: {
-                                Image(systemName: allOn ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(allOn ? MMTheme.accent : .secondary)
-                                    .font(.title3)
-                            }
-                            .buttonStyle(.plain)
+                            SelectionButton(selected: allOn, name: selectionName) { onToggleGroup(!allOn) }
                         }
                     }
                 }

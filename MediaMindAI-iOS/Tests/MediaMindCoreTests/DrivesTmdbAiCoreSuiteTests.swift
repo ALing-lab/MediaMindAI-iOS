@@ -962,8 +962,21 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
         let exportFile = tmpDir.appendingPathComponent("export.txt")
         let outUrl = try await logger.exportTo(fileUrl: exportFile, header: "MediaMind Test Header")
         let content = try String(contentsOf: outUrl, encoding: .utf8)
+        let copied = await logger.diagnosticText(header: "MediaMind Test Header")
+        XCTAssertEqual(copied, content)
         XCTAssertTrue(content.contains("MediaMind Test Header"))
         XCTAssertFalse(content.contains("SECRET1234567890"))
+
+        let cleared = await logger.clear()
+        let activity = await logger.currentActivity()
+        let empty = await logger.recent()
+        XCTAssertTrue(cleared)
+        XCTAssertNil(activity.last)
+        XCTAssertTrue(empty.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tmpDir.appendingPathComponent("net.log").path))
+        XCTAssertEqual(try String(contentsOf: exportFile, encoding: .utf8), content)
+        XCTAssertFalse(AppDirs.clearFiles(in: exportFile) { _ in true })
+        XCTAssertTrue(AppDirs.clearFiles(in: tmpDir.appendingPathComponent("missing")) { _ in true })
     }
 
     @MainActor
@@ -1011,7 +1024,7 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
         XCTAssertGreaterThan(UpdateChecker.compare("0.6.0", "0.5.78"), 0)
         XCTAssertEqual(UpdateChecker.compare("0.5.78-beta1", "0.5.78"), 0)
         XCTAssertTrue(UpdateChecker.isNewer("v0.5.79", than: "0.5.78"))
-        XCTAssertTrue(UpdateChecker.isNewer("v0.5.93", than: "0.5.92"))
+        XCTAssertTrue(UpdateChecker.isNewer("v0.5.94", than: "0.5.93"))
         XCTAssertFalse(UpdateChecker.isNewer("v0.5.78", than: "0.5.78"))
 
         let json = """
@@ -1100,6 +1113,10 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
         await cache.resetCircuit()
         let isOpenAfter = await cache.isCircuitOpen()
         XCTAssertFalse(isOpenAfter)
+        let cleared = await cache.clearAll()
+        let missing = await cache.get(key: key)
+        XCTAssertTrue(cleared)
+        XCTAssertNil(missing)
 
         // 3. 单次扫盘预算上限
         HybridRecognitionOrchestrator.resetScanBudget()
@@ -1130,7 +1147,7 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
         XCTAssertTrue(franPrompt.contains("tmdbId=101") && franPrompt.contains("tmdbId=102"))
     }
 
-    func testTmdbImageLoaderDiskCacheAndMagicValidation() async {
+    func testTmdbImageLoaderDiskCacheAndMagicValidation() async throws {
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("mm_thumb_test_\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         let loader = TmdbImageLoader(cacheDir: tmpDir)
@@ -1148,8 +1165,24 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
         let diskHit = await loader.cachedData(for: url)
         XCTAssertEqual(diskHit, validJpeg)
 
-        await loader.clearCache()
+        let artwork = tmpDir.appendingPathComponent(TmdbImageLoader.cacheKey(for: url) + ".jpg")
+        let other = tmpDir.appendingPathComponent("notes.jpg")
+        try validJpeg.write(to: artwork)
+        try validJpeg.write(to: other)
+        let children = tmpDir.appendingPathComponent("thumb_folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: children, withIntermediateDirectories: false)
+        let thumbnails = await loader.clearCache()
         let afterClear = await loader.cachedData(for: url)
+        XCTAssertTrue(thumbnails)
         XCTAssertNil(afterClear)
+        XCTAssertEqual(try Data(contentsOf: artwork), validJpeg)
+
+        let allImages = await loader.clearCache(includingArtwork: true)
+        XCTAssertTrue(allImages)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: artwork.path))
+        XCTAssertEqual(try Data(contentsOf: other), validJpeg)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: children.path))
+        try validJpeg.write(to: artwork)
+        XCTAssertEqual(try Data(contentsOf: artwork), validJpeg)
     }
 }

@@ -744,22 +744,23 @@ public enum ScanPlanUpdater {
         let currentDefaults = PlanPolicySnapshot.capture(accountId: drive.accountId)
         let roots = roots.isEmpty ? [PlanRoot(folderId: drive.rootId, name: "根目录")] : roots
         let revision = try store.scanRevision(accountId: drive.accountId)
-        let oldPlans = store.pendingPlans.filter { $0.accountId == drive.accountId }
+        let oldPlans = store.pendingPlans(accountId: drive.accountId)
         let snapshot = ScanSnapshotDrive(drive)
         onProgress?("核对目录与文件变化…", 0)
         try await snapshot.read(roots: roots)
         let fresh = await snapshot.captured()
         var parents = fresh.parents
-        for plan in oldPlans + activePlans(drive.accountId, store: store) {
+        let active = activePlans(drive.accountId, store: store)
+        for plan in oldPlans + active {
             parents.merge(plan.scanParents ?? [:], uniquingKeysWith: { current, _ in current })
             for root in plan.roots { if let parent = root.parentId, parents[root.folderId] == nil { parents[root.folderId] = parent } }
         }
+        lazy var newIds = Set(files(fresh.listings).keys)
         func overlaps(_ plan: ScrapePlan) -> Bool {
             if overlap(roots, plan.roots, parents: parents, paths: drive.kind.idsArePaths) { return true }
-            let newIds = Set(files(fresh.listings).keys)
             return plan.actions.contains { $0.fileId.map { newIds.contains($0) } ?? false }
         }
-        guard !activePlans(drive.accountId, store: store).contains(where: overlaps) else { throw DriveError.invalidInput("扫描目录与正在执行、暂停或排队的任务重叠，请结束或取消该任务后重新扫描") }
+        guard !active.contains(where: overlaps) else { throw DriveError.invalidInput("扫描目录与正在执行、暂停或排队的任务重叠，请结束或取消该任务后重新扫描") }
         let affected = oldPlans.filter(overlaps)
         for plan in affected {
             if let binding = plan.scanBinding, !binding.isEmpty && binding != drive.approvalBinding {

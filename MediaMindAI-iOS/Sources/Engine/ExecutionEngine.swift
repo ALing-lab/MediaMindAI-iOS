@@ -78,7 +78,7 @@ public actor AdaptiveConcurrencyGate {
         active = max(0, active - 1)
     }
 
-    nonisolated public func withPermit<T>(isolation: isolated (any Actor)? = #isolation, skipBackoff: Bool = false, _ op: () async throws -> T) async throws -> T {
+    public func withPermit<T>(isolation: isolated (any Actor)? = #isolation, skipBackoff: Bool = false, _ op: () async throws -> T) async throws -> T {
         try await acquire(skipBackoff: skipBackoff)
         do {
             let result = try await op()
@@ -534,8 +534,9 @@ public final class ExecutionEngine {
     public func rollback(
         runId: String, drive: any CloudDrive, substitutionActions: [String: PlanAction] = [:],
         acceptedSubstitutions: Set<String> = [], acceptedUnverifiedAssets: Set<String> = [],
-        journal: OperationJournal = .shared
+        journal: OperationJournal? = nil
     ) async -> RollbackSummary {
+        let journal = journal ?? .shared
         guard !isRollingBack,
               !isRunning || currentRun?.id == runId else {
             return RollbackSummary(total: 0, undone: 0, failed: 1, errors: ["其他任务正在执行或撤销，请等待其停止后重试"])

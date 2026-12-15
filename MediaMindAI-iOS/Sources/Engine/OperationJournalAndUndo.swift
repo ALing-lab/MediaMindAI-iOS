@@ -509,8 +509,19 @@ public final class TaskQueue {
         return first
     }
 
-    public func clear() {
-        items.removeAll()
-        try? FileManager.default.removeItem(at: fileUrl)
+    public func clear() { try? clearPending {} }
+
+    /// 先停队列，计划保存失败时恢复队列，避免重启后执行已清掉的计划。
+    func clearPending(commit: () throws -> Void) throws {
+        try verifyArchive(items, at: fileUrl)
+        guard !items.isEmpty else { return try commit() }
+        let previous = items
+        try write([])
+        do { try commit() }
+        catch {
+            do { try write(previous) }
+            catch { throw DriveError.invalidInput("计划仍保留，队列未能恢复，请检查存储空间后重新排队") }
+            throw error
+        }
     }
 }
