@@ -122,6 +122,11 @@ private struct SplashWordmark: UIViewRepresentable {
         return view
     }
 
+    // 接受片尾容器给出的宽高，避免 UIImageView 按原图的 1200 pt 宽度撑开。
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIImageView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
     func updateUIView(_ uiView: UIImageView, context: Context) {}
 }
 

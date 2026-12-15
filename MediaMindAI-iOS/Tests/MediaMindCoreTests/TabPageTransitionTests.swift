@@ -204,9 +204,11 @@ final class TabPageTransitionTests: XCTestCase {
             return nil
         }
 
-        func wordmarkAnimations(_ view: UIView) -> [CAKeyframeAnimation] {
-            let motion = view.layer.animation(forKey: "splashTravel") as? CAKeyframeAnimation
-            return [motion].compactMap { $0 } + view.subviews.flatMap { wordmarkAnimations($0) }
+        func movingWordmarks(_ view: UIView) -> [UIImageView] {
+            if let image = view as? UIImageView, image.layer.animation(forKey: "splashTravel") != nil {
+                return [image]
+            }
+            return view.subviews.flatMap { movingWordmarks($0) }
         }
 
         for (theme, name) in [(AppThemeMode.light, "light"), (.dark, "dark")] {
@@ -241,9 +243,11 @@ final class TabPageTransitionTests: XCTestCase {
                     try await Task.sleep(for: .milliseconds(16))
                 }
                 XCTAssertNil(findPlayer(host.view))
-                let animations = wordmarkAnimations(host.view)
-                XCTAssertEqual(animations.count, 1)
-                let motion = try XCTUnwrap(animations.first)
+                host.view.layoutIfNeeded()
+                let marks = movingWordmarks(host.view)
+                XCTAssertEqual(marks.count, 1)
+                let mark = try XCTUnwrap(marks.first)
+                let motion = try XCTUnwrap(mark.layer.animation(forKey: "splashTravel") as? CAKeyframeAnimation)
                 XCTAssertEqual(motion.keyPath, "transform.translation.y")
                 XCTAssertEqual(motion.duration, SplashTransition.duration)
                 let points = try XCTUnwrap(motion.values as? [NSNumber])
@@ -251,7 +255,19 @@ final class TabPageTransitionTests: XCTestCase {
                 XCTAssertEqual(points.first?.doubleValue, 0)
                 XCTAssertGreaterThan(points.dropFirst().first?.doubleValue ?? 0, 0)
                 XCTAssertLessThan(points.last?.doubleValue ?? 0, 0)
+                // 只检查中心线对比度会漏掉超出屏幕两侧的大图。核对实际承载图片的视图。
                 let bounds = host.view.bounds
+                let video = AVMakeRect(aspectRatio: CGSize(width: 1920, height: 1200), insideRect: bounds)
+                let expectedWidth = video.width * 1032 / 1920
+                let imageSize = try XCTUnwrap(mark.image?.size)
+                XCTAssertEqual(mark.contentMode, .scaleAspectFit)
+                let displayed = mark.convert(AVMakeRect(aspectRatio: imageSize, insideRect: mark.bounds), to: host.view)
+                XCTAssertEqual(displayed.width, expectedWidth, accuracy: 1)
+                XCTAssertEqual(displayed.height, expectedWidth * imageSize.height / imageSize.width, accuracy: 1)
+                XCTAssertEqual(displayed.midY, video.midY, accuracy: 1)
+                XCTAssertEqual(displayed.minX, video.midX - expectedWidth / 2, accuracy: 1)
+                XCTAssertEqual(displayed.maxX, video.midX + expectedWidth / 2, accuracy: 1)
+
                 let format = UIGraphicsImageRendererFormat()
                 format.scale = 1
                 format.opaque = true
