@@ -204,6 +204,11 @@ final class TabPageTransitionTests: XCTestCase {
             return nil
         }
 
+        func wordmarkAnimations(_ view: UIView) -> [CAKeyframeAnimation] {
+            let motion = view.layer.animation(forKey: "splashTravel") as? CAKeyframeAnimation
+            return [motion].compactMap { $0 } + view.subviews.flatMap { wordmarkAnimations($0) }
+        }
+
         for (theme, name) in [(AppThemeMode.light, "light"), (.dark, "dark")] {
             let url = try XCTUnwrap(Bundle.main.url(forResource: "splash_" + name, withExtension: "mp4"))
             XCTAssertNotNil(UIImage(named: "wordmark_" + name, in: .main, compatibleWith: nil))
@@ -236,6 +241,16 @@ final class TabPageTransitionTests: XCTestCase {
                     try await Task.sleep(for: .milliseconds(16))
                 }
                 XCTAssertNil(findPlayer(host.view))
+                let animations = wordmarkAnimations(host.view)
+                XCTAssertEqual(animations.count, 1)
+                let motion = try XCTUnwrap(animations.first)
+                XCTAssertEqual(motion.keyPath, "transform.translation.y")
+                XCTAssertEqual(motion.duration, SplashTransition.duration)
+                let points = try XCTUnwrap(motion.values as? [NSNumber])
+                XCTAssertEqual(points.count, 3)
+                XCTAssertEqual(points.first?.doubleValue, 0)
+                XCTAssertGreaterThan(points.dropFirst().first?.doubleValue ?? 0, 0)
+                XCTAssertLessThan(points.last?.doubleValue ?? 0, 0)
                 let bounds = host.view.bounds
                 let format = UIGraphicsImageRendererFormat()
                 format.scale = 1

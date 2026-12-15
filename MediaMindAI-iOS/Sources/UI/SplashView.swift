@@ -49,23 +49,13 @@ public struct SplashView: View {
                             .id(url)
                             .transition(.identity)
                     } else {
-                        // 与 1920 × 1200 片尾的透明字标同宽、同中心，切换时不跳动。
-                        Image(isDark ? "wordmark_dark" : "wordmark_light")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: width * 1032 / 1920)
+                        // 与片尾共用字标、中心和宽度。素材缺失时仅展示静态字标。
+                        SplashWordmark(dark: isDark, travelHeight: revealingHome ? size.height : 0)
+                            .frame(width: width * 1032 / 1920, height: width / 1.6)
                             .transition(.identity)
                     }
                 }
                 .frame(width: width, height: width / 1.6)
-                .keyframeAnimator(initialValue: CGFloat.zero, trigger: revealingHome) { content, offset in
-                    content.offset(y: size.height * offset)
-                } keyframes: { _ in
-                    let dip = SplashTransition.dip
-                    let rise = SplashTransition.rise
-                    CubicKeyframe(dip.offset, duration: dip.duration, startVelocity: 0, endVelocity: 0)
-                    CubicKeyframe(rise.offset, duration: rise.duration, startVelocity: 0, endVelocity: 0)
-                }
                 .position(x: size.width / 2, y: size.height / 2)
             }
         }
@@ -107,6 +97,33 @@ public struct SplashView: View {
 
 #if canImport(UIKit)
 import UIKit
+
+/// 整行只移动一张纹理，保留亚像素位置，不在每帧重算 SwiftUI 布局。
+private struct SplashWordmark: UIViewRepresentable {
+    let dark: Bool
+    let travelHeight: CGFloat
+
+    func makeUIView(context: Context) -> UIImageView {
+        let view = UIImageView(image: UIImage(named: dark ? "wordmark_dark" : "wordmark_light"))
+        view.contentMode = .scaleAspectFit
+        guard travelHeight > 0 else { return view }
+
+        let dip = SplashTransition.dip
+        let rise = SplashTransition.rise
+        let motion = CAKeyframeAnimation(keyPath: "transform.translation.y")
+        motion.values = [CGFloat.zero, travelHeight * dip.offset, travelHeight * rise.offset]
+        motion.duration = SplashTransition.duration
+        motion.keyTimes = [0, NSNumber(value: dip.duration / motion.duration), 1]
+        let ease = CAMediaTimingFunction(controlPoints: 1.0 / 3, 0, 2.0 / 3, 1)
+        motion.timingFunctions = [ease, ease]
+        motion.fillMode = .forwards
+        motion.isRemovedOnCompletion = false
+        view.layer.add(motion, forKey: "splashTravel")
+        return view
+    }
+
+    func updateUIView(_ uiView: UIImageView, context: Context) {}
+}
 
 private final class PlayerContainerView: UIView {
     override static var layerClass: AnyClass { AVPlayerLayer.self }
@@ -162,6 +179,14 @@ private struct SplashVideoPlayerView: UIViewRepresentable {
     }
 }
 #else
+private struct SplashWordmark: View {
+    let dark: Bool
+    let travelHeight: CGFloat
+    var body: some View {
+        Image(dark ? "wordmark_dark" : "wordmark_light").resizable().scaledToFit()
+    }
+}
+
 private struct SplashVideoPlayerView: View {
     let url: URL
     let onEnded: @MainActor () -> Void
