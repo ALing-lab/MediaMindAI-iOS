@@ -1121,14 +1121,31 @@ public final class PlanAndTaskStore {
     }
 
     func removePendingPreview(expected: ScrapePlan) throws {
-        guard pendingPlan(id: expected.id) == expected,
-              let index = plans.firstIndex(where: { $0.id == expected.id && $0.accountId == expected.accountId }),
-              !TaskQueue.shared.items.contains(where: { $0.planId == expected.id }) else {
+        guard pendingPlan(id: expected.id) == expected else {
+            throw DriveError.invalidInput("预览已变化，请核对后再移出")
+        }
+        try cancelPreviews(ids: [expected.id])
+    }
+
+    /// 先核对确认框中的整组快照。任何新增、替换、编辑或提交都不能造成部分移出。
+    func removeAccountPreviews(expected: [ScrapePlan]) throws {
+        guard let first = expected.first else { throw DriveError.invalidInput("没有待移出的预览") }
+        let current = pendingPlans(accountId: first.accountId).filter { $0.provider == first.provider }
+        let ids = Set(expected.map(\.id))
+        guard ids.count == expected.count, current.sorted(by: { $0.id < $1.id }) == expected.sorted(by: { $0.id < $1.id }) else {
+            throw DriveError.invalidInput("预览已变化，请核对后再移出")
+        }
+        try cancelPreviews(ids: ids)
+    }
+
+    private func cancelPreviews(ids: Set<String>) throws {
+        let indices = plans.indices.filter { ids.contains(plans[$0].id) }
+        guard indices.count == ids.count, !TaskQueue.shared.items.contains(where: { ids.contains($0.planId) }) else {
             throw DriveError.invalidInput("预览已变化或已有排队操作，请核对后再移出")
         }
         try verifyArchive(plans, at: plansFile)
         var next = plans
-        next[index].reviewDisposition = "cancelled"
+        for index in indices { next[index].reviewDisposition = "cancelled" }
         try JSONEncoder().encode(next).write(to: plansFile, options: .atomic)
         plans = next
     }

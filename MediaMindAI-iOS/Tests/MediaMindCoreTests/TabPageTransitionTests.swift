@@ -367,7 +367,7 @@ final class TabPageTransitionTests: XCTestCase {
             return try XCTUnwrap(bar(in: view, title: title), "缺少原生导航栏 \(title)")
         }
 
-        let homeBar = try await visibleBar(in: app.view, title: "文件来源")
+        let homeBar = try await visibleBar(in: app.view, title: "媒体库")
         XCTAssertFalse(homeBar.topItem?.rightBarButtonItems?.isEmpty ?? true, "缺少扫描入口")
         XCTAssertFalse(homeBar.topItem?.rightBarButtonItems?.contains { $0.title == "帮助" } == true)
         let host = try XCTUnwrap(container(in: app))
@@ -384,7 +384,7 @@ final class TabPageTransitionTests: XCTestCase {
             state.directories = Array(path.prefix(depth))
             host.update(state, reduceMotion: true)
             let current = try XCTUnwrap(host.children.last?.view)
-            let title = ["文件来源", account.label, favorite.folderName][depth]
+            let title = ["媒体库", account.label, favorite.folderName][depth]
             let nav = try await visibleBar(in: current, title: title)
             XCTAssertEqual(host.children.count, depth + 1)
             XCTAssertTrue(home === host.children.first)

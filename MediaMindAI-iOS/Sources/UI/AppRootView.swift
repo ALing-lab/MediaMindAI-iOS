@@ -15,7 +15,7 @@ public enum MainTab: String, CaseIterable, Identifiable {
     }
     var homeTitle: String {
         switch self {
-        case .cloud: return "文件来源"
+        case .cloud: return "媒体库"
         case .preview: return "预览"
         case .tasks: return "任务中心"
         case .settings: return "设置"
@@ -37,6 +37,8 @@ enum MainRoute: Hashable {
     case settings(SettingsRoute)
     indirect case task(TaskDetailRoute)
     case preview(String, workID: String? = nil)
+    case previewAccount(provider: String, accountID: String)
+    case previewAccountWork(PreviewAccountWork)
 }
 
 public struct AppRootView: View {
@@ -111,13 +113,6 @@ public struct AppRootView: View {
     private var showingPreview: Bool {
         if case .preview = path.first { return true }
         return false
-    }
-
-    private func showTaskCenter() {
-        directories.removeAll()
-        path.removeAll()
-        selectedTab = .tasks
-        taskFilter = .active
     }
 
     private func showPreview() {
@@ -206,20 +201,16 @@ public struct AppRootView: View {
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 if tab == .cloud || (tab == .preview && scanManager.isScanning) {
-                    ToolbarItem(placement: tab == .cloud ? .topBarTrailing : .topBarLeading) {
+                    ToolbarItem(placement: .topBarTrailing) {
                         Button {
                             scanManager.showProgress(in: windowToken)
                         } label: {
-                            if tab == .cloud {
-                                Image(systemName: "viewfinder")
-                                    .font(.system(size: 22, weight: .medium))
-                                    .overlay {
-                                        Image(systemName: scanManager.isScanning ? "folder.fill" : "folder")
-                                            .font(.system(size: 11, weight: .semibold))
-                                    }
-                            } else {
-                                Text("扫描进度")
-                            }
+                            Image(systemName: "viewfinder")
+                                .font(.system(size: 22, weight: .medium))
+                                .overlay {
+                                    Image(systemName: scanManager.isScanning ? "folder.fill" : "folder")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
                         }
                         .foregroundStyle(MMTheme.accent)
                         .accessibilityLabel("扫描进度")
@@ -274,8 +265,7 @@ public struct AppRootView: View {
     private func tabContent(_ tab: MainTab) -> some View {
         switch tab {
         case .cloud: CloudTabView(openDirectory: openDirectory)
-        case .preview: PreviewWorkspaceView(open: openFromHome,
-            onSubmission: { taskFilter = .active }, showTaskCenter: showTaskCenter, accountFilter: $previewFilter)
+        case .preview: PreviewWorkspaceView(open: openFromHome, accountFilter: $previewFilter)
         case .tasks: TasksTabView(selectedTab: $taskFilter, display: runningDisplay, open: openFromHome)
         case .settings: SettingsTabView { openFromHome(.settings($0)) }
         }
@@ -303,10 +293,101 @@ public struct AppRootView: View {
             }
         case .task(let detail):
             CompletedTaskDetailScreen(run: detail.run)
+        case .previewAccount(let provider, let accountID):
+            PreviewAccountResults(provider: provider, accountID: accountID) { work in
+                guard path.last == route else { return }
+                path.append(.previewAccountWork(work))
+            }
+        case .previewAccountWork(let work):
+            let back: () -> Void = {
+                guard path.last == route else { return }
+                path.removeLast()
+            }
+            PreviewTabView(work: work, onReturn: back) { taskFilter = .active }
+                .accessibilityAction(.escape, back)
         case .preview(let planID, let workID):
             PreviewTabView(planId: planID, initialWorkID: workID, onReturn: returnHome) {
                 taskFilter = .active
             }
         }
+    }
+}
+
+/// 仅合并浏览范围，执行仍使用原计划的选择、规则和账号绑定。
+struct PreviewAccountWork: Hashable {
+    let provider: String
+    let accountID: String
+    let id: PreviewWorkspaceScope.Work.ID
+    let manual: Bool
+
+    func matches(_ plan: ScrapePlan) -> Bool {
+        plan.provider == provider && plan.accountId == accountID && plan.id == id.plan
+            && plan.groups.contains { $0.id == id.group }
+    }
+}
+
+private struct PreviewAccountResults: View {
+    let provider: String
+    let accountID: String
+    let open: (PreviewAccountWork) -> Void
+    @State private var store = PlanAndTaskStore.shared
+    @State private var changed = false
+
+    var body: some View {
+        let plans = store.pendingPlans(accountId: accountID).filter { $0.provider == provider }
+            .sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+        let works = PreviewWorkspaceScope.works(in: plans)
+        List {
+            if works.isEmpty {
+                ContentUnavailableView("暂无待执行内容", systemImage: "film")
+            } else {
+                Section {
+                    ForEach(works) { work in
+                        resultRow(work)
+                    }
+                } header: {
+                    Text("点作品打开对应的整理计划。勾选、批量调整和执行仅限该计划。")
+                }
+            }
+        }
+        .softTopScrollEdge()
+        .navigationTitle("识别结果")
+        .alert("预览已变化，请核对后再试", isPresented: $changed) {
+            Button("好", role: .cancel) {}
+        }
+    }
+
+    private func resultRow(_ work: PreviewWorkspaceScope.Work) -> some View {
+        let group = work.group
+        let title = group.title.isEmpty ? group.folderName : group.title
+        return Button {
+            let target = PreviewAccountWork(provider: provider, accountID: accountID, id: work.id,
+                                            manual: group.needsManualMatchReview)
+            guard let plan = store.pendingPlan(id: work.id.plan), target.matches(plan),
+                  plan.groups.contains(group) else { changed = true; return }
+            AppHaptics.navigationRowOpened()
+            open(target)
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(group.year.isEmpty ? title : "\(title) (\(group.year))").font(.headline)
+                    if !work.path.isEmpty {
+                        Text(work.path).font(.caption).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                    if group.needsManualMatchReview {
+                        Text("待手动识别").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.forward")
+                    .font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("打开对应的整理计划，核对并勾选作品")
     }
 }

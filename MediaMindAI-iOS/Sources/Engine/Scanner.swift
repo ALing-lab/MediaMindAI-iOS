@@ -549,7 +549,7 @@ public enum Scanner {
 
         let conflicts = ConflictDetector.detect(in: plan.actions)
         for c in conflicts {
-            plan.flags.append("⚠️ 命名冲突：目标文件「\(c.targetName)」存在 \(c.actionIds.count) 处重复，请在预览页检查勾选")
+            plan.flags.append("⚠️ 命名冲突：目标文件「\(c.targetName)」存在 \(c.actionIds.count) 处重复，请在「识别结果」检查勾选")
         }
 
         // 原子持久化至独立 PlanStore

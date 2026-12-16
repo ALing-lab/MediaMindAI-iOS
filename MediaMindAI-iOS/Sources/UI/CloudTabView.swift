@@ -386,7 +386,7 @@ extension CloudFolderRoute {
     @MainActor
     func screen(navigate: @escaping Navigate) -> AnyView {
         let parents = parentNames
-        let home = session.request.archiveSelection == nil ? "云盘主页" : "整理策略"
+        let home = session.request.archiveSelection == nil ? MainTab.cloud.homeTitle : "整理策略"
         return AnyView(NavigationStack {
             page(close: { navigate(self, []) }, navigate: { navigate(self, $0) })
                 .toolbar {
@@ -434,7 +434,7 @@ private struct CloudHomeButton: UIViewRepresentable {
         button.setImage(UIImage(systemName: "chevron.backward",
                                 withConfiguration: UIImage.SymbolConfiguration(weight: .semibold)), for: .normal)
         button.tintColor = .label
-        button.accessibilityLabel = "返回云盘主页"
+        button.accessibilityLabel = "返回" + MainTab.cloud.homeTitle
         button.isExclusiveTouch = true
         button.addAction(UIAction { [weak button] _ in button?.go?(nil) }, for: .primaryActionTriggered)
         button.addGestureRecognizer(UILongPressGestureRecognizer(target: button, action: #selector(BackButton.hold(_:))))
@@ -654,7 +654,7 @@ struct CloudTabView: View {
     @State private var favorites: [FavoriteCloudFolder] = CloudFavoritesStore.load()
     @State private var showAddAccount = false
     @State private var reloginTarget: DriveAccount? = nil
-    @State private var deleteTarget: DriveAccount? = nil
+    @State private var deleteTarget: (account: DriveAccount, binding: String)?
     @State private var renameTarget: DriveAccount? = nil
     @State private var renameDraft: String = "" 
     @State private var pingStatusByAccount: [String: String] = [:]
@@ -703,23 +703,22 @@ struct CloudTabView: View {
                 }
             }
         }
-        .confirmationDialog(
-            "确认删除「\(deleteTarget?.label ?? "")」？",
+        .alert(
+            "确认删除「\(deleteTarget?.account.label ?? "")」？",
             isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }),
-            titleVisibility: .visible
-        ) {
+            presenting: deleteTarget
+        ) { target in
             Button("删除账号", role: .destructive) {
-                if let acct = deleteTarget {
-                    pingingAccounts.remove(acct.id)
-                    store.remove(id: acct.id)
-                    favorites.removeAll { $0.accountId == acct.id }
-                    CloudFavoritesStore.save(favorites)
-                    pingStatusByAccount.removeValue(forKey: acct.id)
-                }
-                deleteTarget = nil
+                let acct = target.account
+                guard store.get(id: acct.id) == acct, store.approvalBinding(for: acct.id) == target.binding else { return }
+                pingingAccounts.remove(acct.id)
+                store.remove(id: acct.id)
+                favorites.removeAll { $0.accountId == acct.id }
+                CloudFavoritesStore.save(favorites)
+                pingStatusByAccount.removeValue(forKey: acct.id)
             }
-            Button("取消", role: .cancel) { deleteTarget = nil }
-        } message: {
+            Button("取消", role: .cancel) {}
+        } message: { _ in
             Text("从本机移除账号、登录凭据和该账号的收藏，不会删除云盘中的文件。")
         }
         .alert(
@@ -854,7 +853,10 @@ struct CloudTabView: View {
                 pingingAccounts.remove(account.id)
                 reloginTarget = account
             },
-            CloudAccountAction("删除账号", "trash", destructive: true) { deleteTarget = account }
+            CloudAccountAction("删除账号", "trash", destructive: true) {
+                guard deleteTarget == nil, store.get(id: account.id) == account else { return }
+                deleteTarget = (account, store.approvalBinding(for: account.id))
+            }
         ]
         if AppSettings.shared.hapticsEnabled {
             CloudAccountMenuButton(actions: actions)
@@ -2351,7 +2353,7 @@ struct ScanProgressScreen: View {
                     Button { scan.hideProgress(in: window) } label: {
                         Image(systemName: "chevron.backward").fontWeight(.semibold)
                     }
-                    .accessibilityLabel(visible.isEmpty ? "返回云盘主页" : backLabel)
+                    .accessibilityLabel(backLabel)
                 }
                 if visible.count == 1, let session = visible.first, !session.isComplete {
                     ToolbarItem(placement: .topBarTrailing) {
