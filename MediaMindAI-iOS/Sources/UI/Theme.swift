@@ -1797,6 +1797,44 @@ struct TapOnlyStyle: PrimitiveButtonStyle {
     }
 }
 
+/// 圆圈保持原来的大小和配色，复用目录勾选的填充和勾形动画。
+struct SelectionCircleMark: View {
+    let selected: Bool
+    var showsOutline = true
+    @Environment(\.colorScheme) private var colorScheme
+    @ReduceDecorativeMotion private var reduceMotion
+
+    var body: some View {
+        Image(systemName: "circle")
+            .foregroundStyle(showsOutline ? Color.secondary : .clear)
+            .accessibilityRepresentation {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .accessibilityHidden(!selected && !showsOutline)
+            }
+            .overlay {
+                Image(systemName: "circle.fill")
+                    .foregroundStyle(MMTheme.accent)
+                    .opacity(selected ? 1 : 0)
+                    .accessibilityHidden(true)
+            }
+            .overlay {
+                Image(systemName: "checkmark").fontWeight(.bold).scaleEffect(0.65)
+                    .foregroundStyle(colorScheme == .dark ? Color.black : .white)
+                    .scaleEffect(selected || reduceMotion ? 1 : 0.62)
+                    .opacity(selected ? 1 : 0)
+                    .accessibilityHidden(true)
+            }
+            .animation(reduceMotion ? nil : .smooth(duration: 0.18), value: selected)
+            .transaction {
+                if reduceMotion {
+                    $0.animation = nil
+                    $0.disablesAnimations = true
+                }
+            }
+    }
+
+}
+
 /// 预览和失败重试共用轻点判定，选择范围由各自的业务规则决定。
 struct SelectionButton: View {
     let selected: Bool
@@ -1809,11 +1847,16 @@ struct SelectionButton: View {
             AppHaptics.selectionChanged()
             action()
         } label: {
-            let shape = square ? "square" : "circle"
-            Image(systemName: selected ? "checkmark.\(shape).fill" : shape)
-                .font(.title3)
-                .foregroundStyle(selected ? MMTheme.accent : .secondary)
-                .frame(width: 44, height: 44)
+            Group {
+                if square {
+                    Image(systemName: selected ? "checkmark.square.fill" : "square")
+                        .foregroundStyle(selected ? MMTheme.accent : .secondary)
+                } else {
+                    SelectionCircleMark(selected: selected)
+                }
+            }
+            .font(.title3)
+            .frame(width: 44, height: 44)
         }
         .buttonStyle(TapOnlyStyle())
         .accessibilityLabel((selected ? "取消勾选 " : "勾选 ") + name)

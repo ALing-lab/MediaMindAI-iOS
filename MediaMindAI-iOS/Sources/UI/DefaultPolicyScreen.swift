@@ -491,8 +491,7 @@ public struct DefaultPolicyScreen: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(isSelected ? MMTheme.accent : .secondary)
+                        SelectionCircleMark(selected: isSelected)
                     }
                     .padding(.vertical, 2)
                 }
@@ -872,8 +871,7 @@ public struct NfoFieldsSheet: View {
             isOn.wrappedValue.toggle()
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: isOn.wrappedValue ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(isOn.wrappedValue ? MMTheme.accent : .secondary)
+                SelectionCircleMark(selected: isOn.wrappedValue)
                 Text(label)
                     .font(.subheadline)
                     .foregroundStyle(.primary)
