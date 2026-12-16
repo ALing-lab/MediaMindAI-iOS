@@ -245,17 +245,19 @@ enum PreviewWorkspaceScope {
     /// 仅供预览展示，不改写作品识别、归档名称或执行计划。
     struct CardHeading {
         let title: String
-        let notePrefix: String
-        let quantity: String?
+        let detail: String
+        let amount: (count: Int, unit: String)?
         let poster: String?
 
+        var notePrefix: String { amount != nil && !detail.isEmpty ? detail + " · " : detail }
+        var quantity: String? { amount.map { "\($0.count) \($0.unit)" } }
         var note: String { notePrefix + (quantity ?? "") }
 
         init(title: String, year: String, poster: String?, kind: String,
              info: CardInfo?, metadata: CardMetadata?) {
             var name = title
             var detail = year
-            var quantity: String?
+            var amount: (count: Int, unit: String)?
             let count = info?.count ?? 0
             if kind == "collection" {
                 // 跨目录合并的合集会保留首部电影的年份，不能把它作为整个系列的上映年。
@@ -263,16 +265,14 @@ enum PreviewWorkspaceScope {
                 if count == 1 {
                     if let movie = metadata, !movie.name.isEmpty { name = movie.name }
                     detail = metadata?.year ?? ""
-                } else if count > 1 {
-                    detail = "系列 · "
-                    quantity = "\(count) 部"
                 } else {
                     detail = "系列"
+                    if count > 1 { amount = (count, "部") }
                 }
             } else if kind == "tv" {
                 if count > 1 {
                     detail = ""
-                    quantity = "\(count) 季"
+                    amount = (count, "季")
                 } else if case let .season(_, number) = info?.lookup {
                     let season = metadata?.name ?? (number > 1 ? "第\(number)季" : "")
                     if !season.isEmpty && !name.hasSuffix(season) {
@@ -283,8 +283,8 @@ enum PreviewWorkspaceScope {
                 }
             }
             self.title = name
-            self.notePrefix = detail
-            self.quantity = quantity
+            self.detail = detail
+            self.amount = amount
             self.poster = metadata?.poster.flatMap { $0.isEmpty ? nil : $0 } ?? poster
         }
 

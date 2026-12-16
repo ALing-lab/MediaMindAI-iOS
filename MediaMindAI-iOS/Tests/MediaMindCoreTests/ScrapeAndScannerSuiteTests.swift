@@ -3972,6 +3972,9 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             let label = PreviewWorkspaceScope.CardHeading(title: title, year: "2021", poster: nil,
                 kind: "collection", info: info, metadata: nil)
             XCTAssertEqual(label.title, "长津湖")
+            XCTAssertEqual(label.detail, "系列")
+            XCTAssertEqual(label.amount?.count, 2)
+            XCTAssertEqual(label.amount?.unit, "部")
             XCTAssertEqual(label.note, "系列 · 2 部")
             XCTAssertEqual(label.notePrefix, "系列 · ")
             XCTAssertEqual(label.quantity, "2 部")
@@ -3992,6 +3995,8 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             let info = count.map { PreviewWorkspaceScope.CardInfo(status: "已识别", count: $0, multipleVersions: true) }
             let label = PreviewWorkspaceScope.CardHeading(title: "作品", year: "2026", poster: nil,
                 kind: kind, info: info, metadata: nil)
+            XCTAssertEqual(label.detail, prefix)
+            XCTAssertEqual(label.amount?.count, quantity == nil ? nil : count)
             XCTAssertEqual(label.notePrefix, prefix)
             XCTAssertEqual(label.quantity, quantity)
             XCTAssertEqual(label.note, prefix + (quantity ?? ""))

@@ -307,12 +307,7 @@ private struct PreviewCards<Content: View>: View {
 }
 
 private struct MultiVersionIcon: View {
-    @ScaledMetric private var size: CGFloat
-
-    init(inList: Bool = false) {
-        // 图案占画布 78/96，列表用 27.1 pt 画布匹配标题默认的 22 pt。
-        _size = ScaledMetric(wrappedValue: inList ? 27.1 : 17, relativeTo: inList ? .title2 : .subheadline)
-    }
+    @ScaledMetric(relativeTo: .subheadline) private var size: CGFloat = 17
 
     var body: some View {
         Image("MultiVersion")
@@ -335,6 +330,7 @@ private struct PreviewWorkCard: View {
     var info: PreviewWorkspaceScope.CardInfo?
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .body) private var listScale: CGFloat = 1
     @State private var loaded: (key: PreviewWorkspaceScope.CardLookup, value: PreviewWorkspaceScope.CardMetadata)?
 
     var body: some View {
@@ -370,28 +366,8 @@ private struct PreviewWorkCard: View {
                 HStack(spacing: 12) {
                     cover(heading.poster).frame(width: 56)
                     VStack(alignment: .leading, spacing: 4) {
-                        // 辅助字号下，年份和多版本图标可能挤掉整个片名，改为纵排。
-                        let headingLayout = accessible
-                            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
-                            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 5))
-                        headingLayout {
-                            Text(heading.title)
-                                .font(.title2.weight(.semibold))
-                                .lineLimit(accessible ? nil : 1)
-                                .truncationMode(.tail)
-                            if !heading.note.isEmpty {
-                                headingNote(heading)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(accessible ? nil : 1)
-                                    .fixedSize(horizontal: !accessible, vertical: true)
-                            }
-                            if versions {
-                                MultiVersionIcon(inList: true)
-                                    .fixedSize()
-                                    .alignmentGuide(.firstTextBaseline) { $0.height * 0.82 }
-                            }
-                        }
+                        listHeading(heading, versions: versions)
+                            .frame(height: accessible ? nil : 21 * listScale)
                         Group {
                             if !path.isEmpty {
                                 HStack(spacing: 4) {
@@ -399,14 +375,18 @@ private struct PreviewWorkCard: View {
                                     Text(PreviewWorkspaceScope.compactPath(path))
                                         .lineLimit(1)
                                         .truncationMode(.middle)
+                                        .minimumScaleFactor(1)
                                 }
                             }
                             if let files {
-                                Text(files).fixedSize(horizontal: false, vertical: true)
+                                Text(files)
                             }
                             Text(status)
                         }
-                        .font(.footnote)
+                        .font(.system(size: 14 * listScale))
+                        .lineLimit(accessible ? nil : 1)
+                        .minimumScaleFactor(accessible ? 1 : 0.8)
+                        .frame(height: accessible ? nil : 17 * listScale)
                         .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -425,6 +405,47 @@ private struct PreviewWorkCard: View {
             guard let lookup, loaded?.key != lookup, let value = await lookup.load(), !Task.isCancelled else { return }
             loaded = (lookup, value)
         }
+    }
+
+    private func listHeading(_ heading: PreviewWorkspaceScope.CardHeading, versions: Bool) -> some View {
+        let accessible = dynamicTypeSize.isAccessibilitySize
+        let layout = accessible
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(spacing: 6))
+        return layout {
+            Text(heading.title)
+                .font(.system(size: 18 * listScale, weight: .semibold))
+                .lineLimit(accessible ? nil : 1)
+            if !heading.detail.isEmpty {
+                Text(heading.detail)
+                    .font(.system(size: 15 * listScale))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: !accessible, vertical: true)
+            }
+            if let amount = heading.amount {
+                listBadge(Color(red: 0xF5 / 255.0, green: 0x79 / 255.0, blue: 0x0C / 255.0)) {
+                    HStack(spacing: 2 * listScale) {
+                        Text(String(amount.count))
+                            .font(.system(size: 11.5 * listScale, weight: .semibold, design: .rounded))
+                        Text(amount.unit)
+                    }
+                }
+            }
+            if versions {
+                listBadge(Color(red: 0x95 / 255.0, green: 0x55 / 255.0, blue: 0xB2 / 255.0)) { Text("多版本") }
+            }
+        }
+    }
+
+    private func listBadge<Label: View>(_ color: Color, @ViewBuilder label: () -> Label) -> some View {
+        label()
+            .font(.system(size: 10.5 * listScale, weight: .medium))
+            .foregroundStyle(.white)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .frame(width: 39 * listScale, height: 17 * listScale)
+            .background(color, in: Capsule())
+            .fixedSize()
     }
 
     private func headingNote(_ heading: PreviewWorkspaceScope.CardHeading) -> Text {
