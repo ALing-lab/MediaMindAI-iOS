@@ -8,8 +8,8 @@ settings:
   base:
     SWIFT_VERSION: "5.10"
     ALWAYS_SEARCH_USER_PATHS: NO
-    MARKETING_VERSION: "0.5.115"
-    CURRENT_PROJECT_VERSION: "143"
+    MARKETING_VERSION: "0.5.117"
+    CURRENT_PROJECT_VERSION: "145"
 targets:
   MediaMindAI:
     type: application

@@ -19,8 +19,7 @@ struct PreviewWorkspaceView: View {
         let provider: ProviderKind?
         let plans: [ScrapePlan]
         let session: BackgroundScanSession?
-
-        var name: String { "\(provider?.label ?? "云盘") · \(label)" }
+        let name: String
     }
 
     var body: some View {
@@ -92,15 +91,17 @@ struct PreviewWorkspaceView: View {
         let deviceOrder = accounts.accounts.map(PreviewWorkspaceScope.accountKey)
         let keys = Set(plansByAccount.keys).union(scansByAccount.keys)
         let ordered = deviceOrder.filter { keys.contains($0) } + keys.subtracting(deviceOrder).sorted()
+        let byTitle = Dictionary(grouping: accounts.accounts, by: PreviewWorkspaceScope.accountTitle)
         let rows = ordered.map { key in
             let ready = plansByAccount[key] ?? []
             let session = scansByAccount[key]?.first
             let account = accounts.accounts.first { PreviewWorkspaceScope.accountKey($0) == key } ?? session?.account
             let provider = account?.provider ?? ProviderKind.ofOrNull(ready.first?.provider)
-            let sameLabel = accounts.accounts.filter { $0.provider == account?.provider && $0.label == account?.label }.count > 1
-            let name = account.map { $0.label + (sameLabel ? " · \($0.id.suffix(4))" : "") }
-                ?? "已移除账号 · \((ready.first?.accountId ?? "").suffix(4))"
-            return Source(id: key, label: name, provider: provider, plans: ready, session: session)
+            let label = account?.label ?? "已移除账号 · \((ready.first?.accountId ?? "").suffix(4))"
+            let title = account.map(PreviewWorkspaceScope.accountTitle) ?? "\(provider?.label ?? "云盘") · \(label)"
+            let suffix = (byTitle[title]?.count ?? 0) > 1 ? " · \((account?.id ?? key).suffix(4))" : ""
+            return Source(id: key, label: label + suffix, provider: provider, plans: ready, session: session,
+                          name: title + suffix)
         }
         // Stable provider order; accounts of that provider retain device-list order.
         return ProviderKind.allCases.flatMap { kind in rows.filter { $0.provider == kind } }
@@ -169,13 +170,18 @@ struct PreviewWorkspaceView: View {
         } header: {
             VStack(alignment: .leading, spacing: 0) {
                 if !source.plans.isEmpty {
-                    accountHeader(source)
-                    Text(PreviewWorkspaceScope.summary(cards.map(\.primary.group)))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("previewRecognitionSummary")
+                    let counts = PreviewWorkspaceScope.recognitionCounts(cards.lazy.map { $0.primary.group })
+                    accountHeader(source, matched: counts.matched)
+                    if counts.unmatched > 0 {
+                        Text("未识别：\(counts.unmatched)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 } else {
-                    Label(source.name, systemImage: "viewfinder").font(.headline).accessibilityAddTraits(.isHeader)
+                    Label(source.name, systemImage: "viewfinder")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.primary.opacity(0.66))
+                        .accessibilityAddTraits(.isHeader)
                 }
                 if let session = source.session { PreviewScanProgress(session: session) }
             }
@@ -183,23 +189,43 @@ struct PreviewWorkspaceView: View {
         }
     }
 
-    private func accountHeader(_ source: Source) -> some View {
-        HStack(spacing: 8) {
-            Button {
-                AppHaptics.navigationRowOpened()
-                open(.preview(source.id))
-            } label: {
-                HStack(spacing: 5) {
-                    Text(source.name).font(.headline).lineLimit(1).truncationMode(.middle)
-                    Image(systemName: "chevron.forward").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                }
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+    private func accountHeader(_ source: Source, matched: Int) -> some View {
+        let showResults = {
+            AppHaptics.navigationRowOpened()
+            self.open(.preview(source.id))
+        }
+        return HStack(spacing: 0) {
+            Button(action: showResults) {
+                Text(source.name)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.primary.opacity(0.66))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(source.name)
             .accessibilityHint("查看识别结果")
             .accessibilityAddTraits(.isHeader)
+
+            Text("(\(matched))")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .fixedSize()
+                .padding(.horizontal, 6)
+                .accessibilityLabel("已识别 \(matched) 部")
+                .accessibilityIdentifier("previewRecognitionSummary")
+
+            Button(action: showResults) {
+                Image(systemName: "chevron.forward")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHidden(true)
             Spacer(minLength: 0)
 
             Button(role: .destructive) {
@@ -367,6 +393,7 @@ private struct PreviewWorkCard: View {
     var kind = ""
     var info: PreviewWorkspaceScope.CardInfo?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.colorScheme) private var colorScheme
     @ScaledMetric(relativeTo: .body) private var listScale: CGFloat = 1
     @State private var loaded: (key: PreviewWorkspaceScope.CardLookup, value: PreviewWorkspaceScope.CardMetadata)?
 
@@ -415,6 +442,7 @@ private struct PreviewWorkCard: View {
                                         .lineLimit(1)
                                         .truncationMode(.middle)
                                 }
+                                .foregroundStyle(Color.primary.opacity(0.55))
                                 .frame(height: accessible ? nil : 17 * listScale)
                             }
                             if let files {
@@ -423,12 +451,12 @@ private struct PreviewWorkCard: View {
                                     .truncationMode(.tail)
                                     .frame(height: 17 * listScale)
                             }
-                            Text(status)
+                            statusLabel
                                 .lineLimit(accessible ? nil : 1)
                                 .frame(height: accessible ? nil : 17 * listScale)
                         }
-                        .font(.system(size: 14 * listScale))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 13 * listScale))
+                        .foregroundStyle(Color.primary.opacity(0.72))
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -448,6 +476,21 @@ private struct PreviewWorkCard: View {
         }
     }
 
+    @ViewBuilder
+    private var statusLabel: some View {
+        if status == "可整理" {
+            Text(status)
+                .font(.system(size: 11 * listScale, weight: .medium))
+                .foregroundStyle(colorScheme == .dark ? Color(red: 0.50, green: 0.89, blue: 0.64)
+                                                       : Color(red: 0.10, green: 0.44, blue: 0.23))
+                .padding(.horizontal, 5 * listScale)
+                .padding(.vertical, listScale)
+                .background(MMTheme.greenOk.opacity(colorScheme == .dark ? 0.16 : 0.09), in: Capsule())
+        } else {
+            Text(status)
+        }
+    }
+
     private func listHeading(_ heading: PreviewWorkspaceScope.CardHeading, versions: Bool) -> some View {
         let accessible = dynamicTypeSize.isAccessibilitySize
         let layout = accessible
@@ -455,12 +498,12 @@ private struct PreviewWorkCard: View {
             : AnyLayout(HStackLayout(spacing: 6))
         return layout {
             Text(heading.title)
-                .font(.system(size: 18 * listScale, weight: .semibold))
+                .font(.system(size: 17 * listScale, weight: .semibold))
                 .lineLimit(accessible ? nil : 1)
             if !heading.detail.isEmpty {
                 Text(heading.detail)
                     .font(.system(size: 15 * listScale))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.primary.opacity(0.60))
                     .fixedSize(horizontal: !accessible, vertical: true)
             }
             if let amount = heading.amount {

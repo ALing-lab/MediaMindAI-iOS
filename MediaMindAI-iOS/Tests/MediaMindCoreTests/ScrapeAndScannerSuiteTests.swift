@@ -3731,16 +3731,40 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertEqual(reloaded.plans.first { $0.id == "second" }?.groups[0].title, "刚刚更正的作品")
     }
 
+    func testPreviewAccountTitlePreservesCustomAndWebDAVNames() {
+        var account = DriveAccount(provider: .p123, label: "123 · 9421")
+        XCTAssertEqual(PreviewWorkspaceScope.accountTitle(account), "123云盘 · 9421")
+        account.extra["customLabel"] = "1"
+        XCTAssertEqual(PreviewWorkspaceScope.accountTitle(account), "123云盘 · 123 · 9421")
+        let duck = DriveAccount(provider: .guangya, label: "光鸭 · VMnd")
+        XCTAssertEqual(PreviewWorkspaceScope.accountTitle(duck), "光鸭云盘 · VMnd")
+        let server = DriveAccount(provider: .webdav, label: "家庭 · 影音")
+        XCTAssertEqual(PreviewWorkspaceScope.accountTitle(server), "WebDAV · 家庭 · 影音")
+    }
+
+    func testPreviewFileSummaryUsesDecimalPoint() {
+        let files = PreviewWorkspaceScope.ScannedFiles(count: 36, bytes: 183_200_000_000)
+        XCTAssertTrue(files.summary.hasPrefix("已扫描 36 个文件 · 183.2"))
+        XCTAssertTrue(files.summary.hasSuffix("GB"))
+        XCTAssertEqual(PreviewWorkspaceScope.ScannedFiles(count: 1, bytes: nil).summary, "已扫描 1 个文件")
+    }
+
     func testPreviewSummarySeparatesUnmatchedFromReview() {
         let movie = sharedDirectoryPlan().groups[0]
         var review = movie
         review.confirmRequired = true
         var unknown = movie
         unknown.kind = "unmatched"
+        let mixed = [movie, review, movie, movie, movie, unknown, unknown]
+        let counts = PreviewWorkspaceScope.recognitionCounts(mixed)
+        XCTAssertEqual(counts.matched, 5)
+        XCTAssertEqual(counts.unmatched, 2)
+        XCTAssertEqual(PreviewWorkspaceScope.recognitionCounts([unknown]).matched, 0)
+        XCTAssertEqual(PreviewWorkspaceScope.recognitionCounts([movie, review]).unmatched, 0)
         XCTAssertEqual(PreviewWorkspaceScope.summary([]), "已识别：0")
         XCTAssertEqual(PreviewWorkspaceScope.summary([movie, review]), "已识别：2")
         XCTAssertEqual(PreviewWorkspaceScope.summary([unknown]), "已识别：0  未识别：1")
-        XCTAssertEqual(PreviewWorkspaceScope.summary([movie, review, movie, movie, movie, unknown, unknown]), "已识别：5  未识别：2")
+        XCTAssertEqual(PreviewWorkspaceScope.summary(mixed), "已识别：5  未识别：2")
     }
 
     func testPreviewFilterKeepsAccountsDistinctAcrossProviders() {
@@ -4133,6 +4157,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let b = sourceDraft("b", name: "Other.2160p.HDR.mkv")
         let cards = PreviewWorkspaceScope.cards(in: [a, b])
         XCTAssertEqual(cards.count, 1)
+        XCTAssertEqual(PreviewWorkspaceScope.recognitionCounts(cards.lazy.map { $0.primary.group }).matched, 1)
         XCTAssertEqual(cards.first?.sources.map(\.path), ["/a", "/b"])
         XCTAssertEqual(PreviewWorkspaceScope.Results([a, b]).selected.count, 2)
         let info = try await mergedCardInfo([a, b])

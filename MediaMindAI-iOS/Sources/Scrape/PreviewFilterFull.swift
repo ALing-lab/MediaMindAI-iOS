@@ -25,6 +25,16 @@ enum PreviewWorkspaceScope {
         accountKey(provider: account.provider.rawValue, accountID: account.id)
     }
 
+    /// 登录时自动添加的短名已包含在云盘名称里。用户自定义的名称原样保留。
+    static func accountTitle(_ account: DriveAccount) -> String {
+        let provider = account.provider.label
+        let prefix = String(provider.dropLast("云盘".count)) + " · "
+        if account.extra["customLabel"] != "1", provider.hasSuffix("云盘"), account.label.hasPrefix(prefix) {
+            return provider + " · " + String(account.label.dropFirst(prefix.count))
+        }
+        return provider + " · " + account.label
+    }
+
     /// 同一账号的扫描草稿共用一页，来源 ID 只用于定位原始文件和策略。
     struct Work: Identifiable, Hashable, Sendable {
         struct ID: Hashable {
@@ -137,10 +147,15 @@ enum PreviewWorkspaceScope {
     }
 
     // 与扫描完成提示使用相同口径。已命中但需要确认的作品仍显示「待确认」。
-    static func summary(_ groups: [PlanGroup]) -> String {
+    static func recognitionCounts(_ groups: some Collection<PlanGroup>) -> (matched: Int, unmatched: Int) {
         let unmatched = groups.reduce(0) { $0 + ($1.kind == "unmatched" ? 1 : 0) }
-        let matched = "已识别：\(groups.count - unmatched)"
-        return unmatched == 0 ? matched : matched + "  未识别：\(unmatched)"
+        return (groups.count - unmatched, unmatched)
+    }
+
+    static func summary(_ groups: [PlanGroup]) -> String {
+        let counts = recognitionCounts(groups)
+        let matched = "已识别：\(counts.matched)"
+        return counts.unmatched == 0 ? matched : matched + "  未识别：\(counts.unmatched)"
     }
 
     /// 列表路径显示最后两级，完整路径仍供旁白和详情使用。
@@ -156,7 +171,7 @@ enum PreviewWorkspaceScope {
         var bytes: Int64? = 0
 
         var sizeLabel: String? {
-            bytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .decimal) }
+            bytes.map { $0.formatted(.byteCount(style: .decimal).locale(Locale(identifier: "en_US_POSIX"))) }
         }
 
         var summary: String {
