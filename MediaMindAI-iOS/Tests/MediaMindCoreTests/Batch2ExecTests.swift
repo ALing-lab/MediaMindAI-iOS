@@ -372,6 +372,14 @@ final class Batch2ExecTests: XCTestCase {
         var verificationReads: Int { lock.withLock { readsAfterFault } }
         func node(_ id: String) -> Node? { lock.withLock { nodes[id] } }
 
+        // Model a remote effect becoming visible after the response was lost, without counting a new write.
+        func revealLandedRename(_ id: String, name: String) {
+            lock.withLock {
+                nodes.removeValue(forKey: "foreign-" + id)
+                if var node = nodes[id] { node.name = name; nodes[id] = node }
+            }
+        }
+
         func list(folderId: String) async throws -> [CloudEntry] {
             let shouldHold = lock.withLock {
                 guard faultHasOccurred else { return false }
@@ -516,6 +524,142 @@ final class Batch2ExecTests: XCTestCase {
         ExecutionEngine.shared.resume()
     }
 
+    private func executionSessionPlan(drive: RecoveryDrive, count: Int, sharedDirectory: Bool = false) -> ScrapePlan {
+        var plan = recoveryPlan(drive: drive, count: count)
+        plan.reviewDisposition = "pending"
+        plan.actions = (1...count).map { i in
+            PlanAction(id: "work-\(i)", op: sharedDirectory ? "move" : "rename", groupId: "group-\(i)",
+                fileId: "file-\(i)", parentId: "source", oldName: "old-\(i).mkv",
+                newName: sharedDirectory ? "old-\(i).mkv" : "new-\(i).mkv", destParentId: nil,
+                destRef: sharedDirectory ? "category" : nil, kind: "file", mediaKind: "movie", tmdbId: i,
+                season: nil, episode: nil, artworkUrl: nil, selected: true, done: false, error: nil, note: nil)
+        }
+        plan.groups = plan.actions.map { action in
+            PlanGroup(id: action.groupId, kind: "movie", tmdbId: action.tmdbId, title: action.oldName, year: "2025",
+                posterPath: nil, folderId: nil, folderName: "Source", folderNewName: nil, rating: nil,
+                confidence: nil, note: nil, warn: nil, actionIds: [action.id])
+        }
+        if sharedDirectory {
+            plan.actions.insert(PlanAction(id: "category", op: "mkdir", groupId: "", fileId: nil, parentId: "source",
+                oldName: "", newName: "Movies", destParentId: "source", destRef: nil,
+                kind: "folder", mediaKind: nil, tmdbId: nil, season: nil, episode: nil, artworkUrl: nil,
+                selected: false, done: false, error: nil, note: nil), at: 0)
+        }
+        return plan
+    }
+
+    @MainActor
+    func testExecutionSessionAppendsScopedPreviewAndRunsIndependentAccounts() async throws {
+        let engine = ExecutionEngine.shared, store = PlanAndTaskStore.shared
+        let gate = RecoveryGate(), otherGate = RecoveryGate()
+        let a = RecoveryDrive(count: 3, heldRenameFile: "file-1", renameGate: gate)
+        let b = RecoveryDrive(count: 1, heldRenameFile: "file-1", renameGate: otherGate)
+        let plan = executionSessionPlan(drive: a, count: 3)
+        let other = executionSessionPlan(drive: b, count: 1)
+        let previousResolver = engine.driveResolver
+        engine.driveResolver = { id in id == a.accountId ? a : (id == b.accountId ? b : nil) }
+        store.savePlan(plan); store.savePlan(other)
+        defer {
+            Task { await gate.release(); await otherGate.release() }
+            cleanRecoveryPlan(plan); cleanRecoveryPlan(other)
+            engine.driveResolver = previousResolver
+        }
+        XCTAssertTrue(engine.enqueueOrStart(plan: try XCTUnwrap(store.pendingPlan(id: plan.id)), drive: a, actionIds: ["work-1"]))
+        let first = engine.activeSessionId
+        XCTAssertNotNil(first)
+        var preview = try XCTUnwrap(store.pendingPlan(id: plan.id))
+        XCTAssertEqual(preview.groups.map(\.id), ["group-2", "group-3"])
+        XCTAssertTrue(engine.enqueueOrStart(plan: preview, drive: a, actionIds: ["work-2"]))
+        XCTAssertFalse(engine.enqueueOrStart(plan: preview, drive: a, actionIds: ["work-2"]), "stale submission cannot duplicate a reservation")
+        preview = try XCTUnwrap(store.pendingPlan(id: plan.id))
+        XCTAssertEqual(preview.groups.map(\.id), ["group-3"])
+        let queue = try XCTUnwrap(TaskQueue.shared.items.first { $0.planId == plan.id })
+        XCTAssertEqual(queue.executionSessionId, first)
+        XCTAssertEqual(queue.actionIds, ["work-2"])
+        XCTAssertTrue(engine.enqueueOrStart(plan: try XCTUnwrap(store.pendingPlan(id: other.id)), drive: b, actionIds: ["work-1"]))
+        XCTAssertEqual(Set(engine.currentRuns.map(\.accountId)), [a.accountId, b.accountId])
+        let trulyParallel = await waitForRecoveryState {
+            let aReady = await gate.isEntered, bReady = await otherGate.isEntered
+            return aReady && bReady
+        }
+        XCTAssertTrue(trulyParallel, "both accounts reach their respective requests before either gate opens")
+        var revised = preview
+        revised.actions[try XCTUnwrap(revised.actions.firstIndex { $0.id == "work-3" })].newName = "edited.mkv"
+        try store.saveEditedPlan(revised, original: preview)
+        await gate.release(); await otherGate.release()
+        let firstFinished = await waitForRecoveryState { !engine.isRunning && engine.activeSessionId == nil }
+        XCTAssertTrue(firstFinished, engine.blockingQueueMessage ?? "")
+        let runGroup = store.tasks.filter { $0.executionSessionId == first && ($0.planId == plan.id || $0.planId == other.id) }
+        XCTAssertEqual(runGroup.count, 3)
+        XCTAssertEqual(TaskRunHistory.sessionRepresentatives(in: runGroup).count, 1)
+        XCTAssertTrue(runGroup.allSatisfy(\.isSuccessful))
+        XCTAssertEqual(a.renameCount("file-1"), 1); XCTAssertEqual(a.renameCount("file-2"), 1)
+        XCTAssertEqual(a.renameCount("file-3"), 0); XCTAssertEqual(b.renameCount("file-1"), 1)
+        XCTAssertEqual(engine.resultSessionId, first)
+        let next = try XCTUnwrap(store.pendingPlan(id: plan.id))
+        XCTAssertEqual(next.actions.first(where: { $0.id == "work-3" })?.newName, "edited.mkv")
+        XCTAssertTrue(engine.enqueueOrStart(plan: next, drive: a, actionIds: ["work-3"]))
+        let second = engine.activeSessionId
+        XCTAssertNotEqual(second, first)
+        if let first { engine.dismissSessionResult(id: first) }
+        let secondFinished = await waitForRecoveryState { !engine.isRunning && engine.activeSessionId == nil }
+        XCTAssertTrue(secondFinished)
+        XCTAssertEqual(engine.resultSessionId, second, "old UI dismissal must not clear a new result")
+        XCTAssertEqual(a.node("file-3")?.name, "edited.mkv")
+        if let second { engine.dismissSessionResult(id: second) }
+    }
+
+    @MainActor
+    func testQueuedSiblingReusesVerifiedSharedDirectoryWithoutRepeatingMkdir() async throws {
+        let engine = ExecutionEngine.shared, store = PlanAndTaskStore.shared
+        let drive = RecoveryDrive(count: 2)
+        let plan = executionSessionPlan(drive: drive, count: 2, sharedDirectory: true)
+        let previousResolver = engine.driveResolver
+        engine.driveResolver = { $0 == drive.accountId ? drive : nil }
+        store.savePlan(plan)
+        defer { cleanRecoveryPlan(plan); engine.driveResolver = previousResolver }
+        XCTAssertTrue(engine.enqueueOrStart(plan: try XCTUnwrap(store.pendingPlan(id: plan.id)), drive: drive, actionIds: ["work-1"]))
+        let session = engine.activeSessionId
+        // Sync admission reserves the second work while the first worker still owns the directory creation.
+        XCTAssertTrue(engine.enqueueOrStart(plan: try XCTUnwrap(store.pendingPlan(id: plan.id)), drive: drive, actionIds: ["work-2"]))
+        let finished = await waitForRecoveryState { !engine.isRunning && engine.activeSessionId == nil }
+        XCTAssertTrue(finished, engine.blockingQueueMessage ?? "")
+        XCTAssertEqual(drive.directoryIds.count, 1)
+        XCTAssertEqual(drive.node("file-1")?.parent, drive.directoryIds.first)
+        XCTAssertEqual(drive.node("file-2")?.parent, drive.directoryIds.first)
+        XCTAssertEqual(drive.moveCount("file-1"), 1); XCTAssertEqual(drive.moveCount("file-2"), 1)
+        let runs = store.tasks.filter { $0.planId == plan.id }
+        XCTAssertEqual(runs.count, 2)
+        XCTAssertTrue(runs.allSatisfy { $0.isSuccessful && $0.executionSessionId == session })
+        if let session { engine.dismissSessionResult(id: session) }
+    }
+
+    @MainActor
+    func testCancelSessionKeepsIssuedWriteAndReturnsOnlyUnstartedWorkToPreview() async throws {
+        let engine = ExecutionEngine.shared, store = PlanAndTaskStore.shared
+        let gate = RecoveryGate()
+        let drive = RecoveryDrive(count: 2, heldRenameFile: "file-1", renameGate: gate)
+        let plan = executionSessionPlan(drive: drive, count: 2)
+        store.savePlan(plan)
+        defer { Task { await gate.release() }; cleanRecoveryPlan(plan) }
+        XCTAssertTrue(engine.enqueueOrStart(plan: try XCTUnwrap(store.pendingPlan(id: plan.id)), drive: drive, actionIds: ["work-1"]))
+        let session = try XCTUnwrap(engine.activeSessionId)
+        XCTAssertTrue(engine.enqueueOrStart(plan: try XCTUnwrap(store.pendingPlan(id: plan.id)), drive: drive, actionIds: ["work-2"]))
+        let entered = await waitForRecoveryState { await gate.isEntered }
+        XCTAssertTrue(entered)
+        let cancelling = Task { await engine.cancelSession(id: session) }
+        let releasedQueue = await waitForRecoveryState { !TaskQueue.shared.items.contains { $0.planId == plan.id } }
+        XCTAssertTrue(releasedQueue)
+        await gate.release()
+        let didCancel = await cancelling.value
+        XCTAssertTrue(didCancel)
+        XCTAssertEqual(drive.renameCount("file-1"), 1); XCTAssertEqual(drive.renameCount("file-2"), 0)
+        XCTAssertEqual(store.pendingPlan(id: plan.id)?.groups.map(\.id), ["group-2"])
+        XCTAssertEqual(store.tasks.first { $0.planId == plan.id }?.status, "stopped")
+        XCTAssertNil(engine.activeSessionId)
+        engine.dismissSessionResult(id: session)
+    }
+
     @MainActor
     func testAutomaticSerialRecoveryRetriesRefusalButDoesNotRepeatLandedRename() async throws {
         let engine = ExecutionEngine.shared
@@ -608,11 +752,97 @@ final class Batch2ExecTests: XCTestCase {
         XCTAssertEqual(run.status, "paused")
         XCTAssertEqual(run.succeeded, 0); XCTAssertEqual(run.failed, 1)
         XCTAssertEqual(drive.renameCount("file-1"), 1)
-        XCTAssertEqual(drive.verificationReads, 2, "one cached parent read in each of two verification rounds")
+        XCTAssertEqual(drive.verificationReads, 3, "two inline verification rounds and one final receipt check")
         XCTAssertEqual(drive.node("file-1")?.name, "old-1.mkv")
         XCTAssertEqual(drive.node("foreign-file-1")?.name, "new-1.mkv")
         XCTAssertEqual(ReversibleWalStore.shared.find(taskId: runId, actionId: "action-1")?.state, "uncertain")
         XCTAssertEqual(OperationJournal.shared.rows(forRunId: runId).first?.status, .uncertain)
+    }
+
+    @MainActor
+    func testEndOfAttemptChecksReceiptWithoutReplayAndLeavesIndependentWriteSlotsOpen() async throws {
+        let engine = ExecutionEngine.shared, store = PlanAndTaskStore.shared
+        guard !engine.isRunning && !engine.isRollingBack else { throw XCTSkip("another engine test is active") }
+        let receiptGate = RecoveryGate(), otherGate = RecoveryGate()
+        let original = RecoveryDrive(count: 2, faults: ["file-1": .ambiguousDestination],
+            verificationGate: receiptGate, blockVerificationRead: 3)
+        let other = RecoveryDrive(count: 1, heldRenameFile: "file-1", renameGate: otherGate)
+        let third = RecoveryDrive(count: 1)
+        let plan = executionSessionPlan(drive: original, count: 2)
+        let session = UUID().uuidString
+        let priorResolver = engine.driveResolver
+        engine.driveResolver = { $0 == original.accountId ? original : nil }
+        let otherPlan = recoveryPlan(drive: other, count: 1)
+        let thirdPlan = recoveryPlan(drive: third, count: 1)
+        for item in [plan, otherPlan, thirdPlan] { store.savePlan(item) }
+        defer {
+            Task { await receiptGate.release(); await otherGate.release() }
+            for item in [plan, otherPlan, thirdPlan] { cleanRecoveryPlan(item) }
+            engine.driveResolver = priorResolver
+        }
+
+        XCTAssertTrue(engine.start(plan: plan, drive: original, actionIds: ["work-1"],
+            skipDelaysForTest: true, executionSessionId: session))
+        let runId = try XCTUnwrap(engine.currentRun?.id)
+        XCTAssertTrue(engine.start(plan: otherPlan, drive: other, skipDelaysForTest: true))
+        let verificationBegan = await waitForRecoveryState { await receiptGate.isEntered }
+        XCTAssertTrue(verificationBegan)
+        XCTAssertTrue(engine.isAutomaticallyVerifying(runId: runId))
+        XCTAssertTrue(engine.isExecuting(accountId: original.accountId))
+        XCTAssertTrue(engine.enqueueOrStart(plan: try XCTUnwrap(store.pendingPlan(id: plan.id)), drive: original, actionIds: ["work-2"]))
+        XCTAssertEqual(original.renameCount("file-2"), 0)
+        XCTAssertEqual(TaskQueue.shared.items.first { $0.planId == plan.id }?.executionSessionId, session)
+        XCTAssertFalse(engine.start(plan: plan, drive: original, skipDelaysForTest: true), "a receipt read still owns its namespace")
+        XCTAssertTrue(engine.start(plan: thirdPlan, drive: third, skipDelaysForTest: true), "the receipt lane must not occupy a write slot")
+        let independentFinished = await waitForRecoveryState { third.renameCount("file-1") == 1 }
+        XCTAssertTrue(independentFinished)
+        let manualReport = await JournalReconciler.reconcileTask(taskId: runId, drive: original)
+        XCTAssertEqual(manualReport.confirmedApplied, 0)
+        XCTAssertEqual(original.verificationReads, 3, "manual actions cannot overlap the automatic receipt read")
+
+        original.revealLandedRename("file-1", name: "new-1.mkv")
+        await receiptGate.release(); await otherGate.release()
+        let run = try await finishRecoveryRun(runId)
+        XCTAssertFalse(engine.isAutomaticallyVerifying(runId: runId))
+        XCTAssertEqual(original.renameCount("file-1"), 1, "a verified receipt must never replay a write")
+        XCTAssertEqual(original.renameCount("file-2"), 1, "an independently approved same-account successor waits for the original check")
+        XCTAssertNil(TaskQueue.shared.items.first { $0.planId == plan.id })
+        XCTAssertEqual(run.status, "done")
+        XCTAssertEqual(run.completed, 1); XCTAssertEqual(run.succeeded, 1); XCTAssertEqual(run.failed, 0)
+        XCTAssertTrue(run.errors.isEmpty)
+        XCTAssertEqual(run.executionSnapshot?.actions.first?.done, true)
+        XCTAssertEqual(ReversibleWalStore.shared.find(taskId: runId, actionId: "work-1")?.state, "applied")
+        XCTAssertEqual(OperationJournal.shared.rows(forRunId: runId).first?.status, .applied)
+        engine.dismissSessionResult(id: session)
+    }
+
+    @MainActor
+    func testEndOfAttemptDoesNotSettleReplacedScopeAfterItsRead() async throws {
+        let engine = ExecutionEngine.shared, store = PlanAndTaskStore.shared
+        guard !engine.isRunning && !engine.isRollingBack else { throw XCTSkip("another engine test is active") }
+        let gate = RecoveryGate()
+        let drive = RecoveryDrive(count: 1, faults: ["file-1": .ambiguousDestination],
+            verificationGate: gate, blockVerificationRead: 3)
+        let plan = recoveryPlan(drive: drive, count: 1)
+        store.savePlan(plan)
+        defer { Task { await gate.release() }; cleanRecoveryPlan(plan) }
+        XCTAssertTrue(engine.start(plan: plan, drive: drive, skipDelaysForTest: true))
+        let id = try XCTUnwrap(engine.currentRun?.id)
+        let verifying = await waitForRecoveryState { await gate.isEntered }
+        XCTAssertTrue(verifying)
+
+        var changed = try XCTUnwrap(store.tasks.first { $0.id == id })
+        changed.executionDriveBinding = "rebound after read started"
+        changed.status = "paused"
+        changed.message = "preserve newer persisted state"
+        store.saveTask(changed)
+        drive.revealLandedRename("file-1", name: "new-1.mkv")
+        await gate.release()
+        let result = try await finishRecoveryRun(id)
+        XCTAssertEqual(result, changed)
+        XCTAssertEqual(drive.renameCount("file-1"), 1)
+        XCTAssertEqual(ReversibleWalStore.shared.find(taskId: id, actionId: "action-1")?.state, "uncertain")
+        XCTAssertEqual(OperationJournal.shared.rows(forRunId: id).first?.status, .uncertain)
     }
 
     @MainActor
@@ -803,7 +1033,7 @@ final class Batch2ExecTests: XCTestCase {
             XCTAssertEqual(row.mayStillComplete, true)
         }
         XCTAssertGreaterThanOrEqual(drive.verificationReads, 1)
-        XCTAssertLessThanOrEqual(drive.verificationReads, 5, "an immediate batch check and at most two cached source/target verification rounds")
+        XCTAssertLessThanOrEqual(drive.verificationReads, 7, "an immediate batch check and at most three cached source/target verification rounds")
     }
 
     func testUnfinishedPrivateDirectoryIsNotReusedBeforeFinalization() throws {
@@ -878,6 +1108,80 @@ final class Batch2ExecTests: XCTestCase {
     }
 
     @MainActor
+    func testOlderBatchCannotRollbackAheadOfLaterWriteInSameSession() async throws {
+        let drive = MockExecDrive()
+        let engine = ExecutionEngine.shared
+        let store = PlanAndTaskStore.shared
+        let session = UUID().uuidString
+        var old = historyRun("old-\(session)", date: 10, account: drive.accountId, plan: session, status: "done")
+        var newer = historyRun("new-\(session)", date: 20, account: drive.accountId, plan: session, status: "done")
+        old.executionSessionId = session
+        newer.executionSessionId = session
+        store.saveTask(old)
+        store.saveTask(newer)
+        let journal = OperationJournal.shared
+        let subsequent = journal.prepare(runId: newer.id, actionId: "b", op: "rename", kind: "file",
+            fileId: "/m/b.mkv", parentId: "/m", destParentId: "/m", oldName: "b.mkv", newName: "c.mkv")
+        journal.markApplied(rowId: subsequent.id, createdId: "/m/c.mkv")
+        defer {
+            journal.markStatus(rowId: subsequent.id, status: .undone)
+            store.deleteTask(id: old.id, allowPaused: true)
+            store.deleteTask(id: newer.id, allowPaused: true)
+        }
+        let blocked = await engine.rollback(runId: old.id, drive: drive)
+        XCTAssertEqual(blocked.failed, 1)
+        XCTAssertTrue(blocked.errors.first?.contains("更新") == true)
+        XCTAssertTrue(drive.renamed.isEmpty)
+    }
+
+    @MainActor
+    func testRecordedExecutionBindingIsRequiredForRetryEvenForLegacyUnboundPlan() throws {
+        let drive = MockExecDrive()
+        let engine = ExecutionEngine.shared
+        let store = PlanAndTaskStore.shared
+        let planId = "bound-retry-\(UUID().uuidString)"
+        let action = PlanAction(id: "a", op: "rename", groupId: "g", fileId: "/m/a.mkv", parentId: "/m",
+            oldName: "a.mkv", newName: "b.mkv", destParentId: nil, destRef: nil, kind: "file",
+            mediaKind: nil, tmdbId: nil, season: nil, episode: nil, artworkUrl: nil, selected: true,
+            done: false, error: nil, note: nil)
+        let plan = ScrapePlan(id: planId, accountId: drive.accountId, provider: drive.kind.rawValue,
+                              createdAt: Date(), roots: [], groups: [], actions: [action], flags: [])
+        var prior = historyRun("bound-\(UUID().uuidString)", date: 1, account: drive.accountId, plan: planId, status: "failed")
+        prior.executionSnapshot = plan.executionSnapshot(actionIds: [action.id])
+        prior.executionDriveBinding = "original-fixture-binding"
+        store.savePlan(plan)
+        store.saveTask(prior)
+        defer { store.deleteTask(id: prior.id, allowPaused: true); store.deletePlan(id: planId) }
+        XCTAssertNil(prior.executionSnapshot?.scanBinding)
+        XCTAssertFalse(prior.matchesExecutionDrive(drive))
+        XCTAssertFalse(engine.enqueueOrStart(plan: plan, drive: drive, actionIds: [action.id], retryOfRunId: prior.id))
+        XCTAssertFalse(engine.start(plan: plan, drive: drive, actionIds: [action.id], retryOfRunId: prior.id))
+        XCTAssertFalse(engine.start(plan: plan, drive: drive, actionIds: [action.id]))
+        XCTAssertTrue(engine.lastStartError?.contains("执行记录") == true)
+        XCTAssertTrue(drive.renamed.isEmpty)
+        XCTAssertFalse(TaskQueue.shared.items.contains { $0.planId == planId })
+    }
+
+    @MainActor
+    func testQueueWithdrawalChecksArchiveBeforeDroppingWork() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("queue-withdraw-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let queue = TaskQueue(storageURL: url)
+        let plan = ScrapePlan(id: "withdraw-plan", accountId: "withdraw-account", provider: "webdav",
+                              createdAt: Date(), roots: [], groups: [], actions: [], flags: [])
+        let item = queue.enqueue(plan: plan)
+        XCTAssertEqual(queue.items.map(\.id), [item.id])
+        let archive = try Data(contentsOf: url)
+        try Data("invalid queue file".utf8).write(to: url)
+        XCTAssertThrowsError(try queue.withdraw(id: item.id))
+        XCTAssertEqual(queue.items.map(\.id), [item.id])
+        try archive.write(to: url)
+        try queue.withdraw(id: item.id)
+        XCTAssertTrue(queue.items.isEmpty)
+        XCTAssertTrue(TaskQueue(storageURL: url).items.isEmpty)
+    }
+
+    @MainActor
     func testTaskCancellationKeepAndUndoModes() async throws {
         let tmp = FileManager.default.temporaryDirectory
         let cancelStore = TaskCancellation(storageURL: tmp.appendingPathComponent("test_cancel_\(UUID().uuidString).json"))
@@ -888,9 +1192,21 @@ final class Batch2ExecTests: XCTestCase {
         let doneKeep = await cancelStore.apply(control: cKeep, drive: drive, journal: journal)
         XCTAssertEqual(doneKeep.state, "completed")
 
-        let row = journal.prepare(runId: "t2", actionId: "a1", op: "rename", kind: "file", fileId: "/m/a.mkv", parentId: "/m", destParentId: "/m", oldName: "a.mkv", newName: "b.mkv")
+        let runId = "cancel-undo-\(UUID().uuidString)"
+        let row = journal.prepare(runId: runId, actionId: "a1", op: "rename", kind: "file", fileId: "/m/a.mkv", parentId: "/m", destParentId: "/m", oldName: "a.mkv", newName: "b.mkv")
         journal.markApplied(rowId: row.id, createdId: "/m/b.mkv")
-        let cUndo = try cancelStore.request(taskId: "t2", accountId: "acc-exec", undo: true)
+        let cUnbound = try cancelStore.request(taskId: runId, accountId: drive.accountId, undo: true)
+        let unbound = await cancelStore.apply(control: cUnbound, drive: drive, journal: journal)
+        XCTAssertEqual(unbound.state, "conflict")
+        XCTAssertTrue(drive.renamed.isEmpty, "Undo must not use a journal whose account cannot be verified")
+
+        let store = PlanAndTaskStore.shared
+        store.saveTask(TaskRun(id: runId, planId: "cancel-fixture", accountId: drive.accountId,
+                               provider: drive.kind.rawValue, sourceLabel: "", status: "done", total: 1,
+                               completed: 1, succeeded: 1, failed: 0, message: "", startedAt: Date(),
+                               finishedAt: Date(), errors: []))
+        defer { store.deleteTask(id: runId, allowPaused: true) }
+        let cUndo = try cancelStore.request(taskId: runId, accountId: drive.accountId, undo: true)
         let doneUndo = await cancelStore.apply(control: cUndo, drive: drive, journal: journal)
         XCTAssertEqual(doneUndo.state, "completed")
         XCTAssertEqual(drive.renamed.first?.1, "a.mkv")

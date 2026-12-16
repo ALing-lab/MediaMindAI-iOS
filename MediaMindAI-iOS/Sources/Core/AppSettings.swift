@@ -1,6 +1,26 @@
 import Foundation
 import Observation
 
+/// 首次启动先记下待展示状态。旧版启动就会创建支持目录，升级时不补弹。
+enum FirstLaunchHelp {
+    private static let key = "cloud_help_pending"
+
+    static func prepare(in defaults: UserDefaults, supportRoot: URL) {
+        guard defaults.object(forKey: key) == nil else { return }
+        let existing = FileManager.default.fileExists(atPath: supportRoot.path)
+            || defaults.object(forKey: "mm_drive_accounts_v1") != nil
+        defaults.set(!existing, forKey: key)
+    }
+
+    static func isPending(in defaults: UserDefaults) -> Bool {
+        defaults.bool(forKey: key)
+    }
+
+    static func didAppear(in defaults: UserDefaults) {
+        defaults.set(false, forKey: key)
+    }
+}
+
 public enum AppThemeMode: String, CaseIterable, Codable, Sendable {
     case system
     case light

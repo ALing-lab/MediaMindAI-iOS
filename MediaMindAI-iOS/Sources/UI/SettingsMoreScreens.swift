@@ -299,7 +299,7 @@ struct PlanCleanupButton: View {
                         message: "移除所有账号的待执行计划和排队项。\(extra)保留任务历史、暂停任务、恢复资料和目录记忆。不会修改云端文件。") {
             guard !busy else { return }
             let scan = BackgroundScanManager.shared
-            guard !scan.isScanning, scan.policyOptions.isEmpty,
+            guard !scan.isScanning, scan.policyOptions.isEmpty, !ScanPlanUpdater.hasExclusiveActivity,
                   !ExecutionEngine.shared.isRunning, !ExecutionEngine.shared.isRollingBack else {
                 result = "请等待扫描、执行或撤销结束后重试。"
                 return

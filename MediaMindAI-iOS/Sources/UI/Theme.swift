@@ -63,6 +63,20 @@ struct ReduceDecorativeMotion: DynamicProperty {
     var wrappedValue: Bool { system || AppSettings.shared.reduceMotionEnabled }
 }
 
+/// 兼容 iOS 17，动画生命周期随图标出现/消失，不创建计时器。
+struct ActivityRotation: ViewModifier {
+    let rotating: Bool
+    @ReduceDecorativeMotion private var reduceMotion
+    @State private var spinning = false
+    func body(content: Content) -> some View {
+        content
+            .rotationEffect(.degrees(spinning ? 360 : 0))
+            .animation(spinning ? .linear(duration: 1.2).repeatForever(autoreverses: false) : nil, value: spinning)
+            .onChange(of: rotating && !reduceMotion, initial: true) { _, value in spinning = value }
+            .onDisappear { spinning = false }
+    }
+}
+
 func withoutViewAnimation(_ update: () -> Void) {
     var transaction = Transaction(animation: nil)
     transaction.disablesAnimations = true
@@ -656,7 +670,10 @@ final class PageMotion {
     var releaseIndex: CGFloat?
     var indicatorIndex: CGFloat? { fingerIndex ?? releaseIndex ?? index }
 
-    init(usesOuterPan: Bool = false) {
+    let tapTiming: MediaPageMovement.Timing?
+
+    init(usesOuterPan: Bool = false, tapTiming: MediaPageMovement.Timing? = nil) {
+        self.tapTiming = tapTiming
         self.usesOuterPan = usesOuterPan
     }
     enum Command { case scrub(CGFloat), snap(Int) }
@@ -1160,6 +1177,28 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
         _ = scrollDriver.move(to: physicalFraction(index))
     }
 
+    private var displayedIndex: CGFloat? {
+        guard let fraction = scrollDriver.displayedFraction else { return nil }
+        return (direction == .rightToLeft ? 1 - fraction : fraction) * CGFloat(pages.count - 1)
+    }
+
+    private func animatePage(to index: Int, from displayed: CGFloat, timing: MediaPageMovement.Timing) {
+        let page = pages[index]
+        let end = CGFloat(index)
+        scrubbing = true
+        requestedPage = page
+        motion.releaseIndex = displayed
+        scrollDriver.release.settle(from: displayed, to: end, animated: !reduceMotion,
+                                    timing: timing, onFrame: moveDuringDrag) {
+            moveDuringDrag(end)
+            motion.index = end
+            motion.releaseIndex = nil
+            scrubbing = false
+            scrollPage = page
+            settle(page)
+        }
+    }
+
     private func endInteractiveMove() {
         guard scrubbing || motion.releaseIndex != nil else { return }
         scrollDriver.release.reset()
@@ -1193,11 +1232,7 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
                                 return min(CGFloat(pages.count - 1), max(0, offset / rect.width))
                             } action: { index in
                                 guard let index, motion.releaseIndex == nil else { return }
-                                if let fraction = scrollDriver.displayedFraction {
-                                    motion.index = (direction == .rightToLeft ? 1 - fraction : fraction) * CGFloat(pages.count - 1)
-                                } else {
-                                    motion.index = index
-                                }
+                                motion.index = displayedIndex ?? index
                             }
                             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                                 guard height > 0, heights[page] != height else { return }
@@ -1234,8 +1269,15 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
                 if let page, alignedPage == page { settle(page) }
             }
             .onChange(of: selection, initial: true) { _, page in
+                // A second tap may reverse before scrollPosition changes its nearest page.
+                let interrupted = scrubbing
                 endInteractiveMove()
-                if scrollPage == page, requestedPage == nil || requestedPage == page { return }
+                if !interrupted, scrollPage == page, requestedPage == nil || requestedPage == page { return }
+                if let timing = motion.tapTiming, !reduceMotion, scrollPage != nil || interrupted,
+                   let displayed = displayedIndex, let index = pages.firstIndex(of: page) {
+                    animatePage(to: index, from: displayed, timing: timing)
+                    return
+                }
                 requestedPage = page
                 withAnimation(scrollPage == nil || reduceMotion ? nil : .smooth(duration: 0.28)) {
                     if scrollPage == page {
@@ -1272,18 +1314,7 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
                     guard pages.indices.contains(index) else { endInteractiveMove(); return }
                     let page = pages[index]
                     if let displayed = motion.releaseIndex {
-                        scrubbing = true
-                        requestedPage = page
-                        let end = CGFloat(index)
-                        scrollDriver.release.settle(from: displayed, to: end, animated: !reduceMotion,
-                                                    onFrame: moveDuringDrag) {
-                            moveDuringDrag(end)
-                            motion.index = end
-                            motion.releaseIndex = nil
-                            scrubbing = false
-                            scrollPage = page
-                            settle(page)
-                        }
+                        if requestedPage != page { animatePage(to: index, from: displayed, timing: .snap) }
                         return
                     }
                     scrubbing = false

@@ -17,19 +17,25 @@ public struct TaskItemsView: View {
     @State private var query = ""
     @State private var selectedFailedIds: Set<String> = []
     @State private var retryHint: String?
-    @State private var showRetryConfirm = false
-    @State private var pendingRetryIds: Set<String> = []
+    private struct RetryRequest {
+        let attempt: TaskRun
+        let ids: Set<String>
+    }
+    @State private var pendingRetry: RetryRequest?
 
     public init(run: TaskRun) {
         self.run = run
     }
 
-    private var linkedPlan: ScrapePlan? {
-        store.tasks.first(where: { $0.id == run.id })?.executionSnapshot ?? run.executionSnapshot
+    private var currentAttempt: TaskRun? {
+        let scope = RunningSession.Verification(run)
+        if let live = ExecutionEngine.shared.liveRun(id: run.id), scope.matches(live) { return live }
+        return store.tasks.first(where: { scope.matches($0) })
     }
 
     public var body: some View {
-        let linkedPlan = self.linkedPlan
+        let current = currentAttempt
+        let linkedPlan = current?.executionSnapshot ?? run.executionSnapshot
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let allActions = linkedPlan?.actions.filter { $0.op != "unmatched" } ?? []
         let failedActions = allActions.filter { !$0.done && $0.error != nil }
@@ -141,24 +147,22 @@ public struct TaskItemsView: View {
                 selectedFailedIds = failedSet
             }
         }
-        .alert("重试选中的失败项？", isPresented: $showRetryConfirm) {
+        .alert("重试选中的失败项？",
+               isPresented: Binding(get: { pendingRetry != nil }, set: { if !$0 { pendingRetry = nil } }),
+               presenting: pendingRetry) { request in
             Button("确认重试") {
-                if let plan = self.linkedPlan {
-                    let failed = Set(plan.actions.filter { !$0.done && $0.error != nil }.map(\.id))
-                    retrySelected(plan: plan, selectedIds: pendingRetryIds.intersection(failed))
-                }
-                pendingRetryIds.removeAll()
+                retrySelected(request)
             }
-            Button("取消", role: .cancel) { pendingRetryIds.removeAll() }
-        } message: {
-            Text("将重试选中的 \(pendingRetryIds.count) 项失败操作，并补齐必要的目录依赖。确认后会生成新的执行记录，旧记录保留。")
+            Button("取消", role: .cancel) {}
+        } message: { request in
+            Text("将重试选中的 \(request.ids.count) 项失败操作，并补齐必要的目录依赖。确认后会生成新的执行记录，旧记录保留。")
         }
         .toolbar {
-            if !failedActions.isEmpty, linkedPlan != nil {
+            if !failedActions.isEmpty, let current, ExecutionEngine.shared.liveRun(id: current.id) == nil,
+               !ExecutionEngine.shared.isAutomaticallyVerifying(runId: current.id) {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("重试选中 (\(activeSelection.count))") {
-                        pendingRetryIds = activeSelection
-                        showRetryConfirm = true
+                        pendingRetry = RetryRequest(attempt: current, ids: activeSelection)
                     }
                     .disabled(activeSelection.isEmpty)
                 }
@@ -166,10 +170,18 @@ public struct TaskItemsView: View {
         }
     }
 
-    private func retrySelected(plan: ScrapePlan, selectedIds: Set<String>) {
+    private func retrySelected(_ request: RetryRequest) {
+        let scope = RunningSession.Verification(request.attempt)
+        guard ExecutionEngine.shared.liveRun(id: scope.id) == nil,
+              !ExecutionEngine.shared.isAutomaticallyVerifying(runId: scope.id),
+              let current = scope.confirmed(request.attempt, selected: run, in: store.tasks),
+              let plan = current.executionSnapshot, plan.id == current.planId, plan.accountId == current.accountId else {
+            retryHint = "原尝试已变化或删除，未重试"
+            return
+        }
+        let selectedIds = request.ids.intersection(plan.actions.filter { !$0.done && $0.error != nil }.map(\.id))
         guard !selectedIds.isEmpty else { return }
-        guard let acct = AccountStore.shared.get(id: plan.accountId),
-              let drive = try? AccountStore.shared.buildDrive(for: acct) else {
+        guard let drive = try? TaskUploadRecovery.drive(for: current) else {
             retryHint = "找不到该任务所属云盘账号，无法重试"
             return
         }
@@ -179,7 +191,7 @@ public struct TaskItemsView: View {
         let idSet = Set(idsToRun)
         guard let retryPlan = store.plans.first(where: { $0.id == plan.id && $0.accountId == plan.accountId }),
               idSet.isSubset(of: Set(retryPlan.actions.map(\.id))) else {
-            retryHint = "原计划已变更，请从任务中心重新预览确认"
+            retryHint = "原计划已变更，请前往「预览」重新确认"
             return
         }
         guard ExecutionEngine.shared.enqueueOrStart(plan: retryPlan, drive: drive, actionIds: idsToRun, retryOfRunId: run.id) else {

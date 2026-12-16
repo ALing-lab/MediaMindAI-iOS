@@ -1126,11 +1126,12 @@ final class MediaPageMovement {
     private(set) var position: CGFloat?
     @ObservationIgnored private var link: CADisplayLink?
     enum Timing {
-        case segmentTap, snap, materialCards, tabPage
+        case segmentTap, resultTap, snap, materialCards, tabPage
 
         var duration: CFTimeInterval {
             switch self {
             case .segmentTap: return QuietSegmentMotion.tapSpring.settlingDuration
+            case .resultTap: return 0.32
             case .snap: return 0.28
             case .materialCards: return 0.44
             case .tabPage: return TabPageMotion.duration
@@ -1144,7 +1145,7 @@ final class MediaPageMovement {
             case .snap:
                 let remaining = 1 - CGFloat(elapsed / duration)
                 return 1 - remaining * remaining * remaining
-            case .materialCards:
+            case .resultTap, .materialCards:
                 let t = CGFloat(elapsed / duration)
                 return t * t * (3 - 2 * t)
             case .tabPage:
@@ -1165,7 +1166,7 @@ final class MediaPageMovement {
         position = value
     }
 
-    func settle(from value: CGFloat, to target: CGFloat, animated: Bool, timing: Timing = .snap, onFrame: ((CGFloat) -> Void)? = nil, completion: (() -> Void)?) {
+    func settle(from value: CGFloat, to target: CGFloat, animated: Bool, timing: Timing = .snap, startOnFirstFrame: Bool = false, onFrame: ((CGFloat) -> Void)? = nil, completion: (() -> Void)?) {
         stop()
         guard animated, abs(value - target) > 0.001 else {
             position = nil
@@ -1179,7 +1180,7 @@ final class MediaPageMovement {
         self.timing = timing
         self.completion = completion
         // Material layout can occupy the tap frame. Start the spring on its first displayed frame.
-        startTime = timing == .segmentTap || timing == .snap || onFrame != nil ? nil : CACurrentMediaTime()
+        startTime = startOnFirstFrame || timing == .segmentTap || timing == .snap || onFrame != nil ? nil : CACurrentMediaTime()
         let link = CADisplayLink(target: self, selector: #selector(advance(_:)))
         self.link = link
         link.add(to: .main, forMode: .common)
@@ -1227,7 +1228,7 @@ final class MediaPageMovement {
 /// Preserve the Form's reading position while its material row changes height.
 /// UIKit may otherwise anchor the reset row below it during a self-sizing pass.
 @MainActor
-private final class MaterialScrollAnchor {
+final class MaterialScrollAnchor {
     weak var marker: UIView?
     private weak var scroll: UIScrollView?
     private var observation: NSKeyValueObservation?
@@ -1303,7 +1304,7 @@ private final class MaterialScrollAnchor {
     }
 }
 
-private struct MaterialScrollMarker: UIViewRepresentable {
+struct MaterialScrollMarker: UIViewRepresentable {
     let anchor: MaterialScrollAnchor
 
     func makeUIView(context: Context) -> UIView {

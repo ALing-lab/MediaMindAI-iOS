@@ -55,6 +55,8 @@ struct TabPageContainer: UIViewControllerRepresentable {
     let atFirst: Bool
     let onBack: () -> Void
     let makePage: (MainRoute, @escaping (Bool) -> Void) -> AnyView
+    var showsScan = false
+    var scanWindow: NSObject? = nil
     var directories: [CloudFolderRoute] = []
     var navigate: CloudFolderRoute.Navigate = { _, _ in }
 
@@ -74,6 +76,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
         private enum Level: Hashable {
             case detail(MainRoute)
             case folder(CloudFolderRoute)
+            case scan
         }
         private var levels: [Level] = []
         private var hosts: [Level: Host] = [:]
@@ -81,9 +84,11 @@ struct TabPageContainer: UIViewControllerRepresentable {
         private var background: Host
         private var popping = false
         private var navigate: CloudFolderRoute.Navigate = { _, _ in }
-        private var inDirectory: Bool {
-            if case .folder = levels.last { return true }
-            return false
+        private var usesDirectorySwipe: Bool {
+            switch levels.last {
+            case .folder, .scan: return true
+            default: return false
+            }
         }
         private var direction = DirectorySwipeDirection()
         private let movement = MediaPageMovement()
@@ -93,6 +98,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
         private var atFirst = false
         private var reduceMotion = false
         private var onBack: (() -> Void)?
+        private weak var scanWindow: NSObject?
         private var edgeStart = false
         private var dragOrigin: CGFloat = 0
 
@@ -171,11 +177,13 @@ struct TabPageContainer: UIViewControllerRepresentable {
             loadViewIfNeeded()
             self.reduceMotion = reduceMotion
             onBack = state.onBack
+            scanWindow = state.scanWindow
             navigate = state.navigate
             atFirst = state.atFirst
 
             var next = state.first.map { [Level.detail($0)] } ?? []
             next.append(contentsOf: state.directories.map(Level.folder))
+            if state.showsScan { next.append(.scan) }
             if next != levels && isAnimating {
                 movement.reset()
                 settle(popping ? 0 : 1)
@@ -186,7 +194,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
                 let content = state.makePage(first) { [weak self] visible in
                     guard let self, self.levels.first == .detail(first) else { return }
                     self.rootVisible = visible
-                    if !visible, !self.inDirectory, !self.isAnimating { self.setProgress(1) }
+                    if !visible, !self.usesDirectorySwipe, !self.isAnimating { self.setProgress(1) }
                 }
                 if let host = hosts[.detail(first)] {
                     host.rootView = content
@@ -216,8 +224,12 @@ struct TabPageContainer: UIViewControllerRepresentable {
         private func host(at level: Level?) -> Host {
             guard let level else { return home }
             if let existing = hosts[level] { return existing }
-            guard case .folder(let route) = level else { return home }
-            let host = Host(rootView: route.screen(navigate: navigate))
+            let host: Host
+            switch level {
+            case .folder(let route): host = Host(rootView: route.screen(navigate: navigate))
+            case .scan: host = Host(rootView: AnyView(ScanProgressScreen(window: scanWindow)))
+            case .detail: return home // 由 update 中的 makePage 创建。
+            }
             hosts[level] = host
             return host
         }
@@ -311,12 +323,12 @@ struct TabPageContainer: UIViewControllerRepresentable {
         }
 
         private var canGoBack: Bool {
-            !isAnimating && !popping && (inDirectory || (atFirst && rootVisible))
+            !isAnimating && !popping && (usesDirectorySwipe || (atFirst && rootVisible))
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             guard canGoBack, let page else { return false }
-            if inDirectory { return true }
+            if usesDirectorySwipe { return true }
             edgeStart = touch.location(in: view).x <= view.safeAreaInsets.left + 24
             if edgeStart { return true }
 
@@ -335,7 +347,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
         }
 
         func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldRequireFailureOf other: UIGestureRecognizer) -> Bool {
-            !inDirectory && !edgeStart && other is TwoPagePan.Pan
+            !usesDirectorySwipe && !edgeStart && other is TwoPagePan.Pan
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -345,7 +357,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
             guard canGoBack, let surface = backPan.view else { return false }
-            if inDirectory {
+            if usesDirectorySwipe {
                 guard let list = other.view as? UIScrollView, list.isDescendant(of: surface) else { return false }
                 return other === list.panGestureRecognizer && list.contentSize.width <= list.bounds.width + 1
             }
@@ -369,7 +381,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
                     }
                 }
             }
-            if inDirectory { direction.track(distance) }
+            if usesDirectorySwipe { direction.track(distance) }
             switch pan.state {
             case .changed:
                 if !reduceMotion {
@@ -377,17 +389,12 @@ struct TabPageContainer: UIViewControllerRepresentable {
                 }
             case .ended:
                 let speed = pan.velocity(in: view).x
-                if case .folder(let route) = levels.last {
-                    if !direction.returningToOrigin && DirectoryListMotion.shouldGoUp(distance: distance, speed: speed, width: width) {
-                        route.back(using: navigate)
-                    } else {
-                        animate(to: 1)
-                    }
-                } else if TabPageMotion.shouldReturn(distance: distance, speed: speed, width: width) {
-                    onBack?()
-                } else {
-                    animate(to: 1)
-                }
+                let goBack = usesDirectorySwipe
+                    ? !direction.returningToOrigin && DirectoryListMotion.shouldGoUp(distance: distance, speed: speed, width: width)
+                    : TabPageMotion.shouldReturn(distance: distance, speed: speed, width: width)
+                guard goBack else { animate(to: 1); return }
+                if case .folder(let route) = levels.last { route.back(using: navigate) }
+                else { onBack?() }
             case .cancelled, .failed:
                 animate(to: 1)
             default:

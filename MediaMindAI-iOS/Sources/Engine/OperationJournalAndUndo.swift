@@ -393,6 +393,8 @@ public enum ReversibleOperations {
 struct QueuedExecutionApproval: Codable, Hashable, Sendable {
     let scopeDigest: String
     let policySnapshot: PlanPolicySnapshot?
+    var scopeVersion: Int? = nil
+    var allowedWriteIds: [String]? = nil
 }
 
 public struct QueuedTaskItem: Identifiable, Codable, Hashable, Sendable {
@@ -407,6 +409,7 @@ public struct QueuedTaskItem: Identifiable, Codable, Hashable, Sendable {
     public var retryOfRunId: String? = nil
     public var retryRootRunId: String? = nil
     var approval: QueuedExecutionApproval? = nil
+    public var executionSessionId: String? = nil
 
     public init(id: String = String(UUID().uuidString.prefix(8).lowercased()), planId: String, accountId: String, provider: String, sourceLabel: String, actionCount: Int, actionIds: [String]? = nil, enqueuedAt: Date = Date(), retryOfRunId: String? = nil, retryRootRunId: String? = nil) {
         self.id = id
@@ -467,9 +470,10 @@ public final class TaskQueue {
     }
 
     func enqueueApproved(plan: ScrapePlan, actionIds: [String], approval: QueuedExecutionApproval,
-                         retryOfRunId: String?, retryRootRunId: String?) throws {
+                         retryOfRunId: String?, retryRootRunId: String?, executionSessionId: String? = nil) throws {
         var item = queueItem(plan: plan, actionIds: actionIds, retryOfRunId: retryOfRunId, retryRootRunId: retryRootRunId)
         item.approval = approval
+        item.executionSessionId = executionSessionId
         _ = try insert(item)
     }
 
@@ -480,8 +484,10 @@ public final class TaskQueue {
     }
 
     private func insert(_ item: QueuedTaskItem) throws -> QueuedTaskItem {
+        try verifyArchive(items, at: fileUrl)
         if let existing = items.first(where: {
             $0.accountId == item.accountId && $0.planId == item.planId && $0.retryOfRunId == item.retryOfRunId
+                && $0.executionSessionId == item.executionSessionId
                 && $0.approval == item.approval && Set($0.actionIds ?? []) == Set(item.actionIds ?? [])
         }) { return existing }
         try write(items + [item])
@@ -490,6 +496,21 @@ public final class TaskQueue {
 
     public func remove(id: String) {
         try? write(items.filter { $0.id != id })
+    }
+
+    func validateArchive() throws { try verifyArchive(items, at: fileUrl) }
+
+    func withdraw(id: String) throws {
+        try verifyArchive(items, at: fileUrl)
+        let rest = items.filter { $0.id != id }
+        if rest != items { try write(rest) }
+    }
+
+    /// Drop only this session's unstarted work, before signalling workers to stop issuing writes.
+    func removeSession(id: String) throws {
+        try verifyArchive(items, at: fileUrl)
+        let rest = items.filter { $0.executionSessionId != id }
+        if rest != items { try write(rest) }
     }
 
     private func write(_ items: [QueuedTaskItem]) throws {

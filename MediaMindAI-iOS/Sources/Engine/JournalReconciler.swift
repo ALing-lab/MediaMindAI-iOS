@@ -30,11 +30,9 @@ public enum JournalReconciler {
             .sorted { $0.id < $1.id }
     }
 
-    private static func manualCheckBlocked(taskId: String) async -> Bool {
-        await MainActor.run {
-            ExecutionEngine.shared.isRollingBack
-                || (ExecutionEngine.shared.isRunning && ExecutionEngine.shared.currentRun?.id == taskId)
-        }
+    @MainActor private static func manualCheckBlocked(taskId: String, drive: any CloudDrive) -> Bool {
+        ExecutionEngine.shared.isExecuting(accountId: drive.accountId)
+            || PlanAndTaskStore.shared.tasks.first(where: { $0.id == taskId }).map { !$0.matchesExecutionDrive(drive) } == true
     }
 
     /// Authorization captured from the original task's missing-only artwork actions.
@@ -121,7 +119,7 @@ public enum JournalReconciler {
         let pending = await MainActor.run {
             uncertainRows(runId: runId, journal: store).filter { includeUndo || $0.status != .undoPrepared }
         }
-        if await manualCheckBlocked(taskId: runId) {
+        if await manualCheckBlocked(taskId: runId, drive: drive) {
             return ReconcileReport(confirmedApplied: 0, confirmedNotApplied: 0, confirmedReverted: 0,
                 stillUncertain: pending.count, entries: pending.map { row in
                     ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.op, outcome: "uncertain", detail: "任务仍在执行／撤销，未核实在途请求")
@@ -297,7 +295,7 @@ public enum JournalReconciler {
     ) async throws {
         guard drive.kind == .p123, record.accountId == drive.accountId,
               let expected = record.pendingUploadTarget,
-              !(await manualCheckBlocked(taskId: record.taskId)) else {
+              !(await manualCheckBlocked(taskId: record.taskId, drive: drive)) else {
             throw DriveError.invalidInput("此上传仍不具备保留现有文件的条件")
         }
         guard let file = try await drive.uniqueEntry(parentId: expected.parent, name: expected.name),
@@ -305,7 +303,7 @@ public enum JournalReconciler {
             throw DriveError.invalidInput("目标目录中没有唯一的同名文件，保留待核实")
         }
         try await MainActor.run {
-            guard !Task.isCancelled, !ExecutionEngine.shared.isRunning, !ExecutionEngine.shared.isRollingBack else {
+            guard !Task.isCancelled, !manualCheckBlocked(taskId: record.taskId, drive: drive) else {
                 throw DriveError.invalidInput("任务状态已变化，请重新核实")
             }
             let store = journal ?? OperationJournal.shared
@@ -334,7 +332,7 @@ public enum JournalReconciler {
             $0.taskId == taskId && $0.accountId == drive.accountId && $0.operation == "upload" && $0.state != "undo_prepared"
         }.map { ($0.id, $0) })
         let transaction = await reconcileReversibleWal(taskId: taskId, drive: drive, wal: wal, matchingArtwork: matchingArtwork)
-        if !(await manualCheckBlocked(taskId: taskId)) {
+        if !(await manualCheckBlocked(taskId: taskId, drive: drive)) {
             for result in transaction.entries where result.outcome == "uncertain" {
                 guard let row = pendingUploads[result.id] else { continue }
                 try? wal.notePendingUploadCheck(row, reason: result.detail)
@@ -368,7 +366,7 @@ public enum JournalReconciler {
         wal: ReversibleWalStore = .shared,
         matchingArtwork: MatchingArtworkRetention? = nil
     ) async -> ReconcileReport {
-        if await manualCheckBlocked(taskId: taskId) {
+        if await manualCheckBlocked(taskId: taskId, drive: drive) {
             let pending = wal.uncertainRecords().filter { $0.taskId == taskId }
             return ReconcileReport(confirmedApplied: 0, confirmedNotApplied: 0, confirmedReverted: 0,
                 stillUncertain: pending.count, entries: pending.map { row in
@@ -608,8 +606,26 @@ public enum JournalReconciler {
         taskId: String,
         drive: any CloudDrive,
         wal: ReversibleWalStore = .shared,
-        matchingArtwork: MatchingArtworkRetention? = nil
+        matchingArtwork: MatchingArtworkRetention? = nil,
+        authorization: (@MainActor @Sendable () -> Bool)? = nil
     ) async -> ReconcileReport {
+        func authorized() async -> Bool {
+            guard !Task.isCancelled else { return false }
+            if let authorization { return await authorization() }
+            return true
+        }
+
+        // An automatic end-of-attempt read lives under a scoped lease. Recheck the original
+        // binding synchronously with each local ledger commit, not just before the request.
+        func commit(_ action: @Sendable () throws -> Bool) async throws -> Bool {
+            if let authorization {
+                return try await MainActor.run {
+                    guard !Task.isCancelled, authorization() else { return false }
+                    return try action()
+                }
+            }
+            return try action()
+        }
         let pending = wal.uncertainRecords().filter {
             $0.taskId == taskId && ($0.state == "prepared" || $0.state == "uncertain")
         }
@@ -628,7 +644,7 @@ public enum JournalReconciler {
         }
         // 先获得后台终态，再读取目录，避免用后台结束前的旧目录快照判定未生效。
         for row in pending where row.accountId == drive.accountId && row.mayStillComplete == true {
-            guard !Task.isCancelled else { break }
+            guard await authorized() else { break }
             guard let key = jobKey(row), backgroundStates[key] == nil,
                   let id = row.backgroundTaskId, let operation = row.backgroundOperation else { continue }
             do { backgroundStates[key] = try await drive.pendingOperationState(taskId: id, operation: operation) }
@@ -637,7 +653,7 @@ public enum JournalReconciler {
 
         func list(_ parent: String) async -> [CloudEntry]? {
             if let cached = listings[parent] { return cached }
-            guard !Task.isCancelled && !unreadable.contains(parent) else { return nil }
+            guard !unreadable.contains(parent), await authorized() else { return nil }
             do {
                 let result = try await drive.list(folderId: parent)
                 listings[parent] = result
@@ -653,7 +669,7 @@ public enum JournalReconciler {
             }
             let key = parent + "\u{0}" + entry.fileId
             if digestRequested.contains(key) { return digests[key] }
-            guard !Task.isCancelled else { return nil }
+            guard await authorized() else { return nil }
             digestRequested.insert(key)
             guard let value = try? await drive.assetMD5(fileId: entry.fileId, parentId: parent, expectedSize: entry.size),
                   let normalized = ContentDigest.parseMd5OrNull(value)?.digest else { return nil }
@@ -684,7 +700,7 @@ public enum JournalReconciler {
 
         let supported: Set<String> = ["rename", "move", "backup", "quarantine", "retention_move", "mkdir", "upload"]
         for row in pending {
-            guard !Task.isCancelled else { unresolved(row, "自动核实已取消，未改写日志"); continue }
+            guard await authorized() else { unresolved(row, "核实范围或登录已变化，未改写日志"); continue }
             guard row.accountId == drive.accountId else { unresolved(row, "任务账号与当前网盘不匹配，未自动核实"); continue }
             guard supported.contains(row.operation), let after = row.after else {
                 unresolved(row, "缺少可安全自动核实的正向快照"); continue
@@ -705,7 +721,7 @@ public enum JournalReconciler {
             }
             if let entry = target.first, source.isEmpty {
                 do {
-                    if try retainMatchingArtwork(entry, row: row, drive: drive, approval: matchingArtwork, wal: wal) {
+                    if try await commit({ try retainMatchingArtwork(entry, row: row, drive: drive, approval: matchingArtwork, wal: wal) }) {
                         entries.append(retainedArtworkEntry(row))
                         continue
                     }
@@ -735,6 +751,10 @@ public enum JournalReconciler {
                     if identityMatches && entry.fileName == after.name && !entry.isDir && entry.size == after.size && etagMatches {
                         if !targetId.isEmpty && drive.capabilities.supportsUploadedEntryLookup {
                             do {
+                                guard await authorized() else {
+                                    unresolved(row, "核实范围或登录已变化，未读取上传详情")
+                                    continue
+                                }
                                 if let detail = try await drive.uploadedEntry(fileId: targetId, parentId: after.parent, name: after.name) {
                                     verifiedEntry = detail
                                 }
@@ -789,7 +809,7 @@ public enum JournalReconciler {
             }
             let backgroundFailed = jobKey(row).map { backgroundStates[$0] == .failed } ?? false
             if outcome == "not_applied", row.mayStillComplete == true && !backgroundFailed { outcome = nil }
-            guard !Task.isCancelled else { unresolved(row, "自动核实已取消，未改写日志"); continue }
+            guard await authorized() else { unresolved(row, "核实范围或登录已变化，未改写日志"); continue }
             guard let outcome else {
                 if row.operation == "upload" {
                     if target.isEmpty {
@@ -815,8 +835,11 @@ public enum JournalReconciler {
             }
             do {
                 // 读取期间若其他收口已更改该行，绝不覆盖其终态。
-                guard try wal.reconcileForwardIfPending(row, state: outcome, after: confirmed,
-                    error: outcome == "not_applied" ? "自动核实确认未生效" : nil, backgroundTaskFailed: backgroundFailed) else {
+                let verifiedAfter = confirmed
+                guard try await commit({
+                    try wal.reconcileForwardIfPending(row, state: outcome, after: verifiedAfter,
+                        error: outcome == "not_applied" ? "自动核实确认未生效" : nil, backgroundTaskFailed: backgroundFailed)
+                }) else {
                     if let current = wal.find(taskId: row.taskId, actionId: row.actionId),
                        ["prepared", "uncertain", "undo_prepared"].contains(current.state) {
                         unresolved(current, "日志已更新，请按当前记录重新核实")

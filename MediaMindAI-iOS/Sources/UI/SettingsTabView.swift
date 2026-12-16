@@ -416,8 +416,15 @@ private struct RetentionZoneView: View {
             statusHint = "该保留项所属云盘账号已删除或不可用"
             return
         }
+        guard ScanPlanUpdater.beginRetentionMaintenance(accountId: accountId) else {
+            statusHint = "这个网盘或同一连接正在扫描、整理或等待恢复，保留区未改变"
+            return
+        }
         busyId = id
-        defer { busyId = nil }
+        defer {
+            busyId = nil
+            ScanPlanUpdater.endExclusiveActivity(accountId: accountId)
+        }
         await perform(drive)
     }
 

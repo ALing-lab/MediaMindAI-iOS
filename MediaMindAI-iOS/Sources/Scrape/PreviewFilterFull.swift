@@ -1,5 +1,38 @@
 import Foundation
 
+/// Stable input for the standalone workspace: keep the reviewed action selection,
+/// scope it to explicitly chosen works, and let the execution engine expand dependencies.
+enum PreviewWorkspaceScope {
+    static func actions(in plan: ScrapePlan, workIds: Set<String>? = nil) -> [PlanAction] {
+        let allowed = Set(plan.groups.filter {
+            !$0.needsManualMatchReview && (workIds?.contains($0.id) ?? true)
+        }.map(\.id))
+        let submitted = Set(plan.submittedActionIds ?? [])
+        return plan.actions.filter {
+            allowed.contains($0.groupId) && !submitted.contains($0.id)
+                && $0.selected && PlanSelection.executable($0)
+                && $0.kind != AdaptiveDirectoryPlanner.kindCategoryMkdir
+        }
+    }
+
+    static func representedSources(in plans: [ScrapePlan]) -> Set<Scanner.RecognizedWork.Source> {
+        var result = Set<Scanner.RecognizedWork.Source>()
+        for plan in plans {
+            let groups = Set(plan.groups.map(\.id))
+            let submitted = Set(plan.submittedActionIds ?? [])
+            for group in plan.groups {
+                if let folder = group.folderId, let id = group.tmdbId {
+                    result.insert(.folder(folder, group.kind, id))
+                }
+            }
+            for action in plan.actions where action.kind == "file" && (groups.contains(action.groupId) || submitted.contains(action.id)) {
+                if let file = action.fileId { result.insert(.file(file)) }
+            }
+        }
+        return result
+    }
+}
+
 /// 1:1 逐行复刻自 Android `PreviewFilter.kt`（166 行）与 `PreviewGrouping.kt`（44 行）：
 /// 两排联动筛选（状态：全部/已匹配/未匹配/跳过 × 操作：命名/新建/移动/海报/清理/删除），
 /// 单次遍历聚合 `Summary` 缓存所有计数与每组摘要，以及按类型/来源目录分组的中文拼音排序。

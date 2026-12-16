@@ -2,103 +2,214 @@ import SwiftUI
 import UIKit
 import Observation
 
-/// 全局后台非阻塞扫描管理器：扫描期间不锁屏、不阻塞切页或浏览其他目录，顶部轻量浮条实时展示进度与取消入口。
+/// Each scan is independent of its presentation and keeps only provisional work metadata.
+@Observable
+@MainActor
+final class BackgroundScanSession: Identifiable {
+    nonisolated let id = UUID()
+    let account: DriveAccount
+    let binding: String
+    let roots: [PlanRoot]
+    weak var window: NSObject?
+    var progressText = "正在连接网盘…"
+    fileprivate(set) var isCancelling = false
+    fileprivate(set) var works: [Scanner.RecognizedWork] = []
+    @ObservationIgnored private var seen = Set<Scanner.RecognizedWork.Source>()
+
+    init(account: DriveAccount, binding: String, roots: [PlanRoot], window: NSObject?) {
+        self.account = account
+        self.binding = binding
+        self.roots = roots
+        self.window = window
+    }
+
+    fileprivate func recognize(_ work: Scanner.RecognizedWork) {
+        guard !isCancelling, seen.insert(work.id).inserted else { return }
+        works.append(work)
+    }
+
+    var source: String { roots.map(\.name).joined(separator: "、") }
+}
+
+/// 返回目录或切换底栏只隐藏进度；取消以唯一运行 ID 为准。
 @Observable
 @MainActor
 public final class BackgroundScanManager {
     public static let shared = BackgroundScanManager()
+    private static let maxSessions = 3
+    private(set) var sessions: [BackgroundScanSession] = []
+    @ObservationIgnored private var tasks: [UUID: Task<Void, Never>] = [:]
 
-    public var isScanning = false
-    public var progressText = ""
-    public var finishedSummary: String? = nil
-    public var errorMessage: String? = nil
-    private var scanTask: Task<Void, Never>? = nil
-    private var scanEpoch: Int = 0
-    public private(set) var policyOptions: [ScanPolicyOption] = []
-    private var policyRequest: (DriveAccount, [PlanRoot])?
-    public func choosePolicy(_ id: String) {
-        guard let request = policyRequest else { return }
-        policyOptions = []; policyRequest = nil
-        startScan(account: request.0, roots: request.1, policyChoice: id)
-    }
-    public func dismissPolicyOptions() { policyOptions = [] }
-    public func cancelPolicyChoice() { policyOptions = []; policyRequest = nil }
+    @MainActor final class PolicyRequest: Identifiable {
+        nonisolated let id: UUID
+        let account: DriveAccount
+        let binding: String
+        let roots: [PlanRoot]
+        let options: [ScanPolicyOption]
+        weak var window: NSObject?
 
-
-    private init() {}
-
-    public func startScan(account: DriveAccount, roots: [PlanRoot], policyChoice: String? = nil) {
-        guard !isScanning else { return }
-        cancelPolicyChoice()
-        scanEpoch += 1
-        let epoch = scanEpoch
-        isScanning = true
-        finishedSummary = nil
-        errorMessage = nil
-        progressText = "正在连接网盘…"
-        scanTask?.cancel()
-        scanTask = Task {
-            do {
-                let drive = try AccountStore.shared.buildDrive(for: account)
-                let plan = try await ScanPlanUpdater.scan(roots: roots, drive: drive, policyChoice: policyChoice) { msg, count in
-                    Task { @MainActor in
-                        guard BackgroundScanManager.shared.scanEpoch == epoch else { return }
-                        BackgroundScanManager.shared.progressText = "\(msg)（已发现 \(count) 个视频）"
-                    }
-                }
-                guard !Task.isCancelled, self.scanEpoch == epoch else { return }
-                isScanning = false
-                scanTask = nil
-                let matchedCount = plan.groups.filter { $0.kind != "unmatched" }.count
-                let unmatchedCount = plan.groups.filter { $0.kind == "unmatched" }.count
-                if unmatchedCount > 0 {
-                    finishedSummary = "扫描完成：已识别 \(matchedCount) 组，待确认 \(unmatchedCount) 组"
-                } else {
-                    finishedSummary = "扫描完成：已识别 \(matchedCount) 组作品"
-                }
-                if let update = plan.flags.last(where: { $0.hasPrefix("扫描更新：") }) { finishedSummary = update }
-                Task { @MainActor in
-                    try? await Task.sleep(for: .seconds(4))
-                    guard BackgroundScanManager.shared.scanEpoch == epoch else { return }
-                    BackgroundScanManager.shared.finishedSummary = nil
-                }
-            } catch let conflict as ScanPolicyConflict {
-                guard self.scanEpoch == epoch else { return }
-                isScanning = false; scanTask = nil
-                policyRequest = (account, roots); policyOptions = conflict.options
-            } catch is CancellationError {
-                guard self.scanEpoch == epoch else { return }
-                isScanning = false
-                scanTask = nil
-                progressText = ""
-            } catch {
-                guard self.scanEpoch == epoch else { return }
-                isScanning = false
-                scanTask = nil
-                errorMessage = "扫描失败：\(error.localizedDescription)"
-                Task { @MainActor in
-                    try? await Task.sleep(for: .seconds(6))
-                    guard BackgroundScanManager.shared.scanEpoch == epoch else { return }
-                    BackgroundScanManager.shared.errorMessage = nil
-                }
-            }
+        init(session: BackgroundScanSession, options: [ScanPolicyOption]) {
+            id = session.id
+            account = session.account
+            binding = session.binding
+            roots = session.roots
+            window = session.window
+            self.options = options
         }
     }
 
-    public func cancel() {
-        scanEpoch += 1
-        scanTask?.cancel()
-        scanTask = nil
-        isScanning = false
-        progressText = ""
+    struct Notice: Identifiable {
+        let id = UUID()
+        let text: String
+        let success: Bool
     }
 
-    public func dismissBanner() {
-        finishedSummary = nil
-        errorMessage = nil
+    private struct Presentation {
+        weak var window: NSObject?
+        let focused: UUID?
+        let followsScans: Bool
+    }
+
+    private var presentations: [ObjectIdentifier: Presentation] = [:]
+    private var notices: [ObjectIdentifier: Notice] = [:]
+    private var policyRequests: [PolicyRequest] = []
+    public var policyOptions: [ScanPolicyOption] { policyRequests.filter { $0.window != nil }.flatMap(\.options) }
+    public var isScanning: Bool { !sessions.isEmpty }
+
+    private init() {}
+
+    func session(accountId: String) -> BackgroundScanSession? {
+        sessions.first { $0.account.id == accountId }
+    }
+
+    func showsProgress(in scene: NSObject) -> Bool {
+        presentations[ObjectIdentifier(scene)]?.window === scene
+    }
+
+    func showProgress(in window: NSObject?, accountId: String? = nil) {
+        guard let window else { return }
+        presentations = presentations.filter { $0.value.window != nil }
+        presentations[ObjectIdentifier(window)] = Presentation(
+            window: window, focused: accountId.flatMap { session(accountId: $0)?.id }, followsScans: isScanning
+        )
+    }
+
+    func hideProgress(in window: NSObject?) {
+        if let window { presentations.removeValue(forKey: ObjectIdentifier(window)) }
+    }
+
+    func focusedSession(in window: NSObject?) -> UUID? {
+        guard let window else { return nil }
+        return presentations[ObjectIdentifier(window)]?.focused
+    }
+
+    func policyRequest(in window: NSObject) -> PolicyRequest? {
+        policyRequests.first { $0.window === window }
+    }
+
+    func dismissPolicy(_ request: PolicyRequest) {
+        policyRequests.removeAll { $0.id == request.id || $0.window == nil }
+    }
+
+    func choosePolicy(_ option: String, for request: PolicyRequest) {
+        guard policyRequests.contains(where: { $0.id == request.id }),
+              let choice = request.options.first(where: { $0.id == option }) else { return }
+        dismissPolicy(request)
+        startScan(account: request.account, roots: request.roots, policyChoice: option,
+            window: request.window, expectedBinding: request.binding, expectedPolicy: choice.snapshot)
+    }
+
+    func notice(in window: NSObject) -> Notice? { notices[ObjectIdentifier(window)] }
+
+    func dismissBanner(in window: NSObject) {
+        notices.removeValue(forKey: ObjectIdentifier(window))
+    }
+
+    private func showNotice(_ text: String, success: Bool, window: NSObject?) {
+        guard let window else { return }
+        let key = ObjectIdentifier(window)
+        let notice = Notice(text: text, success: success)
+        notices[key] = notice
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(success ? 4 : 8))
+            guard self?.notices[key]?.id == notice.id else { return }
+            self?.notices.removeValue(forKey: key)
+        }
+    }
+
+    @discardableResult
+    public func startScan(account: DriveAccount, roots: [PlanRoot], policyChoice: String? = nil,
+                          window: NSObject? = nil, expectedBinding: String? = nil, expectedPolicy: PlanPolicySnapshot? = nil) -> Bool {
+        if session(accountId: account.id) != nil {
+            showProgress(in: window, accountId: account.id)
+            return false
+        }
+        guard sessions.count < Self.maxSessions else {
+            showNotice("最多同时扫描 \(Self.maxSessions) 个账号，请等待其中一项完成", success: false, window: window)
+            return false
+        }
+        guard let current = AccountStore.shared.get(id: account.id), current.provider == account.provider else {
+            showNotice("找不到此网盘账号，请重新打开目录", success: false, window: window)
+            return false
+        }
+        let binding = AccountStore.shared.approvalBinding(for: account.id)
+        guard expectedBinding == nil || binding == expectedBinding else {
+            showNotice("网盘登录或连接地址已变化，请重新打开目录后再扫描", success: false, window: window)
+            return false
+        }
+        policyRequests.removeAll { $0.account.id == current.id || $0.window == nil }
+        if let window { dismissBanner(in: window) }
+        let session = BackgroundScanSession(account: current, binding: binding, roots: roots, window: window)
+        sessions.append(session)
+        showProgress(in: window, accountId: current.id)
+
+        tasks[session.id] = Task {
+            defer {
+                tasks[session.id] = nil
+                sessions.removeAll { $0.id == session.id }
+                presentations = presentations.filter { _, presentation in
+                    presentation.window != nil && presentation.focused != session.id
+                        && (isScanning || !presentation.followsScans)
+                }
+            }
+            do {
+                try Task.checkCancellation()
+                let drive = try AccountStore.shared.buildDrive(for: session.account)
+                guard drive.approvalBinding == session.binding,
+                      AccountStore.shared.approvalBinding(for: session.account.id) == session.binding else {
+                    throw DriveError.invalidInput("网盘登录或连接地址已变化，请重新打开目录后再扫描")
+                }
+                let plan = try await ScanPlanUpdater.scan(roots: roots, drive: drive, policyChoice: policyChoice,
+                    onProgress: { [weak session] message, count in
+                        Task { @MainActor in
+                            guard let session, !session.isCancelling else { return }
+                            let text = "\(message)（已发现 \(count) 个视频）"
+                            if session.progressText != text { session.progressText = text }
+                        }
+                    }, expectedPolicy: expectedPolicy, onRecognition: { [weak session] work in session?.recognize(work) })
+                let unmatched = plan.groups.filter { $0.kind == "unmatched" }.count
+                let matched = plan.groups.count - unmatched
+                let report = unmatched > 0 ? "找到 \(matched) 部作品，\(unmatched) 组待确认" : "找到 \(matched) 部作品"
+                showNotice("\(session.account.label)：扫描完成，\(report)", success: true, window: session.window)
+            } catch let conflict as ScanPolicyConflict {
+                if !Task.isCancelled, session.window != nil {
+                    policyRequests.append(PolicyRequest(session: session, options: conflict.options))
+                }
+            } catch {
+                if !Task.isCancelled {
+                    showNotice("\(session.account.label)：\(error.localizedDescription)", success: false, window: session.window)
+                }
+            }
+        }
+        return true
+    }
+
+    func cancel(id: UUID) {
+        guard let session = sessions.first(where: { $0.id == id }), !session.isCancelling else { return }
+        session.isCancelling = true
+        tasks[id]?.cancel()
     }
 }
-
 /// 收藏的云盘目录模型（持久化至 UserDefaults）。
 struct FavoriteCloudFolder: Identifiable, Codable, Hashable {
     var id: String { "\(accountId)|\(folderId)" }
@@ -138,6 +249,7 @@ struct ArchiveDirectorySelection {
 }
 
 struct CloudDirectoryRequest {
+    var window: NSObject? = nil
     let account: DriveAccount
     let favorite: FavoriteCloudFolder?
     var archiveSelection: ArchiveDirectorySelection? = nil
@@ -166,9 +278,13 @@ private struct CloudFolderLocation: Hashable {
 struct CloudFolderRoute: Hashable {
     private final class Session {
         let request: CloudDirectoryRequest
+        let binding: String
         var preloaded: [String: [CloudEntry]] = [:]
 
-        init(_ request: CloudDirectoryRequest) { self.request = request }
+        @MainActor init(_ request: CloudDirectoryRequest) {
+            self.request = request
+            binding = AccountStore.shared.approvalBinding(for: request.account.id)
+        }
     }
 
     private let session: Session
@@ -187,7 +303,7 @@ struct CloudFolderRoute: Hashable {
         trail.indices.map { Self(session: session, trail: trail[...$0]) }
     }
 
-    static func initial(_ request: CloudDirectoryRequest) -> [Self] {
+    @MainActor static func initial(_ request: CloudDirectoryRequest) -> [Self] {
         let account = request.account
         var trail = [CloudFolderLocation(id: account.provider.rootId, name: account.label)]
         if let fav = request.favorite, fav.folderId != account.provider.rootId {
@@ -199,7 +315,7 @@ struct CloudFolderRoute: Hashable {
     @MainActor
     func page(close: @escaping () -> Void, navigate: @escaping ([Self]) -> Void) -> some View {
         let request = session.request
-        return CloudDirectoryBrowserView(account: request.account, pathStack: Array(trail),
+        return CloudDirectoryBrowserView(window: request.window, account: request.account, binding: session.binding, pathStack: Array(trail),
             archiveSelection: request.archiveSelection, close: close,
             onFavoritesChanged: request.onFavoritesChanged,
             browse: { navigate(Self.routes($0, in: session)) },
@@ -220,23 +336,169 @@ extension CloudFolderRoute {
         navigate(self, Self.routes(Array(trail.dropLast()), in: session))
     }
 
-    /// 每个目录只使用自己原生的标题和工具栏。手势和顶部按钮走同一路径。
+    // 云盘主页只响应轻点。上级菜单严格使用本次浏览的目录路径。
+    var parentNames: [String] {
+        session.request.archiveSelection == nil ? trail.dropLast().map(\.name) : []
+    }
+
+    func returnTo(_ index: Int?, using navigate: Navigate) {
+        guard let index else { navigate(self, []); return }
+        guard trail.dropLast().indices.contains(index) else { return }
+        navigate(self, Self.routes(Array(trail.prefix(index + 1)), in: session))
+    }
+
     @MainActor
     func screen(navigate: @escaping Navigate) -> AnyView {
-        let previous = trail.dropLast().last?.name
-            ?? (session.request.archiveSelection == nil ? "文件来源" : "整理策略")
+        let parents = parentNames
+        let home = session.request.archiveSelection == nil ? "云盘主页" : "整理策略"
         return AnyView(NavigationStack {
             page(close: { navigate(self, []) }, navigate: { navigate(self, $0) })
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button { back(using: navigate) } label: {
-                            Image(systemName: "chevron.backward").fontWeight(.semibold)
+                        if parents.isEmpty {
+                            Button { back(using: navigate) } label: {
+                                Image(systemName: "chevron.backward").fontWeight(.semibold)
+                            }
+                            .accessibilityLabel("返回" + (trail.dropLast().last?.name ?? home))
+                        } else {
+                            CloudHomeButton(parents: parents) { index in
+                                returnTo(index, using: navigate)
+                            }
+                            .frame(width: 44, height: 44)
                         }
-                        .accessibilityLabel("返回" + previous)
                     }
                 }
                 .accessibilityAction(.escape) { back(using: navigate) }
         }.tint(Color(uiColor: .label)))
+    }
+}
+
+enum CloudBackMenu {
+    static let cornerRadius: CGFloat = 14
+
+    // 最近一级在最上面。长路径按手指在卡片中的位置滚动，最下方始终可达根目录。
+    static func target(at point: CGPoint, in frame: CGRect, count: Int) -> Int? {
+        guard count > 0, frame.height > 0, frame.contains(point) else { return nil }
+        // Do not select when the finger ends in a transparent corner.
+        let radius = min(cornerRadius, frame.width / 2, frame.height / 2)
+        let dx = max(0, abs(point.x - frame.midX) - (frame.width / 2 - radius))
+        let dy = max(0, abs(point.y - frame.midY) - (frame.height / 2 - radius))
+        guard dx * dx + dy * dy <= radius * radius else { return nil }
+        let row = Int((point.y - frame.minY) / frame.height * CGFloat(count))
+        return count - 1 - min(row, count - 1)
+    }
+}
+
+private struct CloudHomeButton: UIViewRepresentable {
+    let parents: [String]
+    let go: (Int?) -> Void
+
+    func makeUIView(context: Context) -> BackButton {
+        let button = BackButton(type: .system)
+        button.setImage(UIImage(systemName: "chevron.backward",
+                                withConfiguration: UIImage.SymbolConfiguration(weight: .semibold)), for: .normal)
+        button.tintColor = .label
+        button.accessibilityLabel = "返回云盘主页"
+        button.isExclusiveTouch = true
+        button.addAction(UIAction { [weak button] _ in button?.go?(nil) }, for: .primaryActionTriggered)
+        button.addGestureRecognizer(UILongPressGestureRecognizer(target: button, action: #selector(BackButton.hold(_:))))
+        return button
+    }
+
+    func updateUIView(_ button: BackButton, context: Context) {
+        button.isEnabled = context.environment.isEnabled
+        button.go = go
+        guard button.parents != parents else { return }
+        button.dismiss()
+        button.parents = parents
+        button.accessibilityHint = "长按并滑动选择上级目录"
+        button.accessibilityCustomActions = parents.indices.reversed().map { index in
+            UIAccessibilityCustomAction(name: "返回上 \(parents.count - index) 级，\(parents[index])") { [weak button] _ in
+                button?.go?(index)
+                return true
+            }
+        }
+    }
+
+    final class BackButton: UIButton {
+        var parents: [String] = []
+        var go: ((Int?) -> Void)?
+        private var card: UIVisualEffectView?
+        private lazy var list = UIView()
+        private var highlighted: Int?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window == nil { dismiss() }
+        }
+
+        func dismiss() {
+            guard let card else { return }
+            card.removeFromSuperview()
+            self.card = nil
+            list.removeFromSuperview()
+            list.subviews.forEach { $0.removeFromSuperview() }
+            highlighted = nil
+        }
+
+        // 系统菜单可能在松手后继续展示。这里由同一次长按负责展开、滑选和取消。
+        @objc func hold(_ gesture: UILongPressGestureRecognizer) {
+            guard let window, isEnabled else { dismiss(); return }
+            switch gesture.state {
+            case .began:
+                cancelTracking(with: nil)
+                guard !parents.isEmpty else { return }
+                let safe = window.bounds.inset(by: window.safeAreaInsets).insetBy(dx: 8, dy: 8)
+                let anchor = convert(bounds, to: window)
+                let width = min(260, safe.width)
+                let y = anchor.maxY + 6
+                let height = min(44 * CGFloat(min(parents.count, 7)), safe.maxY - y)
+                guard width > 0, height > 0 else { return }
+                let panel = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterial))
+                panel.frame = CGRect(x: min(max(safe.minX, anchor.minX), safe.maxX - width), y: y,
+                                     width: width, height: height)
+                panel.layer.cornerRadius = CloudBackMenu.cornerRadius
+                panel.clipsToBounds = true
+                panel.isUserInteractionEnabled = false
+                panel.accessibilityElementsHidden = true
+                list.frame = CGRect(x: 0, y: 0, width: width, height: CGFloat(parents.count) * 44)
+                panel.contentView.addSubview(list)
+                for (index, name) in parents.enumerated() {
+                    let row = parents.count - index - 1
+                    let label = UILabel(frame: CGRect(x: 0, y: CGFloat(row) * 44, width: width, height: 44))
+                    label.text = "　" + name
+                    label.font = .preferredFont(forTextStyle: .body)
+                    label.adjustsFontSizeToFitWidth = true
+                    label.minimumScaleFactor = 0.8
+                    list.addSubview(label)
+                }
+                card = panel
+                window.addSubview(panel)
+                AppHaptics.navigationRowOpened()
+            case .changed, .ended:
+                guard let card else { return }
+                let point = gesture.location(in: window)
+                let target = CloudBackMenu.target(at: point, in: card.frame, count: parents.count)
+                if gesture.state == .ended {
+                    dismiss()
+                    if let target { go?(target) }
+                    return
+                }
+                if target != nil, list.bounds.height > card.bounds.height {
+                    let fraction = (point.y - card.frame.minY) / card.bounds.height
+                    list.frame.origin.y = fraction * (card.bounds.height - list.bounds.height)
+                }
+                guard highlighted != target else { return }
+                if let highlighted { list.subviews[highlighted].backgroundColor = nil }
+                highlighted = target
+                if let target {
+                    list.subviews[target].backgroundColor = .tertiaryLabel
+                    AppHaptics.selectionChanged()
+                }
+            default:
+                dismiss()
+            }
+        }
     }
 }
 
@@ -336,7 +598,7 @@ struct CloudHelpSheet: View {
 }
 
 /// 全新「文件来源」页（参考文件来源卡片 Hub 风格）：
-/// - 顶部「我的设备 / 我的收藏」下划线切换 + 右上角「帮助」
+/// - 顶部「我的设备 / 我的收藏」下划线切换
 /// - 已登录网盘以独立圆角卡片展示，点击直接浏览目录并扫描，右侧 ⋮ 菜单支持重新登录、检测连接、删除账号
 /// - 底部「+ 添加文件来源」直接呼出原生登录页（123 / 光鸭 / WebDAV）
 struct CloudTabView: View {
@@ -805,7 +1067,9 @@ private struct DirectoryListObserver: UIViewRepresentable {
 }
 
 private struct CloudDirectoryBrowserView: View {
+    let window: NSObject?
     let account: DriveAccount
+    let binding: String
     let pathStack: [CloudFolderLocation]
     let archiveSelection: ArchiveDirectorySelection?
     let close: () -> Void
@@ -1161,13 +1425,15 @@ private struct CloudDirectoryBrowserView: View {
     private var directoryActionBar: some View {
         let target = pickerTarget
         let picking = archiveSelection != nil
+        let scan = BackgroundScanManager.shared
+        let resume = !picking && scan.session(accountId: account.id) != nil
         let canPerformAction = archiveSelection.map { picker in
             target.map(picker.allows) == true
-        } ?? !BackgroundScanManager.shared.isScanning
-        let disabled = isOpeningArchive || loading || errorMsg != nil || !canPerformAction
-        let hasSelection = !selectedIds.isEmpty
+        } ?? true
+        let disabled = !resume && (isOpeningArchive || loading || errorMsg != nil || !canPerformAction)
+        let hasSelection = !resume && !selectedIds.isEmpty
         let count = hasSelection ? selectedIds.count : lastNonemptySelectionCount
-        let idleCaption = picking ? "选择当前目录" : "扫描当前目录"
+        let idleCaption = picking ? "选择当前目录" : (resume ? "查看扫描进度" : "扫描当前目录")
         let selectedCaption = picking ? "设为归档目录" : "扫描已选（\(count)）"
         return HStack(spacing: 8) {
             if !selectedIds.isEmpty {
@@ -1196,6 +1462,8 @@ private struct CloudDirectoryBrowserView: View {
                     archiveSelection.choose(target)
                     archiveTargetFeedback(previous: previous)
                     close()
+                } else if resume {
+                    scan.showProgress(in: window, accountId: account.id)
                 } else {
                     startScan()
                 }
@@ -1538,17 +1806,23 @@ private struct CloudDirectoryBrowserView: View {
         loading = true
         errorMsg = nil
         do {
+            guard let current = store.get(id: account.id), store.approvalBinding(for: account.id) == binding else {
+                throw DriveError.invalidInput("网盘登录或连接地址已变化，请退出并重新打开目录")
+            }
             let list: [CloudEntry]
             if let preloaded {
                 list = preloaded
             } else {
-                let drive = try store.buildDrive(for: account)
+                let drive = try store.buildDrive(for: current)
                 list = try await drive.list(folderId: currentFolder.id)
             }
             guard !Task.isCancelled, epoch == loadEpoch else { return }
             let sorted = await Self.sortedEntries(list, foldersOnly: archiveSelection != nil,
                                                   excluding: archiveSelection?.sourceId)
             guard !Task.isCancelled, epoch == loadEpoch else { return }
+            guard store.approvalBinding(for: account.id) == binding else {
+                throw DriveError.invalidInput("网盘登录或连接地址已变化，请退出并重新打开目录")
+            }
             entries = sorted
             visibleEntries = archiveSelection == nil ? Self.visibleFoldersAndFiles(sorted, hiding: usableArchiveTarget?.folderId) : sorted
             if !selectedIds.isEmpty {
@@ -1562,7 +1836,8 @@ private struct CloudDirectoryBrowserView: View {
     }
 
     private func startScan() {
-        guard !BackgroundScanManager.shared.isScanning, !isOpeningArchive, !loading, errorMsg == nil else { return }
+        guard BackgroundScanManager.shared.session(accountId: account.id) == nil,
+              !isOpeningArchive, !loading, errorMsg == nil else { return }
         let cur = currentFolder
         // 单独选中季目录时把面包屑中的作品名交给扫描器，仍然只扫描用户选中的目录 ID。
         func scanName(_ name: String, child: Bool) -> String {
@@ -1581,9 +1856,10 @@ private struct CloudDirectoryBrowserView: View {
                 .map { PlanRoot(folderId: $0.fileId, name: scanName($0.fileName, child: true), parentId: $0.parentFileId ?? cur.id) }
         }
         guard !picked.isEmpty else { return }
-        selectedIds.removeAll()
-        BackgroundScanManager.shared.startScan(account: account, roots: picked)
-        AppHaptics.selectionChanged()
+        if BackgroundScanManager.shared.startScan(account: account, roots: picked, window: window, expectedBinding: binding) {
+            selectedIds.removeAll()
+            AppHaptics.selectionChanged()
+        }
     }
 }
 
@@ -1865,5 +2141,134 @@ private struct ArchiveFolderRoute {
             path.append((parent.fileId, parent.fileName))
             entries = try await drive.list(folderId: parent.fileId)
         }
+    }
+}
+
+/// 文件来源和目录共用同一个子页。退出只关闭页面，不改变扫描任务。
+struct ScanProgressScreen: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.scenePhase) private var scenePhase
+    private let scan = BackgroundScanManager.shared
+    let window: NSObject?
+    // 固定进场时的版式，扫描结束退场时不闪现空状态。
+    @State private var tracking = BackgroundScanManager.shared.isScanning
+
+    private var visibleSessions: [BackgroundScanSession] {
+        guard let focused = scan.focusedSession(in: window) else { return scan.sessions }
+        return scan.sessions.filter { $0.id == focused }
+    }
+
+    var body: some View {
+        NavigationStack {
+            GeometryReader { bounds in
+                let diameter = min(220, bounds.size.width * 0.5, bounds.size.height * 0.38)
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ZStack {
+                            Circle().stroke(MMTheme.accent.opacity(0.16), lineWidth: 4)
+                            if tracking {
+                                Circle().trim(from: 0, to: 0.25)
+                                    .stroke(MMTheme.accent, lineWidth: 4)
+                                    .rotationEffect(.degrees(-135))
+                                    .modifier(ActivityRotation(rotating: visibleSessions.contains(where: { !$0.isCancelling }) && scenePhase != .background))
+                            }
+                            folderTree
+                                .frame(width: diameter * 0.25, height: diameter * 0.25)
+                        }
+                        .frame(width: diameter, height: diameter)
+                        .accessibilityHidden(true)
+
+                        Text(tracking ? "扫描目录" : "暂无扫描任务")
+                            .font(.title2.bold())
+                            .accessibilityAddTraits(.isHeader)
+                            .padding(.top, 36)
+                        Text(tracking ? "正在识别影视文件结构" : "进入云盘目录，轻点「扫描当前目录」，或勾选文件夹后轻点「扫描已选」。")
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 14)
+
+                        if tracking {
+                            // 总量未知，三条线仅作示意，不把已发现的视频数换算成百分比。
+                            VStack(spacing: 12) {
+                                ForEach([CGFloat(0.70), 0.52, 0.34], id: \.self) { fraction in
+                                    GeometryReader { bar in
+                                        Capsule().fill(Color.primary.opacity(0.06))
+                                            .overlay(alignment: .leading) {
+                                                Capsule().fill(MMTheme.accent.opacity(0.64))
+                                                    .frame(width: bar.size.width * fraction)
+                                            }
+                                    }
+                                    .frame(height: 11)
+                                }
+                            }
+                            .accessibilityHidden(true)
+                            .padding(.top, 32)
+                            ForEach(visibleSessions) { session in
+                                VStack(spacing: 6) {
+                                    Text(session.account.label).font(.subheadline.weight(.semibold))
+                                    Text(session.source).lineLimit(2)
+                                    Text(session.isCancelling ? "正在取消…" : session.progressText)
+                                        .monospacedDigit()
+                                    if visibleSessions.count > 1 {
+                                        Button("取消此扫描", role: .destructive) { scan.cancel(id: session.id) }
+                                            .disabled(session.isCancelling)
+                                    }
+                                }
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 22)
+                            }
+                        }
+                    }
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 420)
+                    .padding(.horizontal, 32)
+                    .padding(.vertical, 24)
+                    .frame(maxWidth: .infinity, minHeight: bounds.size.height * 0.9)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+            }
+            .background((scheme == .dark ? Color(red: 0.065, green: 0.05, blue: 0.04)
+                                         : Color(uiColor: .systemBackground)).ignoresSafeArea())
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { scan.hideProgress(in: window) } label: {
+                        Image(systemName: "chevron.backward").fontWeight(.semibold)
+                    }
+                    .accessibilityLabel(tracking ? "返回并继续后台扫描" : "返回云盘主页")
+                }
+                if tracking, visibleSessions.count == 1, let session = visibleSessions.first {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("取消扫描", role: .destructive) { scan.cancel(id: session.id) }
+                            .disabled(session.isCancelling)
+                    }
+                }
+            }
+            .accessibilityAction(.escape) { scan.hideProgress(in: window) }
+        }
+        .tint(Color(uiColor: .label))
+    }
+
+    private var folderTree: some View {
+        GeometryReader { box in
+            let side = box.size.width
+            HStack(spacing: side * 0.10) {
+                Path { branch in
+                    branch.move(to: CGPoint(x: 0, y: 0))
+                    branch.addLine(to: CGPoint(x: 0, y: side * 0.8))
+                    branch.addLine(to: CGPoint(x: side * 0.27, y: side * 0.8))
+                    branch.move(to: CGPoint(x: 0, y: side * 0.2))
+                    branch.addLine(to: CGPoint(x: side * 0.27, y: side * 0.2))
+                }
+                .stroke(style: StrokeStyle(lineWidth: side * 0.09, lineCap: .round, lineJoin: .round))
+                VStack(spacing: side * 0.12) {
+                    Image(systemName: "folder")
+                    Image(systemName: "folder")
+                }
+                .font(.system(size: side * 0.42, weight: .bold))
+            }
+        }
+        .foregroundStyle(MMTheme.accent)
     }
 }

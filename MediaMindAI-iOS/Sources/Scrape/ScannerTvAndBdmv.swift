@@ -225,6 +225,7 @@ public enum ScannerTvAndBdmv {
             return 0
         }
 
+        await Scanner.didRecognize(info, folder: folder)
         let target = StandardNaming.folderName(title: info.title, year: info.year, tmdbId: info.id, isTv: info.kind == "tv")
         var ids: [String] = []
         if target != folder.fileName {
@@ -432,6 +433,7 @@ public enum ScannerTvAndBdmv {
             return allVideos.count
         }
 
+        await Scanner.didRecognize(show, folder: folder)
         let gid = "tv-\(show.id)-\(folder.fileId)"
         let folderClean = MediaParser.parse(folder.fileName).cleanTitle
         let titleNorms = [show.title, folderClean].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { $0.count >= 2 }
@@ -527,6 +529,7 @@ public enum ScannerTvAndBdmv {
             let info = parent != nil ? await tmdb.movie(stem: q, fallbackNames: [v.stem], fallbackId: nil) : nil
             let folderName = info.map { StandardNaming.folderName(title: $0.title, year: $0.year, tmdbId: $0.id, isTv: $0.kind == "tv") }
             if let info, let parent, let folderName, !rootTaken.contains(folderName.lowercased()) {
+                await Scanner.didRecognize(info, folder: folder, file: v.entry, distinctFile: true)
                 try await hooks.planExtraMovie(v, info, folderName, parent, show, &actions, &groups, &flags)
                 rootTaken.insert(folderName.lowercased())
             } else {
@@ -605,9 +608,10 @@ public enum ScannerTvAndBdmv {
             if targets[n] != nil { continue }
             let want = StandardNaming.seasonDirName(n)
             targets[n] = ScannerSeasonTarget(season: n, label: want, dirId: h.id, mkdirId: nil)
-            if h.entry.fileName != want {
+            // 空季没有视频动作可推导目录 ID；仍需让其他来源复用这个已存在的季目录。
+            if h.entry.fileName != want || !usedSeasons.contains(n) {
                 actions.append(PlanAction(
-                    id: aid(), op: "rename", groupId: gid, fileId: h.id, parentId: folder.fileId,
+                    id: aid(), op: h.entry.fileName == want ? "skip" : "rename", groupId: gid, fileId: h.id, parentId: folder.fileId,
                     oldName: h.entry.fileName, newName: want, destParentId: nil, destRef: nil, destLabel: nil,
                     kind: "folder", mediaKind: nil, tmdbId: nil, season: n, episode: nil, artworkUrl: nil,
                     selected: true, enabled: true, blocked: nil, done: false, error: nil, note: nil
@@ -762,11 +766,12 @@ public enum ScannerTvAndBdmv {
                     continue
                 }
                 takenBySeason[t.season] = set
-                if want != s.fileName {
+                // 同剧跨目录归并时，已在原季目录且无需改名的字幕也要能跟随视频。
+                if want != s.fileName || t.dirId == n.id {
                     actions.append(PlanAction(
-                        id: aid(), op: "rename", groupId: gid, fileId: s.fileId, parentId: n.id,
+                        id: aid(), op: want == s.fileName ? "skip" : "rename", groupId: gid, fileId: s.fileId, parentId: n.id,
                         oldName: s.fileName, newName: want, destParentId: nil, destRef: nil, destLabel: nil,
-                        kind: "subtitle", mediaKind: nil, tmdbId: nil, season: nil, episode: nil, artworkUrl: nil,
+                        kind: "subtitle", mediaKind: nil, tmdbId: nil, season: m.season, episode: m.episode, artworkUrl: nil,
                         selected: true, enabled: true, blocked: nil, done: false, error: nil, note: nil
                     ))
                 }
@@ -822,7 +827,7 @@ public enum ScannerTvAndBdmv {
                 actions.append(ScannerTreeEngine.makeMoveAction(
                     gid: gid, entry: s, fromId: v.node.id, name: name,
                     destId: t.dirId, destLabel: t.label, destRef: t.mkdirId, kind: "subtitle",
-                    note: "字幕跟随视频移入 \(t.label)"
+                    note: "字幕跟随视频移入 \(t.label)", season: v.season, episode: v.episode
                 ))
                 moved.insert(s.fileId)
             }

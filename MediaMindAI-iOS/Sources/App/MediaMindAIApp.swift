@@ -3,7 +3,7 @@ import SwiftUI
 @main
 struct MediaMindAIApp: App {
     @State private var showSplash = true
-    @State private var settings = AppSettings.shared
+    @State private var settings: AppSettings
 
     private var preferredScheme: ColorScheme? {
         switch settings.themeMode {
@@ -14,6 +14,8 @@ struct MediaMindAIApp: App {
     }
 
     init() {
+        FirstLaunchHelp.prepare(in: .standard, supportRoot: AppDirs.supportRoot)
+        _settings = State(initialValue: AppSettings.shared)
         CrashReporter.install()
         let initialTmdbCfg = AppSettings.shared.tmdbNetConfig
         let initialFileLog = AppSettings.shared.netLogFileEnabled
@@ -30,7 +32,7 @@ struct MediaMindAIApp: App {
     var body: some Scene {
         WindowGroup {
             ZStack {
-                AppRootView()
+                AppRootView(splashFinished: !showSplash)
                     .tint(MMTheme.accent)
                     .allowsHitTesting(!showSplash)
                     .accessibilityHidden(showSplash)

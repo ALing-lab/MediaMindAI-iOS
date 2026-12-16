@@ -11,6 +11,39 @@ import XCTest
 /// Scanner.scan & Scanner.replanGroup 模拟云盘端到端集成测试
 final class ScrapeAndScannerSuiteTests: XCTestCase {
 
+    func testHelpWaitsForActualPresentationAndSurvivesRelaunch() throws {
+        let suite = UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            prefs.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        FirstLaunchHelp.prepare(in: prefs, supportRoot: root)
+        XCTAssertTrue(FirstLaunchHelp.isPending(in: prefs))
+        // 首次开屏中断，支持目录已创建，下一次仍需展示。
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        FirstLaunchHelp.prepare(in: prefs, supportRoot: root)
+        XCTAssertTrue(FirstLaunchHelp.isPending(in: prefs))
+        FirstLaunchHelp.didAppear(in: prefs)
+        let reopened = try XCTUnwrap(UserDefaults(suiteName: suite))
+        FirstLaunchHelp.prepare(in: reopened, supportRoot: root)
+        XCTAssertFalse(FirstLaunchHelp.isPending(in: reopened))
+    }
+
+    func testUpgradeSkipsFirstLaunchHelp() throws {
+        let suite = UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let existing = FileManager.default.temporaryDirectory
+        FirstLaunchHelp.prepare(in: prefs, supportRoot: existing)
+        XCTAssertFalse(FirstLaunchHelp.isPending(in: prefs))
+        prefs.removePersistentDomain(forName: suite)
+        prefs.set(Data([1]), forKey: "mm_drive_accounts_v1")
+        FirstLaunchHelp.prepare(in: prefs, supportRoot: existing.appendingPathComponent(suite))
+        XCTAssertFalse(FirstLaunchHelp.isPending(in: prefs))
+    }
+
     @MainActor
     func testEmptyExecutionDoesNotCreateRecordsOrStartEngine() throws {
         let engine = ExecutionEngine.shared
@@ -2872,6 +2905,117 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             startedAt: Date(), finishedAt: Date(), errors: [])
     }
 
+    @MainActor
+    func testSameShowVersionsShareOneSeasonBeforeMovingFiles() async throws {
+        let show = MatchInfo(kind: "tv", id: 12345, title: "逐玉", year: "2026")
+        let provider = MockScannerTmdb(movies: [:], shows: [show.title: show], seasonCounts: [show.id: [1: 40]])
+        let roots = ["A", "B"].map { PlanRoot(folderId: $0, name: "逐玉 \($0) {tv-tmdb-12345}", parentId: "0") }
+        for existing in [Set<String>(), ["A"], ["B"], ["A", "B"]] {
+            var tree = [String: [CloudEntry]]()
+            for source in ["A", "B"] {
+                let parent = existing.contains(source) ? "season-\(source)" : source
+                if parent != source { tree[source] = [archiveDir(parent, "Season 01", source)] }
+                let stem = "逐玉.S01E01." + (source == "A" ? "1080p" : "2160p.HDR")
+                tree[parent] = [".mkv", ".zh.srt", ".nfo"].map {
+                    CloudEntry(fileId: source + $0, fileName: stem + $0, isDir: false, parentFileId: parent)
+                }
+            }
+            let drive = MockScrapeDrive(tree: tree)
+            var policy = DefaultPolicies()
+            policy.episodeNfo = false; policy.episodeThumb = false
+            let plan = try await Scanner.scan(roots: roots, drive: drive, tmdbProvider: provider,
+                globalPolicies: policy, planAdaptiveArchive: false, persistResult: false)
+            let group = try XCTUnwrap(plan.groups.first)
+            XCTAssertEqual(plan.groups.count, 1)
+            XCTAssertEqual(Set(group.actionIds), Set(plan.actions.map(\.id)))
+            let creates = plan.actions.filter { $0.op == "mkdir" }
+            XCTAssertEqual(creates.count, existing.contains("A") ? 0 : 1)
+            XCTAssertTrue(creates.allSatisfy { $0.parentId == "A" && $0.newName == "Season 01" })
+            let moves = plan.actions.filter { $0.op == "move" }
+            XCTAssertEqual(moves.count, existing.contains("A") ? 3 : 6)
+            XCTAssertEqual(Set(moves.compactMap(\.fileId)), Set(tree.values.flatMap { $0 }.filter {
+                !$0.isDir && $0.parentFileId != "season-A"
+            }.map(\.fileId)))
+            for move in moves {
+                XCTAssertEqual(move.destRef, creates.first?.id)
+                XCTAssertEqual(move.destParentId, existing.contains("A") ? "season-A" : nil)
+                XCTAssertTrue(move.selected && move.enabled && move.blocked == nil)
+                XCTAssertNotEqual(move.kind, "folder")
+            }
+            XCTAssertEqual(plan.actions.filter { $0.op == "artwork" && $0.season == 1 }.count, 1)
+            XCTAssertTrue(ConflictDetector.detect(in: plan.actions).isEmpty)
+            XCTAssertFalse(plan.actions.contains { $0.selected && ["trash", "delete"].contains($0.op) })
+            let selected = try ExecutionEngine.preparedExecution(plan: plan, actionIds: moves.map(\.id), appliedDirectoryIds: [])
+            XCTAssertEqual(Set(selected.actionIds), Set((creates + moves).map(\.id)))
+            let pending = try XCTUnwrap(moves.last)
+            let retry = try ExecutionEngine.preparedExecution(plan: plan, actionIds: [pending.id],
+                appliedDirectoryIds: Set(creates.map(\.id)))
+            XCTAssertEqual(retry.actionIds, [pending.id])
+        }
+    }
+
+    @MainActor
+    func testSameShowVersionsKeepDistinctFilesWhenAnotherVersionConflicts() async throws {
+        let show = MatchInfo(kind: "tv", id: 12345, title: "逐玉", year: "2026")
+        let provider = MockScannerTmdb(movies: [:], shows: [show.title: show], seasonCounts: [show.id: [1: 40, 2: 1]])
+        let roots = ["A", "B", "C"].map { PlanRoot(folderId: $0, name: "逐玉 \($0) {tv-tmdb-12345}", parentId: "0") }
+        func pair(_ parent: String, _ edition: String) -> [CloudEntry] {
+            [".mkv", ".zh.srt"].map {
+                CloudEntry(fileId: parent + edition + $0, fileName: "逐玉.S01E01.\(edition)" + $0,
+                           isDir: false, parentFileId: parent)
+            }
+        }
+        for emptySeasonExists in [true, false] {
+            var tree = ["A": [CloudEntry(fileId: "second", fileName: "逐玉.S02E01.mkv", isDir: false, parentFileId: "A")],
+                        "B": pair("B", "1080p"), "C": [archiveDir("c1", "Season 01", "C")],
+                        "c1": pair("c1", "1080p") + pair("c1", "2160p.HDR")]
+            if emptySeasonExists { tree["A"]?.append(archiveDir("a1", "Season 01", "A")); tree["a1"] = [] }
+            let plan = try await Scanner.scan(roots: roots, drive: MockScrapeDrive(tree: tree), tmdbProvider: provider,
+                globalPolicies: DefaultPolicies(), planAdaptiveArchive: false, persistResult: false)
+            let first = plan.actions.filter { $0.season == 1 }
+            let mkdir = first.filter { $0.op == "mkdir" }
+            XCTAssertEqual(mkdir.count, emptySeasonExists ? 0 : 1)
+            let moves = first.filter { $0.op == "move" }
+            XCTAssertEqual(Set(moves.compactMap(\.fileId)), ["B1080p.mkv", "B1080p.zh.srt", "c12160p.HDR.mkv", "c12160p.HDR.zh.srt"])
+            XCTAssertTrue(moves.allSatisfy { emptySeasonExists ? $0.destParentId == "a1" : $0.destRef == mkdir.first?.id })
+            XCTAssertEqual(first.filter { $0.op == "unmatched" }.compactMap(\.fileId), ["c11080p.mkv"])
+            XCTAssertEqual(first.filter { $0.op == "artwork" && $0.episode == nil }.compactMap(\.parentId), ["A"])
+        }
+    }
+
+    @MainActor
+    func testSameShowVersionsProtectConflictsAndUnverifiedTargets() async throws {
+        let show = MatchInfo(kind: "tv", id: 12345, title: "逐玉", year: "2026")
+        let provider = MockScannerTmdb(movies: [:], shows: [show.title: show], seasonCounts: [show.id: [1: 40]])
+        let roots = ["A", "B"].map { PlanRoot(folderId: $0, name: "逐玉 \($0) {tv-tmdb-12345}", parentId: "0") }
+        let tree = Dictionary(uniqueKeysWithValues: roots.map { root in
+            (root.folderId, [CloudEntry(fileId: root.folderId + ".mkv", fileName: "逐玉.S01E01.1080p.mkv",
+                isDir: false, parentFileId: root.folderId)])
+        })
+        let raw = try await Scanner.scan(roots: roots, drive: MockScrapeDrive(tree: tree), tmdbProvider: provider,
+            taskPolicy: PolicyOverride(mergeTvSeries: false), globalPolicies: DefaultPolicies(),
+            planAdaptiveArchive: false, persistResult: false)
+        XCTAssertEqual(raw.groups.count, 2)
+        XCTAssertEqual(raw.actions.filter { $0.op == "mkdir" }.count, 2)
+        func merge(_ plan: ScrapePlan) -> ScrapePlan {
+            SeriesMerger.mergeIfEnabled(plan, enabled: true, appendTag: false)
+        }
+        let merged = merge(raw)
+        XCTAssertEqual(merged.actions.filter { $0.op == "mkdir" }.count, 1)
+        XCTAssertEqual(merged.actions.filter { $0.op == "move" }.compactMap(\.fileId), ["A.mkv"])
+        XCTAssertTrue(merged.actions.contains { $0.fileId == "B.mkv" && $0.blocked != nil && !$0.selected })
+        let index = try XCTUnwrap(raw.actions.firstIndex { $0.fileId == "B.mkv" && $0.op == "move" })
+        var other = raw
+        other.groups[1].tmdbId = 54321
+        XCTAssertEqual(merge(other).actions, other.actions)
+        other = raw
+        other.actions[index].archiveTargetAccountId = "other-account"
+        XCTAssertEqual(merge(other).actions, other.actions)
+        other = raw
+        other.actions[index].selected = false
+        XCTAssertEqual(merge(other).actions, other.actions)
+    }
+
     func testTvFolderRangePreservedOrHeldForManualStrategyReview() async throws {
         let show = MatchInfo(kind: "tv", id: 1396, title: "绝命毒师", year: "2008", posterPath: nil)
         let folder = CloudEntry(fileId: "show", fileName: "Breaking Bad", isDir: true, parentFileId: "0")
@@ -3208,6 +3352,122 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
     }
 
     // MARK: - 5. 模拟云盘端到端 Scanner.scan 与 Scanner.replanGroup
+
+    private actor PreviewGateTmdb: ScannerTmdbProvider {
+        let secondStarted: XCTestExpectation
+        private var gate: CheckedContinuation<Void, Never>?
+        private var released = false
+
+        init(secondStarted: XCTestExpectation) { self.secondStarted = secondStarted }
+
+        func movie(stem: String, fallbackNames: [String], fallbackId: Int?) async -> MatchInfo? {
+            let second = stem.contains("Second")
+            if second && !released {
+                await withCheckedContinuation { departure in
+                    gate = departure
+                    secondStarted.fulfill()
+                }
+            }
+            return MatchInfo(kind: "movie", id: second ? 2 : 1, title: second ? "Second" : "First", year: "2020")
+        }
+
+        func release() {
+            released = true
+            gate?.resume()
+            gate = nil
+        }
+
+        func show(names: [String], fixedId: Int?) async -> (MatchInfo?, Int) { (nil, -1) }
+        func movieInfo(id: Int) async -> MatchInfo? { nil }
+        func collectionOf(movieId: Int) async -> (Int, String)? { nil }
+        func seasonCounts(showId: Int) async -> [Int: Int] { [:] }
+        func episodeGroupMap(groupId: String) async -> [EpisodeMapping.Episode: EpisodeMapping.Episode] { [:] }
+    }
+
+    @MainActor
+    func testWorkspaceStreamsFirstWorkBeforeSecondRecognitionAndOtherAccountCommits() async throws {
+        let storage = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let store = PlanAndTaskStore(storageURL: storage)
+        let oldPlan = makeSamplePlan()
+        store.savePlan(oldPlan)
+        let roots = [PlanRoot(folderId: "0", name: "根目录")]
+        let firstFile = CloudEntry(fileId: "same-video-id", fileName: "First.2020.mkv", isDir: false, size: 10, parentFileId: "0")
+        let secondFile = CloudEntry(fileId: "second-video-id", fileName: "Second.2020.mkv", isDir: false, size: 10, parentFileId: "0")
+        let a = MockScrapeDrive(tree: ["0": [firstFile, secondFile]], accountId: oldPlan.accountId)
+        let b = MockScrapeDrive(tree: ["0": [firstFile]], accountId: "other-workspace-account")
+        let secondStarted = expectation(description: "Second title is awaiting lookup")
+        let gate = PreviewGateTmdb(secondStarted: secondStarted)
+        var fromA: [(title: String, fileId: String?)] = []
+        var fromB: [(title: String, fileId: String?)] = []
+        let scanning = Task {
+            try await ScanPlanUpdater.scan(roots: roots, drive: a, store: store, tmdbProvider: gate, preflightTmdb: false) {
+                fromA.append(($0.title, $0.fileId))
+            }
+        }
+        await fulfillment(of: [secondStarted], timeout: 3)
+        XCTAssertEqual(fromA.map(\.title), ["First"])
+        XCTAssertEqual(store.plans, [oldPlan], "A's staged result must not become executable")
+
+        let btmdb = MockScannerTmdb(movies: ["first": MatchInfo(kind: "movie", id: 3, title: "Other First", year: "2020")],
+                                  shows: [:], seasonCounts: [:])
+        do {
+            _ = try await ScanPlanUpdater.scan(roots: roots, drive: a, store: store, tmdbProvider: btmdb, preflightTmdb: false)
+            XCTFail("The same account cannot start a second scan while A is blocked")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("已有扫描"))
+        }
+        let readyB = try await ScanPlanUpdater.scan(roots: roots, drive: b, store: store, tmdbProvider: btmdb, preflightTmdb: false) {
+            fromB.append(($0.title, $0.fileId))
+        }
+        XCTAssertEqual(fromB.map(\.title), ["Other First"])
+        XCTAssertEqual(fromA.first?.fileId, firstFile.fileId)
+        XCTAssertEqual(fromA.first?.fileId, fromB.first?.fileId, "Physical IDs may be equal in separate accounts")
+        XCTAssertEqual(readyB.accountId, b.accountId)
+        XCTAssertEqual(store.plans.count, 2)
+
+        scanning.cancel()
+        await gate.release()
+        do {
+            _ = try await scanning.value
+            XCTFail("A's cancellation must not commit a result")
+        } catch { XCTAssertTrue(error is CancellationError) }
+        XCTAssertEqual(fromA.map(\.title), ["First"], "Late callbacks after cancellation must not update preview")
+        XCTAssertEqual(store.plans.first(where: { $0.accountId == a.accountId }), oldPlan)
+        XCTAssertEqual(store.plans.first(where: { $0.accountId == b.accountId }), readyB)
+    }
+
+    func testWorkspaceScopeKeepsReviewedSubsetAndSubmittedSourcesSeparate() {
+        var plan = sharedDirectoryPlan()
+        XCTAssertEqual(PreviewWorkspaceScope.actions(in: plan, workIds: []).map(\.id), [])
+        XCTAssertEqual(PreviewWorkspaceScope.actions(in: plan, workIds: ["g1"]).map(\.id), ["mkdir-B", "move-B"])
+        plan.actions[3].selected = false
+        XCTAssertEqual(PreviewWorkspaceScope.actions(in: plan, workIds: ["g1"]).map(\.id), ["move-B"])
+        XCTAssertTrue(PreviewWorkspaceScope.representedSources(in: [plan]).contains(.file("vid1")))
+        XCTAssertTrue(PreviewWorkspaceScope.representedSources(in: [plan]).contains(.file("vid2")))
+        XCTAssertTrue(PreviewWorkspaceScope.representedSources(in: [plan]).contains(.folder("f1", "movie", 27205)))
+        plan.groups[0].confirmRequired = true
+        XCTAssertTrue(PreviewWorkspaceScope.actions(in: plan, workIds: ["g1"]).isEmpty)
+    }
+
+    func testWorkspaceScanBudgetsAreIndependentAndReplansCannotResetABudget() async {
+        func consumeBudget() async -> [Bool] {
+            await HybridRecognitionOrchestrator.withScanBudget {
+                var config = AiRecognizerConfig()
+                config.maxCallsPerScan = 1
+                let first = await HybridRecognitionOrchestrator.tryConsumeBudget(config: config)
+                await Task.yield()
+                HybridRecognitionOrchestrator.resetScanBudget()
+                let afterReplan = await HybridRecognitionOrchestrator.tryConsumeBudget(config: config)
+                return [first, afterReplan]
+            }
+        }
+        async let one = consumeBudget()
+        async let two = consumeBudget()
+        let results = await (one, two)
+        XCTAssertEqual(results.0, [true, false])
+        XCTAssertEqual(results.1, [true, false])
+    }
 
     func testScannerEndToEndScanAndReplanWithMockDrive() async throws {
         let drive = MockScrapeDrive(tree: [

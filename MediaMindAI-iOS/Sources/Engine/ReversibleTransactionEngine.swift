@@ -1225,7 +1225,8 @@ public final class ReversibleTransaction: @unchecked Sendable {
                         throw DriveError.invalidInput("原位置已被其他对象占用")
                     }
                 }
-                if row.operation == "mkdir" {
+                let finalizingNewFolder = row.operation == "rename" && row.actionId.hasSuffix(":finalize")
+                if row.operation == "mkdir" || finalizingNewFolder {
                     let kids = try await drive.list(folderId: after.id)
                     guard kids.isEmpty else {
                         throw DriveError.invalidInput("本任务新目录已有其他文件，未撤销该目录")

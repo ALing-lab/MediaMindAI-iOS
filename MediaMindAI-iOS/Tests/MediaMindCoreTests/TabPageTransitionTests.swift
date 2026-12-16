@@ -145,6 +145,30 @@ final class TabPageTransitionTests: XCTestCase {
         XCTAssertFalse(DirectoryListMotion.shouldGoUp(distance: 200, speed: 0, width: 0))
     }
 
+    func testCloudBackMenuSelectsByDepthAndCancelsOutside() {
+        let frame = CGRect(x: 14, y: 100, width: 220, height: 132)
+        func target(_ x: CGFloat, _ y: CGFloat, count: Int = 3) -> Int? {
+            CloudBackMenu.target(at: CGPoint(x: x, y: y), in: frame, count: count)
+        }
+        XCTAssertNil(target(100, 122, count: 0))
+        XCTAssertNil(target(15, 101), "圆角外松手应取消")
+        XCTAssertNil(CloudBackMenu.target(at: .zero, in: .zero, count: 2))
+        for depth in [2, 7, 8, 32, 100] {
+            for row in 0..<depth {
+                let y = frame.minY + frame.height * (CGFloat(row) + 0.5) / CGFloat(depth)
+                XCTAssertEqual(target(100, y, count: depth), depth - 1 - row)
+            }
+        }
+        XCTAssertEqual(target(100, 122, count: 1), 0)
+        XCTAssertEqual(target(100, 122), 2)
+        XCTAssertEqual(target(100, 166), 1)
+        XCTAssertEqual(target(100, 210), 0)
+        for (x, y) in [(42, 71), (13, 122), (235, 166), (96, 235)] {
+            XCTAssertNil(target(CGFloat(x), CGFloat(y)))
+        }
+        XCTAssertEqual(target(100, 166), 1)
+    }
+
     func testEveryDriveKeepsRootAndFavoriteInOneNavigationPath() throws {
         for provider in ProviderKind.allCases {
             let account = DriveAccount(provider: provider, label: provider.label)
@@ -156,12 +180,28 @@ final class TabPageTransitionTests: XCTestCase {
             let root = try XCTUnwrap(path.first)
             let child = try XCTUnwrap(path.last)
             XCTAssertNotEqual(child, root)
+            XCTAssertTrue(root.parentNames.isEmpty)
+            XCTAssertEqual(child.parentNames, [account.label])
+            var picker = request
+            picker.archiveSelection = ArchiveDirectorySelection(sourceId: nil) { _ in XCTFail("返回不能写入归档目录") }
+            XCTAssertTrue(try XCTUnwrap(CloudFolderRoute.initial(picker).last).parentNames.isEmpty)
             XCTAssertEqual(path.count, 2)
             // 新会话的回调不得与旧路径匹配。
             XCTAssertNotEqual(CloudFolderRoute.initial(request).last, child)
             let navigate: CloudFolderRoute.Navigate = { route, next in
                 if path.last == route { path = next }
             }
+            let initial = path
+            child.returnTo(1, using: navigate)
+            XCTAssertEqual(path, initial)
+            child.returnTo(0, using: navigate)
+            XCTAssertEqual(path, [root])
+            child.returnTo(nil, using: navigate)
+            XCTAssertEqual(path, [root], "过期菜单不能退出当前页面")
+            path = initial
+            child.returnTo(nil, using: navigate)
+            XCTAssertTrue(path.isEmpty)
+            path = initial
             child.back(using: navigate)
             XCTAssertEqual(path, [root])
             child.back(using: navigate)
@@ -327,6 +367,8 @@ final class TabPageTransitionTests: XCTestCase {
         }
 
         let homeBar = try await visibleBar(in: app.view, title: "文件来源")
+        XCTAssertFalse(homeBar.topItem?.rightBarButtonItems?.isEmpty ?? true, "缺少扫描入口")
+        XCTAssertFalse(homeBar.topItem?.rightBarButtonItems?.contains { $0.title == "帮助" } == true)
         let host = try XCTUnwrap(container(in: app))
         XCTAssertNil(host.navigationController, "标签和子页不能再套进隐藏顶栏的外层栈")
         let home = try XCTUnwrap(host.children.first as? UIHostingController<AnyView>)
@@ -337,7 +379,7 @@ final class TabPageTransitionTests: XCTestCase {
         let path = CloudFolderRoute.initial(.init(account: account, favorite: favorite, onFavoritesChanged: {}))
         var state = TabPageContainer(home: home.rootView, first: nil, atFirst: false,
                                      onBack: {}, makePage: { _, _ in AnyView(EmptyView()) })
-        for depth in [1, 2, 1, 0, 1, 0] {
+        for depth in [1, 2, 1, 0, 1, 2, 0] {
             state.directories = Array(path.prefix(depth))
             host.update(state, reduceMotion: true)
             let current = try XCTUnwrap(host.children.last?.view)
@@ -345,6 +387,19 @@ final class TabPageTransitionTests: XCTestCase {
             let nav = try await visibleBar(in: current, title: title)
             XCTAssertEqual(host.children.count, depth + 1)
             XCTAssertTrue(home === host.children.first)
+            // 主页图标和目录发起扫描走同一个宿主，每次仅安装一个全屏返回手势。
+            if depth == 0 || depth == 2 {
+                state.showsScan = true
+                host.update(state, reduceMotion: true)
+                let scan = try XCTUnwrap(host.children.last?.view)
+                XCTAssertTrue(scan !== current)
+                XCTAssertFalse(current.isUserInteractionEnabled)
+                XCTAssertEqual(scan.gestureRecognizers?.filter { $0 is UIPanGestureRecognizer }.count, 1)
+                state.showsScan = false
+                host.update(state, reduceMotion: true)
+                XCTAssertTrue(host.children.last?.view === current)
+                XCTAssertTrue(current.isUserInteractionEnabled)
+            }
             if depth == 0 {
                 XCTAssertTrue(nav === homeBar)
                 XCTAssertTrue(home.view.isUserInteractionEnabled)
@@ -412,10 +467,11 @@ final class TabPageTransitionTests: XCTestCase {
     func testNativeTabBarStaysMountedDuringPartialCover() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
+        XCTAssertEqual(MainTab.allCases.map(\.label), ["云盘", "预览", "任务", "设置"])
         let tabs = AnyView(TabView {
-            Text("云盘").tabItem { Label("云盘", systemImage: "cloud.fill") }
-            Text("任务").tabItem { Label("任务", systemImage: "bolt.fill") }
-            Text("设置").tabItem { Label("设置", systemImage: "gearshape.fill") }
+            ForEach(MainTab.allCases) { tab in
+                Text(tab.label).tabItem { Label(tab.label, systemImage: tab.icon) }.tag(tab)
+            }
         })
         let host = TabPageContainer.Controller(home: tabs)
         host.traitOverrides.horizontalSizeClass = .compact
@@ -526,6 +582,39 @@ final class TabPageTransitionTests: XCTestCase {
         XCTAssertFalse(home.accessibilityElementsHidden)
         XCTAssertTrue(home.transform.isIdentity)
         XCTAssertTrue(tabBar(in: home) === bar)
+    }
+}
+
+final class PreviewInteractionTests: XCTestCase {
+    func testEpisodeRevealUsesVisibleTravelAndRetainsFullHeight() {
+        let natural: CGFloat = 380
+        for visible: CGFloat in [36, 144, 380, 690] {
+            let heights = (0...100).map {
+                EpisodeDetailReveal.height(natural: natural, visible: visible, progress: CGFloat($0) / 100)
+            }
+            XCTAssertEqual(heights[0], 0)
+            XCTAssertEqual(heights[100], natural, accuracy: 0.001)
+            XCTAssertEqual(heights, heights.sorted())
+            XCTAssertEqual(heights[50], min(natural, visible) / 2, accuracy: 0.001)
+            // The lowest card must still show movement halfway through closing.
+            XCTAssertLessThan(heights[25], heights[50])
+            XCTAssertGreaterThan(heights[75], heights[50])
+        }
+    }
+
+    func testResultBarsFollowPagingAndNeverOverlap() {
+        for step in -1...101 {
+            let page = CGFloat(step) / 100
+            let ready = ResultActionMotion.visibility(pageIndex: page, manual: false, hasBatch: false)
+            XCTAssertEqual(ready, min(1, max(0, 1 - page)), accuracy: 0.0001)
+            XCTAssertEqual(ResultActionMotion.visibility(pageIndex: page, manual: true, hasBatch: false), 0)
+            let execute = ResultActionMotion.visibility(pageIndex: page, manual: false, hasBatch: true)
+            let match = ResultActionMotion.visibility(pageIndex: page, manual: true, hasBatch: true)
+            XCTAssertEqual(execute * match, 0)
+            XCTAssertEqual(execute + match, min(1, abs(2 * page - 1)), accuracy: 0.0001)
+            XCTAssertEqual(execute, ResultActionMotion.visibility(pageIndex: 1 - page, manual: true, hasBatch: true),
+                           accuracy: 0.0001)
+        }
     }
 }
 

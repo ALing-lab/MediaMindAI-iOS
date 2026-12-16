@@ -1,10 +1,326 @@
 import SwiftUI
 import UIKit
 
+/// The primary preview belongs to the workspace, not a scan or an execution card.
+struct PreviewWorkspaceView: View {
+    let open: (MainRoute) -> Void
+    let onSubmission: () -> Void
+    let showTaskCenter: () -> Void
+    @State private var store = PlanAndTaskStore.shared
+    @State private var accounts = AccountStore.shared
+    @State private var scan = BackgroundScanManager.shared
+    @State private var accountFilter: String?
+    @State private var chosen = Set<WorkKey>()
+    @State private var reviewedPlans: [String: ScrapePlan] = [:]
+    @State private var message: String?
+
+    private struct WorkKey: Hashable {
+        let account: String
+        let plan: String
+        let work: String
+    }
+
+    private struct Source: Identifiable {
+        let id: String
+        let label: String
+        let provider: String
+        let plans: [ScrapePlan]
+        let scans: [BackgroundScanSession]
+    }
+
+    var body: some View {
+        let plans = store.pendingPlans.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+        let sources = makeSources(plans)
+        let hasTask = ExecutionEngine.shared.isRunning || ExecutionEngine.shared.activeSessionId != nil
+        let hiddenCount = accountFilter.map { account in chosen.filter { $0.account != account }.count } ?? 0
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                if sources.isEmpty {
+                    ContentUnavailableView("暂无预览作品", systemImage: "rectangle.stack",
+                        description: Text("在云盘中扫描目录，识别出的作品会在这里显示。"))
+                        .frame(maxWidth: .infinity)
+                } else {
+                    if sources.count > 1 { sourceFilter(sources) }
+                    ForEach(sources.filter { accountFilter == nil || accountFilter == $0.id }) { source in
+                        sourceSection(source)
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .softTopScrollEdge()
+        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !chosen.isEmpty || hasTask {
+                VStack(spacing: 2) {
+                    if hiddenCount > 0 {
+                        Button { accountFilter = nil } label: {
+                            HStack {
+                                Label("有 \(hiddenCount) 部已选作品被筛选隐藏", systemImage: "eye.slash")
+                                Spacer()
+                                Text("显示全部").foregroundStyle(MMTheme.accent)
+                            }
+                            .font(.footnote)
+                            .multilineTextAlignment(.leading)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    HStack(spacing: 12) {
+                        if hasTask {
+                            Button("查看任务", action: showTaskCenter)
+                                .frame(minHeight: 44)
+                        }
+                        Spacer(minLength: 0)
+                        if !chosen.isEmpty {
+                            Button("清空") {
+                                chosen.removeAll()
+                                reviewedPlans.removeAll()
+                            }
+                            .frame(minHeight: 44)
+                            Button(hasTask ? "加入整理 · \(chosen.count) 部" : "执行 · \(chosen.count) 部") {
+                                submit(plans: plans)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(hiddenCount > 0)
+                            .accessibilityIdentifier("previewWorkspaceExecute")
+                        }
+                    }
+                }
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 20)
+                .padding(.vertical, 6)
+                .background(.regularMaterial)
+            }
+        }
+        .onChange(of: sources.map(\.id)) { _, ids in
+            if let accountFilter, !ids.contains(accountFilter) { self.accountFilter = nil }
+        }
+        .alert("预览与整理", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: { Text(message ?? "") }
+        .accessibilityIdentifier("previewWorkspace")
+    }
+
+    private func makeSources(_ plans: [ScrapePlan]) -> [Source] {
+        let plansByAccount = Dictionary(grouping: plans, by: \.accountId)
+        let scansByAccount = Dictionary(grouping: scan.sessions, by: { $0.account.id })
+        let deviceOrder = accounts.accounts.map(\.id)
+        let accountIDs = Set(plansByAccount.keys).union(scansByAccount.keys)
+        let ordered = deviceOrder.filter { accountIDs.contains($0) } + accountIDs.subtracting(deviceOrder).sorted()
+        let rows = ordered.map { id in
+            let ready = plansByAccount[id] ?? []
+            let active = scansByAccount[id] ?? []
+            let account = accounts.get(id: id) ?? active.first?.account
+            let provider = account?.provider ?? ProviderKind.ofOrNull(ready.first?.provider)
+            let sameLabel = accounts.accounts.filter { $0.provider == account?.provider && $0.label == account?.label }.count > 1
+            let name = account.map { $0.label + (sameLabel ? " · \(id.suffix(4))" : "") } ?? "已移除账号 · \(id.suffix(4))"
+            return Source(id: id, label: name, provider: provider?.label ?? "云盘", plans: ready, scans: active)
+        }
+        // Stable provider order; accounts of that provider retain device-list order.
+        return ProviderKind.allCases.map(\.label).flatMap { label in rows.filter { $0.provider == label } }
+            + rows.filter { $0.provider == "云盘" }
+    }
+
+    private func sourceFilter(_ sources: [Source]) -> some View {
+        AppActionMenu {
+            Button("全部账号") { accountFilter = nil }
+            ForEach(sources) { source in
+                Button("\(source.provider) · \(source.label)") { accountFilter = source.id }
+            }
+        } label: {
+            Label(sources.first(where: { $0.id == accountFilter })?.label ?? "全部账号",
+                  systemImage: "line.3.horizontal.decrease")
+                .font(.subheadline.weight(.semibold))
+                .frame(minHeight: 44)
+        }
+        .accessibilityIdentifier("previewAccountFilter")
+    }
+
+    @ViewBuilder
+    private func sourceSection(_ source: Source) -> some View {
+        let represented = PreviewWorkspaceScope.representedSources(in: source.plans)
+        Section {
+            ForEach(source.plans) { plan in
+                previewPlanHeader(plan)
+                planRows(plan)
+            }
+            ForEach(source.scans) { session in
+                VStack(alignment: .leading, spacing: 3) {
+                    Label(session.isCancelling ? "正在取消扫描…" : "正在扫描 · \(session.source)", systemImage: "viewfinder")
+                        .font(.subheadline.weight(.semibold))
+                    Text(session.progressText).font(.caption).foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 4)
+                .accessibilityElement(children: .combine)
+                if !session.isCancelling {
+                    ForEach(session.works) { work in
+                        if !represented.contains(work.id), work.fileId.map({ !represented.contains(.file($0)) }) ?? true {
+                            workLabel(title: work.title, year: work.year, path: work.sourceLabel, poster: work.posterPath,
+                                      status: "已识别 · 正在核对目录")
+                                .padding(12)
+                                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+                        }
+                    }
+                }
+            }
+        } header: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("\(source.provider) · \(source.label)").font(.headline)
+                Text("\(source.plans.reduce(0) { $0 + $1.groups.count }) 部已核对").font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(.top, 8)
+            .accessibilityAddTraits(.isHeader)
+        }
+    }
+
+    private func previewPlanHeader(_ plan: ScrapePlan) -> some View {
+        let roots = plan.roots.map(\.name).joined(separator: "、")
+        let source = roots.isEmpty ? "扫描来源" : roots
+        return HStack(spacing: 8) {
+            Text(source).font(.caption).foregroundStyle(.secondary)
+                .lineLimit(1).accessibilityAddTraits(.isHeader)
+            Spacer()
+            ConfirmedButton("移出这组预览", question: "移出这组预览？",
+                message: "「\(source)」的 \(plan.groups.count) 部待整理作品将从预览移出。不删除云盘文件或历史记录。") {
+                    do {
+                        try store.removePendingPreview(expected: plan)
+                        chosen = chosen.filter { $0.plan != plan.id }
+                        reviewedPlans.removeValue(forKey: plan.id)
+                    } catch { message = error.localizedDescription }
+                }
+                .font(.caption)
+                .frame(minHeight: 44)
+                .disabled(scan.session(accountId: plan.accountId) != nil ||
+                    TaskQueue.shared.items.contains { $0.planId == plan.id })
+        }
+    }
+
+    @ViewBuilder
+    private func planRows(_ plan: ScrapePlan) -> some View {
+        let actionable = Dictionary(grouping: PreviewWorkspaceScope.actions(in: plan), by: \.groupId)
+        ForEach(plan.groups) { group in
+            let key = WorkKey(account: plan.accountId, plan: plan.id, work: group.id)
+            let selected = chosen.contains(key)
+            let canSelect = actionable[group.id] != nil
+            let title = group.title.isEmpty ? group.folderName : group.title
+            HStack(spacing: 8) {
+                Button {
+                    AppHaptics.navigationRowOpened()
+                    open(.preview(plan.id, workID: group.id))
+                } label: {
+                    workLabel(title: title, year: group.year,
+                        path: group.folderPath ?? plan.roots.first?.name ?? group.folderName, poster: group.posterPath,
+                        status: group.needsManualMatchReview ? "待确认" : (canSelect ? "可整理" : "暂无已勾选操作"))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                if canSelect || selected {
+                    Button {
+                        toggle(key, plan: plan)
+                    } label: {
+                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(selected ? MMTheme.accent : Color.secondary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(selected ? "取消选择\(title)" : "选择\(title)")
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .padding(12)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+        }
+    }
+
+    private func workLabel(title: String, year: String, path: String, poster: String?, status: String) -> some View {
+        HStack(spacing: 12) {
+            TmdbImageView(url: poster.flatMap { AppSettings.shared.imageUrl(path: $0, size: "w185") }, allowRetry: false)
+                .frame(width: 38, height: 55)
+                .background(Color.secondary.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(year.isEmpty ? title : "\(title) (\(year))")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                Text(path).lineLimit(2)
+                Text(status)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func toggle(_ key: WorkKey, plan: ScrapePlan) {
+        if chosen.remove(key) != nil {
+            if !chosen.contains(where: { $0.plan == key.plan }) { reviewedPlans.removeValue(forKey: key.plan) }
+        } else {
+            guard store.pendingPlan(id: key.plan) == plan else {
+                message = "作品或规则已更新，请重新勾选。"
+                return
+            }
+            if let prior = reviewedPlans[key.plan], prior != plan {
+                chosen = chosen.filter { $0.plan != key.plan }
+            }
+            reviewedPlans[key.plan] = plan
+            chosen.insert(key)
+        }
+        AppHaptics.selectionChanged()
+    }
+
+    private func submit(plans: [ScrapePlan]) {
+        guard accountFilter.map({ account in chosen.allSatisfy { $0.account == account } }) ?? true else { return }
+        let requests = Dictionary(grouping: chosen, by: \.plan)
+        var failures: [String] = []
+        var accepted = false
+        let ordered = plans.map(\.id) + requests.keys.filter { key in !plans.contains { $0.id == key } }.sorted()
+        for id in ordered {
+            guard let works = requests[id], !works.isEmpty else { continue }
+            guard let plan = store.pendingPlan(id: id), plan == reviewedPlans[id],
+                  works.allSatisfy({ $0.account == plan.accountId }) else {
+                chosen.subtract(works)
+                reviewedPlans.removeValue(forKey: id)
+                failures.append("一组作品或整理规则已更新，请重新勾选。")
+                continue
+            }
+            guard let account = accounts.get(id: plan.accountId), account.provider.rawValue == plan.provider else {
+                failures.append("找不到原网盘账号，未提交这些作品。")
+                continue
+            }
+            do {
+                let ids = PreviewWorkspaceScope.actions(in: plan, workIds: Set(works.map(\.work))).map(\.id)
+                guard !ids.isEmpty else { continue }
+                let drive = try accounts.buildDrive(for: account)
+                if ExecutionEngine.shared.enqueueOrStart(plan: plan, drive: drive, actionIds: ids) {
+                    accepted = true
+                    chosen.subtract(works)
+                    reviewedPlans.removeValue(forKey: id)
+                } else {
+                    failures.append("\(account.label)：\(ExecutionEngine.shared.lastStartError ?? "无法提交，请重新检查预览。")")
+                }
+            } catch {
+                failures.append("\(account.label)：\(error.localizedDescription)")
+            }
+        }
+        if accepted { onSubmission() }
+        if !failures.isEmpty { message = failures.joined(separator: "\n") }
+    }
+}
+
 /// 识别结果预览、作品策略调整、冲突预警、批量手动修正与保留区。
 public struct PreviewTabView: View {
     public let onStartExecution: () -> Void
     private let planId: String
+    private let initialWorkID: String?
     private let onReturn: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.layoutDirection) private var layoutDirection
@@ -16,18 +332,22 @@ public struct PreviewTabView: View {
     @State private var wantsSearchFocus = false
     @FocusState private var searchFocused: Bool
 
-    public init(planId: String, onReturn: (() -> Void)? = nil, onStartExecution: @escaping () -> Void = {}) {
+    public init(planId: String, initialWorkID: String? = nil, onReturn: (() -> Void)? = nil, onStartExecution: @escaping () -> Void = {}) {
         self.planId = planId
+        self.initialWorkID = initialWorkID
         self.onReturn = onReturn
         self.onStartExecution = onStartExecution
     }
 
     @State private var planStore = PlanAndTaskStore.shared
     @State private var settledManualTab = false
-    @State private var resultMotion = PageMotion()
-    @State private var resultHeaderOffsets = PreviewHeaderOffsets()
+    @State private var resultMotion = PageMotion(tapTiming: .resultTap)
+    @State private var readyActionHeight: CGFloat = 0
+    @State private var manualActionHeight: CGFloat = 0
+    @State private var searchBarHeight: CGFloat = 0
     @State private var manualTab = false
     @State private var detailGroup: PlanGroup?
+    @State private var didOpenInitialWork = false
     private struct RematchRequest: Identifiable {
         let id = UUID()
         let groups: [PlanGroup]
@@ -80,7 +400,9 @@ public struct PreviewTabView: View {
                 let settings = AppSettings.shared
                 let archiveCleared = plan.archiveTargetWasCleared(settings.archiveTargets[plan.accountId])
                 let archiveConfigured = settings.policies(for: plan.accountId).hasArchiveTarget(for: plan.accountId)
-                VStack(spacing: 0) {
+                let bar = previewTopBar()
+                let backdrop = previewBarBackground
+                ZStack(alignment: .bottom) {
                     GeometryReader { viewport in
                         InlineSegmentedPager(pages: [false, true], selection: $manualTab,
                                              initialHeight: viewport.size.height, motion: resultMotion,
@@ -90,7 +412,8 @@ public struct PreviewTabView: View {
                             ScrollViewReader { scroll in
                                 ScrollView(.vertical) {
                                     VStack(spacing: 12) {
-                                        previewHeader(isManual: isManual)
+                                        previewHeader
+                                            .anchorPreference(key: PreviewPageBounds.self, value: .bounds) { [isManual: $0] }
                                             .id(PreviewScrollAnchor.top)
                                         LazyVStack(alignment: .leading, spacing: 12) {
                                             if !isManual, let categoryFilter {
@@ -112,33 +435,34 @@ public struct PreviewTabView: View {
                                         .padding(.bottom, 12)
                                     }
                                 }
-                                .coordinateSpace(name: PreviewScrollAnchor.viewport(isManual))
                                 .scrollTargetBehavior(ResultListScrollBehavior())
                                 .scrollBounceBehavior(.always, axes: .vertical)
                                 .scrollIndicators(.automatic, axes: .vertical)
                                 .onChange(of: categoryFilter) { _, _ in
                                     if !isManual { scroll.scrollTo(PreviewScrollAnchor.top, anchor: .top) }
                                 }
+                                // Each list keeps its own resting height throughout a swipe.
+                                .padding(.bottom, bottomInset(manual: isManual))
                             }
-                            .anchorPreference(key: PreviewPageBounds.self, value: .bounds) { [isManual: $0] }
                         }
                         .overlayPreferenceValue(PreviewPageBounds.self) { anchors in
                             GeometryReader { geometry in
-                                if let layout = capsuleLayout(anchors, in: geometry) {
-                                    previewTopBar(blur: layout.progress)
+                                let layout = capsuleLayout(anchors, in: geometry)
+                                bar.background(alignment: .top) {
+                                    backdrop.opacity(Double(layout?.progress ?? 0))
+                                }
+                                if let layout {
                                     PreviewStatusCapsule(
-                                        manualSelected: manualTab, motion: resultMotion, pageIndex: layout.pageIndex,
+                                        manualSelected: $manualTab, motion: resultMotion, pageIndex: layout.pageIndex,
                                         readyCount: ready.count, manualCount: manual.count,
                                         trackHeight: layout.height, fontSize: capsuleFontSize,
                                         labelScale: 1 - layout.progress / max(1, capsuleFontSize)
-                                    ) { manualTab = $0 }
+                                    )
                                     .frame(width: layout.width)
                                     .geometryGroup()
                                     .position(x: geometry.size.width / 2, y: layout.centerY)
                                     // Follow each scroll sample without starting another animation.
                                     .transaction { $0.animation = nil }
-                                } else {
-                                    previewTopBar(blur: 0)
                                 }
                             }
                         }
@@ -146,6 +470,7 @@ public struct PreviewTabView: View {
                     VStack(spacing: 0) {
                         if showSearch {
                             searchKeyboardBar(categories: categories)
+                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { searchBarHeight = $0 }
                         }
                         if !searchFocused {
                             bottomActions(plan: plan, manual: manual, visibleIds: visibleReadyIds)
@@ -156,7 +481,7 @@ public struct PreviewTabView: View {
                 }
             } else {
                 ContentUnavailableView("暂无待执行内容", systemImage: "film",
-                    description: Text("任务可能已取消或已提交执行，请返回任务中心查看。"))
+                    description: Text("这些作品可能已经提交整理，请返回预览查看剩余作品。"))
                     .overlay(alignment: .topLeading) {
                         previewBackButton
                             .padding(.horizontal, 20)
@@ -187,6 +512,11 @@ public struct PreviewTabView: View {
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(item: $detailGroup) { group in
                 previewDetail(for: group)
+            }
+            .onAppear {
+                guard !didOpenInitialWork, let initialWorkID else { return }
+                didOpenInitialWork = true
+                if let group = activePlan?.groups.first(where: { $0.id == initialWorkID }) { detailGroup = group }
             }
             .onDisappear(perform: endSearchEditing)
             .sheet(item: $rematchRequest, onDismiss: {
@@ -238,10 +568,8 @@ public struct PreviewTabView: View {
             }
     }
 
-    private func previewHeader(isManual: Bool) -> some View {
-        let capsuleHeight = expandedCapsuleHeight
-        let dockY = topBarHeight / 2
-        return VStack(alignment: .leading, spacing: 8) {
+    private var previewHeader: some View {
+        VStack(alignment: .leading, spacing: 8) {
             Text("识别结果")
                 .font(.largeTitle.bold())
                 .accessibilityAddTraits(.isHeader)
@@ -251,27 +579,20 @@ public struct PreviewTabView: View {
         }
         .padding(.horizontal, 20)
         .padding(.top, topBarHeight + 6)
-        .onGeometryChange(for: PreviewHeaderOffsets.Position.self) { proxy in
-            let rest = proxy.size.height - capsuleHeight / 2
-            let offset = proxy.frame(in: .named(PreviewScrollAnchor.viewport(isManual))).minY
-            return .init(rest: rest, center: max(dockY, rest + offset))
-        } action: { position in
-            resultHeaderOffsets.pages[isManual] = position
-        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func capsuleLayout(_ anchors: PreviewPageBounds.Value, in geometry: GeometryProxy) -> PreviewCapsuleLayout? {
-        guard let anchor = anchors[false] ?? anchors[true],
-              let measured = resultHeaderOffsets.pages[false] ?? resultHeaderOffsets.pages[true] else { return nil }
-        let page = geometry[anchor]
-        guard page.width > 0 else { return nil }
+        // Resolve both axes together so the capsule never uses the previous scroll sample.
+        let ready = anchors[false].map { geometry[$0] }
+        let manual = anchors[true].map { geometry[$0] }
+        guard let page = ready ?? manual, page.width > 0 else { return nil }
         let pageIndex = PreviewCapsuleLayout.pageIndex(pageMidX: page.midX, width: page.width,
                                                       viewportMidX: geometry.size.width / 2,
                                                       isManual: anchors[false] == nil,
                                                       rtl: layoutDirection == .rightToLeft)
         return PreviewCapsuleLayout(pageIndex: pageIndex,
-                                    ready: resultHeaderOffsets.pages[false] ?? .init(rest: measured.rest, center: measured.rest),
-                                    manual: resultHeaderOffsets.pages[true] ?? .init(rest: measured.rest, center: measured.rest),
+                                    ready: ready ?? page, manual: manual ?? page,
                                     expandedHeight: expandedCapsuleHeight, viewportWidth: geometry.size.width,
                                     topBarHeight: topBarHeight, compactHeight: compactCapsuleHeight)
     }
@@ -287,10 +608,10 @@ public struct PreviewTabView: View {
                 .modifier(PreviewNavigationButtonSurface())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("返回任务中心")
+        .accessibilityLabel("返回预览")
     }
 
-    private func previewTopBar(blur: CGFloat) -> some View {
+    private func previewTopBar() -> some View {
         HStack {
             previewBackButton
             Spacer()
@@ -298,26 +619,26 @@ public struct PreviewTabView: View {
         }
         .padding(.horizontal, 20)
         .frame(height: topBarHeight)
-        .background(alignment: .top) {
-            Group {
-                if reduceTransparency {
-                    Color(uiColor: .systemGroupedBackground)
-                } else {
-                    Rectangle().fill(.ultraThinMaterial)
-                }
+    }
+
+    private var previewBarBackground: some View {
+        Group {
+            if reduceTransparency {
+                Color(uiColor: .systemGroupedBackground)
+            } else {
+                Rectangle().fill(.ultraThinMaterial)
             }
-            .mask(alignment: .top) {
-                VStack(spacing: 0) {
-                    Rectangle()
-                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 14)
-                }
-            }
-            .padding(.bottom, -14)
-            .ignoresSafeArea(.container, edges: .top)
-            .opacity(Double(blur))
-            .allowsHitTesting(false)
         }
+        .mask(alignment: .top) {
+            VStack(spacing: 0) {
+                Rectangle()
+                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 14)
+            }
+        }
+        .padding(.bottom, -14)
+        .ignoresSafeArea(.container, edges: .top)
+        .allowsHitTesting(false)
     }
 
     @ViewBuilder
@@ -618,9 +939,16 @@ public struct PreviewTabView: View {
         }
     }
 
+    private func bottomInset(manual: Bool) -> CGFloat {
+        let search = showSearch ? searchBarHeight : 0
+        guard !searchFocused else { return search }
+        return search + (manual ? (batchSelectedManualIds.isEmpty ? 0 : manualActionHeight) : readyActionHeight)
+    }
+
     @ViewBuilder
     private func bottomActions(plan: ScrapePlan, manual: [PlanGroup], visibleIds: Set<String>) -> some View {
-        if settledManualTab && !batchSelectedManualIds.isEmpty {
+        let hasBatch = !batchSelectedManualIds.isEmpty
+        if hasBatch {
             HStack {
                 Text("已选 \(batchSelectedManualIds.count) 组待确认项").font(.subheadline).foregroundStyle(.secondary)
                 Spacer()
@@ -636,8 +964,10 @@ public struct PreviewTabView: View {
                 }
             }
             .padding()
-            .background(.bar)
-        } else if !settledManualTab {
+            .modifier(ResultActionBar(motion: resultMotion, manual: true, hasBatch: true,
+                                      settled: settledManualTab, height: $manualActionHeight))
+        }
+        Group {
             let ids = Set(ExecutionEngine.executableActionIds(plan: plan)).subtracting(planStore.reservedActionIds(planId: plan.id))
             let selectedGroups = Set(plan.actions.filter { ids.contains($0.id) }.map(\.groupId))
                 .intersection(plan.groups.map(\.id))
@@ -715,7 +1045,8 @@ public struct PreviewTabView: View {
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 8)
-            .background(.bar)
+            .modifier(ResultActionBar(motion: resultMotion, manual: false, hasBatch: hasBatch,
+                                      settled: settledManualTab, height: $readyActionHeight))
         }
     }
 
@@ -924,10 +1255,17 @@ public struct PreviewTabView: View {
             errorMsg = "文件列表已变化，请重新确认"
             return
         }
+        guard ScanPlanUpdater.beginRetentionMaintenance(accountId: plan.accountId) else {
+            errorMsg = "这个网盘或同一连接正在扫描、整理或等待恢复，暂不能移入保留区"
+            return
+        }
         parking = true
         errorMsg = nil
         Task {
-            defer { parking = false }
+            defer {
+                parking = false
+                ScanPlanUpdater.endExclusiveActivity(accountId: plan.accountId)
+            }
             var movedIds: [String] = []
             for act in targets {
                 guard let fid = act.fileId, !fid.isEmpty else { continue }
@@ -1003,7 +1341,7 @@ public struct PreviewTabView: View {
                 )
             }
         } else {
-            rematchUnavailable("计划已不可用", detail: "请返回任务中心打开待执行计划。")
+            rematchUnavailable("计划已不可用", detail: "请返回预览页重新选择作品。")
         }
     }
 
@@ -1262,22 +1600,48 @@ public struct PreviewTabView: View {
 }
 
 private enum PreviewScrollAnchor: Hashable {
-    case viewport(Bool)
     case top
+}
+
+enum ResultActionMotion {
+    static func visibility(pageIndex: CGFloat, manual: Bool, hasBatch: Bool) -> CGFloat {
+        let page = min(1, max(0, pageIndex))
+        guard hasBatch else { return manual ? 0 : 1 - page }
+        // With two bars, clear the outgoing actions before showing the new ones.
+        return max(0, manual ? 2 * page - 1 : 1 - 2 * page)
+    }
+}
+
+/// Only the bar observes frame updates. Keep the buttons at their natural height.
+private struct ResultActionBar: ViewModifier {
+    let motion: PageMotion
+    let manual: Bool
+    let hasBatch: Bool
+    let settled: Bool
+    @Binding var height: CGFloat
+    @ReduceDecorativeMotion private var reduceMotion
+
+    func body(content: Content) -> some View {
+        let page = motion.indicatorIndex ?? (settled ? 1 : 0)
+        let visible = ResultActionMotion.visibility(pageIndex: page, manual: manual, hasBatch: hasBatch)
+        // A resting contentOffset can differ from the target by a fraction of a pixel.
+        let active = settled == manual && visible >= 0.995
+        content
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+            .frame(height: height == 0 && active ? nil : height * visible,
+                   alignment: reduceMotion ? .bottom : .top)
+            .clipped()
+            .background(.bar)
+            .opacity(reduceMotion ? Double(visible) : min(1, Double(visible) * 4))
+            .allowsHitTesting(active)
+            .accessibilityHidden(!active)
+    }
 }
 
 /// Keep the vertical list's proposed stopping point inside the horizontal paging container.
 private struct ResultListScrollBehavior: ScrollTargetBehavior {
     func updateTarget(_ target: inout ScrollTarget, context: TargetContext) {}
-}
-
-@Observable
-private final class PreviewHeaderOffsets {
-    struct Position: Equatable {
-        let rest: CGFloat
-        let center: CGFloat
-    }
-    var pages: [Bool: Position] = [:]
 }
 
 private struct PreviewPageBounds: PreferenceKey {
@@ -1301,12 +1665,15 @@ private struct PreviewCapsuleLayout {
         return min(1, max(0, (isManual ? 1 : 0) + (rtl ? -displacement : displacement)))
     }
 
-    init(pageIndex: CGFloat, ready: PreviewHeaderOffsets.Position, manual: PreviewHeaderOffsets.Position,
+    init(pageIndex: CGFloat, ready: CGRect, manual: CGRect,
          expandedHeight: CGFloat, viewportWidth: CGFloat, topBarHeight: CGFloat, compactHeight: CGFloat) {
         self.pageIndex = pageIndex
         let dockY = topBarHeight / 2
-        let restingCenterY = ready.rest + (manual.rest - ready.rest) * pageIndex
-        let capsuleCenterY = ready.center + (manual.center - ready.center) * pageIndex
+        let half = expandedHeight / 2
+        let restingCenterY = ready.height - half + (manual.height - ready.height) * pageIndex
+        let start = max(dockY, ready.maxY - half)
+        let end = max(dockY, manual.maxY - half)
+        let capsuleCenterY = start + (end - start) * pageIndex
         let expandedWidth = min(520, max(0, viewportWidth - 40))
         let distanceToDock = max(1, restingCenterY - dockY)
         let amount = min(1, max(0, (restingCenterY - capsuleCenterY) / distanceToDock))
@@ -1320,7 +1687,7 @@ private struct PreviewCapsuleLayout {
 }
 
 private struct PreviewStatusCapsule: View {
-    let manualSelected: Bool
+    @Binding var manualSelected: Bool
     let motion: PageMotion
     let pageIndex: CGFloat
     let readyCount: Int
@@ -1328,7 +1695,6 @@ private struct PreviewStatusCapsule: View {
     let trackHeight: CGFloat
     let fontSize: CGFloat
     let labelScale: CGFloat
-    let onSelect: (Bool) -> Void
     @Environment(\.layoutDirection) private var direction
     @Environment(\.colorScheme) private var colorScheme
 
@@ -1361,13 +1727,13 @@ private struct PreviewStatusCapsule: View {
     }
 
     private func select(_ manual: Bool) {
-        if motion.releaseIndex != nil {
+        if manualSelected == manual, motion.releaseIndex != nil {
             motion.commands.send(.snap(manual ? 1 : 0))
             return
         }
         guard manualSelected != manual else { return }
         AppHaptics.segmentChanged()
-        onSelect(manual)
+        manualSelected = manual
     }
 
     private func tabButton(manual: Bool, title: String, count: Int) -> some View {
@@ -1500,11 +1866,17 @@ private struct FilmPolicyRequest: Identifiable {
 }
 
 /// Lay out the episode list at its natural height and reveal it from the top.
-private struct EpisodeDetailReveal: Layout {
-    var progress: CGFloat
-    var animatableData: CGFloat {
-        get { progress }
-        set { progress = newValue }
+struct EpisodeDetailReveal: Layout {
+    let progress: CGFloat
+    let visible: CGFloat
+
+    // Spend most of the curve on the part above the footer. Ease the offscreen
+    // remainder into the scroll range without a discontinuity at either end.
+    static func height(natural: CGFloat, visible: CGFloat, progress: CGFloat) -> CGFloat {
+        let p = min(1, max(0, progress))
+        let shown = min(natural, max(0, visible))
+        let tail = max(0, 1 - (1 - p) / 0.06)
+        return shown * p + (natural - shown) * tail * tail * (3 - 2 * tail)
     }
 
     struct Cache {
@@ -1523,12 +1895,95 @@ private struct EpisodeDetailReveal: Layout {
             cache.naturalSize = detail.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
         }
         let size = cache.naturalSize ?? .zero
-        return CGSize(width: size.width, height: size.height * min(1, max(0, progress)))
+        return CGSize(width: size.width, height: Self.height(natural: size.height, visible: visible, progress: progress))
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
         subviews.first?.place(at: CGPoint(x: bounds.midX, y: bounds.minY), anchor: .top,
                               proposal: ProposedViewSize(width: bounds.width, height: nil))
+    }
+}
+
+private struct PreviewDisclosureLabel: View {
+    let title: String
+    let progress: CGFloat
+
+    var body: some View {
+        HStack {
+            Text(title).font(.caption.weight(.medium))
+            Spacer()
+            Image(systemName: "chevron.down")
+                .font(.caption2.weight(.semibold))
+                .rotationEffect(.degrees(180 * Double(progress)))
+        }
+        .foregroundStyle(MMTheme.accent)
+    }
+}
+
+/// Keep the expensive season grouping outside the animation and build details only on demand.
+private struct EpisodeDisclosure<Detail: View>: View {
+    @ViewBuilder let detail: () -> Detail
+    @ReduceDecorativeMotion private var reduceMotion
+    @State private var movement = MediaPageMovement()
+    @State private var anchor = MaterialScrollAnchor()
+    @State private var visible = CGFloat.greatestFiniteMagnitude
+    @State private var expanded = false
+    @State private var mounted = false
+
+    var body: some View {
+        Frame(movement: movement, anchor: anchor, visible: visible, expanded: expanded, toggle: toggle) {
+            if mounted {
+                detail().padding(.top, 2).padding(.bottom, 12)
+            }
+        }
+        .onDisappear {
+            movement.reset()
+            mounted = expanded
+        }
+    }
+
+    private func toggle() {
+        // Sample only on tap. Reversals must use the same height mapping.
+        if movement.position == nil {
+            if let marker = anchor.marker, let list = marker.enclosingScrollView {
+                visible = list.bounds.maxY - list.adjustedContentInset.bottom - marker.convert(marker.bounds, to: list).maxY
+            } else {
+                visible = .greatestFiniteMagnitude
+            }
+        }
+        let start = movement.position ?? (expanded ? 1 : 0)
+        expanded.toggle()
+        if expanded { mounted = true }
+        movement.settle(from: start, to: expanded ? 1 : 0, animated: !reduceMotion,
+                        timing: .materialCards, startOnFirstFrame: true) {
+            if !expanded { mounted = false }
+        }
+    }
+
+    private struct Frame<Content: View>: View {
+        let movement: MediaPageMovement
+        let anchor: MaterialScrollAnchor
+        let visible: CGFloat
+        let expanded: Bool
+        let toggle: () -> Void
+        @ViewBuilder let content: Content
+
+        var body: some View {
+            let progress = movement.position ?? (expanded ? 1 : 0)
+            VStack(spacing: 0) {
+                Button(action: toggle) {
+                    PreviewDisclosureLabel(title: expanded ? "收起剧集详情" : "查看剧集详情", progress: progress)
+                        .frame(minHeight: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .background { MaterialScrollMarker(anchor: anchor) }
+                EpisodeDetailReveal(progress: progress, visible: visible) { content }
+                    .clipped()
+                    .allowsHitTesting(expanded && movement.position == nil)
+                    .accessibilityHidden(!expanded || movement.position != nil)
+            }
+        }
     }
 }
 
@@ -1551,12 +2006,11 @@ private struct MediaGroupCardRow: View {
     let onOpenDetail: () -> Void
 
     @State private var expanded = false
-    @State private var episodeDetailMounted = false
-    @State private var disclosureRevision = 0
     @State private var showArchivePaths = false
     @State private var selectedSeason: Int?
     @State private var previewVersionBySeason: [Int: PreviewVersions.Version.ID] = [:]
     @State private var previewMovieVersion: PreviewVersions.Version.ID?
+    @State private var inventoryKey: [String] = []
     @State private var seasonEpisodeCounts: [Int: Int] = [:]
     @State private var tmdbTotalCounts: (seasons: Int, episodes: Int)? = nil
 
@@ -1621,51 +2075,26 @@ private struct MediaGroupCardRow: View {
         return nil
     }
 
-    /// 仅保留视频/集文件条目并按 fileId 去重（合并 rename + move，避免同一集重复计数）。
-    private var episodeFileActions: [PlanAction] {
-        PreviewVersions.videoActions(actions)
-            .sorted { a, b in
-                let sa = resolvedSeason(for: a)
-                let sb = resolvedSeason(for: b)
-                if sa != sb { return sa < sb }
-                let ea = a.episode ?? Int.max
-                let eb = b.episode ?? Int.max
-                if ea != eb { return ea < eb }
-                let na = a.newName.isEmpty ? a.oldName : a.newName
-                let nb = b.newName.isEmpty ? b.oldName : b.newName
-                return na.localizedStandardCompare(nb) == .orderedAscending
-            }
+    // Keep one result per lazy row, never across plans. Array equality is cheap for
+    // unchanged storage and detects edits to existing actions, including rematches.
+    private final class EpisodeIndex {
+        var source: [PlanAction] = []
+        var folder: String?
+        var grouped = false
+        var buckets: [SeasonBucket] = []
     }
-
-    private func resolvedSeason(for act: PlanAction) -> Int {
-        if let s = act.season { return s }
-        if act.op == "unmatched" && act.blocked != nil { return -1 }
-        let parsed = MediaParser.parse(act.oldName.isEmpty ? act.newName : act.oldName, folderHint: group.folderName)
-        return parsed.season ?? 1
-    }
-
-    private func resolvedEpisode(for act: PlanAction) -> Int? {
-        if let e = act.episode { return e }
-        return MediaParser.parse(act.oldName.isEmpty ? act.newName : act.oldName, folderHint: group.folderName).episode
-    }
-
-    private func episodeGroupKey(for act: PlanAction) -> String {
-        if act.op == "unmatched" && act.blocked != nil { return act.fileId ?? act.id }
-        if group.kind == "tv", let ep = resolvedEpisode(for: act) {
-            return String(format: "S%02dE%02d", resolvedSeason(for: act), ep)
-        }
-        return act.fileId ?? act.id
-    }
-
-    private var previewFileCount: Int { moviePreview?.files.count ?? episodeFileActions.count }
+    @State private var episodeIndex = EpisodeIndex()
 
     private struct SeasonBucket: Identifiable {
         let season: Int
         let items: [PlanAction]
         let rows: [PreviewVersions.EpisodeRow]
         var uniqueEpisodes: Int { rows.count - pendingCount }
-        var pendingCount: Int { items.filter { $0.op == "unmatched" && $0.blocked != nil }.count }
-        var inlineVariety: Bool { rows.contains { $0.files.count > 1 && $0.files.contains { VarietyTag.parse($0.oldName) != nil } } }
+        let pendingCount: Int
+        let inlineVariety: Bool
+        let hasMultiVersion: Bool
+        let mixedFormats: Bool
+        let expected: ClosedRange<Int>?
         let versions: [PreviewVersions.Version]
         var id: Int { season }
         var label: String { season < 0 ? "季号待确认" : (season == 0 ? "特别篇" : "第 \(season) 季") }
@@ -1693,36 +2122,75 @@ private struct MediaGroupCardRow: View {
         return (offset + 1)...(offset + count)
     }
 
+    private func fileOrder(_ a: PlanAction, _ b: PlanAction) -> Bool {
+        let ea = a.episode ?? Int.max, eb = b.episode ?? Int.max
+        if ea != eb { return ea < eb }
+        let na = a.newName.isEmpty ? a.oldName : a.newName
+        let nb = b.newName.isEmpty ? b.oldName : b.newName
+        return na.localizedStandardCompare(nb) == .orderedAscending
+    }
+
     private var seasonBuckets: [SeasonBucket] {
-        guard group.kind == "tv" else { return [] }
-        var map: [Int: [PlanAction]] = [:]
-        for act in episodeFileActions {
-            let s = resolvedSeason(for: act)
-            map[s, default: []].append(act)
+        let grouped = AppSettings.shared.episodeVersionGrouping
+        let index = episodeIndex
+        if index.folder == group.folderName, index.grouped == grouped, index.source == actions,
+           !index.buckets.contains(where: { $0.mixedFormats && $0.expected != expectedEpisodeRange(for: $0.season) }) {
+            return index.buckets
         }
-        return map.keys.sorted().map { s in
-            let bucketItems = map[s] ?? []
-            let rows = PreviewVersions.rowsByEpisode(bucketItems, episodeKey: episodeGroupKey(for:))
-            let needsVersionLabels = !bucketItems.contains { $0.op == "unmatched" && $0.blocked != nil }
-                && (AppSettings.shared.episodeVersionGrouping || rows.contains { $0.files.count > 1 })
-            let versions = needsVersionLabels
-                ? PreviewVersions.episodeVersions(for: bucketItems, releaseDirName: group.folderName,
-                                                 expectedEpisodes: expectedEpisodeRange(for: s),
-                                                 episodeKey: episodeGroupKey(for:))
+
+        // Resolve missing numbers once per file, never inside the sort comparator.
+        var seasons: [Int: [PlanAction]] = [:]
+        var keys: [String: String] = [:]
+        for action in PreviewVersions.videoActions(actions) {
+            let pending = action.op == "unmatched" && action.blocked != nil
+            let name = action.oldName.isEmpty ? action.newName : action.oldName
+            let parsed = !pending && (action.season == nil || action.episode == nil)
+                ? MediaParser.parse(name, folderHint: group.folderName) : nil
+            let season = action.season ?? parsed?.season ?? (pending ? -1 : 1)
+            if !pending, let episode = action.episode ?? parsed?.episode {
+                keys[action.fileId ?? action.id] = String(format: "S%02dE%02d", season, episode)
+            }
+            seasons[season, default: []].append(action)
+        }
+        func key(_ action: PlanAction) -> String {
+            let id = action.fileId ?? action.id
+            return keys[id] ?? id
+        }
+        index.buckets = seasons.keys.sorted().map { season in
+            let items = (seasons[season] ?? []).sorted(by: fileOrder)
+            let rows = PreviewVersions.rowsByEpisode(items, episodeKey: key)
+            let pending = items.lazy.filter { $0.op == "unmatched" && $0.blocked != nil }.count
+            let variety = rows.contains { $0.files.count > 1 && $0.files.contains { VarietyTag.parse($0.oldName) != nil } }
+            let needsLabels = !variety && pending == 0 && (grouped || rows.count < items.count)
+            // TMDB counts only affect whether a mixed-format season can be joined.
+            let mixed = needsLabels && Set(items.lazy.map {
+                (($0.oldName.isEmpty ? $0.newName : $0.oldName) as NSString).pathExtension.lowercased()
+            }).count > 1
+            let expected = mixed ? expectedEpisodeRange(for: season) : nil
+            let versions = needsLabels
+                ? PreviewVersions.episodeVersions(for: items, releaseDirName: group.folderName,
+                                                 expectedEpisodes: expected, episodeKey: key)
                 : []
-            return SeasonBucket(season: s, items: bucketItems, rows: rows, versions: versions)
+            let multi = variety || pending > 0
+                ? rows.contains { $0.files.count > 1 && !$0.partsOnly }
+                : (grouped ? versions.count > 1 : items.count > rows.count)
+            return SeasonBucket(season: season, items: items, rows: rows, pendingCount: pending,
+                                inlineVariety: variety, hasMultiVersion: multi, mixedFormats: mixed,
+                                expected: expected, versions: versions)
         }
+        index.source = actions
+        index.folder = group.folderName
+        index.grouped = grouped
+        return index.buckets
     }
 
     var body: some View {
-        let buckets = seasonBuckets
+        let key = [group.kind, group.tmdbId.map { String($0) } ?? "", group.episodeGroupId ?? ""]
+        let buckets = group.kind == "tv" ? seasonBuckets : []
         let uniqueEpisodeCount = buckets.reduce(0) { $0 + $1.uniqueEpisodes }
-        let hasMultiVersion = buckets.contains {
-            if $0.inlineVariety || $0.pendingCount > 0 {
-                return $0.rows.contains { $0.files.count > 1 && !$0.partsOnly }
-            }
-            return AppSettings.shared.episodeVersionGrouping ? $0.versions.count > 1 : $0.items.count > $0.uniqueEpisodes
-        } || (moviePreview?.versions.count ?? 0) > 1
+        let hasMultiVersion = buckets.contains(where: \.hasMultiVersion) || (moviePreview?.versions.count ?? 0) > 1
+        let previewFileCount = moviePreview?.files.count ?? (group.kind == "tv"
+            ? buckets.reduce(0) { $0 + $1.items.count } : PreviewVersions.videoActions(actions).count)
         let archivePaths = archivePreview.paths
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .top, spacing: 12) {
@@ -1899,39 +2367,24 @@ private struct MediaGroupCardRow: View {
             }
 
             VStack(alignment: .leading, spacing: 0) {
-                Button(action: toggleDetails) {
-                    HStack {
-                        Text(detailToggleTitle)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(MMTheme.accent)
-                        Spacer()
-                        Image(systemName: "chevron.down")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(MMTheme.accent)
-                            .rotationEffect(.degrees(expanded ? 180 : 0))
+                if group.kind == "tv" && !isManualMode {
+                    EpisodeDisclosure { expandedDetailContent(buckets: buckets) }
+                } else {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) { expanded.toggle() }
+                    } label: {
+                        PreviewDisclosureLabel(title: detailToggleTitle, progress: expanded ? 1 : 0)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
-                    .frame(minHeight: group.kind == "tv" && !isManualMode ? 34 : 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                    .buttonStyle(.plain)
 
-                if usesEpisodeReveal {
-                    EpisodeDetailReveal(progress: expanded ? 1 : 0) {
-                        if episodeDetailMounted {
-                            expandedDetailContent(buckets: buckets)
-                                .padding(.top, 2)
-                                .padding(.bottom, 12)
-                                .transition(.identity)
-                        }
+                    if expanded {
+                        expandedDetailContent(buckets: buckets)
+                            .padding(.top, 2)
+                            .padding(.bottom, 12)
+                            .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: -6)))
                     }
-                    .clipped()
-                    .allowsHitTesting(expanded)
-                    .accessibilityHidden(!expanded)
-                } else if expanded {
-                    expandedDetailContent(buckets: buckets)
-                        .padding(.top, 2)
-                        .padding(.bottom, 12)
-                        .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: -6)))
                 }
             }
             .overlay(alignment: .top) {
@@ -1958,9 +2411,12 @@ private struct MediaGroupCardRow: View {
                 }
             }
         }
-        .task(id: [group.tmdbId.map { String($0) } ?? "", group.episodeGroupId ?? ""]) {
-            tmdbTotalCounts = nil
-            seasonEpisodeCounts = [:]
+        .task(id: key) {
+            if inventoryKey != key {
+                inventoryKey = key
+                tmdbTotalCounts = nil
+                seasonEpisodeCounts = [:]
+            }
             guard group.kind == "tv", let tid = group.tmdbId else { return }
             let inventory = await TmdbClient.shared.tvEpisodeInventory(id: tid)
             var counts = inventory?.counts ?? [:]
@@ -1973,6 +2429,8 @@ private struct MediaGroupCardRow: View {
             guard !Task.isCancelled else { return }
             if let inventory, inventory.seasons > 0, inventory.episodes > 0 {
                 tmdbTotalCounts = (inventory.seasons, inventory.episodes)
+            } else {
+                tmdbTotalCounts = nil
             }
             seasonEpisodeCounts = counts
         }
@@ -1994,40 +2452,27 @@ private struct MediaGroupCardRow: View {
         .contentShape(Rectangle())
     }
 
-    private var usesEpisodeReveal: Bool { group.kind == "tv" && !isManualMode }
-
-    private func toggleDetails() {
-        let opening = !expanded
-        guard usesEpisodeReveal, !reduceMotion else {
-            withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) {
-                expanded = opening
-                episodeDetailMounted = opening && usesEpisodeReveal
-                disclosureRevision += 1
-            }
-            return
-        }
-
-        disclosureRevision += 1
-        let revision = disclosureRevision
-        withAnimation(.easeInOut(duration: 0.24), completionCriteria: .removed) {
-            if opening { episodeDetailMounted = true }
-            expanded = opening
-        } completion: {
-            if !opening && !expanded && disclosureRevision == revision {
-                episodeDetailMounted = false
-            }
-        }
-    }
-
     private var detailToggleTitle: String {
         if isManualMode { return expanded ? "收起识别依据" : "查看识别依据" }
-        if group.kind == "tv" { return expanded ? "收起剧集详情" : "查看剧集详情" }
         return expanded ? "收起整理详情" : "查看整理详情"
+    }
+
+    private var ungroupedFiles: [PlanAction] {
+        let files = PreviewVersions.videoActions(actions)
+        let bySeason = Dictionary(grouping: files) { action -> Int in
+            if let season = action.season { return season }
+            if action.op == "unmatched", action.blocked != nil { return -1 }
+            let name = action.oldName.isEmpty ? action.newName : action.oldName
+            return MediaParser.parse(name, folderHint: group.folderName).season ?? 1
+        }
+        return bySeason.keys.sorted().flatMap { (bySeason[$0] ?? []).sorted(by: fileOrder) }
     }
 
     @ViewBuilder
     private func expandedDetailContent(buckets: [SeasonBucket]) -> some View {
         let activeSeason = buckets.first(where: { $0.season == selectedSeason }) ?? buckets.first
+        let episodeFileActions = isManualMode || (buckets.isEmpty && moviePreview?.files.isEmpty != false)
+            ? (buckets.isEmpty ? ungroupedFiles : buckets.flatMap(\.items)) : []
         VStack(alignment: .leading, spacing: 10) {
             if isManualMode {
                 ForEach(group.manualReviewReasons.dropFirst(), id: \.self) { reason in
@@ -2111,6 +2556,16 @@ private struct MediaGroupCardRow: View {
         }
     }
 
+    private func episodeBadge(_ title: String, isVersion: Bool = true) -> some View {
+        let color = isVersion ? MMTheme.purpleBadge : MMTheme.accent
+        return Text(title)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(isVersion ? 0.14 : 0.12), in: Capsule())
+    }
+
     @ViewBuilder
     private func seasonFileRows(_ season: SeasonBucket) -> some View {
         if AppSettings.shared.episodeVersionGrouping && !season.inlineVariety && season.pendingCount == 0 {
@@ -2125,23 +2580,15 @@ private struct MediaGroupCardRow: View {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 6) {
                             Text(row.id).font(.caption.weight(.semibold))
-                            Text(row.countText)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(MMTheme.purpleBadge)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(MMTheme.purpleBadge.opacity(0.14), in: Capsule())
+                            episodeBadge(row.countText)
                         }
                         ForEach(row.files) { action in
                             let file = PreviewVersions.File(action: action, releaseDirectory: group.folderName)
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
-                                    Text(VarietyTag.parse(action.oldName)?.label ?? labels[action.id] ?? "规格未识别")
-                                        .font(.caption2.weight(.medium))
-                                        .foregroundStyle(MMTheme.accent)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(MMTheme.accent.opacity(0.12), in: Capsule())
+                                    let tag = VarietyTag.parse(action.oldName)
+                                    episodeBadge(tag?.label ?? labels[action.id] ?? "规格未识别",
+                                                 isVersion: tag?.isCut ?? true)
                                         .lineLimit(1)
                                     Text(file.targetName).font(.caption).lineLimit(1).truncationMode(.middle)
                                     if row.hasParts {

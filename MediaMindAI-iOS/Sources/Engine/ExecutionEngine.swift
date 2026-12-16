@@ -148,53 +148,175 @@ public final class ExecutionEngine {
         DuplicateRetentionPlanner.kindRetentionDuplicate,
     ]
 
-    public private(set) var currentRun: TaskRun?
-    public private(set) var isRunning = false
-    public private(set) var currentPhase: Int? = nil
-    public var isPaused = false
+    @MainActor @Observable
+    fileprivate final class Lane {
+        let namespace: String
+        var run: TaskRun
+        var phase: Int?
+        var paused = false
+        var stopRequested = false
+        var actionIds: [String] = []
+        var automaticallyVerifying = false
+        @ObservationIgnored var task: Task<Void, Never>?
+
+        init(run: TaskRun, namespace: String) { self.run = run; self.namespace = namespace }
+    }
+
+    private var lanes: [Lane] = []
+    private var lastRun: TaskRun?
+    private var lastPhase: Int?
+    private var pauseRequested = false
+    private var dispatchSessionId: String?
+    private var undoSessionId: String?
+    private var sessionUndoRunId: String?
+    public private(set) var resultSessionId: String?
+    public private(set) var isCancellingSession = false
+    public private(set) var blockingQueueMessage: String?
     public private(set) var isRollingBack = false
     public private(set) var rollbackMessage: String?
     public private(set) var lastPeakConcurrency: Int = 0
     public private(set) var lastConcurrencyLimit: Int = 0
-
-    private var activeTask: Task<Void, Never>?
-    private var stopRequested = false
     public private(set) var lastStartError: String?
     public var driveResolver: (@MainActor (String) -> (any CloudDrive)?)?
 
     private init() {}
 
-    public func pause() {
-        isPaused = true
+    private func ownsAttempt(_ run: TaskRun, lane: Lane) -> Bool {
+        guard lanes.contains(where: { $0 === lane }),
+              let saved = PlanAndTaskStore.shared.tasks.first(where: { $0.id == run.id }) else { return false }
+        return saved.executionSessionId == run.executionSessionId && saved.planId == run.planId
+            && saved.accountId == run.accountId && saved.provider == run.provider && saved.startedAt == run.startedAt
+            && saved.executionDriveBinding == run.executionDriveBinding && saved.queuedItemId == run.queuedItemId
+            && (saved.status == "running" || saved.status == "paused")
     }
 
-    public func resume() {
-        isPaused = false
+    private func retire(_ lane: Lane, recording run: TaskRun? = nil) {
+        lane.task = nil
+        if let run { lastRun = run; lastPhase = lane.phase }
+        lanes.removeAll { $0 === lane }
+        if lanes.isEmpty { BackgroundTaskManager.shared.end() }
     }
 
-    public func stop() {
-        stopRequested = true
-        isPaused = false
+    public var currentRuns: [TaskRun] { lanes.map(\.run) }
+    public var currentRun: TaskRun? { lanes.first?.run ?? lastRun }
+    public var currentPhase: Int? { lanes.first?.phase ?? lastPhase }
+    public var isRunning: Bool { !lanes.isEmpty }
+    public var automaticallyVerifyingRunIds: Set<String> { Set(lanes.lazy.filter(\.automaticallyVerifying).map { $0.run.id }) }
+
+    public func isAutomaticallyVerifying(runId: String) -> Bool {
+        lanes.contains { $0.run.id == runId && $0.automaticallyVerifying }
     }
 
-    /// 发出温和停止信号并等待在途单步云端写入自然落盘退出（不强杀在途网络请求，避免 WAL 变 uncertain 阻塞撤销）。
-    public func stopAndWait() async {
-        stopRequested = true
-        isPaused = false
-        if let task = activeTask {
-            await task.value
-            if activeTask == nil {
-                isRunning = false
-                isPaused = false
-                BackgroundTaskManager.shared.end()
+    // Two write lanes. A settled lane checking receipts blocks its namespace, not a write slot.
+    // The total cap also bounds read-only checks when many independent accounts fail together.
+    private var canStartLane: Bool { lanes.count < 4 && lanes.lazy.filter { !$0.automaticallyVerifying }.count < 2 }
+
+    public var isPaused: Bool {
+        get {
+            if pauseRequested || lanes.contains(where: \.paused) { return true }
+            guard lanes.isEmpty, let run = lastRun, run.status == "paused" else { return false }
+            return PlanAndTaskStore.shared.tasks.contains { $0.id == run.id && $0.status == "paused" }
+        }
+        set { if newValue { pause() } else { resume() } }
+    }
+
+    public func liveRun(id: String) -> TaskRun? { lanes.first { $0.run.id == id }?.run }
+    public func activeActionIds(runId: String) -> [String] { lanes.first { $0.run.id == runId }?.actionIds ?? [] }
+
+    private var pendingQueue: [QueuedTaskItem] {
+        let started = Set(PlanAndTaskStore.shared.tasks.compactMap(\.queuedItemId))
+        return TaskQueue.shared.items.filter { !started.contains($0.id) }
+    }
+
+    public var activeSessionId: String? {
+        if let live = lanes.compactMap({ $0.run.executionSessionId }).first { return live }
+        let unresolved = Set(PlanAndTaskStore.shared.tasks.filter { $0.status == "paused" }.compactMap(\.executionSessionId))
+        if let id = dispatchSessionId, unresolved.contains(id) || pendingQueue.contains(where: { $0.executionSessionId == id }) { return id }
+        return pendingQueue.compactMap(\.executionSessionId).first
+            ?? PlanAndTaskStore.shared.tasks.first(where: { $0.status == "paused" && $0.executionSessionId != nil })?.executionSessionId
+    }
+
+    // A known alias shares a lane. Without a stable provider identity, prefer serialization.
+    // These keys do not authorize access: original account ID and credential binding are checked separately.
+    static func namespace(_ id: String) -> String {
+        guard let account = AccountStore.shared.get(id: id) else { return "local:" + id }
+        switch account.provider {
+        case .p123:
+            return "p123"
+        case .guangya:
+            if let secret = AccountStore.shared.secretOf(id: id),
+               let subject = GuangyaDrive.decodeCreds(secret)?.sub, !subject.isEmpty {
+                return "guangya:" + subject
             }
+            return "guangya"
+        case .webdav:
+            let address = account.extra["baseUrl"] ?? account.extra["url"] ?? ""
+            let host = URL(string: address)?.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            return host.map { "webdav:" + $0 } ?? "webdav"
         }
     }
 
-    /// Wait for a specific attempt to release its in-flight writes before manual verification.
+    static func namespacesOverlap(_ first: String, _ second: String) -> Bool {
+        first == second || ["guangya", "webdav"].contains { key in
+            (first == key && second.hasPrefix(key + ":")) || (second == key && first.hasPrefix(key + ":"))
+        }
+    }
+
+    public static func sameLane(_ first: String, _ second: String) -> Bool {
+        first == second || namespacesOverlap(namespace(first), namespace(second))
+    }
+
+    public func isExecuting(accountId: String) -> Bool {
+        isRollingBack || undoSessionId != nil || lanes.contains {
+            $0.run.accountId == accountId || Self.namespacesOverlap($0.namespace, Self.namespace(accountId))
+        }
+    }
+
+    public func pause() {
+        pauseRequested = true
+        for lane in lanes { lane.paused = true }
+    }
+
+    public func resume() {
+        pauseRequested = false
+        for lane in lanes { lane.paused = false }
+        drainExecutionQueue()
+    }
+
+    public func pauseSession(id: String) {
+        guard activeSessionId == id, !isCancellingSession, undoSessionId == nil else { return }
+        pause()
+    }
+
+    public func resumeSession(id: String) {
+        guard activeSessionId == id, !isCancellingSession, undoSessionId == nil else { return }
+        dispatchSessionId = id
+        resume()
+        if !isRunning, PlanAndTaskStore.shared.tasks.contains(where: { $0.executionSessionId == id && $0.status == "paused" }) {
+            blockingQueueMessage = "有中断或冲突的操作，请在任务详情中核实后重试"
+        }
+    }
+
+    public func dismissSessionResult(id: String) {
+        if resultSessionId == id { resultSessionId = nil }
+    }
+
+    public func stop(runId: String? = nil) {
+        for lane in lanes where runId == nil || lane.run.id == runId {
+            lane.stopRequested = true
+            lane.paused = false
+        }
+    }
+
+    /// Let in-flight writes finish and journal their outcome, without cancelling the request.
+    public func stopAndWait(runId: String? = nil) async {
+        let tasks = lanes.filter { runId == nil || $0.run.id == runId }.compactMap(\.task)
+        stop(runId: runId)
+        for task in tasks { await task.value }
+    }
+
     func waitForAttemptToFinish(_ taskId: String) async {
-        guard currentRun?.id == taskId, let task = activeTask else { return }
-        await task.value
+        if let task = lanes.first(where: { $0.run.id == taskId })?.task { await task.value }
     }
 
     /// 若当前已有任务运行，则自动加入 TaskQueue 排队等待；否则立即开始执行。
@@ -307,12 +429,36 @@ public final class ExecutionEngine {
 
     nonisolated static func queueScopeDigest(plan: ScrapePlan, requestedIds: [String], writeIds: [String],
                                              scopeIds: Set<String>, driveBinding: String,
-                                             priorRecords: [ReversibleWalRecord] = []) throws -> String {
+                                             priorRecords: [ReversibleWalRecord] = [], scopeVersion: Int? = nil) throws -> String {
         var allIds = scopeIds
+        var dependencyIds = Set<String>()
+        var approvedPlan = plan
+        if scopeVersion == 2 {
+            // An earlier approved submission can satisfy the same directory dependency.
+            // Bind its definition and full parent chain instead of binding redundant mkdir writes.
+            let byId = Dictionary(plan.actions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            var todo = requestedIds
+            var seen = Set<String>()
+            while let id = todo.popLast() {
+                guard seen.insert(id).inserted, let action = byId[id] else { continue }
+                if action.op == "mkdir" { dependencyIds.insert(id) }
+                if let parent = PlanSelection.dependencyOf(action, all: plan.actions) {
+                    todo.append(parent.id)
+                    if let i = approvedPlan.actions.firstIndex(where: { $0.id == id }) {
+                        approvedPlan.actions[i].destRef = parent.id
+                    }
+                }
+            }
+            allIds.formUnion(dependencyIds)
+            for i in approvedPlan.actions.indices where dependencyIds.contains(approvedPlan.actions[i].id) {
+                let def = approvedPlan.actions[i]
+                approvedPlan.actions[i] = approvedAction(def)
+            }
+        }
         for action in plan.actions where scopeIds.contains(action.id) {
             allIds.formUnion(PlanSelection.deleteNeeds(action, all: plan.actions).map(\.id))
         }
-        let scoped = plan.executionSnapshot(actionIds: allIds.sorted())
+        let scoped = approvedPlan.executionSnapshot(actionIds: allIds.sorted())
         let actionsById = Dictionary(scoped.actions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let locations = Set(scoped.actions.flatMap { action -> [String] in
             let primary = action.duplicateEvidence?.primary
@@ -327,15 +473,19 @@ public final class ExecutionEngine {
         let records = priorRecords.filter { record in
             let suffix = [":finalize", ":backup"].first(where: { record.actionId.hasSuffix($0) })
             let baseId = suffix.map { String(record.actionId.dropLast($0.count)) } ?? record.actionId
+            if dependencyIds.contains(baseId), record.operation == "mkdir" || suffix == ":finalize" {
+                return false
+            }
             return allIds.contains(record.actionId) || allIds.contains(baseId)
                 || affectsLocation(record.before?.id) || affectsLocation(record.after?.id)
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
+        let normalizedWrites = scopeVersion == 2 ? Set(writeIds).union(dependencyIds).sorted() : writeIds
         let scope = ApprovedScope(planId: plan.id, accountId: plan.accountId, provider: plan.provider,
-            driveBinding: driveBinding, roots: plan.roots, requestedIds: requestedIds, writeIds: writeIds,
-            actions: allIds.sorted().compactMap { actionsById[$0] }, groups: scoped.groups,
-            priorRecords: records)
+            driveBinding: driveBinding, roots: plan.roots, requestedIds: requestedIds, writeIds: normalizedWrites,
+            actions: allIds.sorted().compactMap { actionsById[$0] },
+            groups: scopeVersion == 2 ? scoped.groups.sorted { $0.id < $1.id } : scoped.groups, priorRecords: records)
         return SHA256.hash(data: try encoder.encode(scope)).map { String(format: "%02x", $0) }.joined()
     }
 
@@ -391,17 +541,19 @@ public final class ExecutionEngine {
         let renameFolders: [String: RenameOnlyScope.Folder]
         let renameOnlyGroupIds: Set<String>
 
-        func approval(driveBinding: String) throws -> QueuedExecutionApproval {
+        func approval(driveBinding: String, scopeVersion: Int? = 2, allowedWriteIds: [String]? = nil) throws -> QueuedExecutionApproval {
             let digest = try ExecutionEngine.queueScopeDigest(plan: plan, requestedIds: originalIds,
-                writeIds: requestedIds, scopeIds: scopeIds, driveBinding: driveBinding, priorRecords: priorRecords)
-            return QueuedExecutionApproval(scopeDigest: digest, policySnapshot: plan.policySnapshot)
+                writeIds: requestedIds, scopeIds: scopeIds, driveBinding: driveBinding, priorRecords: priorRecords,
+                scopeVersion: scopeVersion)
+            return QueuedExecutionApproval(scopeDigest: digest, policySnapshot: plan.policySnapshot, scopeVersion: scopeVersion,
+                allowedWriteIds: scopeVersion == 2 ? allowedWriteIds ?? requestedIds.sorted() : nil)
         }
     }
 
     private func prepareSubmission(plan: ScrapePlan, requested: [String]?, retryOfRunId: String?,
-                                   approved: QueuedExecutionApproval? = nil) throws -> Submission {
+                                   approved: QueuedExecutionApproval? = nil, queuedItemId: String? = nil) throws -> Submission {
         let history = PlanAndTaskStore.shared.tasks
-        let reserved = PlanAndTaskStore.shared.reservedActionIds(planId: plan.id)
+        let reserved = PlanAndTaskStore.shared.reservedActionIds(planId: plan.id, excludingQueuedItemId: queuedItemId)
         let initialIds = Self.executableActionIds(plan: plan, requested: requested).filter {
             retryOfRunId != nil || !reserved.contains($0)
         }
@@ -448,6 +600,19 @@ public final class ExecutionEngine {
         let approvedRenames = priorSnapshot?.actions.filter { appliedRenameIds.contains($0.id) } ?? []
         let prepared = try Self.preparedExecution(plan: source, actionIds: needed, appliedDirectoryIds: applied,
             renameOnlyGroupIds: renameOnlyGroups, alreadyApprovedRenames: approvedRenames)
+        if approved?.scopeVersion == 2 {
+            let reused = prepared.scopeIds.subtracting(prepared.actionIds)
+            let runsById = Dictionary(history.filter { $0.planId == plan.id && $0.accountId == plan.accountId }.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first })
+            for id in reused {
+                guard let definition = prepared.plan.actions.first(where: { $0.id == id && $0.op == "mkdir" }),
+                      let record = rows.last(where: { $0.actionId == id && Self.reusableDirectory($0, in: rows) != nil }),
+                      let original = runsById[record.taskId]?.executionSnapshot?.actions.first(where: { $0.id == id }),
+                      Self.approvedAction(definition) == Self.approvedAction(original) else {
+                    throw DriveError.invalidInput("前置目录的原执行记录无法核验，请重新预览确认")
+                }
+            }
+        }
         if retryOfRunId == nil,
            source.usesClearedArchiveTarget(AppSettings.shared.archiveTargets[source.accountId], scope: prepared.scopeIds) {
             throw DriveError.invalidInput("此账号的归档目录设置已清除，请重新扫描后执行归档相关操作")
@@ -466,54 +631,293 @@ public final class ExecutionEngine {
             renameOnlyGroupIds: renameOnlyGroups)
     }
 
-    func previewChanges(in plan: ScrapePlan) throws -> ExecutionChangeSummary {
-        let submission = try prepareSubmission(plan: plan, requested: nil, retryOfRunId: nil)
+    func previewChanges(in plan: ScrapePlan, actionIds: [String]? = nil) throws -> ExecutionChangeSummary {
+        let submission = try prepareSubmission(plan: plan, requested: actionIds, retryOfRunId: nil)
         return ExecutionChangeSummary(plan: submission.plan, writeIds: submission.requestedIds)
     }
 
     @discardableResult
     public func enqueueOrStart(plan: ScrapePlan, drive: any CloudDrive, actionIds: [String]? = nil, retryOfRunId: String? = nil) -> Bool {
-        guard !isRollingBack else {
-            lastStartError = "正在撤销任务，请等待完成后执行"
+        guard !isRollingBack, undoSessionId == nil, !isCancellingSession else {
+            lastStartError = "正在停止或撤销任务，请等待后再执行"
             return false
         }
-        guard plan.accountId == drive.accountId else {
+        guard plan.accountId == drive.accountId, plan.provider == drive.kind.rawValue else {
             lastStartError = "当前网盘账号与计划不匹配，请重新打开预览"
+            return false
+        }
+        guard !retryDriveMismatch(retryOfRunId, plan: plan, drive: drive) else {
+            lastStartError = "原任务所属网盘账号或服务器已变化，未重试"
             return false
         }
         if let binding = plan.scanBinding, !binding.isEmpty && binding != drive.approvalBinding {
             lastStartError = "账号凭据或端点已变化，请重新扫描确认后执行"
             return false
         }
-        guard !Self.executableActionIds(plan: plan, requested: actionIds).isEmpty else {
-            lastStartError = "没有可执行的操作，请在预览中检查勾选、策略和待手动识别项"
-            return false
+        if retryOfRunId == nil {
+            guard let current = PlanAndTaskStore.shared.pendingPlan(id: plan.id), current == plan else {
+                lastStartError = "预览已变化，请重新核对作品后执行"
+                return false
+            }
+            let eligible = Set(Self.executableActionIds(plan: current))
+            if let actionIds, !Set(actionIds).isSubset(of: eligible) {
+                lastStartError = "勾选范围已变化，请重新核对作品后执行"
+                return false
+            }
         }
         lastStartError = nil
         let history = PlanAndTaskStore.shared.tasks
         let parent = history.first { $0.id == retryOfRunId && $0.accountId == plan.accountId && $0.planId == plan.id }
-        if let parent, TaskQueue.shared.items.contains(where: { $0.isRetry(of: parent, in: history) }) {
-            lastStartError = "该任务已有排队中的重试，请先等待执行或移出队列"
-            return false
-        }
-        if isRunning {
-            if let parent, let current = currentRun, current.accountId == parent.accountId && current.planId == parent.planId,
-               TaskRunHistory.rootId(of: current, in: history) == TaskRunHistory.rootId(of: parent, in: history) {
+        if let parent {
+            let rootId = TaskRunHistory.rootId(of: parent, in: history)
+            if pendingQueue.contains(where: { $0.isRetry(of: parent, in: history) }) {
+                lastStartError = "该任务已有排队中的重试，请先等待执行或移出队列"
+                return false
+            }
+            if currentRuns.contains(where: {
+                $0.accountId == parent.accountId && $0.planId == parent.planId
+                    && TaskRunHistory.rootId(of: $0, in: history) == rootId
+            }) {
                 lastStartError = "该任务正在执行，请等待当前尝试结束后重试"
                 return false
             }
+        }
+        let sessionId = parent?.executionSessionId ?? activeSessionId ?? UUID().uuidString
+        if let activeSessionId, activeSessionId != sessionId {
+            lastStartError = "请先完成或取消当前整理，再重试这段历史"
+            return false
+        }
+        let earlierInLane = retryOfRunId == nil && pendingQueue.contains {
+            $0.executionSessionId == sessionId && Self.sameLane($0.accountId, plan.accountId)
+        }
+        guard let raw = PlanAndTaskStore.shared.plans.first(where: { $0.id == plan.id && $0.accountId == plan.accountId }) else {
+            lastStartError = "原计划已移除，请重新扫描确认"
+            return false
+        }
+        guard !historyBindingMismatch(raw, drive: drive) else {
+            lastStartError = "原计划包含其他账号凭据下的执行记录，请重新扫描确认"
+            return false
+        }
+        let requested = actionIds ?? (retryOfRunId == nil ? Self.executableActionIds(plan: plan) : nil)
+        if (pauseRequested && activeSessionId != nil) || !canStartLane || isExecuting(accountId: plan.accountId)
+            || ScanPlanUpdater.isAccountScanning(plan.accountId) || earlierInLane
+            || hasPausedPredecessor(accountId: plan.accountId, sessionId: sessionId, retry: parent) {
             do {
-                let prepared = try prepareSubmission(plan: plan, requested: actionIds, retryOfRunId: retryOfRunId)
+                let prepared = try prepareSubmission(plan: raw, requested: requested, retryOfRunId: retryOfRunId)
                 let approval = try prepared.approval(driveBinding: drive.approvalBinding)
                 try TaskQueue.shared.enqueueApproved(plan: prepared.plan, actionIds: prepared.originalIds, approval: approval,
-                    retryOfRunId: retryOfRunId, retryRootRunId: parent.map { TaskRunHistory.rootId(of: $0, in: history) })
+                    retryOfRunId: retryOfRunId, retryRootRunId: parent.map { TaskRunHistory.rootId(of: $0, in: history) },
+                    executionSessionId: sessionId)
+                resultSessionId = nil
+                dispatchSessionId = sessionId
                 return true
             } catch {
                 lastStartError = "无法保存排队任务：\(error.localizedDescription)"
                 return false
             }
         }
-        return start(plan: plan, drive: drive, actionIds: actionIds, retryOfRunId: retryOfRunId)
+        return start(plan: raw, drive: drive, actionIds: requested, retryOfRunId: retryOfRunId, executionSessionId: sessionId)
+    }
+
+    private func hasPausedPredecessor(accountId: String, sessionId: String, retry: TaskRun?) -> Bool {
+        let history = PlanAndTaskStore.shared.tasks
+        return history.contains { run in
+            guard run.executionSessionId == sessionId, run.status == "paused", Self.sameLane(run.accountId, accountId) else { return false }
+            guard let retry, run.planId == retry.planId, run.accountId == retry.accountId else { return true }
+            return TaskRunHistory.rootId(of: run, in: history) != TaskRunHistory.rootId(of: retry, in: history)
+        }
+    }
+
+    public func drainExecutionQueue() { drainExecutionQueue(allowLegacy: false) }
+
+    private func drainExecutionQueue(allowLegacy: Bool) {
+        guard !pauseRequested, !isCancellingSession, !isRollingBack, undoSessionId == nil, canStartLane else { return }
+        let session = dispatchSessionId
+        let store = PlanAndTaskStore.shared
+        let eligible = pendingQueue.filter { item in
+            item.executionSessionId.map { $0 == session } ?? allowLegacy
+        }
+        let paused = store.tasks.filter { $0.status == "paused" && $0.executionSessionId == session }
+        let recoveries = eligible.filter { item in paused.contains { item.isRetry(of: $0, in: store.tasks) } }
+        let queued = Set(recoveries.map(\.id))
+        // Let an explicitly authorized retry settle the predecessor that blocks its lane.
+        let queue = recoveries + eligible.filter { !queued.contains($0.id) }
+        var blockedAccounts: [String] = []
+        var firstError: String?
+        for item in queue {
+            guard canStartLane else { break }
+            guard !isExecuting(accountId: item.accountId),
+                  !blockedAccounts.contains(where: { Self.sameLane($0, item.accountId) }) else { continue }
+            if ScanPlanUpdater.isAccountScanning(item.accountId) {
+                blockedAccounts.append(item.accountId)
+                firstError = firstError ?? "原账号仍在扫描，扫描结束后继续整理"
+                continue
+            }
+            if let session = item.executionSessionId, hasPausedPredecessor(accountId: item.accountId, sessionId: session,
+                    retry: store.tasks.first(where: { $0.id == item.retryOfRunId })) {
+                blockedAccounts.append(item.accountId)
+                firstError = firstError ?? "原账号有待核实的操作，请在任务详情核实后重试"
+                continue
+            }
+            guard let plan = store.plans.first(where: { $0.id == item.planId && $0.accountId == item.accountId }),
+                  let drive = driveResolver?(item.accountId) else {
+                blockedAccounts.append(item.accountId)
+                firstError = firstError ?? "排队任务的原计划或账号不可用，请核对后重试"
+                continue
+            }
+            if !startQueued(item, plan: plan, drive: drive) {
+                blockedAccounts.append(item.accountId)
+                firstError = firstError ?? lastStartError ?? "排队任务尚未开始，请核对原账号和计划"
+            }
+        }
+        if session != nil { blockingQueueMessage = firstError }
+    }
+
+    func finishSessionIfDrained(_ id: String?) {
+        guard let id, id == dispatchSessionId, !isCancellingSession, undoSessionId == nil,
+              !lanes.contains(where: { $0.run.executionSessionId == id }),
+              !pendingQueue.contains(where: { $0.executionSessionId == id }) else { return }
+        let completed = PlanAndTaskStore.shared.tasks.filter { $0.executionSessionId == id }
+        guard !completed.contains(where: { $0.status == "paused" || $0.status == "running" }) else { return }
+        resultSessionId = completed.isEmpty ? nil : id
+        dispatchSessionId = nil
+        pauseRequested = false
+        blockingQueueMessage = nil
+    }
+
+    public func withdrawQueuedWork(id: String) {
+        guard let item = TaskQueue.shared.items.first(where: { $0.id == id }), !isCancellingSession, undoSessionId == nil else { return }
+        do {
+            try TaskQueue.shared.withdraw(id: id)
+        } catch {
+            pauseRequested = true
+            blockingQueueMessage = "排队记录未移出，已暂停派发，请检查存储后重试"
+            lastStartError = blockingQueueMessage
+            return
+        }
+        drainExecutionQueue()
+        finishSessionIfDrained(item.executionSessionId)
+    }
+
+    @discardableResult
+    public func cancelSession(id: String) async -> Bool {
+        guard activeSessionId == id, !isCancellingSession, !isRollingBack, undoSessionId == nil else { return false }
+        isCancellingSession = true
+        defer { isCancellingSession = false }
+        let hadQueuedWork = pendingQueue.contains { $0.executionSessionId == id }
+        do {
+            try TaskQueue.shared.removeSession(id: id)
+        } catch {
+            pauseRequested = true
+            blockingQueueMessage = "无法移出排队作品，已暂停派发：\(error.localizedDescription)"
+            lastStartError = blockingQueueMessage
+            return false
+        }
+        let workers = lanes.filter { $0.run.executionSessionId == id }
+        for lane in workers { stop(runId: lane.run.id) }
+        for lane in workers { if let task = lane.task { await task.value } }
+        // Interrupted attempts keep their approval and WAL, even if a user closes this session.
+        let store = PlanAndTaskStore.shared
+        for var run in store.tasks where run.executionSessionId == id && run.status == "paused" {
+            run.status = "stopped"
+            run.finishedAt = Date()
+            run.message = "已停止，保留已确认写入；待核实操作仍保留在详情"
+            store.saveTask(run)
+        }
+        if hadQueuedWork, var last = store.tasks.first(where: { $0.executionSessionId == id }),
+           !store.tasks.contains(where: { $0.executionSessionId == id && $0.status == "stopped" }) {
+            last.status = "stopped"
+            last.message = "已停止，未执行的排队作品已退回预览"
+            store.saveTask(last)
+        }
+        pauseRequested = false
+        dispatchSessionId = nil
+        resultSessionId = store.tasks.contains(where: { $0.executionSessionId == id }) ? id : nil
+        blockingQueueMessage = nil
+        return true
+    }
+
+    private func rollbackIdentityError(runId: String, drive: any CloudDrive) -> String? {
+        let run = PlanAndTaskStore.shared.tasks.first(where: { $0.id == runId })
+        let rows = ReversibleWalStore.shared.rows(taskId: runId)
+        guard rows.allSatisfy({ $0.accountId.isEmpty || $0.accountId == drive.accountId }),
+              run.map({ $0.matchesExecutionDrive(drive) })
+                ?? (!rows.isEmpty && rows.allSatisfy { $0.accountId == drive.accountId }) else {
+            return "记录与原网盘账号不匹配，未撤销"
+        }
+        if !drive.approvalBinding.isEmpty,
+           AccountStore.shared.approvalBinding(for: drive.accountId) != drive.approvalBinding {
+            return "原账号登录已变化，未撤销"
+        }
+        return nil
+    }
+
+    private func hasNewerRollbackableWrite(than run: TaskRun, in runs: [TaskRun], excludingSession: String? = nil) -> Bool {
+        runs.contains { later in
+            guard later.startedAt > run.startedAt || (later.startedAt == run.startedAt && later.id > run.id),
+                  excludingSession == nil || later.executionSessionId != excludingSession,
+                  Self.sameLane(later.accountId, run.accountId) else { return false }
+            let summary = Self.rollbackSummary(runId: later.id)
+            return summary.total > summary.undone
+                || OperationJournal.shared.rows(forRunId: later.id).contains { $0.status == .applied || $0.status == .undoPrepared }
+        }
+    }
+
+    public func rollbackSession(id: String) async -> RollbackSummary {
+        func blocked(_ message: String) -> RollbackSummary {
+            RollbackSummary(total: 0, undone: 0, failed: 1, errors: [message])
+        }
+        guard !isRunning, !isCancellingSession, !isRollingBack, undoSessionId == nil, activeSessionId == nil else {
+            return blocked("整理还未结束，请先停止整理并核对待处理操作")
+        }
+        let allRuns = PlanAndTaskStore.shared.tasks
+        let runs = allRuns.filter { $0.executionSessionId == id }.sorted {
+            $0.startedAt == $1.startedAt ? $0.id > $1.id : $0.startedAt > $1.startedAt
+        }
+        guard !runs.isEmpty else { return blocked("找不到原整理记录，未撤销") }
+        var eligible: [(TaskRun, any CloudDrive)] = []
+        for run in runs {
+            let summary = Self.rollbackSummary(runId: run.id)
+            let journal = OperationJournal.shared.rows(forRunId: run.id)
+            guard summary.total > summary.undone || journal.contains(where: { $0.status == .applied || $0.status == .undoPrepared })
+                else { continue }
+            if hasNewerRollbackableWrite(than: run, in: allRuns, excludingSession: id) {
+                return blocked("原账号有更新的整理写入，请先在已完成任务中回滚更新的记录")
+            }
+            guard !ScanPlanUpdater.isAccountScanning(run.accountId),
+                  let drive = driveResolver?(run.accountId) else { return blocked("原网盘账号正在扫描或不可用，未撤销") }
+            if let message = rollbackIdentityError(runId: run.id, drive: drive) { return blocked(message) }
+            eligible.append((run, drive))
+        }
+        undoSessionId = id
+        defer { undoSessionId = nil; sessionUndoRunId = nil }
+        var undone = 0, total = 0, preserved = 0
+        for (run, drive) in eligible {
+            sessionUndoRunId = run.id
+            let cancellation = TaskCancellation.shared
+            let request: TaskControl
+            do {
+                if let current = cancellation.controls[run.id], current.mode == "undo", ["requested", "undoing"].contains(current.state) {
+                    request = current
+                } else {
+                    request = try cancellation.request(taskId: run.id, accountId: run.accountId, undo: true)
+                }
+            } catch {
+                return RollbackSummary(total: total, undone: undone, failed: 1, errors: [error.localizedDescription], preservedAssets: preserved)
+            }
+            let control = await cancellation.apply(control: request, drive: drive)
+            let counts = Self.rollbackSummary(runId: run.id)
+            total += counts.total
+            undone += counts.undone
+            preserved += counts.preservedAssets
+            guard control.state == "completed" else {
+                return RollbackSummary(total: total, undone: undone, failed: 1,
+                    errors: [PlanAndTaskStore.shared.tasks.first(where: { $0.id == run.id })?.message
+                        ?? "撤销暂停，请打开任务详情核对原账号的备份或待核实操作"], preservedAssets: preserved)
+            }
+        }
+        dismissSessionResult(id: id)
+        return RollbackSummary(total: total, undone: undone, failed: 0, errors: [], preservedAssets: preserved)
     }
 
     /// 汇总实际 WAL 终态；中途暂停也保留已撤销项，不把暂存辅助目录算作业务操作。
@@ -537,14 +941,22 @@ public final class ExecutionEngine {
         journal: OperationJournal? = nil
     ) async -> RollbackSummary {
         let journal = journal ?? .shared
-        guard !isRollingBack,
-              !isRunning || currentRun?.id == runId else {
+        guard !isRollingBack, lanes.allSatisfy({ $0.run.id == runId }),
+              (undoSessionId == nil || sessionUndoRunId == runId),
+              !ScanPlanUpdater.isAccountScanning(drive.accountId) else {
             return RollbackSummary(total: 0, undone: 0, failed: 1, errors: ["其他任务正在执行或撤销，请等待其停止后重试"])
+        }
+        if let error = rollbackIdentityError(runId: runId, drive: drive) {
+            return RollbackSummary(total: 0, undone: 0, failed: 1, errors: [error])
+        }
+        let history = PlanAndTaskStore.shared.tasks
+        if let run = history.first(where: { $0.id == runId }), hasNewerRollbackableWrite(than: run, in: history) {
+            return RollbackSummary(total: 0, undone: 0, failed: 1, errors: ["原账号存在更新的整理操作，请先回滚后执行的批次"])
         }
         // 在等待正向任务结束之前占用逆向锁，阻止重入和队列启动。
         isRollingBack = true
         defer { isRollingBack = false }
-        if currentRun?.id == runId { await stopAndWait() }
+        await stopAndWait(runId: runId)
         rollbackMessage = "正在按逆序回滚网盘操作…"
         let walRows = ReversibleWalStore.shared.rows(taskId: runId)
         if !walRows.isEmpty {
@@ -680,9 +1092,26 @@ public final class ExecutionEngine {
         return VideoScanResult(videos: videos, complete: true)
     }
 
+    private func retryDriveMismatch(_ runId: String?, plan: ScrapePlan, drive: any CloudDrive) -> Bool {
+        guard let runId, let run = PlanAndTaskStore.shared.tasks.first(where: { $0.id == runId }) else { return false }
+        return run.planId != plan.id || !run.matchesExecutionDrive(drive)
+    }
+
+    private func historyBindingMismatch(_ plan: ScrapePlan, drive: any CloudDrive) -> Bool {
+        guard plan.scanBinding?.isEmpty != false else { return false }
+        let linked = Set(plan.executionRunIds ?? [])
+        let priorScans = Set(plan.scanPriorRunIds ?? [])
+        return PlanAndTaskStore.shared.tasks.contains {
+            $0.accountId == plan.accountId && ($0.planId == plan.id || linked.contains($0.id))
+                && !priorScans.contains($0.id) && !$0.matchesExecutionDrive(drive)
+        }
+    }
+
     /// 在创建尝试、预留动作或收口旧暂停记录之前完成同步启动检查。
     private func startBlockReason(plan: ScrapePlan, drive: any CloudDrive) -> String? {
-        guard plan.accountId == drive.accountId else { return "当前网盘账号与计划不匹配，请重新打开预览" }
+        guard plan.accountId == drive.accountId, plan.provider == drive.kind.rawValue else {
+            return "当前网盘账号与计划不匹配，请重新打开预览"
+        }
         if !drive.approvalBinding.isEmpty,
            AccountStore.shared.approvalBinding(for: drive.accountId) != drive.approvalBinding {
             return "账号凭据或服务器地址已变更，为防止误操作已中止执行，请重新扫描确认"
@@ -690,9 +1119,9 @@ public final class ExecutionEngine {
         if ReversibleWalStore.shared.hasStorageCorruption {
             return ReversibleWalStore.shared.lastStorageError ?? "可逆日志已损坏，已阻止写入以保护历史记录"
         }
-        let accountRuns = Set(PlanAndTaskStore.shared.tasks.filter { $0.accountId == plan.accountId }.map(\.id))
+        let accountRuns = Set(PlanAndTaskStore.shared.tasks.filter { Self.sameLane($0.accountId, plan.accountId) }.map(\.id))
         let journalRows = OperationJournal.shared.uncertainRows().filter { accountRuns.contains($0.runId) }
-        let walRows = ReversibleWalStore.shared.uncertainRecords().filter { $0.accountId.isEmpty || $0.accountId == plan.accountId }
+        let walRows = ReversibleWalStore.shared.uncertainRecords().filter { $0.accountId.isEmpty || Self.sameLane($0.accountId, plan.accountId) }
         if !journalRows.isEmpty || !walRows.isEmpty {
             if journalRows.contains(where: { $0.status == .undoPrepared }) || walRows.contains(where: { $0.state == "undo_prepared" }) {
                 return "存在撤销中断的操作，请先在任务中心核实日志后再继续"
@@ -705,7 +1134,8 @@ public final class ExecutionEngine {
 
     @discardableResult
     func startQueued(_ item: QueuedTaskItem, plan: ScrapePlan, drive: any CloudDrive) -> Bool {
-        guard !isRunning && !isRollingBack else { return false }
+        guard canStartLane, !isExecuting(accountId: item.accountId), !isCancellingSession,
+              !pauseRequested, !ScanPlanUpdater.isAccountScanning(item.accountId) else { return false }
         if PlanAndTaskStore.shared.tasks.contains(where: {
             $0.queuedItemId == item.id && $0.planId == item.planId && $0.accountId == item.accountId
         }) {
@@ -714,13 +1144,32 @@ public final class ExecutionEngine {
             lastStartError = nil
             return true
         }
-        guard item.planId == plan.id, item.accountId == plan.accountId, item.provider == plan.provider,
-              item.actionIds != nil, item.approval != nil else {
+        guard TaskQueue.shared.items.contains(item), item.planId == plan.id, item.accountId == plan.accountId,
+              item.provider == plan.provider, item.actionIds != nil, item.approval != nil else {
             lastStartError = "此排队任务缺少可核验的确认记录，请移出队列后重新预览提交"
             return false
         }
+        do { try TaskQueue.shared.validateArchive() }
+        catch {
+            lastStartError = "排队存档无法核验，请重新打开应用后核对"
+            return false
+        }
+        if item.executionSessionId == nil, isRunning || activeSessionId != nil {
+            lastStartError = "请先完成现有整理，再启动这条旧队列"
+            return false
+        }
+        if let session = item.executionSessionId {
+            let other = activeSessionId
+            guard other == nil || other == session,
+                  !hasPausedPredecessor(accountId: item.accountId, sessionId: session,
+                    retry: PlanAndTaskStore.shared.tasks.first(where: { $0.id == item.retryOfRunId })) else {
+                lastStartError = "有未完成的整理或待核实操作，请先在详情中处理"
+                return false
+            }
+        }
         guard start(plan: plan, drive: drive, actionIds: item.actionIds, retryOfRunId: item.retryOfRunId,
-                    retryRootRunId: item.retryRootRunId, queuedItem: item) else { return false }
+                    retryRootRunId: item.retryRootRunId, queuedItem: item,
+                    executionSessionId: item.executionSessionId ?? UUID().uuidString) else { return false }
         TaskQueue.shared.remove(id: item.id)
         return true
     }
@@ -735,15 +1184,28 @@ public final class ExecutionEngine {
         skipDelaysForTest: Bool = false,
         retryOfRunId: String? = nil,
         retryRootRunId: String? = nil,
-        queuedItem: QueuedTaskItem? = nil
+        queuedItem: QueuedTaskItem? = nil,
+        executionSessionId: String? = nil
     ) -> Bool {
-        guard !isRunning else { return false }
-        guard !isRollingBack else {
+        guard !isRollingBack, undoSessionId == nil, !isCancellingSession else {
             lastStartError = "正在撤销任务，请等待完成后执行"
+            return false
+        }
+        guard !retryDriveMismatch(retryOfRunId, plan: plan, drive: drive) else {
+            lastStartError = "原任务所属网盘账号或服务器已变化，未重试"
             return false
         }
         if let binding = plan.scanBinding, !binding.isEmpty && binding != drive.approvalBinding {
             lastStartError = "账号凭据或端点已变化，请重新扫描确认后执行"
+            return false
+        }
+        guard canStartLane, !isExecuting(accountId: plan.accountId),
+              !ScanPlanUpdater.isAccountScanning(plan.accountId) else {
+            lastStartError = "原账号正在扫描或执行，请等待当前操作结束"
+            return false
+        }
+        guard !historyBindingMismatch(plan, drive: drive) else {
+            lastStartError = "原计划包含其他账号凭据下的执行记录，请重新扫描确认"
             return false
         }
         if let reason = startBlockReason(plan: plan, drive: drive) {
@@ -753,10 +1215,12 @@ public final class ExecutionEngine {
         let prepared: Submission
         do {
             prepared = try prepareSubmission(plan: plan, requested: actionIds,
-                retryOfRunId: retryOfRunId, approved: queuedItem?.approval)
+                retryOfRunId: retryOfRunId, approved: queuedItem?.approval, queuedItemId: queuedItem?.id)
             if let queuedItem {
-                guard let saved = queuedItem.approval,
-                      try prepared.approval(driveBinding: drive.approvalBinding) == saved else {
+                guard let saved = queuedItem.approval, saved.scopeVersion == nil || saved.scopeVersion == 2,
+                      saved.scopeVersion == nil || (saved.allowedWriteIds.map { Set(prepared.requestedIds).isSubset(of: Set($0)) } == true),
+                      try prepared.approval(driveBinding: drive.approvalBinding, scopeVersion: saved.scopeVersion,
+                        allowedWriteIds: saved.allowedWriteIds) == saved else {
                     throw DriveError.invalidInput("确认后的动作、目标或目录依赖已变化")
                 }
             }
@@ -768,7 +1232,10 @@ public final class ExecutionEngine {
         lastStartError = nil
         let runId = String(UUID().uuidString.prefix(8).lowercased())
         let requestedIds = prepared.requestedIds
-        let preparedPlan = prepared.plan
+        var preparedPlan = prepared.plan
+        if preparedPlan.scanBinding?.isEmpty != false, !drive.approvalBinding.isEmpty {
+            preparedPlan.scanBinding = drive.approvalBinding
+        }
         var run = TaskRun(
             id: runId,
             planId: preparedPlan.id,
@@ -807,6 +1274,8 @@ public final class ExecutionEngine {
             run.retryRootRunId = root
         }
         run.queuedItemId = queuedItem?.id
+        run.executionSessionId = executionSessionId
+        run.executionDriveBinding = drive.approvalBinding
         let plan: ScrapePlan
         do {
             plan = try PlanAndTaskStore.shared.registerExecution(run, plan: preparedPlan, requested: requestedIds)
@@ -814,11 +1283,17 @@ public final class ExecutionEngine {
             lastStartError = "执行快照无法保存，任务未启动：\(error.localizedDescription)"
             return false
         }
-        isRunning = true
-        currentPhase = nil
-        isPaused = false
-        stopRequested = false
-        BackgroundTaskManager.shared.begin()
+        if lanes.isEmpty {
+            pauseRequested = false
+            BackgroundTaskManager.shared.begin()
+        }
+        let lane = Lane(run: run, namespace: Self.namespace(plan.accountId))
+        lanes.append(lane)
+        if let executionSessionId {
+            dispatchSessionId = executionSessionId
+            resultSessionId = nil
+            blockingQueueMessage = nil
+        }
         if run.retryOfRunId != nil {
             let pausedAttempts = TaskRunHistory.attempts(for: run, in: PlanAndTaskStore.shared.tasks).filter {
                 $0.id != run.id && ($0.status == "paused" || $0.status == "running")
@@ -830,10 +1305,8 @@ public final class ExecutionEngine {
                 PlanAndTaskStore.shared.saveTask(previous)
             }
         }
-        currentRun = run
-
         let metrics = ExecutionMetrics()
-        activeTask = ExecutionMetrics.$current.withValue(metrics) { Task {
+        lane.task = ExecutionMetrics.$current.withValue(metrics) { Task {
             let profile = DriveRateProfile.forDrive(drive)
             let gate = AdaptiveConcurrencyGate(levels: profile.writeConcurrencyLevels)
             let journal = OperationJournal.shared
@@ -862,11 +1335,30 @@ public final class ExecutionEngine {
                     idRemap.record(old: oldId, new: newId)
                 }
             }
-            for rec in priorApplied where rec.operation == "mkdir" {
-                if let directory = Self.reusableDirectory(rec, in: priorApplied) {
-                    mkdirRefs["action:\(rec.actionId)"] = idRemap.resolveOrSelf(directory.id)
-                }
+            let reusedDependencies = prepared.scopeIds.subtracting(requestedIds)
+            var priorDirectories: [String: RemoteSnapshot] = [:]
+            for rec in priorApplied.reversed() where rec.operation == "mkdir" && priorDirectories[rec.actionId] == nil {
+                priorDirectories[rec.actionId] = Self.reusableDirectory(rec, in: priorApplied)
             }
+            var checkedDependencies = Set<String>()
+            @MainActor func verifyReusedDirectory(_ id: String) async -> String? {
+                let reference = "action:\(id)"
+                if let known = mkdirRefs[reference] { return known }
+                guard checkedDependencies.insert(id).inserted, !Task.isCancelled, !lane.stopRequested,
+                      let directory = priorDirectories[id], let action = planActions[id] else { return nil }
+                let parent = idRemap.resolveOrSelf(directory.parent)
+                if let ancestor = action.destRef, !ancestor.isEmpty {
+                    guard await verifyReusedDirectory(ancestor) == parent else { return nil }
+                }
+                let expected = idRemap.resolveOrSelf(directory.id)
+                // A stable ID alone does not prove the folder is still at the approved location.
+                guard let found = try? await drive.uniqueEntry(parentId: parent, name: directory.name),
+                      !Task.isCancelled, !lane.stopRequested,
+                      found.isDir, found.fileId == expected, found.fileName == directory.name else { return nil }
+                mkdirRefs[reference] = expected
+                return expected
+            }
+            for id in reusedDependencies.sorted() { _ = await verifyReusedDirectory(id) }
             var newlyOkIds: [String] = []
             let priorBackups = Dictionary(priorApplied.filter { $0.operation == "backup" && $0.state == "applied" }
                 .map { ($0.actionId, $0) }, uniquingKeysWith: { _, newer in newer })
@@ -927,17 +1419,20 @@ public final class ExecutionEngine {
                         }
                     }
                 }
-                currentRun = run
+                lane.actionIds.removeAll { $0 == actionId }
+                lane.run = run
             }
 
             @MainActor func waitIfPaused() async -> Bool {
-                while isPaused && !stopRequested && !Task.isCancelled {
-                    run.status = "paused"
-                    run.message = "已暂停"
-                    currentRun = run
+                while lane.paused && !lane.stopRequested && !Task.isCancelled {
+                    if run.status != "paused" {
+                        run.status = "paused"
+                        run.message = "已暂停"
+                        lane.run = run
+                    }
                     try? await Task.sleep(nanoseconds: 200_000_000)
                 }
-                if stopRequested || Task.isCancelled {
+                if lane.stopRequested || Task.isCancelled {
                     stoppedEarly = true
                     return false
                 }
@@ -945,7 +1440,7 @@ public final class ExecutionEngine {
                     streak = 0
                     run.status = "running"
                     run.message = "继续执行…"
-                    currentRun = run
+                    lane.run = run
                 }
                 return true
             }
@@ -1132,7 +1627,7 @@ public final class ExecutionEngine {
                 }
                 for (index, delay) in Self.recoveryRetryDelaysMs.enumerated() {
                     guard case .failure(let error) = outcome, recoverable(error),
-                          !stopRequested && !Task.isCancelled && recoveryPauseReason == nil else { return outcome }
+                          !lane.stopRequested && !Task.isCancelled && recoveryPauseReason == nil else { return outcome }
                     let delayMs = skipDelaysForTest ? 0 : delay
                     if RateLimitDetector.isRateLimitError(error) {
                         let limit = await gate.onRateLimited(backoffMs: delayMs)
@@ -1141,28 +1636,28 @@ public final class ExecutionEngine {
                         await gate.postpone(backoffMs: delayMs)
                         run.message = "等待后自动核实云端状态（\(index + 1)/2）· \(label)"
                     }
-                    currentRun = run
+                    lane.run = run
                     do {
                         if ReversibleWalStore.shared.hasUncertain(taskId: runId) {
                             _ = try await gate.withPermit(skipBackoff: skipDelaysForTest) {
-                                guard !self.stopRequested && !Task.isCancelled, await waitIfPaused() else { throw CancellationError() }
+                                guard !lane.stopRequested && !Task.isCancelled, await waitIfPaused() else { throw CancellationError() }
                                 return await JournalReconciler.reconcileForwardAutomatically(taskId: runId, drive: drive, matchingArtwork: matchingArtwork)
                             }
-                            guard !stopRequested && !Task.isCancelled else { return .failure(CancellationError()) }
+                            guard !lane.stopRequested && !Task.isCancelled else { return .failure(CancellationError()) }
                             if ReversibleWalStore.shared.hasUncertain(taskId: runId) { continue }
                         }
-                        guard !stopRequested && !Task.isCancelled else { return .failure(CancellationError()) }
+                        guard !lane.stopRequested && !Task.isCancelled else { return .failure(CancellationError()) }
                         run.message = "正在恢复操作（\(index + 1)/2）· \(label)"
-                        currentRun = run
+                        lane.run = run
                         // 完整入口回放已生效子步骤，补齐 mkdirRefs / idRemap；仅未生效步骤会重新写入。
                         let result = try await gate.withPermit(skipBackoff: skipDelaysForTest) {
-                            guard !self.stopRequested && !Task.isCancelled, await waitIfPaused() else { throw CancellationError() }
+                            guard !lane.stopRequested && !Task.isCancelled, await waitIfPaused() else { throw CancellationError() }
                             return try await operation()
                         }
                         return .success(result)
                     } catch { outcome = .failure(error) }
                 }
-                if case .failure(let error) = outcome, recoverable(error), !stopRequested && !Task.isCancelled {
+                if case .failure(let error) = outcome, recoverable(error), !lane.stopRequested && !Task.isCancelled {
                     recoveryPauseReason = ReversibleWalStore.shared.hasUncertain(taskId: runId)
                         ? "自动核实两次后仍无法确认云端状态，任务已暂停，请检查相关日志"
                         : "等待并重试两次后仍未恢复，任务已暂停，可稍后继续"
@@ -1171,7 +1666,7 @@ public final class ExecutionEngine {
             }
 
             @MainActor func runSingleAction(_ id: String) async {
-                guard !stopRequested && !Task.isCancelled else { return }
+                guard !lane.stopRequested && !Task.isCancelled else { return }
                 guard let act = planActions[id] else {
                     recordOutcome(actionId: id, ok: false, noopNote: "", err: nil)
                     return
@@ -1183,13 +1678,14 @@ public final class ExecutionEngine {
                 if let depReason = deferredByDep[id] {
                     recordOutcome(actionId: id, ok: false, err: depReason)
                     run.message = "已挂起依赖项：\(Self.labelOf(act))"
-                    currentRun = run
+                    lane.run = run
                     return
                 }
 
+                lane.actionIds = [id]
                 let phase = ExecPhases.of(act.op)
                 run.message = "\(ExecPhases.label(phase)) · \(Self.labelOf(act))"
-                currentRun = run
+                lane.run = run
 
                 let resolvedDest = Self.resolveDest(action: act, refs: mkdirRefs).map { idRemap.resolveOrSelf($0) }
                 let row = journal.prepare(
@@ -1226,16 +1722,16 @@ public final class ExecutionEngine {
                 }
 
                 // 海报 / NFO 上传失败退避重试（2s -> 5s）；若 WAL 已存在 uncertain/prepared 行则严禁重试
-                if case .failure = outcome, act.op == "artwork", !stopRequested, recoveryPauseReason == nil,
+                if case .failure = outcome, act.op == "artwork", !lane.stopRequested, recoveryPauseReason == nil,
                    !ReversibleWalStore.shared.hasUncertain(taskId: runId) {
                     for (idx, waitNs) in Self.uploadRetryDelaysNs.enumerated() {
-                        if stopRequested || Task.isCancelled || ReversibleWalStore.shared.hasUncertain(taskId: runId) { break }
+                        if lane.stopRequested || Task.isCancelled || ReversibleWalStore.shared.hasUncertain(taskId: runId) { break }
                         run.message = "上传 \(act.newName) 失败，稍后第 \(idx + 1)/\(Self.uploadRetryDelaysNs.count) 次重试"
-                        currentRun = run
+                        lane.run = run
                         if !skipDelaysForTest { try? await Task.sleep(nanoseconds: waitNs) }
                         do {
                             let r = try await gate.withPermit(skipBackoff: skipDelaysForTest) {
-                                guard !self.stopRequested && !Task.isCancelled, await waitIfPaused() else { throw CancellationError() }
+                                guard !lane.stopRequested && !Task.isCancelled, await waitIfPaused() else { throw CancellationError() }
                                 return try await executeOne(act)
                             }
                             outcome = .success(r)
@@ -1284,12 +1780,12 @@ public final class ExecutionEngine {
 
                     streak += 1
                     recordOutcome(actionId: act.id, ok: false, err: errStr)
-                    if streak >= Self.maxConsecutiveFails && !stopRequested && recoveryPauseReason == nil {
+                    if streak >= Self.maxConsecutiveFails && !lane.stopRequested && recoveryPauseReason == nil {
                         stoppedOnFails = true
-                        isPaused = true
+                        lane.paused = true
                         run.status = "paused"
                         run.message = "连续失败 \(Self.maxConsecutiveFails) 次，已自动暂停"
-                        currentRun = run
+                        lane.run = run
                     }
                 }
             }
@@ -1299,9 +1795,9 @@ public final class ExecutionEngine {
             var phaseStarted = DispatchTime.now().uptimeNanoseconds
             while cursor < ordered.count {
                 if let ctrl = TaskCancellation.shared.controls[runId], ctrl.state != "completed" {
-                    stopRequested = true
+                    lane.stopRequested = true
                 }
-                if stopRequested || Task.isCancelled { stoppedEarly = true; break }
+                if lane.stopRequested || Task.isCancelled { stoppedEarly = true; break }
                 if recoveryPauseReason != nil { break }
                 if !(await waitIfPaused()) { break }
 
@@ -1309,12 +1805,12 @@ public final class ExecutionEngine {
                 if batchConsumed.contains(id) { cursor += 1; continue }
                 let action = planActions[id]
                 let nextPhase = action.map { ExecPhases.of($0.op) }
-                if nextPhase != currentPhase {
-                    if let currentPhase {
-                        metrics.record(currentPhase == ExecPhases.artwork ? .artwork : .organize, since: phaseStarted)
+                if nextPhase != lane.phase {
+                    if let phase = lane.phase {
+                        metrics.record(phase == ExecPhases.artwork ? .artwork : .organize, since: phaseStarted)
                     }
                     phaseStarted = DispatchTime.now().uptimeNanoseconds
-                    currentPhase = nextPhase
+                    lane.phase = nextPhase
                     if nextPhase == ExecPhases.move {
                         // 建目录阶段已结束。串行、并发和批量入口共用挂起清单。
                         let actions = ordered.compactMap { planActions[$0] }
@@ -1337,7 +1833,7 @@ public final class ExecutionEngine {
                     settled = true
                     if !skipDelaysForTest {
                         run.message = "等待网盘处理改名 / 新建文件夹…"
-                        currentRun = run
+                        lane.run = run
                         try? await Task.sleep(nanoseconds: Self.settleDelayNs)
                     }
                 }
@@ -1369,9 +1865,10 @@ public final class ExecutionEngine {
                     }
 
                     if batch.count >= 2 {
+                        lane.actionIds = batch.map(\.id)
                         for b in batch where b.id != id { batchConsumed.insert(b.id) }
                         run.message = "批量移动 \(batch.count) 项 → \(action.destLabel ?? firstDest)"
-                        currentRun = run
+                        lane.run = run
 
                         let rows = batch.map { b in
                             journal.prepare(
@@ -1422,7 +1919,7 @@ public final class ExecutionEngine {
                             continue
                         } catch {
                             let isUncertain = ReversibleWalStore.shared.hasUncertain(taskId: runId)
-                            if isUncertain || recoveryPauseReason != nil || stopRequested || Task.isCancelled {
+                            if isUncertain || recoveryPauseReason != nil || lane.stopRequested || Task.isCancelled {
                                 for (index, b) in batch.enumerated() {
                                     let saved = ReversibleWalStore.shared.find(taskId: runId, actionId: b.id)
                                     if saved?.state == "applied", let after = saved?.after {
@@ -1432,12 +1929,12 @@ public final class ExecutionEngine {
                                     } else {
                                         if isUncertain { journal.markUncertain(rowId: rows[index].id, error: error.localizedDescription) }
                                         else { journal.markSkipped(rowId: rows[index].id, error: error.localizedDescription) }
-                                        if stopRequested || Task.isCancelled {
+                                        if lane.stopRequested || Task.isCancelled {
                                             syncPlanAction(b.id, done: false, error: error.localizedDescription)
                                         } else { recordOutcome(actionId: b.id, ok: false, err: error.localizedDescription) }
                                     }
                                 }
-                                if !stopRequested && !Task.isCancelled {
+                                if !lane.stopRequested && !Task.isCancelled {
                                     recoveryPauseReason = recoveryPauseReason ?? "批量移动结果待核实，任务已暂停"
                                 }
                                 break
@@ -1484,13 +1981,13 @@ public final class ExecutionEngine {
                         await runSingleAction(waveIds[0])
                         var processed = 1
                         let rest = Array(waveIds.dropFirst())
-                        if !stopRequested && !Task.isCancelled && recoveryPauseReason == nil && !rest.isEmpty {
+                        if !lane.stopRequested && !Task.isCancelled && recoveryPauseReason == nil && !rest.isEmpty {
                             if await waitIfPaused() {
                                 var idx = 0
                                 while idx < rest.count {
-                                    if stopRequested || Task.isCancelled { stoppedEarly = true; break }
+                                    if lane.stopRequested || Task.isCancelled { stoppedEarly = true; break }
                                     if recoveryPauseReason != nil { break }
-                                    if isPaused, !(await waitIfPaused()) { break }
+                                    if lane.paused, !(await waitIfPaused()) { break }
                                     let width = max(1, await gate.currentLimit)
                                     let end = min(idx + width, rest.count)
                                     let slice = Array(rest[idx..<end])
@@ -1518,6 +2015,7 @@ public final class ExecutionEngine {
                                         )
                                         prepared.append((act, row))
                                     }
+                                    lane.actionIds = prepared.map { $0.act.id }
                                     let refsSnapshot = mkdirRefs
                                     typealias WaveResult = (PlanAction, JournalRow, Result<(String?, String?), Error>)
                                     let results = await withTaskGroup(of: WaveResult.self) { tg in
@@ -1598,12 +2096,12 @@ public final class ExecutionEngine {
                                                 } else {
                                                     streak += 1
                                                     recordOutcome(actionId: act.id, ok: false, err: errStr)
-                                                    if streak >= Self.maxConsecutiveFails && !stopRequested && recoveryPauseReason == nil {
+                                                    if streak >= Self.maxConsecutiveFails && !lane.stopRequested && recoveryPauseReason == nil {
                                                         stoppedOnFails = true
-                                                        isPaused = true
+                                                        lane.paused = true
                                                         run.status = "paused"
                                                         run.message = "连续失败 \(Self.maxConsecutiveFails) 次，已自动暂停"
-                                                        currentRun = run
+                                                        lane.run = run
                                                     }
                                                 }
                                             }
@@ -1614,7 +2112,7 @@ public final class ExecutionEngine {
                                 }
                             }
                         }
-                        cursor = stopRequested ? (cursor + processed) : look
+                        cursor = lane.stopRequested ? (cursor + processed) : look
                         continue
                     }
                 }
@@ -1624,25 +2122,92 @@ public final class ExecutionEngine {
                 cursor += 1
             }
 
-            if let currentPhase {
-                metrics.record(currentPhase == ExecPhases.artwork ? .artwork : .organize, since: phaseStarted)
+            if let phase = lane.phase {
+                metrics.record(phase == ExecPhases.artwork ? .artwork : .organize, since: phaseStarted)
             }
             lastPeakConcurrency = await gate.peakActive
             lastConcurrencyLimit = await gate.currentLimit
 
-            let pausedForConflicts = !stoppedEarly && !stopRequested && !Task.isCancelled && !deferredConflicts.isEmpty
-            let pausedForRecovery = recoveryPauseReason != nil && !stopRequested && !Task.isCancelled
+            // The forward loop has returned and all of its in-flight writes have settled.
+            // Hold only this original namespace while checking receipts once; no operation is replayed.
+            let wal = ReversibleWalStore.shared
+            let pendingJournal = JournalReconciler.uncertainRows(runId: runId, journal: journal).filter { $0.status != .undoPrepared }
+            if !Task.isCancelled, wal.hasUncertain(taskId: runId) || !pendingJournal.isEmpty {
+                let original = run
+                let authorized: @MainActor @Sendable () -> Bool = { [weak self] in
+                    guard let self, self.ownsAttempt(original, lane: lane), original.matchesExecutionDrive(drive) else { return false }
+                    if drive.approvalBinding.isEmpty { return AccountStore.shared.get(id: original.accountId) == nil }
+                    return AccountStore.shared.approvalBinding(for: original.accountId) == drive.approvalBinding
+                }
+
+                if authorized() {
+                    lane.automaticallyVerifying = true
+                    lane.actionIds = []
+                    lane.run.message = "正在核实网盘回执，未补写任何操作"
+                    if !lane.stopRequested { drainExecutionQueue(allowLegacy: false) }
+                    let report = await JournalReconciler.reconcileForwardAutomatically(taskId: runId, drive: drive,
+                        matchingArtwork: matchingArtwork, authorization: authorized)
+                    if !Task.isCancelled, authorized() {
+                        let unresolved = Set(wal.rows(taskId: runId).filter {
+                            ["prepared", "uncertain", "undo_prepared"].contains($0.state)
+                        }.map(\.actionId))
+                        let pendingById = Dictionary(grouping: pendingJournal, by: \.actionId)
+                        let affected = Set(report.entries.map(\.actionId)).union(pendingById.keys)
+                        for id in ordered where affected.contains(id) || affected.contains(id + ":finalize") || affected.contains(id + ":backup") {
+                            guard !unresolved.contains(id), !unresolved.contains(id + ":finalize"), !unresolved.contains(id + ":backup"),
+                                  let act = planActions[id] else { continue }
+                            if let proof = confirmedOutcome(act) {
+                                let skipped = proof.note == "已存在"
+                                for row in pendingById[id] ?? [] {
+                                    _ = journal.reconcileIfPending(row, status: skipped ? .skipped : .applied,
+                                        createdId: proof.resultId, error: skipped ? "已存在" : nil)
+                                }
+                                if !act.done {
+                                    if let error = act.error {
+                                        if let index = run.errors.firstIndex(of: error) { run.errors.remove(at: index) }
+                                        run.failed = max(0, run.failed - 1)
+                                    } else {
+                                        run.completed = min(run.total, run.completed + 1)
+                                    }
+                                    run.succeeded += 1
+                                    syncPlanAction(id, done: true, error: nil, note: skipped ? "已存在，未覆盖" : nil, recordInHistory: !skipped)
+                                }
+                            } else if wal.find(taskId: runId, actionId: id)?.state == "not_applied" {
+                                for row in pendingById[id] ?? [] {
+                                    _ = journal.reconcileIfPending(row, status: .skipped, error: "核实确认该操作未生效")
+                                }
+                            }
+                        }
+                        let stillUnresolved = wal.hasUncertain(taskId: runId)
+                            || !JournalReconciler.uncertainRows(runId: runId, journal: journal).isEmpty
+                        if stillUnresolved {
+                            recoveryPauseReason = "自动核实后仍有待确认的网盘回执，请在任务详情核实"
+                        } else if run.completed == run.total && run.failed == 0 {
+                            recoveryPauseReason = nil
+                        } else {
+                            recoveryPauseReason = "网盘回执已核实；尚有未完成的操作，未自动补写"
+                        }
+                    } else {
+                        recoveryPauseReason = "原账号或执行范围已变化，回执等待核实"
+                    }
+                } else {
+                    recoveryPauseReason = "原账号或执行范围已变化，回执等待核实"
+                }
+            }
+
+            let pausedForConflicts = !stoppedEarly && !lane.stopRequested && !Task.isCancelled && !deferredConflicts.isEmpty
+            let pausedForRecovery = recoveryPauseReason != nil && !lane.stopRequested && !Task.isCancelled
             if pausedForRecovery {
                 run.status = "paused"
                 run.finishedAt = nil
                 run.message = recoveryPauseReason ?? "任务已暂停，等待恢复"
-                isPaused = true
+                lane.paused = true
             } else if pausedForConflicts {
                 run.status = "paused"
                 run.finishedAt = nil
                 let depPart = deferredByDep.isEmpty ? "" : "（连带 \(deferredByDep.count) 项）"
                 run.message = "独立项已完成（成功 \(run.succeeded)），另有 \(deferredConflicts.count) 项冲突已挂起\(depPart)，请在失败明细中修正或跳过后继续"
-            } else if stopRequested || Task.isCancelled {
+            } else if lane.stopRequested || Task.isCancelled {
                 run.status = "stopped"
                 run.finishedAt = Date()
                 run.message = "已停止（成功 \(run.succeeded) · 失败 \(run.failed)）"
@@ -1653,9 +2218,14 @@ public final class ExecutionEngine {
                 run.message = "完成：成功 \(run.succeeded) 项，失败 \(run.failed) 项\(extra)"
             }
 
-            currentRun = run
-            PlanAndTaskStore.shared.savePlan(updatedPlan)
-            _ = try? PlanStore.shared.save(updatedPlan)
+            guard ownsAttempt(run, lane: lane) else {
+                retire(lane)
+                finishSessionIfDrained(run.executionSessionId)
+                return
+            }
+            lane.run = run
+            let latest = PlanAndTaskStore.shared.applyExecutionProgress(updatedPlan, actionIds: requestedIds)
+            _ = try? PlanStore.shared.save(latest)
             PlanAndTaskStore.shared.saveTask(run)
 
             if AppSettings.shared.rememberHistory && !newlyOkIds.isEmpty {
@@ -1691,25 +2261,12 @@ public final class ExecutionEngine {
             }
 
             await NetLog.shared.line("执行性能", "任务 \(runId) · \(metrics.summary())")
-            activeTask = nil
-            isRunning = false
-            if !pausedForConflicts && !pausedForRecovery { isPaused = false }
-            BackgroundTaskManager.shared.end()
+            retire(lane, recording: run)
 
-            // 队列记录仅在对应尝试持久化后移除。暂时不可用或批准范围变化的队首等待人工处理。
-            if !Task.isCancelled && !stopRequested && !pausedForConflicts && !pausedForRecovery,
-               let resolver = driveResolver {
-                while let candidate = TaskQueue.shared.peekNext() {
-                    guard let nextPlan = PlanAndTaskStore.shared.plans.first(where: {
-                        $0.id == candidate.planId && $0.accountId == candidate.accountId
-                    }), let nextDrive = resolver(candidate.accountId) else {
-                        lastStartError = "排队任务的计划或账号不可用，请移出队列后重新扫描"
-                        break
-                    }
-                    guard startQueued(candidate, plan: nextPlan, drive: nextDrive) else { break }
-                    if isRunning || TaskQueue.shared.peekNext()?.id == candidate.id { break }
-                }
+            if !Task.isCancelled && !lane.stopRequested {
+                drainExecutionQueue(allowLegacy: run.executionSessionId == nil && !pausedForRecovery && !pausedForConflicts)
             }
+            finishSessionIfDrained(run.executionSessionId)
         } }
         return true
     }

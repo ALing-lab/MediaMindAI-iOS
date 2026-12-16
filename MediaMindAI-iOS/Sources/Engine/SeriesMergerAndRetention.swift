@@ -20,31 +20,25 @@ public enum SeriesMerger {
 
         // 1. 跨目录同剧多季归并：自动提级 Season XX 子目录 / 重定向缺失季 mkdir 至主剧集目录，避免多套一层外层目录
         // 独立季不能充当作品父目录。归档时各季共享同一个作品目录。
-        let tvGroups = doTv ? out.groups.filter { $0.kind == "tv" && $0.tmdbId != nil && $0.standaloneSeason == nil } : []
-        let byShow = Dictionary(grouping: tvGroups) { $0.tmdbId ?? -1 }.filter { $0.key > 0 && $0.value.count >= 2 }
+        let (byShow, indices) = mergeableShows(plan, enabled: doTv)
+        var removed = Set<String>()
         for (showId, list) in byShow {
             let primary = list[0]
-            guard sharesOverrides(list, with: primary), let primaryFolderId = primary.folderId else { continue }
+            guard let primaryFolderId = primary.folderId else { continue }
+            // 散文件保留原有的只改名语义；它们可以合卡，但不是可移动的作品目录。
+            let shared = shareSeasonTargets(list.filter { $0.folderId != nil }, primaryFolder: primaryFolderId,
+                                            indices: indices, in: &out, removed: &removed)
             for dup in list.dropFirst() {
                 guard let dupFolderId = dup.folderId, dupFolderId != primaryFolderId else { continue }
+                let local = (indices[dup.id] ?? []).filter { !shared.contains(out.actions[$0].season ?? -1) }
+                let hasShared = local.count != (indices[dup.id]?.count ?? 0)
 
                 // 情况 A：dup 下本来就存在待新建的 Season XX mkdir（散落文件），直接把 mkdir 父目录重定向到 primaryFolderId
                 var redirectedSeasonMkdir = false
-                for aIdx in out.actions.indices {
+                for aIdx in local {
                     let a = out.actions[aIdx]
                     if a.groupId == dup.id && a.op == "mkdir" && a.kind == "folder" && a.parentId == dupFolderId && a.season != nil {
-                        out.actions[aIdx] = PlanAction(
-                            id: a.id, op: a.op, groupId: a.groupId, fileId: a.fileId, parentId: primaryFolderId,
-                            oldName: a.oldName, newName: a.newName, destParentId: primaryFolderId, destRef: a.destRef,
-                            destLabel: a.destLabel, kind: a.kind, mediaKind: a.mediaKind, tmdbId: a.tmdbId,
-                            season: a.season, episode: a.episode, artworkUrl: a.artworkUrl,
-                            selected: a.selected, enabled: a.enabled, blocked: a.blocked,
-                            done: a.done, error: a.error, note: a.note,
-                            metadataSeason: a.metadataSeason, metadataEpisode: a.metadataEpisode,
-                            replaceExisting: a.replaceExisting, folderPath: a.folderPath,
-                            artworkUrlQuality: a.artworkUrlQuality, artworkRenderConfig: a.artworkRenderConfig,
-                            artworkScanState: a.artworkScanState, archiveTargetAccountId: a.archiveTargetAccountId
-                        )
+                        out.actions[aIdx] = reparent(a, to: primary)
                         redirectedSeasonMkdir = true
                     }
                 }
@@ -52,12 +46,13 @@ public enum SeriesMerger {
                 // 情况 B：dup 内已有独立的季子目录（如 Season 02 / S02），直接把季子目录移入 primaryFolderId 成为主剧集下的 Season XX
                 var seasonSubdirIds: [(id: String, name: String, season: Int?)] = []
                 var seenSubIds = Set<String>()
-                for a in out.actions where a.groupId == dup.id {
+                for idx in local {
+                    let a = out.actions[idx]
                     if a.op == "rename" && a.kind == "folder" && a.fileId != dupFolderId,
                        let fid = a.fileId, a.parentId == dupFolderId, !seenSubIds.contains(fid) {
                         seenSubIds.insert(fid)
                         seasonSubdirIds.append((fid, a.newName.isEmpty ? a.oldName : a.newName, a.season))
-                    } else if (a.kind == "file" || a.kind == "subtitle" || a.kind == "companion"),
+                    } else if a.kind == "file", a.season != nil, ["rename", "skip"].contains(a.op),
                               let pid = a.parentId, pid != dupFolderId, !seenSubIds.contains(pid) {
                         seenSubIds.insert(pid)
                         let sLabel = a.season.map { StandardNaming.seasonDirName($0) } ?? dup.folderName
@@ -99,7 +94,7 @@ public enum SeriesMerger {
                     out.flags.append("同剧多季归并：已将「\(dup.folderName)」季目录合并至「\(primary.folderName)」")
                 } else if redirectedSeasonMkdir {
                     out.flags.append("同剧多季归并：已将「\(dup.folderName)」分集规划移入「\(primary.folderName)」")
-                } else {
+                } else if !hasShared {
                     if out.actions.contains(where: { $0.op == "move" && $0.kind == "folder" && $0.fileId == dupFolderId && $0.destParentId == primaryFolderId }) {
                         continue
                     }
@@ -133,6 +128,8 @@ public enum SeriesMerger {
                 }
             }
         }
+
+        if !removed.isEmpty { out.actions.removeAll { removed.contains($0.id) } }
 
         // 2. 跨目录同系列电影合集归并（同一父目录下 2 部以上属于同一 TMDB Collection 的独立电影目录）
         let movieColGroups = doMovies ? out.groups.filter { $0.kind == "movie" && $0.collectionId != nil && $0.folderId != nil } : []
@@ -203,22 +200,23 @@ public enum SeriesMerger {
             out.flags.append("同系列电影归并：已将 \(list.count) 部《\(colName)》电影规划归入「\(colFolderName)」")
         }
 
-        return mergeSplitTvSeasons(out, mergeMovies: doMovies, mergeTv: doTv)
+        return mergeCards(out, mergeMovies: doMovies, byShow: byShow)
     }
 
     /// 跨文件夹合并同剧多季与同系列电影合集为同一张作品卡（即使文件分散在不同目录）。
     public static func mergeSplitTvSeasons(_ plan: ScrapePlan, mergeMovies: Bool = true, mergeTv: Bool = true) -> ScrapePlan {
+        mergeCards(plan, mergeMovies: mergeMovies, byShow: mergeableShows(plan, enabled: mergeTv).0)
+    }
+
+    private static func mergeCards(_ plan: ScrapePlan, mergeMovies: Bool, byShow: [Int: [PlanGroup]]) -> ScrapePlan {
         var remap: [String: String] = [:]
         var upgradedCollectionTitle: [String: String] = [:]
         var droppedDuplicateFolderRenameIds = Set<String>()
         var extraFlags: [String] = []
 
         // 1. 同一 TMDB 剧集（即使分散在不同目录）统一合并到主作品卡
-        let tvGroups = mergeTv ? plan.groups.filter { $0.kind == "tv" && ($0.tmdbId ?? 0) > 0 && $0.standaloneSeason == nil } : []
-        let byShow = Dictionary(grouping: tvGroups) { $0.tmdbId ?? -1 }
-        for (_, bucket) in byShow where bucket.count >= 2 {
+        for bucket in byShow.values {
             let primary = bucket[0]
-            guard sharesOverrides(bucket, with: primary) else { continue }
             for extra in bucket.dropFirst() {
                 remap[extra.id] = primary.id
                 // 避免副目录与主目录重命名为相同剧集目录名，并去重副目录重复的整剧级素材
@@ -281,6 +279,148 @@ public enum SeriesMerger {
         out.groups = newGroups
         out.flags.append(contentsOf: extraFlags)
         return out
+    }
+
+    /// 仅合并同一份扫描中尚未提交、未手工指定去向的作品；不重写增量归档或另一账号的动作。
+    private static func mergeableShows(_ plan: ScrapePlan, enabled: Bool) -> ([Int: [PlanGroup]], [String: [Int]]) {
+        guard enabled else { return ([:], [:]) }
+        let tv = plan.groups.filter { $0.kind == "tv" && ($0.tmdbId ?? 0) > 0 && $0.standaloneSeason == nil }
+        let shows = Dictionary(grouping: tv) { $0.tmdbId ?? -1 }.filter { $0.value.count > 1 }
+        guard !shows.isEmpty, !plan.accountId.isEmpty else { return ([:], [:]) }
+        let indices = Dictionary(grouping: plan.actions.indices) { plan.actions[$0].groupId }
+        let reserved = Set(plan.submittedActionIds ?? [])
+        func eligible(_ group: PlanGroup) -> Bool {
+            guard !group.confirmRequired, group.confidence != "低", group.warn == nil, group.folderId?.isEmpty != true,
+                  ManualConfirmation.evaluateGroup(group, actions: []).isEmpty else { return false }
+            return (indices[group.id] ?? []).allSatisfy { i in
+                let a = plan.actions[i]
+                if ["mkdir", "move", "skip"].contains(a.op) && (!a.selected || !a.enabled || a.blocked != nil) { return false }
+                return !a.done && !reserved.contains(a.id) && a.archiveVideoId == nil && a.op != "unmatched"
+                    && a.kind != DuplicateRetentionPlanner.kindRetentionDuplicate
+                    && !AdaptiveDirectoryPlanner.isManagedArchiveAction(a) && a.kind != LibraryDestination.kind
+                    && (a.kind != "file" || a.tmdbId == nil || a.tmdbId == group.tmdbId)
+            }
+        }
+        let verified = shows.filter { _, list in
+            let folders = list.compactMap(\.folderId)
+            return sharesOverrides(list, with: list[0]) && list.allSatisfy(eligible)
+                && Set(folders).count == folders.count
+        }
+        return (verified, indices)
+    }
+
+    private static func reparent(_ a: PlanAction, to group: PlanGroup) -> PlanAction {
+        PlanAction(id: a.id, op: a.op, groupId: group.id, fileId: a.fileId, parentId: group.folderId,
+            oldName: a.oldName, newName: a.newName, destParentId: a.op == "mkdir" ? group.folderId : nil,
+            destRef: a.destRef, destLabel: a.destLabel, kind: a.kind, mediaKind: a.mediaKind, tmdbId: a.tmdbId,
+            season: a.season, episode: a.episode, artworkUrl: a.artworkUrl,
+            selected: a.selected, enabled: a.enabled, blocked: a.blocked, done: a.done, error: a.error, note: a.note,
+            metadataSeason: a.metadataSeason, metadataEpisode: a.metadataEpisode, replaceExisting: a.replaceExisting,
+            folderPath: group.folderPath, artworkUrlQuality: a.artworkUrlQuality,
+            artworkRenderConfig: a.artworkRenderConfig, artworkScanState: a.artworkScanState)
+    }
+
+    /// 同一集的不同版本保留各自文件名。先选定一个季目录，再让所有文件共用该目录或同一 mkdir 引用。
+    private static func shareSeasonTargets(_ groups: [PlanGroup], primaryFolder: String, indices: [String: [Int]],
+                                           in plan: inout ScrapePlan, removed: inout Set<String>) -> Set<Int> {
+        let primary = groups[0]
+        let rows = groups.flatMap { indices[$0.id] ?? [] }.filter { plan.actions[$0].season != nil }
+        let bySeason = Dictionary(grouping: rows) { plan.actions[$0].season ?? -1 }
+        var shared = Set<Int>()
+        for (season, ids) in bySeason where season >= 0 {
+            let owners = Set(ids.compactMap { i -> String? in
+                let a = plan.actions[i]
+                if a.kind == "folder" && ["rename", "skip"].contains(a.op) { return a.groupId }
+                return a.kind == "file" && (a.episode ?? 0) > 0 && a.op != "unmatched" ? a.groupId : nil
+            })
+            guard owners.count > 1, ids.contains(where: { plan.actions[$0].kind == "file" }) else { continue }
+            shared.insert(season)
+            let own = ids.map { plan.actions[$0] }.filter { $0.groupId == primary.id }
+            let label = StandardNaming.seasonDirName(season)
+            let moving = Set(own.filter { $0.op == "move" }.compactMap(\.fileId))
+            let existing = Set(own.compactMap { a -> String? in
+                if a.kind == "folder" && ["rename", "skip"].contains(a.op) && a.parentId == primaryFolder { return a.fileId }
+                guard a.kind == "file" else { return nil }
+                if a.op == "move" { return a.destParentId }
+                return ["rename", "skip"].contains(a.op) && !moving.contains(a.fileId ?? "") && a.parentId != primaryFolder
+                    ? a.parentId : nil
+            })
+            let creates = own.filter { $0.kind == "folder" && $0.op == "mkdir" && $0.parentId == primaryFolder }
+            guard existing.count + creates.count <= 1,
+                  creates.allSatisfy({ $0.selected && $0.enabled && $0.blocked == nil }) else {
+                plan.flags.append("《\(primary.title)》\(label) 目标不唯一或未启用，保留各来源目录")
+                continue
+            }
+            var ref = creates.first?.id
+            let dest = existing.first
+            if dest == nil && ref == nil {
+                let id = UUID().uuidString
+                ref = id
+                plan.actions.append(PlanAction(id: id, op: "mkdir", groupId: primary.id, fileId: nil,
+                    parentId: primaryFolder, oldName: "", newName: label, destParentId: nil, destRef: nil,
+                    kind: "folder", mediaKind: "tv", tmdbId: primary.tmdbId, season: season, episode: nil,
+                    artworkUrl: nil, selected: true, done: false, error: nil, note: "创建共用季目录"))
+            }
+            let files: Set<String> = ["file", "subtitle", "companion"]
+            var occupied = Set(own.filter { files.contains($0.kind) }.map { $0.newName.lowercased() })
+            var posters = Set(own.filter { $0.op == "artwork" && $0.episode == nil }.map(\.newName))
+            let byGroup = Dictionary(grouping: ids) { plan.actions[$0].groupId }
+            for extra in groups.dropFirst() {
+                guard let bucket = byGroup[extra.id], owners.contains(extra.id) else { continue }
+                let source = bucket.map { plan.actions[$0] }
+                let moved = Set(source.filter { $0.op == "move" }.compactMap(\.fileId))
+                // 同一集可能既有冲突副本，也有能安全移入的另一版，按源视频身份关联而非按集号拦截。
+                let videos = Dictionary(grouping: source.filter { $0.kind == "file" && ["rename", "skip"].contains($0.op) }, by: \.episode)
+                func owner(_ a: PlanAction) -> String? {
+                    if a.kind == "file" { return a.fileId }
+                    return videos[a.episode]?.filter {
+                        $0.parentId == a.parentId &&
+                        ScannerTvAndBdmv.companionSuffix(fileName: a.newName, videoBase: MediaParser.splitNameExt($0.newName).0) != nil
+                    }.max { $0.newName.count < $1.newName.count }?.fileId ?? a.fileId
+                }
+                let collisions = Set(source.filter {
+                    files.contains($0.kind) && occupied.contains($0.newName.lowercased())
+                }.compactMap(owner))
+                for index in bucket {
+                    let a = plan.actions[index]
+                    if a.op == "artwork" && a.episode == nil {
+                        if posters.insert(a.newName).inserted { plan.actions[index] = reparent(a, to: primary) }
+                        else { removed.insert(a.id) }
+                        continue
+                    }
+                    if a.kind == "folder" && ["mkdir", "rename"].contains(a.op) {
+                        removed.insert(a.id)
+                        continue
+                    }
+                    let sidecar = EpisodeAssets.isSidecar(a)
+                    guard files.contains(a.kind) || sidecar else { continue }
+                    if !collisions.isEmpty, let episode = a.episode, let key = owner(a), collisions.contains(key) {
+                        if a.kind == "file", a.op != "move", let showID = primary.tmdbId {
+                            plan.actions[index] = ScannerTvAndBdmv.conflictingEpisode(
+                                CloudEntry(fileId: key, fileName: a.oldName, isDir: false), parentId: a.parentId,
+                                groupId: extra.id, showId: showID, season: season, episode: episode,
+                                target: a.newName, flags: &plan.flags)
+                        } else { removed.insert(a.id) }
+                        continue
+                    }
+                    if a.op == "move" || sidecar {
+                        plan.actions[index].destParentId = dest
+                        plan.actions[index].destRef = ref
+                        plan.actions[index].destLabel = label
+                    } else if ["rename", "skip"].contains(a.op), let id = a.fileId, let parent = a.parentId,
+                              !moved.contains(id), parent != dest, a.selected, a.enabled, a.blocked == nil {
+                        var move = ScannerTreeEngine.makeMoveAction(gid: extra.id,
+                            entry: CloudEntry(fileId: id, fileName: a.oldName, isDir: false), fromId: parent,
+                            name: a.newName, destId: dest, destLabel: label, destRef: ref, kind: a.kind,
+                            note: "同剧同季归并至 \(label)", season: season, episode: a.episode)
+                        move.folderPath = a.folderPath
+                        plan.actions.append(move)
+                    }
+                    occupied.insert(a.newName.lowercased())
+                }
+            }
+        }
+        return shared
     }
 
     private static func sharesOverrides(_ groups: [PlanGroup], with primary: PlanGroup) -> Bool {

@@ -152,9 +152,11 @@ public enum ScannerMovieLooseAndArtwork {
         var taken = Set(tree.flatMap { n in n.items.map { $0.fileName.lowercased() } })
         var unmatched = 0
         var mv: [ScannerMovieVideo] = []
+        var publishedMatches = Set<Int>()
 
         for n in tree {
             for f in n.items where ScannerTreeEngine.isVideo(f) {
+                if Task.isCancelled { return 0 }
                 let (stem, ext) = MediaParser.splitNameExt(f.fileName)
                 let normalizedEntry = f.parentFileId == nil
                     ? CloudEntry(fileId: f.fileId, fileName: f.fileName, isDir: f.isDir, size: f.size, parentFileId: n.id, etag: f.etag, contentHash: f.contentHash, hashAlgorithm: f.hashAlgorithm)
@@ -194,6 +196,7 @@ public enum ScannerMovieLooseAndArtwork {
                     continue
                 }
 
+                if publishedMatches.insert(info.id).inserted { await Scanner.didRecognize(info, folder: folder, file: f) }
                 v.info = info
                 let base = StandardNaming.movieFileBase(
                     title: info.title, year: info.year, tmdbId: info.id, fileStem: stem, releaseDirName: folder.fileName
@@ -537,6 +540,7 @@ public enum ScannerMovieLooseAndArtwork {
             flags.append("季文件夹「\(folder.fileName)」无法匹配剧集")
             return videos.count
         }
+        await Scanner.didRecognize(show, folder: folder)
         let gid = "tv-\(show.id)-\(folder.fileId)"
         var hints: [String: Int] = [:]
         for file in videos { hints[file.fileId] = defaultSeason }
@@ -697,6 +701,7 @@ public enum ScannerMovieLooseAndArtwork {
         var unmatchedForBatch: [CloudEntry] = []
 
         for item in looseVideos {
+            if Task.isCancelled { return seen }
             let (stem, _) = MediaParser.splitNameExt(item.fileName)
             let parsed = MediaParser.parse(stem)
             let epPair: (Int?, Int)?
@@ -743,7 +748,9 @@ public enum ScannerMovieLooseAndArtwork {
             } else {
                 info = await tmdb.movie(stem: stemHasTitle ? stem : dir.fileName, fallbackNames: movieFallbacks, fallbackId: nil)
             }
+            if Task.isCancelled { return seen }
             preResolved[item.fileId] = (info, epPair)
+            if let info { await Scanner.didRecognize(info, folder: dir, file: item, distinctFile: true) }
             if info == nil && forced == nil {
                 unmatchedForBatch.append(item)
             }
@@ -752,6 +759,7 @@ public enum ScannerMovieLooseAndArtwork {
         if unmatchedForBatch.count >= 2 && AppSettings.shared.aiEnabled {
             let batchItems = unmatchedForBatch.map { AiBatchPlanner.BatchItem(id: $0.fileId, folderName: dir.fileName, fileName: $0.fileName) }
             for chunk in AiBatchPlanner.planBatches(batchItems, maxPerBatch: AiBatchPlanner.maxBatchSize) {
+                if Task.isCancelled { return seen }
                 let guesses = await AiBatchPlanner.recognizeBatch(folderName: dir.fileName, fileNames: chunk.map(\.fileName))
                 for (idx, bItem) in chunk.enumerated() {
                     guard let g = guesses[idx], !g.title.isEmpty, g.confidence >= AppSettings.shared.aiConfig.autoTriggerThreshold else { continue }
@@ -767,6 +775,8 @@ public enum ScannerMovieLooseAndArtwork {
                         let existingEp = preResolved[bItem.id]?.epPair
                         let resolvedEp: (Int?, Int)? = existingEp ?? (g.episode.map { (g.season, $0) })
                         preResolved[bItem.id] = (detailed, resolvedEp)
+                        let file = CloudEntry(fileId: bItem.id, fileName: bItem.fileName, isDir: false)
+                        await Scanner.didRecognize(detailed, folder: dir, file: file, distinctFile: true)
                     }
                 }
             }
@@ -779,6 +789,7 @@ public enum ScannerMovieLooseAndArtwork {
         }
         var variety: [String: VarietyEpisodes.Decision] = [:]
         for (show, files) in byShow {
+            if Task.isCancelled { return seen }
             var hints: [String: Int] = [:]
             if let s = MediaParser.seasonFromName(dir.fileName) { for file in files { hints[file.fileId] = s } }
             variety.merge(await VarietyEpisodes.resolve(files, hints: hints, show: show, tmdb: tmdb), uniquingKeysWith: { a, _ in a })

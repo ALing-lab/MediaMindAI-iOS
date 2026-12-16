@@ -111,7 +111,34 @@ public struct RealScannerTmdbProvider: ScannerTmdbProvider {
 /// 并发云盘目录扫描与刮削规划主入口（1:1 贯通 `ScannerTreeEngine` + `ScannerTvAndBdmv` + `ScannerMovieLooseAndArtwork` + `ScannerReplan` + `PlanStore`）。
 public enum Scanner {
     public typealias ProgressHandler = @Sendable (String, Int) -> Void
+    public typealias RecognitionHandler = @MainActor @Sendable (RecognizedWork) -> Void
     public static let maxRecursionDepth = 6
+
+    /// A match is visible immediately, but cannot become executable until the whole
+    /// inventory, policy and original plan revision have been checked and committed.
+    public struct RecognizedWork: Identifiable, Hashable, Sendable {
+        public enum Source: Hashable, Sendable {
+            case folder(String, String, Int) // physical folder + media kind + metadata ID
+            case file(String) // physical source, not a title or a TMDB ID
+        }
+        public let id: Source
+        public let title: String
+        public let year: String
+        public let posterPath: String?
+        public let sourceLabel: String
+        public let fileId: String?
+    }
+
+    @TaskLocal private static var recognitionHandler: RecognitionHandler?
+
+    static func didRecognize(_ match: MatchInfo, folder: CloudEntry, file: CloudEntry? = nil, distinctFile: Bool = false) async {
+        guard !Task.isCancelled, let recognitionHandler else { return }
+        let id: RecognizedWork.Source
+        if distinctFile, let file { id = .file(file.fileId) }
+        else { id = .folder(folder.fileId, match.kind, match.id) }
+        await recognitionHandler(RecognizedWork(id: id, title: match.title, year: match.year, posterPath: match.posterPath,
+            sourceLabel: file?.fileName ?? folder.fileName, fileId: file?.fileId))
+    }
 
     public static func scan(
         roots: [PlanRoot],
@@ -127,12 +154,14 @@ public enum Scanner {
         fullDrive: Bool = false,
         preflightTmdb: Bool = false,
         persistResult: Bool = true,
-        onProgress: ProgressHandler? = nil
+        onProgress: ProgressHandler? = nil,
+        onRecognition: RecognitionHandler? = nil
     ) async throws -> ScrapePlan {
-        HybridRecognitionOrchestrator.resetScanBudget()
+        try await HybridRecognitionOrchestrator.withScanBudget {
+        try await $recognitionHandler.withValue(onRecognition) {
         let profile = DriveRateProfile.forDrive(drive)
         let prefetchWidth = max(2, min(8, profile.maxConcurrentReads))
-        let settings = AppSettings.shared
+        let rememberHistory = AppSettings.shared.rememberHistory
         let captured = policySnapshot ?? .capture(defaults: globalPolicies, accountId: drive.accountId)
         let global = captured.defaults
         let effMoviePrefs = PolicyResolver.resolve(isTv: false, global: global, task: taskPolicy).naming
@@ -216,7 +245,7 @@ public enum Scanner {
                 for d0 in slice {
                     try Task.checkCancellation()
                     var rememberedHint: MatchInfo? = nil
-                    if settings.rememberHistory {
+                    if rememberHistory {
                         let pathMode = drive.kind.idsArePaths
                         let rememberedGroup = await MainActor.run {
                             HistoryStore.shared.remembered(
@@ -367,6 +396,7 @@ public enum Scanner {
             }
         }
 
+        try Task.checkCancellation()
         // 回填 folderPath 到每个 PlanGroup 与 PlanAction
         let rootNameById = Dictionary(effectiveRoots.map { ($0.folderId, dirPathMap[$0.folderId] ?? $0.name) }, uniquingKeysWith: { _, last in last })
         for i in groups.indices where (groups[i].folderPath ?? "").isEmpty {
@@ -418,8 +448,11 @@ public enum Scanner {
         }
 
         // 原子持久化至独立 PlanStore
+        try Task.checkCancellation()
         if persistResult { _ = try? PlanStore.shared.save(plan) }
         return plan
+        }
+        }
         }
     }
 
@@ -694,6 +727,40 @@ public actor ScanSnapshotDrive: CloudDrive {
 }
 
 public enum ScanPlanUpdater {
+    /// A frozen provider namespace protects the old connection even if the account
+    /// is edited while the operation is suspended at a network request.
+    private struct Reservation {
+        let namespace: String
+        let writes: Bool
+    }
+    @MainActor private static var reservations: [String: Reservation] = [:]
+    @MainActor private static var testReservations: [ObjectIdentifier: Set<String>] = [:]
+
+    /// Scan and direct retention actions exclude ordinary execution on the same lane.
+    @MainActor public static func isAccountScanning(_ accountId: String) -> Bool {
+        if reservations[accountId] != nil { return true }
+        guard !reservations.isEmpty else { return false }
+        let namespace = ExecutionEngine.namespace(accountId)
+        return reservations.values.contains { ExecutionEngine.namespacesOverlap($0.namespace, namespace) }
+    }
+
+    @MainActor static var hasExclusiveActivity: Bool { !reservations.isEmpty }
+
+    @MainActor static func beginRetentionMaintenance(accountId: String) -> Bool {
+        guard !isAccountScanning(accountId), !ExecutionEngine.shared.isExecuting(accountId: accountId),
+              !TaskQueue.shared.items.contains(where: { ExecutionEngine.sameLane($0.accountId, accountId) }),
+              !PlanAndTaskStore.shared.tasks.contains(where: {
+                  $0.status == "paused" && ExecutionEngine.sameLane($0.accountId, accountId)
+              }) else { return false }
+        reservations[accountId] = Reservation(namespace: ExecutionEngine.namespace(accountId), writes: true)
+        return true
+    }
+
+    @MainActor static func endExclusiveActivity(accountId: String) {
+        reservations.removeValue(forKey: accountId)
+        ExecutionEngine.shared.drainExecutionQueue()
+    }
+
     public static func contains(_ id: String, root: String, parents: [String: String], paths: Bool) -> Bool {
         if id == root { return true }
         if paths {
@@ -739,8 +806,40 @@ public enum ScanPlanUpdater {
     /// 返回前完成一次原子本地提交；任意取消、读取失败、修订冲突均不会替换旧卡片。
     @MainActor public static func scan(roots: [PlanRoot], drive: any CloudDrive, policyChoice: String? = nil,
                                       onProgress: Scanner.ProgressHandler? = nil, store injectedStore: PlanAndTaskStore? = nil,
-                                      tmdbProvider: (any ScannerTmdbProvider)? = nil, preflightTmdb: Bool = true) async throws -> ScrapePlan {
+                                      tmdbProvider: (any ScannerTmdbProvider)? = nil, preflightTmdb: Bool = true,
+                                      expectedPolicy: PlanPolicySnapshot? = nil,
+                                      onRecognition: Scanner.RecognitionHandler? = nil) async throws -> ScrapePlan {
         let store = injectedStore ?? PlanAndTaskStore.shared
+        let domain = ObjectIdentifier(store)
+        if injectedStore == nil {
+            let namespace = ExecutionEngine.namespace(drive.accountId)
+            // Different local accounts may overlap in read-only work, even if a
+            // provider cannot prove they are on different server namespaces.
+            // Both reservations still exclude any writes on that shared namespace.
+            guard reservations[drive.accountId] == nil,
+                  !reservations.values.contains(where: {
+                      $0.writes && ExecutionEngine.namespacesOverlap($0.namespace, namespace)
+                  }) else {
+                throw DriveError.invalidInput("此网盘或同一连接正在扫描或处理保留区，请等待结束")
+            }
+            guard !ExecutionEngine.shared.isExecuting(accountId: drive.accountId) else {
+                throw DriveError.invalidInput("此网盘账号正在整理或回滚，请结束后再扫描；其他账号可以继续扫描")
+            }
+            reservations[drive.accountId] = Reservation(namespace: namespace, writes: false)
+        } else {
+            guard testReservations[domain, default: []].insert(drive.accountId).inserted else {
+                throw DriveError.invalidInput("此网盘账号已有扫描")
+            }
+        }
+        defer {
+            if injectedStore == nil {
+                endExclusiveActivity(accountId: drive.accountId)
+            } else {
+                testReservations[domain]?.remove(drive.accountId)
+                if testReservations[domain]?.isEmpty == true { testReservations.removeValue(forKey: domain) }
+            }
+        }
+        return try await HybridRecognitionOrchestrator.withScanBudget {
         let currentDefaults = PlanPolicySnapshot.capture(accountId: drive.accountId)
         let roots = roots.isEmpty ? [PlanRoot(folderId: drive.rootId, name: "根目录")] : roots
         let revision = try store.scanRevision(accountId: drive.accountId)
@@ -807,6 +906,9 @@ public enum ScanPlanUpdater {
         } else {
             selected = choices.first ?? currentChoice
         }
+        if let expectedPolicy, selected.snapshot != expectedPolicy {
+            throw DriveError.invalidInput("选定的合并规则已变化，旧预览未更新，请重新扫描并确认")
+        }
         var union = roots + affected.flatMap(\.roots)
         var seen = Set<String>()
         union = union.filter { seen.insert($0.folderId).inserted }
@@ -831,7 +933,7 @@ public enum ScanPlanUpdater {
         try await snapshot.read(roots: union)
         var plan = try await Scanner.scan(roots: union, drive: snapshot, tmdbProvider: tmdbProvider,
             policySnapshot: selected.snapshot, planAdaptiveArchive: false,
-            preflightTmdb: preflightTmdb, persistResult: false, onProgress: onProgress)
+            preflightTmdb: preflightTmdb, persistResult: false, onProgress: onProgress, onRecognition: onRecognition)
         guard !plan.flags.contains(where: { $0.contains("只扫描了前") || $0.contains("目录层级太深") }) else {
             throw DriveError.invalidInput("本次扫描未覆盖完整目录，请拆分目录；旧计划未更新")
         }
@@ -1025,6 +1127,10 @@ public enum ScanPlanUpdater {
         }
         plan.actions = PlanSelection.selectingReferencedCategories(in: plan.actions)
         try Task.checkCancellation()
+        if injectedStore == nil, !drive.approvalBinding.isEmpty,
+           drive.approvalBinding != AccountStore.shared.approvalBinding(for: drive.accountId) {
+            throw DriveError.invalidInput("此网盘账号的凭据或连接地址已变化，旧预览未更新，请重新扫描")
+        }
         guard try store.scanRevision(accountId: drive.accountId) == revision,
               !activePlans(drive.accountId, store: store).contains(where: { overlap(union, $0.roots, parents: parents, paths: drive.kind.idsArePaths) }) else {
             throw DriveError.invalidInput("扫描期间计划或执行状态已变化，旧计划未覆盖，请重新扫描")
@@ -1094,5 +1200,6 @@ public enum ScanPlanUpdater {
         try store.commitScan(committed, replacing: Set(affected.map(\.id)))
         if injectedStore == nil { _ = try? PlanStore.shared.save(committed) }
         return committed
+        }
     }
 }

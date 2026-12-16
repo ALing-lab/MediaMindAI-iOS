@@ -733,8 +733,18 @@ public struct TaskRun: Identifiable, Codable, Equatable, Sendable {
     public var retryRootRunId: String? = nil
     /// Allows a consumed queue entry to be discarded after restart without repeating its writes.
     public var queuedItemId: String? = nil
+    /// A user-visible execution, independently of plan or retry lineage.
+    public var executionSessionId: String? = nil
+    var executionDriveBinding: String? = nil
     /// Directory definitions referenced by this attempt without issuing a new mkdir.
     var reusedDirectoryActions: [PlanAction]? = nil
+
+    func matchesExecutionDrive(_ drive: any CloudDrive) -> Bool {
+        guard accountId == drive.accountId, provider == drive.kind.rawValue else { return false }
+        let expected = [executionDriveBinding, executionSnapshot?.scanBinding]
+            .compactMap { $0 }.first { !$0.isEmpty }
+        return expected.map { $0 == drive.approvalBinding } ?? true
+    }
 
     public var isSuccessful: Bool {
         status == "done" && total > 0 && completed == total && succeeded > 0 && failed == 0
@@ -774,6 +784,19 @@ public struct TaskRun: Identifiable, Codable, Equatable, Sendable {
 }
 
 public enum TaskRunHistory {
+    public static func sessionRuns(for run: TaskRun, in runs: [TaskRun]) -> [TaskRun] {
+        guard let id = run.executionSessionId else { return attempts(for: run, in: runs) }
+        return runs.filter { $0.executionSessionId == id }
+            .sorted { $0.startedAt == $1.startedAt ? $0.id > $1.id : $0.startedAt > $1.startedAt }
+    }
+
+    public static func sessionRepresentatives(in runs: [TaskRun]) -> [TaskRun] {
+        var seen = Set<String>()
+        return representatives(in: runs).filter { run in
+            run.executionSessionId.map { seen.insert($0).inserted } ?? true
+        }
+    }
+
     private struct LineageKey: Hashable {
         let accountId: String
         let planId: String
@@ -891,9 +914,15 @@ public final class PlanAndTaskStore {
         if let d = try? JSONEncoder().encode(plans) { try? d.write(to: plansFile, options: .atomic) }
     }
 
-    public func reservedActionIds(planId: String) -> Set<String> {
+    private func startedActionIds(planId: String) -> Set<String> {
         Set(tasks.filter { $0.planId == planId }.flatMap { $0.executionSnapshot?.actions.map(\.id) ?? [] })
             .union(plans.first(where: { $0.id == planId })?.submittedActionIds ?? [])
+    }
+
+    public func reservedActionIds(planId: String, excludingQueuedItemId: String? = nil) -> Set<String> {
+        startedActionIds(planId: planId).union(TaskQueue.shared.items.lazy.filter {
+            $0.planId == planId && $0.executionSessionId != nil && $0.approval != nil && $0.id != excludingQueuedItemId
+        }.flatMap { $0.actionIds ?? [] })
     }
 
     /// fix8 可能把尚有未识别源的计划标成 started；只有提交范围可核实时才恢复。
@@ -969,8 +998,12 @@ public final class PlanAndTaskStore {
     private func mergingPendingPlan(_ edited: ScrapePlan, into current: ScrapePlan) -> ScrapePlan {
         let reserved = reservedActionIds(planId: edited.id)
         var next = edited
-        next.actions = edited.actions.filter { !reserved.contains($0.id) } + current.actions.filter { reserved.contains($0.id) }
-        next.submittedActionIds = reserved.sorted()
+        // Preserve ordering so editing one group does not invalidate unrelated approvals.
+        let currentById = Dictionary(current.actions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let editedIds = Set(edited.actions.map(\.id))
+        next.actions = edited.actions.map { reserved.contains($0.id) ? currentById[$0.id] ?? $0 : $0 }
+            + current.actions.filter { reserved.contains($0.id) && !editedIds.contains($0.id) }
+        next.submittedActionIds = startedActionIds(planId: current.id).sorted()
         next.executionRunIds = current.executionRunIds
         next.scanPriorRunIds = current.scanPriorRunIds
         if edited.taskPolicy == nil, let snapshot = edited.policySnapshot {
@@ -986,8 +1019,8 @@ public final class PlanAndTaskStore {
 
     private func pendingEntry(_ plan: ScrapePlan) -> ScrapePlan? {
         guard plan.reviewDisposition != "cancelled",
-              !TaskQueue.shared.items.contains(where: { $0.planId == plan.id }) else { return nil }
-        for task in tasks where task.planId == plan.id {
+              !TaskQueue.shared.items.contains(where: { $0.planId == plan.id && $0.executionSessionId == nil }) else { return nil }
+        for task in tasks where task.planId == plan.id && task.executionSessionId == nil {
             if task.status == "running" || task.status == "paused" { return nil }
             if plan.reviewDisposition == nil && !task.hasNoEffectiveOperations { return nil }
         }
@@ -1040,12 +1073,29 @@ public final class PlanAndTaskStore {
 
     private func planStartingExecution(_ plan: ScrapePlan, requested: [String], runId: String) -> ScrapePlan {
         var copy = plan
-        let reserved = reservedActionIds(planId: plan.id).union(requested)
+        let reserved = startedActionIds(planId: plan.id).union(requested)
         let remaining = !remainingGroupIds(in: plan, reserved: reserved).isEmpty
         copy.reviewDisposition = remaining ? "pending" : "started"
         copy.submittedActionIds = reserved.sorted()
         copy.executionRunIds = Array(Set(plan.executionRunIds ?? []).union([runId])).sorted()
         return copy
+    }
+
+    /// Keep newer recognition, selections and edits of unsubmitted works. The worker only owns
+    /// outcome fields for the action IDs frozen when this attempt started.
+    func applyExecutionProgress(_ finished: ScrapePlan, actionIds: [String]) -> ScrapePlan {
+        guard var current = plans.first(where: { $0.id == finished.id && $0.accountId == finished.accountId }) else { return finished }
+        let acted = Set(actionIds)
+        let updates = Dictionary(finished.actions.filter { acted.contains($0.id) }.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first })
+        for i in current.actions.indices {
+            guard let value = updates[current.actions[i].id] else { continue }
+            current.actions[i].done = value.done
+            current.actions[i].error = value.error
+            current.actions[i].note = value.note
+        }
+        savePlan(current)
+        return current
     }
 
     /// 持久化成功后才发布一次合并结果，失败时不丢失旧卡片。
@@ -1066,9 +1116,21 @@ public final class PlanAndTaskStore {
     }
 
     public func cancelPendingPlan(id: String) {
-        guard var plan = pendingPlan(id: id) else { return }
-        plan.reviewDisposition = "cancelled"
-        savePlan(plan)
+        guard let expected = pendingPlan(id: id) else { return }
+        try? removePendingPreview(expected: expected)
+    }
+
+    func removePendingPreview(expected: ScrapePlan) throws {
+        guard pendingPlan(id: expected.id) == expected,
+              let index = plans.firstIndex(where: { $0.id == expected.id && $0.accountId == expected.accountId }),
+              !TaskQueue.shared.items.contains(where: { $0.planId == expected.id }) else {
+            throw DriveError.invalidInput("预览已变化或已有排队操作，请核对后再移出")
+        }
+        try verifyArchive(plans, at: plansFile)
+        var next = plans
+        next[index].reviewDisposition = "cancelled"
+        try JSONEncoder().encode(next).write(to: plansFile, options: .atomic)
+        plans = next
     }
 
     public func saveTask(_ run: TaskRun) {

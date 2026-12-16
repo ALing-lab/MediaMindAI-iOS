@@ -93,11 +93,11 @@ public final class TaskCancellation: @unchecked Sendable {
             acceptedSubstitutions: Array(Set(controls[taskId]?.acceptedSubstitutions ?? []).union(acceptedSubstitutions)).sorted(),
             acceptedUnverifiedAssetIds: Array(Set(controls[taskId]?.acceptedUnverifiedAssetIds ?? []).union(acceptedUnverifiedAssetIds)).sorted()
         )
-        controls[taskId] = ctrl
-        persist()
-        if ExecutionEngine.shared.currentRun?.id == taskId {
-            ExecutionEngine.shared.stop()
-        }
+        var next = controls
+        next[taskId] = ctrl
+        try JSONEncoder().encode(next).write(to: fileUrl, options: .atomic)
+        controls = next
+        ExecutionEngine.shared.stop(runId: taskId)
         return ctrl
     }
 
@@ -108,9 +108,7 @@ public final class TaskCancellation: @unchecked Sendable {
     /// 仅收口「保留已完成项」控制记录（无需云盘实例，避免保留区被 requested 状态永久锁定）。
     public func applyKeep(control: TaskControl) async -> TaskControl {
         var next = control
-        if ExecutionEngine.shared.currentRun?.id == control.taskId {
-            await ExecutionEngine.shared.stopAndWait()
-        }
+        await ExecutionEngine.shared.stopAndWait(runId: control.taskId)
         next.state = "completed"
         next.updatedAt = Date()
         controls[control.taskId] = next
@@ -138,7 +136,7 @@ public final class TaskCancellation: @unchecked Sendable {
             return next
         }
         if control.mode == "undo", ExecutionEngine.shared.isRollingBack
-            || (ExecutionEngine.shared.isRunning && ExecutionEngine.shared.currentRun?.id != control.taskId) {
+            || ExecutionEngine.shared.currentRuns.contains(where: { $0.id != control.taskId }) {
             next.state = "conflict"
             next.updatedAt = Date()
             controls[control.taskId] = next
@@ -146,9 +144,7 @@ public final class TaskCancellation: @unchecked Sendable {
             return next
         }
         // 确保在途正向云盘写入任务已彻底退出，再进入保留/撤销收口，杜绝并发写/撤销竞态
-        if ExecutionEngine.shared.currentRun?.id == control.taskId {
-            await ExecutionEngine.shared.stopAndWait()
-        }
+        await ExecutionEngine.shared.stopAndWait(runId: control.taskId)
         if control.mode == "keep" {
             next.state = "completed"
             next.updatedAt = Date()
@@ -197,6 +193,7 @@ public final class TaskCancellation: @unchecked Sendable {
             run.message = message
             if run.finishedAt == nil { run.finishedAt = Date() }
             PlanAndTaskStore.shared.saveTask(run)
+            ExecutionEngine.shared.finishSessionIfDrained(run.executionSessionId)
         }
     }
 

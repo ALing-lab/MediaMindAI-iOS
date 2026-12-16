@@ -416,25 +416,43 @@ public enum AiFranchiseResolver {
 
 /// 四层混合智能识别编排器（1:1 对标 Android `HybridRecognitionOrchestrator.kt`：统一扫盘预算、缓存、蒸馏规则与四层回退）。
 public enum HybridRecognitionOrchestrator {
-    private static let budgetLock = NSLock()
-    nonisolated(unsafe) private static var scanBudgetUsed: Int = 0
+    private final class Budget: @unchecked Sendable {
+        private let lock = NSLock()
+        private var used = 0
+
+        func reset() { lock.withLock { used = 0 } }
+        var count: Int { lock.withLock { used } }
+        func consume(upTo cap: Int) -> Bool {
+            lock.withLock {
+                guard used < cap else { return false }
+                used += 1
+                return true
+            }
+        }
+    }
+    @TaskLocal private static var scopedBudget: Budget?
+    private static let fallbackBudget = Budget()
+
+    /// Structured child tasks share the budget of their scan, not another account's scan.
+    static func withScanBudget<T>(_ operation: () async throws -> T) async rethrows -> T {
+        if scopedBudget != nil { return try await operation() }
+        return try await $scopedBudget.withValue(Budget(), operation: operation)
+    }
 
     public static func resetScanBudget() {
-        budgetLock.withLock { scanBudgetUsed = 0 }
+        // Legacy one-off calls still have a budget. A scan's budget must not reset
+        // while reconciling an earlier manual match inside that same scan.
+        if scopedBudget == nil { fallbackBudget.reset() }
     }
 
     public static func usedBudget() -> Int {
-        budgetLock.withLock { scanBudgetUsed }
+        (scopedBudget ?? fallbackBudget).count
     }
 
     /// 统一扣减单次扫描 AI 预算（供提取、重排、批量与系列映射共享，杜绝绕过预算上限）。
     public static func tryConsumeBudget(config: AiRecognizerConfig? = nil) async -> Bool {
         let cap = (config ?? AppSettings.shared.aiConfig).sanitized().maxCallsPerScan
-        let allowed = budgetLock.withLock { () -> Bool in
-            if scanBudgetUsed >= cap { return false }
-            scanBudgetUsed += 1
-            return true
-        }
+        let allowed = (scopedBudget ?? fallbackBudget).consume(upTo: cap)
         if !allowed {
             await AiRecognitionDiagnostics.shared.recordBudgetExhausted()
         }
