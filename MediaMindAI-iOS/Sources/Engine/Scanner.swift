@@ -936,6 +936,10 @@ public enum ScanPlanUpdater {
         let queueIds = Set(TaskQueue.shared.items.filter { $0.accountId == account }.map(\.planId))
         return taskPlans + store.plans.filter { queueIds.contains($0.id) }
     }
+    @MainActor static func scanBlockReason(accountId: String) -> String? {
+        ExecutionEngine.shared.isExecuting(accountId: accountId) ? "此云盘正在整理或回滚，请在任务结束后再扫描。" : nil
+    }
+
     /// 返回前完成一次原子本地提交；任意取消、读取失败、修订冲突均不会替换旧卡片。
     @MainActor public static func scan(roots: [PlanRoot], drive: any CloudDrive, policyChoice: String? = nil,
                                       onProgress: Scanner.ProgressHandler? = nil, store injectedStore: PlanAndTaskStore? = nil,
@@ -957,8 +961,8 @@ public enum ScanPlanUpdater {
                   }) else {
                 throw DriveError.invalidInput("此网盘或同一连接正在扫描或处理保留区，请等待结束")
             }
-            guard !ExecutionEngine.shared.isExecuting(accountId: drive.accountId) else {
-                throw DriveError.invalidInput("此网盘账号正在整理或回滚，请结束后再扫描；其他账号可以继续扫描")
+            if let reason = scanBlockReason(accountId: drive.accountId) {
+                throw DriveError.invalidInput(reason)
             }
             reservations[drive.accountId] = Reservation(namespace: namespace, writes: false)
         } else {
@@ -1374,6 +1378,10 @@ public enum ScanPlanUpdater {
         committed.submittedActionIds = priorIds.sorted()
         committed.executionRunIds = Array(Set(affected.flatMap { $0.executionRunIds ?? [] }))
         committed.scanPriorRunIds = committed.executionRunIds
+        if selected.snapshot.defaults.autoMoveConfirmedDuplicates {
+            let skip = Set(affected.map(\.id)).union(active.map(\.id))
+            committed = DuplicateRetentionPlanner.checkingCopies(in: committed, against: oldPlans.filter { !skip.contains($0.id) })
+        }
         let owners = Dictionary(grouping: committed.actions.filter { $0.kind == "file" && $0.fileId != nil }, by: { $0.fileId! })
         guard owners.values.allSatisfy({ Set($0.map(\.groupId)).count <= 1 }) else {
             throw DriveError.invalidInput("同一源视频被归入多个作品，请核实目录或匹配冲突；旧计划未覆盖")

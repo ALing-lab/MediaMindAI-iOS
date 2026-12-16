@@ -581,6 +581,7 @@ final class Batch2ExecTests: XCTestCase {
         let first = try XCTUnwrap(engine.activeSessionId)
         let entered = await waitForRecoveryState { await gate.isEntered }
         XCTAssertTrue(entered)
+        XCTAssertNotNil(ScanPlanUpdater.scanBlockReason(accountId: drive.accountId))
         XCTAssertFalse(engine.submitSelection(from: initial, drive: drive))
         XCTAssertEqual(TaskQueue.shared.items.filter { $0.executionSessionId == first }.count, 1)
         let remainder = store.pendingDrafts(accountKey: key)
@@ -592,6 +593,7 @@ final class Batch2ExecTests: XCTestCase {
         await gate.release()
         let drained = await waitForRecoveryState { !engine.isRunning && engine.activeSessionId == nil }
         XCTAssertTrue(drained, engine.blockingQueueMessage ?? "")
+        XCTAssertNil(ScanPlanUpdater.scanBlockReason(accountId: drive.accountId))
         let runs = store.tasks.filter { $0.executionSessionId == first }
         XCTAssertEqual(runs.count, 3)
         XCTAssertEqual(TaskRunHistory.sessionRepresentatives(in: runs).count, 1)

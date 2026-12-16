@@ -72,7 +72,7 @@ public struct AppRootView: View {
         .sheet(isPresented: $showCloudHelp) {
             CloudHelpSheet().onAppear { FirstLaunchHelp.didAppear(in: .standard) }
         }
-        .alert("扫描失败", isPresented: Binding(
+        .alert(failure?.title ?? "扫描失败", isPresented: Binding(
             get: { failure != nil },
             set: { if !$0, let failure { scanManager.dismissFailure(failure) } }
         ), presenting: failure) { _ in

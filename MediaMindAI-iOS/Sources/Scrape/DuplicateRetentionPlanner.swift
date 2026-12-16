@@ -93,6 +93,145 @@ public enum DuplicateRetentionPlanner {
             verifyBeforeMove: { _ = try await evidence.verifiedCopy(drive: drive) })
     }
 
+    private static func retentionAction(meta: PlanAction, accountId: String, primary: CloudEntry,
+                                        candidate: CloudEntry, note: String, selected: Bool) -> PlanAction {
+        let fid = candidate.fileId
+        return PlanAction(
+            id: "retention-dup-\(fid)",
+            op: "move",
+            groupId: meta.groupId,
+            fileId: fid,
+            parentId: meta.parentId,
+            oldName: candidate.fileName,
+            newName: candidate.fileName,
+            destParentId: nil,
+            destRef: nil,
+            destLabel: "重复保留区/确定重复",
+            kind: kindRetentionDuplicate,
+            mediaKind: meta.mediaKind,
+            tmdbId: meta.tmdbId,
+            season: meta.season,
+            episode: meta.episode,
+            artworkUrl: nil,
+            selected: selected,
+            done: false,
+            error: nil,
+            note: note,
+            duplicateEvidence: Evidence(accountId: accountId, primary: primary, candidate: candidate)
+        )
+    }
+
+    /// 只比较确定的同片、同季集以及正大小、同算法的完整摘要。路径、标题和 ETag 不能证明内容相同。
+    struct VideoKey: Hashable {
+        let kind: String
+        let mediaID: Int
+        let season: Int?
+        let episode: Int?
+        let part: String
+        let size: Int64
+        let algorithm: String
+        let digest: String
+    }
+
+    struct Video {
+        let key: VideoKey
+        let entry: CloudEntry
+        let action: PlanAction
+    }
+
+    static func verifiedVideos(in plan: ScrapePlan) -> [String: Video] {
+        guard let listings = plan.scanListings else { return [:] }
+        let groups = Dictionary(plan.groups.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let submitted = plan.submittedSourceIds
+        let actions = PreviewVersions.videoActions(plan.actions).filter {
+            !$0.done && $0.kind == "file" && $0.op != "unmatched" && $0.parentId != nil
+        }
+        var result: [String: Video] = [:]
+        for (parent, items) in Dictionary(grouping: actions, by: \.parentId) {
+            guard let parent, let files = listings[parent] else { continue }
+            let entries = Dictionary(grouping: files, by: \.fileId)
+            for action in items {
+                guard let id = action.fileId, !id.isEmpty, !submitted.contains(id),
+                      let group = groups[action.groupId], !group.needsManualMatchReview,
+                      let kind = group.kind == "collection" ? action.mediaKind : group.kind, ["tv", "movie"].contains(kind),
+                      let media = group.kind == "collection" ? action.tmdbId : group.tmdbId, media > 0,
+                      let candidates = entries[id], candidates.count == 1, let file = candidates.first,
+                      !file.isDir, file.size > 0, file.parentFileId == nil || file.parentFileId == parent,
+                      let hash = ContentDigest.normalize(algorithm: file.hashAlgorithm, hash: file.contentHash) else { continue }
+                let season = action.metadataSeason ?? action.season
+                let episode = action.metadataEpisode ?? action.episode
+                guard kind != "tv" || (season != nil && episode != nil) else { continue }
+                let part = kind == "tv" ? VarietyTag.parse(file.fileName)?.label ?? "" : ""
+                let key = VideoKey(kind: kind, mediaID: media, season: season, episode: episode, part: part,
+                                   size: file.size, algorithm: hash.algorithm, digest: hash.digest)
+                let entry = CloudEntry(fileId: id, fileName: file.fileName, isDir: false, size: file.size,
+                    parentFileId: parent, etag: file.etag, contentHash: file.contentHash, hashAlgorithm: file.hashAlgorithm)
+                result[id] = Video(key: key, entry: entry, action: action)
+            }
+        }
+        return result
+    }
+
+    /// 只为本次新增的副本准备可撤销的操作，不修改其他来源。执行时仍需实时核对两端。
+    static func checkingCopies(in draft: ScrapePlan, against earlier: [ScrapePlan]) -> ScrapePlan {
+        guard !earlier.isEmpty, let settings = draft.policySnapshot?.defaults.applying(draft.taskPolicy),
+              settings.autoMoveConfirmedDuplicates, settings.organizeEnabled,
+              let binding = draft.scanBinding, !binding.isEmpty else { return draft }
+        let current = verifiedVideos(in: draft)
+        guard !current.isEmpty else { return draft }
+        let needed = Set(current.values.map(\.key))
+        var originals: [VideoKey: CloudEntry] = [:]
+        var protected = Set<String>()
+        for old in earlier where old.id != draft.id && old.provider == draft.provider
+            && old.accountId == draft.accountId && old.scanBinding == binding && old.reviewDisposition != "cancelled" {
+            let copies = old.actions.compactMap(\.duplicateEvidence)
+            let moved = Set(copies.map(\.candidate.fileId))
+            protected.formUnion(copies.map(\.primary.fileId))
+            for (id, video) in verifiedVideos(in: old) where !moved.contains(id) && needed.contains(video.key) {
+                if originals[video.key] == nil { originals[video.key] = video.entry }
+            }
+        }
+        guard !originals.isEmpty else { return draft }
+        let existing = Set(draft.actions.compactMap(\.duplicateEvidence).flatMap { [$0.primary.fileId, $0.candidate.fileId] })
+        let selected = Set(draft.actions.filter { $0.selected && !$0.done }.map(\.groupId))
+        let excluded = Set(draft.groups.filter {
+            $0.policyOverride?.renameOnly == true || $0.policyOverride?.organizeEnabled == false
+        }.map(\.id))
+        var additions: [PlanAction] = []
+        for (id, copy) in current.sorted(by: { $0.key < $1.key }) {
+            guard !existing.contains(id), !protected.contains(id), !excluded.contains(copy.action.groupId),
+                  copy.action.archiveVideoId == nil, copy.action.blocked == nil,
+                  let primary = originals[copy.key], primary.fileId != id,
+                  ContentDigest.isSameContent(primary, copy.entry) else { continue }
+            additions.append(retentionAction(meta: copy.action, accountId: draft.accountId, primary: primary,
+                candidate: copy.entry, note: "另一目录已有相同视频，执行时复核后移入重复保留区",
+                selected: selected.contains(copy.action.groupId)))
+        }
+        guard !additions.isEmpty else { return draft }
+        let ids = Set(additions.compactMap(\.fileId))
+        let affected = Set(additions.map(\.groupId))
+        let mixed = Set(draft.actions.filter { $0.kind == "file" && !ids.contains($0.fileId ?? "") }.map(\.groupId))
+        var result = draft
+        for i in result.actions.indices {
+            let action = result.actions[i]
+            guard affected.contains(action.groupId), !action.done, action.kind != kindRetentionDuplicate,
+                  action.kind != AdaptiveDirectoryPlanner.kindCategoryMkdir,
+                  !mixed.contains(action.groupId) || ids.contains(action.fileId ?? "") else { continue }
+            result.actions[i].enabled = false
+            result.actions[i].selected = false
+            result.actions[i].note = "完全重复副本，改为移入重复保留区"
+        }
+        result.actions = PlanSelection.selectingReferencedCategories(in: result.actions + additions)
+        let byGroup = Dictionary(grouping: additions, by: \.groupId)
+        for i in result.groups.indices {
+            if let moves = byGroup[result.groups[i].id] {
+                result.groups[i].actionIds += moves.map(\.id)
+            }
+        }
+        result.flags.append("重复文件：其他目录已有 \(ids.count) 个相同视频，执行时将复核副本")
+        return result
+    }
+
     public static func apply(plan: ScrapePlan, policies: DefaultPolicies, drive: any CloudDrive) async -> ScrapePlan {
         let baseActions = plan.actions.filter { $0.kind != kindRetentionDuplicate }
         let baseFlags = plan.flags.filter { !$0.hasPrefix("重复文件：") }
@@ -176,31 +315,10 @@ public enum DuplicateRetentionPlanner {
                 let targets = resolved.retentionTargets()
                 for cand in targets {
                     let fid = cand.entry.fileId
-                    guard let meta = actionMetaByFileId[fid], let pid = meta.parentId else { continue }
+                    guard let meta = actionMetaByFileId[fid], meta.parentId != nil else { continue }
                     redundantFileIds.insert(fid)
-                    retentionActions.append(PlanAction(
-                        id: "retention-dup-\(fid)",
-                        op: "move",
-                        groupId: meta.groupId,
-                        fileId: fid,
-                        parentId: pid,
-                        oldName: cand.entry.fileName,
-                        newName: cand.entry.fileName,
-                        destParentId: nil,
-                        destRef: nil,
-                        destLabel: "重复保留区/确定重复",
-                        kind: kindRetentionDuplicate,
-                        mediaKind: meta.mediaKind,
-                        tmdbId: meta.tmdbId,
-                        season: meta.season,
-                        episode: meta.episode,
-                        artworkUrl: nil,
-                        selected: true,
-                        done: false,
-                        error: nil,
-                        note: dg.evidence,
-                        duplicateEvidence: Evidence(accountId: stripped.accountId, primary: primary.entry, candidate: cand.entry)
-                    ))
+                    retentionActions.append(retentionAction(meta: meta, accountId: stripped.accountId,
+                        primary: primary.entry, candidate: cand.entry, note: dg.evidence, selected: true))
                 }
                 if !targets.isEmpty {
                     newFlags.append("重复文件：「\(dg.workTitle)」检测到 \(targets.count) 个完全重复副本（\(dg.evidence)），将移入重复保留区，主本保留不动")

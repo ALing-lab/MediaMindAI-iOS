@@ -76,7 +76,7 @@ struct PreviewWorkspaceView: View {
             Button("移出此账号的预览", role: .destructive) { remove(target.plans) }
             Button("取消", role: .cancel) {}
         } message: { target in
-            Text("仅将「\(target.name)」当前显示的 \(target.plans.reduce(0) { $0 + $1.groups.count }) 部作品移出预览。不删除云盘文件或历史记录。")
+            Text("仅将「\(target.name)」当前显示的 \(PreviewWorkspaceScope.cards(in: target.plans).count) 部作品移出预览。不删除云盘文件或历史记录。")
         }
         .alert("无法移出预览", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
             Button("好", role: .cancel) {}
@@ -161,16 +161,16 @@ struct PreviewWorkspaceView: View {
     }
 
     private func sourceSection(_ source: Source) -> some View {
-        let works = PreviewWorkspaceScope.works(in: source.plans)
+        let cards = PreviewWorkspaceScope.cards(in: source.plans)
         let represented = source.session == nil ? [] : PreviewWorkspaceScope.representedSources(in: source.plans)
         return Section {
-            PreviewAccountCards(accountKey: source.id, plans: source.plans, works: works, session: source.session,
+            PreviewAccountCards(accountKey: source.id, plans: source.plans, cards: cards, session: source.session,
                                 represented: represented, grid: grid, open: open)
         } header: {
             VStack(alignment: .leading, spacing: 0) {
                 if !source.plans.isEmpty {
                     accountHeader(source)
-                    Text(PreviewWorkspaceScope.summary(works.map(\.group)))
+                    Text(PreviewWorkspaceScope.summary(cards.map(\.primary.group)))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("previewRecognitionSummary")
@@ -238,31 +238,35 @@ struct PreviewWorkspaceView: View {
 private struct PreviewAccountCards: View {
     let accountKey: String
     let plans: [ScrapePlan]
-    let works: [PreviewWorkspaceScope.Work]
+    let cards: [PreviewWorkspaceScope.Card]
     let session: BackgroundScanSession?
     let represented: Set<Scanner.RecognizedWork.Source>
     let grid: Bool
     let open: (MainRoute) -> Void
-    @State private var details: [String: [String: PreviewWorkspaceScope.CardInfo]] = [:]
+    @State private var details: [PreviewWorkspaceScope.Work.ID: PreviewWorkspaceScope.CardInfo] = [:]
 
     var body: some View {
         let grouped = AppSettings.shared.episodeVersionGrouping
         let sources = plans.map { PreviewWorkspaceScope.CardSource(plan: $0, grouped: grouped) }
         PreviewCards(grid: grid) {
-            ForEach(works) { work in
+            ForEach(cards) { card in
+                let work = card.primary
                 let group = work.group
-                let info = details[work.id.plan]?[group.id]
+                let info = details[card.id]
+                let count = card.sources.count
+                let status = info?.status ?? (group.needsManualMatchReview ? "待确认" : "已识别")
+                let copies = info?.hasCopies == true ? " · 含重复视频" : ""
                 Button {
                     AppHaptics.navigationRowOpened()
                     open(.preview(accountKey, workID: work.id))
                 } label: {
                     PreviewWorkCard(grid: grid, title: group.title.isEmpty ? group.folderName : group.title,
                                     year: group.year, path: work.path, poster: group.posterPath,
-                                    status: info?.status ?? (group.needsManualMatchReview ? "待确认" : "已识别"),
+                                    status: (count > 1 ? "\(count) 个来源" : status) + copies,
                                     kind: group.kind, info: info)
                 }
                 .buttonStyle(.plain)
-                .accessibilityHint("查看作品详情")
+                .accessibilityHint(count > 1 ? "查看详情并切换来源" : "查看作品详情")
             }
             if let session, !session.isCancelling {
                 ForEach(session.works) { work in
@@ -275,12 +279,8 @@ private struct PreviewAccountCards: View {
             }
         }
         .task(id: sources) {
-            var next: [String: [String: PreviewWorkspaceScope.CardInfo]] = [:]
-            for source in sources {
-                next[source.plan.id] = await source.details()
-                guard !Task.isCancelled else { return }
-            }
-            details = next
+            let next = await PreviewWorkspaceScope.CardSource.details(for: cards, in: sources)
+            if !Task.isCancelled { details = next }
         }
     }
 }
@@ -483,6 +483,7 @@ struct PreviewTabView: View {
     @State private var searchBarHeight: CGFloat = 0
     @State private var manualTab = false
     @State private var detailGroup: Work?
+    @State private var selectedSource: Work.ID?
     @State private var didOpenInitialWork = false
     private struct RematchRequest: Identifiable {
         let id = UUID()
@@ -665,8 +666,12 @@ struct PreviewTabView: View {
             .disabled(parking)
             .overlay { if parking { ProgressView("正在移入保留区…").padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)) } }
             .toolbar(.hidden, for: .navigationBar)
-            .navigationDestination(item: $detailGroup) { group in
-                previewDetail(for: group)
+            .navigationDestination(item: $detailGroup) { work in
+                if work.id == initialWorkID {
+                    mergedDetail(for: work)
+                } else {
+                    previewDetail(for: work)
+                }
             }
             .onAppear {
                 guard !didOpenInitialWork, let initialWorkID else { return }
@@ -951,6 +956,48 @@ struct PreviewTabView: View {
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         }
         detailGroup = group
+    }
+
+    @ViewBuilder
+    private func mergedDetail(for work: Work) -> some View {
+        let cards = PreviewWorkspaceScope.cards(in: drafts)
+        if let card = cards.first(where: { $0.sources.contains { $0.id == work.id } }) {
+            let current = card.sources.first { $0.id == (selectedSource ?? work.id) } ?? card.primary
+            previewDetail(for: current)
+                .id(current.id)
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if card.sources.count > 1 {
+                        AppActionMenu {
+                            ForEach(card.sources) { item in
+                                Button {
+                                    guard current.id != item.id else { return }
+                                    AppHaptics.selectionChanged()
+                                    selectedSource = item.id
+                                } label: {
+                                    if item.id == current.id { Label(item.path, systemImage: "checkmark") }
+                                    else { Text(item.path) }
+                                }
+                            }
+                        } label: {
+                            HStack {
+                                Label("来源（\(card.sources.count)）", systemImage: "folder")
+                                Text(current.path).lineLimit(1).truncationMode(.middle)
+                                Spacer(minLength: 0)
+                                Image(systemName: "chevron.down")
+                            }
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 16)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(.bar)
+                        }
+                        .accessibilityLabel("切换作品来源")
+                        .accessibilityValue(current.path)
+                    }
+                }
+        } else {
+            ContentUnavailableView("该来源已更新", systemImage: "folder", description: Text("请返回预览重新查看。"))
+                .toolbar(.visible, for: .navigationBar)
+        }
     }
 
     private func previewDetail(for work: Work) -> some View {
@@ -2355,6 +2402,10 @@ private struct MediaGroupCardRow: View {
                                 Text(badge).font(.caption2).foregroundStyle(MMTheme.accent)
                             }
 
+                            if actions.contains(where: { $0.kind == DuplicateRetentionPlanner.kindRetentionDuplicate }) {
+                                Label("确定重复 · 执行时复核后移入保留区", systemImage: "doc.on.doc")
+                                    .font(.caption).foregroundStyle(.orange)
+                            }
                             if isManualMode {
                                 Text(group.manualReviewReasons.first ?? (group.kind == "unmatched" ? "未能自动识别影视信息" : "匹配结果待确认"))
                                     .lineLimit(expanded ? nil : 2)

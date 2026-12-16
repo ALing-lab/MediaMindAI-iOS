@@ -100,6 +100,7 @@ public final class BackgroundScanManager {
     struct Failure: Identifiable {
         let id = UUID()
         weak var window: NSObject?
+        let title: String
         let text: String
     }
 
@@ -164,10 +165,10 @@ public final class BackgroundScanManager {
         failures.removeAll { $0.id == failure.id || $0.window == nil }
     }
 
-    private func reportFailure(_ text: String, window: NSObject?) {
+    private func reportFailure(_ text: String, window: NSObject?, title: String = "扫描失败") {
         guard let window else { return }
         failures.removeAll { $0.window == nil }
-        failures.append(Failure(window: window, text: text))
+        failures.append(Failure(window: window, title: title, text: text))
     }
 
     @discardableResult
@@ -175,6 +176,10 @@ public final class BackgroundScanManager {
                           window: NSObject? = nil, expectedBinding: String? = nil, expectedPolicy: PlanPolicySnapshot? = nil) -> Bool {
         if session(accountId: account.id) != nil {
             showProgress(in: window, accountId: account.id)
+            return false
+        }
+        if let reason = ScanPlanUpdater.scanBlockReason(accountId: account.id) {
+            reportFailure(reason, window: window, title: "请稍后扫描")
             return false
         }
         guard sessions.count < Self.maxSessions else {

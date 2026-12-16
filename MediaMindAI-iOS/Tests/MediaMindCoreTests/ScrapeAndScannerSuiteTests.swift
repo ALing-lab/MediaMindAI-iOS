@@ -3160,6 +3160,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
     // MARK: - Mock CloudDrive & Mock ScannerTmdbProvider
 
     private final class MockScrapeDrive: CloudDrive, @unchecked Sendable {
+        let approvalBinding: String
         let kind: ProviderKind
         let accountId: String
         var rootId: String { kind.rootId }
@@ -3170,7 +3171,8 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         private let parents: [String: String]
 
         init(tree: [String: [CloudEntry]], accountId: String = "mock-scrape-acct", parents: [String: String] = [:],
-             kind: ProviderKind = .p123) {
+             kind: ProviderKind = .p123, binding: String = "") {
+            self.approvalBinding = binding
             self.kind = kind
             self.tree = tree
             self.accountId = accountId
@@ -4031,6 +4033,149 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             kind: "tv", grid: true, info: info, metadata: nil)
         XCTAssertEqual(label.note, "2 季")
         XCTAssertEqual(label.title, "节目")
+    }
+
+    @MainActor
+    func testTwoIndependentScansSharePreviewAndOnlyPlanVerifiedDuplicateWhenEnabled() async throws {
+        let before = AppSettings.shared.policies
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { AppSettings.shared.policies = before; try? FileManager.default.removeItem(at: dir) }
+        var settings = DefaultPolicies()
+        settings.autoMoveConfirmedDuplicates = true
+        AppSettings.shared.policies = settings
+        let store = PlanAndTaskStore(storageURL: dir)
+        let match = MatchInfo(kind: "movie", id: 7891, title: "Feature One", year: "2026")
+        let provider = MockScannerTmdb(movies: ["Feature.One": match, "feature one": match], shows: [:], seasonCounts: [:])
+        func file(_ dir: String, _ name: String) -> CloudEntry {
+            CloudEntry(fileId: dir + "-media", fileName: name, isDir: false, size: 3_000_000_000, parentFileId: dir,
+                       contentHash: String(repeating: "d", count: 32), hashAlgorithm: "MD5")
+        }
+        let drive = MockScrapeDrive(tree: ["A": [file("A","Feature.One.2026.mkv")], "B": [file("B","Feature.One.2026.2160p.mkv")]],
+                                    accountId: UUID().uuidString, binding: "scan-fixture")
+        for root in ["A", "B"] {
+            _ = try await ScanPlanUpdater.scan(roots: [PlanRoot(folderId: root, name: root)], drive: drive, store: store,
+                                               tmdbProvider: provider, preflightTmdb: false)
+        }
+        let drafts = PlanAndTaskStore(storageURL: dir).pendingPlans(accountId: drive.accountId)
+        XCTAssertEqual(drafts.count, 2)
+        XCTAssertTrue(store.tasks.isEmpty)
+        let card = try await mergedCardInfo(drafts)
+        XCTAssertFalse(card.multipleVersions)
+        XCTAssertTrue(card.hasCopies)
+        let evidence = try XCTUnwrap(drafts.flatMap(\.actions).compactMap(\.duplicateEvidence).first)
+        XCTAssertEqual(evidence.primary.fileId, "A-media")
+        XCTAssertEqual(evidence.candidate.fileId, "B-media")
+    }
+
+    private func sourceDraft(_ dir: String, name: String = "Title.mkv", hash: String? = nil,
+                             bytes: Int64 = 20, season: Int? = nil, episode: Int? = nil,
+                             account: String = "cloud", binding: String = "same-endpoint",
+                             automatic: Bool = false) -> ScrapePlan {
+        var group = makeSamplePlan().groups[0]
+        group.folderId = dir
+        group.folderName = dir
+        group.folderPath = "/" + dir
+        group.kind = season == nil ? "movie" : "tv"
+        group.actionIds = ["video"]
+        let file = CloudEntry(fileId: dir + "/file", fileName: name, isDir: false, size: bytes, parentFileId: dir,
+                              contentHash: hash, hashAlgorithm: "MD5")
+        let video = PlanAction(id: "video", op: "rename", groupId: group.id, fileId: file.fileId, parentId: dir,
+            oldName: name, newName: "target.mkv", destParentId: nil, destRef: nil, kind: "file",
+            mediaKind: group.kind, tmdbId: group.tmdbId, season: season, episode: episode, artworkUrl: nil,
+            selected: true, done: false, error: nil, note: nil)
+        var draft = ScrapePlan(id: dir, accountId: account, provider: "123", createdAt: Date(),
+            roots: [PlanRoot(folderId: dir, name: dir)], groups: [group], actions: [video], flags: [])
+        var policies = DefaultPolicies()
+        policies.autoMoveConfirmedDuplicates = automatic
+        draft.policySnapshot = .init(defaults: policies, nfoFields: NfoFieldSelection())
+        draft.scanBinding = binding
+        draft.scanListings = [dir: [file]]
+        draft.reviewDisposition = "pending"
+        return draft
+    }
+
+    private func mergedCardInfo(_ plans: [ScrapePlan]) async throws -> PreviewWorkspaceScope.CardInfo {
+        let cards = PreviewWorkspaceScope.cards(in: plans)
+        XCTAssertEqual(cards.count, 1)
+        let sources = plans.map { PreviewWorkspaceScope.CardSource(plan: $0, grouped: true) }
+        let info = await PreviewWorkspaceScope.CardSource.details(for: cards, in: sources)
+        let key = try XCTUnwrap(cards.first?.id)
+        return try XCTUnwrap(info[key])
+    }
+
+    func testMergedCardPreservesDistinctScopesAndNeverUsesNamesForIdentity() async throws {
+        let a = sourceDraft("a")
+        let b = sourceDraft("b", name: "Other.2160p.HDR.mkv")
+        let cards = PreviewWorkspaceScope.cards(in: [a, b])
+        XCTAssertEqual(cards.count, 1)
+        XCTAssertEqual(cards.first?.sources.map(\.path), ["/a", "/b"])
+        XCTAssertEqual(PreviewWorkspaceScope.Results([a, b]).selected.count, 2)
+        let info = try await mergedCardInfo([a, b])
+        XCTAssertEqual(info.scannedFiles?.count, 2)
+        XCTAssertEqual(info.scannedFiles?.bytes, 40)
+        XCTAssertTrue(info.multipleVersions)
+        XCTAssertFalse(info.hasCopies)
+        var unrelated = b
+        unrelated.groups[0].tmdbId = 98
+        var uncertain = b
+        uncertain.groups[0].confirmRequired = true
+        for other in [unrelated, uncertain, sourceDraft("c", account: "other"), sourceDraft("d", binding: "other"),
+                      sourceDraft("tv", season: 1, episode: 1)] {
+            XCTAssertEqual(PreviewWorkspaceScope.cards(in: [a, other]).count, 2)
+        }
+    }
+
+    func testSameBytesAndFullHashAcrossNamesAreCopiesEvenWhenAutomaticMoveIsOff() async throws {
+        let digest = String(repeating: "a", count: 32)
+        let a = sourceDraft("a", name: "中文原片.mkv", hash: digest)
+        let b = sourceDraft("b", name: "Release.2160p.mkv", hash: digest.uppercased())
+        let info = try await mergedCardInfo([a, b])
+        XCTAssertTrue(info.hasCopies)
+        XCTAssertFalse(info.multipleVersions)
+        XCTAssertEqual(info.scannedFiles?.count, 2)
+        XCTAssertEqual(DuplicateRetentionPlanner.checkingCopies(in: b, against: [a]), b)
+        let different = sourceDraft("c", hash: String(repeating: "b", count: 32), automatic: true)
+        let files = try await mergedCardInfo([a, b, different])
+        XCTAssertTrue(files.hasCopies)
+        XCTAssertTrue(files.multipleVersions)
+        for keep in [different, sourceDraft("d", hash: "weak", automatic: true), sourceDraft("e", hash: digest, bytes: 0, automatic: true),
+                     sourceDraft("f", hash: digest, bytes: 23, automatic: true), sourceDraft("g", hash: digest, account: "other", automatic: true),
+                     sourceDraft("h", hash: digest, binding: "other", automatic: true)] {
+            XCTAssertEqual(DuplicateRetentionPlanner.checkingCopies(in: keep, against: [a]), keep)
+        }
+    }
+
+    func testCrossScanDuplicateUsesExistingReversibleEvidenceAndExcludesSubmittedMaster() throws {
+        let digest = String(repeating: "f", count: 32)
+        var a = sourceDraft("a", name: "Original.mkv", hash: digest)
+        let b = sourceDraft("b", name: "Copy.mkv", hash: digest, automatic: true)
+        let pending = DuplicateRetentionPlanner.checkingCopies(in: b, against: [a])
+        let copy = try XCTUnwrap(pending.actions.first { $0.kind == DuplicateRetentionPlanner.kindRetentionDuplicate })
+        XCTAssertEqual(copy.duplicateEvidence?.primary.fileId, "a/file")
+        XCTAssertEqual(copy.duplicateEvidence?.candidate.fileId, "b/file")
+        XCTAssertEqual(ExecutionEngine.executableActionIds(plan: pending), [copy.id])
+        XCTAssertFalse(pending.actions[0].enabled)
+        XCTAssertTrue(a.actions[0].enabled)
+        XCTAssertEqual(DuplicateRetentionPlanner.checkingCopies(in: pending, against: [a]), pending)
+        a.submittedActionIds = ["video"]
+        XCTAssertEqual(DuplicateRetentionPlanner.checkingCopies(in: b, against: [a]), b)
+    }
+
+    func testMergedSeasonsSeparateEpisodesFromVersionsAndExactCopies() async throws {
+        let digest = String(repeating: "1", count: 32)
+        let a = sourceDraft("a", name: "Show.S01E01.mkv", hash: digest, season: 1, episode: 1)
+        let c = sourceDraft("c", name: "Show.S03E01.mkv", hash: digest, season: 3, episode: 1, automatic: true)
+        let d = sourceDraft("d", name: "Show.S01E02.mkv", hash: digest, season: 1, episode: 2, automatic: true)
+        let info = try await mergedCardInfo([a, c, d])
+        XCTAssertEqual(info.count, 2)
+        XCTAssertFalse(info.hasCopies)
+        XCTAssertFalse(info.multipleVersions)
+        XCTAssertEqual(DuplicateRetentionPlanner.checkingCopies(in: c, against: [a]), c)
+        XCTAssertEqual(DuplicateRetentionPlanner.checkingCopies(in: d, against: [a]), d)
+        let b = sourceDraft("b", name: "Show.S01E01.DV.mkv", hash: String(repeating: "2", count: 32), season: 1, episode: 1)
+        let versions = try await mergedCardInfo([a, b])
+        XCTAssertTrue(versions.multipleVersions)
+        XCTAssertEqual(versions.count, 1)
     }
 
     @MainActor

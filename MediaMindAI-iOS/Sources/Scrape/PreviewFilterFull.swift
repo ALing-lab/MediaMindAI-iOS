@@ -26,7 +26,7 @@ enum PreviewWorkspaceScope {
     }
 
     /// 同一账号的扫描草稿共用一页，来源 ID 只用于定位原始文件和策略。
-    struct Work: Identifiable, Hashable {
+    struct Work: Identifiable, Hashable, Sendable {
         struct ID: Hashable {
             let plan: String
             let group: String
@@ -46,6 +46,41 @@ enum PreviewWorkspaceScope {
         plans.flatMap { plan in
             plan.groups.map { Work(id: .init(plan: plan.id, group: $0.id), group: $0, root: plan.roots.first?.name) }
         }
+    }
+
+    struct Card: Identifiable, Sendable {
+        let primary: Work
+        var sources: [Work]
+        var id: Work.ID { primary.id }
+    }
+
+    /// 只合并可靠身份。来源自己的勾选、策略和操作 ID 始终独立。
+    static func cards(in plans: [ScrapePlan]) -> [Card] {
+        struct Identity: Hashable {
+            let account: String
+            let binding: String?
+            let kind: String
+            let media: Int
+        }
+        var index: [Identity: Int] = [:]
+        var result: [Card] = []
+        for plan in plans {
+            let account = accountKey(provider: plan.provider, accountID: plan.accountId)
+            for work in works(in: [plan]) {
+                let group = work.group
+                let media = group.kind == "collection" ? group.collectionId : group.tmdbId
+                if !group.needsManualMatchReview, let media, media > 0, ["tv", "movie", "collection"].contains(group.kind) {
+                    let key = Identity(account: account, binding: plan.scanBinding, kind: group.kind, media: media)
+                    if let position = index[key] {
+                        result[position].sources.append(work)
+                        continue
+                    }
+                    index[key] = result.count
+                }
+                result.append(Card(primary: work, sources: [work]))
+            }
+        }
+        return result
     }
 
     struct ResultSection: Identifiable {
@@ -257,6 +292,7 @@ enum PreviewWorkspaceScope {
         let status: String
         var count: Int = 0
         var multipleVersions = false
+        var hasCopies = false
         var scannedFiles: ScannedFiles?
         var lookup: CardLookup?
     }
@@ -267,48 +303,108 @@ enum PreviewWorkspaceScope {
         let grouped: Bool
 
         func details() async -> [String: CardInfo] {
-            guard !Task.isCancelled else { return [:] }
-            let actions = PreviewVersions.pendingActionsByGroup(in: plan)
-            let movies = PreviewVersions.moviePreviews(plan: plan, actionsByGroup: actions)
-            let scanInventory = PreviewWorkspaceScope.scannedFiles(in: plan)
-            var result: [String: CardInfo] = [:]
-            for group in plan.groups {
+            let single = works(in: [plan]).map { Card(primary: $0, sources: [$0]) }
+            let result = await Self.details(for: single, in: [self])
+            return Dictionary(uniqueKeysWithValues: result.map { ($0.key.group, $0.value) })
+        }
+
+        static func details(for cards: [Card], in inputs: [Self]) async -> [Work.ID: CardInfo] {
+            guard let grouped = inputs.first?.grouped else { return [:] }
+            let combined = Set(cards.filter { $0.sources.count > 1 }.flatMap { $0.sources.map(\.id.plan) })
+            var actions: [Work.ID: [PlanAction]] = [:]
+            var stats: [Work.ID: ScannedFiles] = [:]
+            var movies: [Work.ID: PreviewVersions.MoviePreview] = [:]
+            var evidence: [String: [String: DuplicateRetentionPlanner.Video]] = [:]
+            for input in inputs {
                 guard !Task.isCancelled else { return [:] }
-                let items = actions[group.id] ?? []
-                let ready = items.contains {
+                let plan = input.plan
+                let pending = PreviewVersions.pendingActionsByGroup(in: plan)
+                let inventory = scannedFiles(in: plan)
+                let releases = PreviewVersions.moviePreviews(plan: plan, actionsByGroup: pending)
+                if combined.contains(plan.id) {
+                    evidence[plan.id] = DuplicateRetentionPlanner.verifiedVideos(in: plan)
+                }
+                for group in plan.groups {
+                    let id = Work.ID(plan: plan.id, group: group.id)
+                    actions[id] = pending[group.id]
+                    stats[id] = inventory[group.id]
+                    movies[id] = releases[group.id]
+                }
+            }
+            var result: [Work.ID: CardInfo] = [:]
+            for card in cards {
+                guard !Task.isCancelled else { return [:] }
+                let all = card.sources.flatMap { actions[$0.id] ?? [] }
+                let ready = all.contains {
                     $0.selected && PlanSelection.executable($0) && $0.kind != AdaptiveDirectoryPlanner.kindCategoryMkdir
                 }
+                let group = card.primary.group
                 var info = CardInfo(status: group.needsManualMatchReview ? "待确认" : (ready ? "可整理" : "已识别"))
-                switch group.kind {
-                case "tv":
-                    let seasons = PreviewVersions.seasonBuckets(items, folder: group.folderName, grouped: grouped)
-                    // 整理策略可能把多季合在一个目标季，封面仍以实际识别的季为准。
-                    var numbers = Set<Int>()
-                    for bucket in seasons where bucket.uniqueEpisodes > 0 {
-                        for file in bucket.items where file.op != "unmatched" {
-                            let number = file.metadataSeason ?? bucket.season
-                            if number > 0 { numbers.insert(number) }
+                var files = ScannedFiles()
+                var items: [PlanAction] = []
+                var versions: [PreviewVersions.File] = []
+                var seen = Set<String>()
+                var contents = Set<DuplicateRetentionPlanner.VideoKey>()
+                for source in card.sources {
+                    if let count = stats[source.id] {
+                        files.count += count.count
+                        if let bytes = files.bytes, let value = count.bytes {
+                            let sum = bytes.addingReportingOverflow(value)
+                            files.bytes = sum.overflow ? nil : sum.partialValue
+                        } else { files.bytes = nil }
+                    } else { files.bytes = nil }
+                    let local = actions[source.id] ?? []
+                    var omitted = Set(local.compactMap { $0.duplicateEvidence?.candidate.fileId })
+                    if let videos = evidence[source.id.plan] {
+                        for file in PreviewVersions.videoActions(local) {
+                            guard let id = file.fileId, !omitted.contains(id) else { continue }
+                            if !seen.insert(id).inserted { omitted.insert(id) }
+                            else if let video = videos[id], !contents.insert(video.key).inserted { omitted.insert(id) }
                         }
                     }
-                    info.count = numbers.count
-                    if numbers.count == 1, let number = numbers.first, let show = group.tmdbId, show > 0 {
-                        info.lookup = .season(show: show, number: number)
+                    if !omitted.isEmpty { info.hasCopies = true }
+                    items += local.filter { !omitted.contains($0.fileId ?? "") }
+                    if group.kind == "movie", let movie = movies[source.id] {
+                        versions += movie.files.filter { !omitted.contains($0.fileId) }
                     }
-                    info.multipleVersions = seasons.contains(where: \.hasMultiVersion)
-                case "collection":
-                    let collection = PreviewVersions.collectionInfo(items, folder: group.folderName)
-                    info.count = collection.count
-                    info.multipleVersions = collection.multipleVersions
-                    info.lookup = collection.singleID.map(CardLookup.movie)
-                case "movie":
-                    info.multipleVersions = (movies[group.id]?.versions.count ?? 0) > 1
-                default:
-                    break
                 }
-                info.scannedFiles = scanInventory[group.id]
-                result[group.id] = info
+                if files.count > 0 { info.scannedFiles = files }
+                fill(&info, group: group, items: items, grouped: grouped)
+                if group.kind == "movie" {
+                    info.multipleVersions = card.sources.count == 1 && !info.hasCopies
+                        ? (movies[card.id]?.versions.count ?? 0) > 1
+                        : versions.count > 1 && PreviewVersions.movieVersions(versions).count > 1
+                }
+                result[card.id] = info
             }
             return result
+        }
+
+        private static func fill(_ info: inout CardInfo, group: PlanGroup, items: [PlanAction], grouped: Bool) {
+            switch group.kind {
+            case "tv":
+                let seasons = PreviewVersions.seasonBuckets(items, folder: group.folderName, grouped: grouped)
+                // 整理策略可能把多季合在一个目标季，封面仍以实际识别的季为准。
+                var numbers = Set<Int>()
+                for bucket in seasons where bucket.uniqueEpisodes > 0 {
+                    for file in bucket.items where file.op != "unmatched" {
+                        let number = file.metadataSeason ?? bucket.season
+                        if number > 0 { numbers.insert(number) }
+                    }
+                }
+                info.count = numbers.count
+                if numbers.count == 1, let number = numbers.first, let show = group.tmdbId, show > 0 {
+                    info.lookup = .season(show: show, number: number)
+                }
+                info.multipleVersions = seasons.contains(where: \.hasMultiVersion)
+            case "collection":
+                let collection = PreviewVersions.collectionInfo(items, folder: group.folderName)
+                info.count = collection.count
+                info.multipleVersions = collection.multipleVersions
+                info.lookup = collection.singleID.map(CardLookup.movie)
+            default:
+                break
+            }
         }
     }
 
@@ -1152,7 +1248,7 @@ enum PreviewVersions {
         return order.compactMap { preferred[$0] }
     }
 
-    private static func movieVersions(_ files: [File]) -> [Version] {
+    fileprivate static func movieVersions(_ files: [File]) -> [Version] {
         let candidates = Dictionary(grouping: files, by: \.groupId).flatMap { groupId, files in
             let parts = files.map { file in (file, EditionParser.parseStackPart(file.stem)) }
             return Dictionary(grouping: parts, by: { $0.1?.type ?? "" }).flatMap { type, parts -> [Candidate] in
@@ -1232,9 +1328,9 @@ enum PreviewVersions {
             let copy = occupied.firstIndex { $0.isDisjoint(with: keys) } ?? occupied.count
             if copy == occupied.count { occupied.append([]) }
             occupied[copy].formUnion(keys)
-            copyByFile[entry.file.id] = copy
+            copyByFile[entry.file.fileId] = copy
         }
-        return Dictionary(grouping: entries, by: { copyByFile[$0.file.id] ?? 0 }).map { copy, entries in
+        return Dictionary(grouping: entries, by: { copyByFile[$0.file.fileId] ?? 0 }).map { copy, entries in
             Candidate(specification: spec, sourceFolder: source, copy: copy, files: entries.map(\.file),
                       partCount: Set(entries.flatMap(parts)).count, formats: Set(entries.map(\.format).filter { !$0.isEmpty }).sorted())
         }
