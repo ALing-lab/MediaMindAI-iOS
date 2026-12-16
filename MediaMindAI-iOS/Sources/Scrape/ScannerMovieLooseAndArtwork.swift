@@ -156,7 +156,7 @@ public enum ScannerMovieLooseAndArtwork {
 
         for n in tree {
             for f in n.items where ScannerTreeEngine.isVideo(f) {
-                if Task.isCancelled { return 0 }
+                guard await ScanPauseGate.canContinue() else { return 0 }
                 let (stem, ext) = MediaParser.splitNameExt(f.fileName)
                 let normalizedEntry = f.parentFileId == nil
                     ? CloudEntry(fileId: f.fileId, fileName: f.fileName, isDir: f.isDir, size: f.size, parentFileId: n.id, etag: f.etag, contentHash: f.contentHash, hashAlgorithm: f.hashAlgorithm)
@@ -315,6 +315,7 @@ public enum ScannerMovieLooseAndArtwork {
             var cols: [Int: String] = [:]
             var missing: [String] = []
             for mid in distinctIds {
+                guard await ScanPauseGate.canContinue() else { return 0 }
                 if let (cid, cname) = await tmdb.collectionOf(movieId: mid) {
                     cols[cid] = cname
                 } else {
@@ -333,6 +334,7 @@ public enum ScannerMovieLooseAndArtwork {
                 groupTmdb = cid
                 var colPoster: String? = nil
                 for mid in distinctIds {
+                    guard await ScanPauseGate.canContinue() else { return 0 }
                     if let p = await tmdb.collectionPosterOf(movieId: mid, collectionId: cid), !p.isEmpty {
                         colPoster = p
                         break
@@ -535,12 +537,14 @@ public enum ScannerMovieLooseAndArtwork {
             names.append(parent)
         }
         names.append(contentsOf: videos.prefix(2).map { MediaParser.splitNameExt($0.fileName).0 })
+        guard await ScanPauseGate.canContinue() else { return 0 }
         let (show, _) = await tmdb.show(names: names, fixedId: parentHint?.id)
         guard let show else {
             flags.append("季文件夹「\(folder.fileName)」无法匹配剧集")
             return videos.count
         }
         await Scanner.didRecognize(show, folder: folder)
+        guard await ScanPauseGate.canContinue() else { return 0 }
         let gid = "tv-\(show.id)-\(folder.fileId)"
         var hints: [String: Int] = [:]
         for file in videos { hints[file.fileId] = defaultSeason }
@@ -701,7 +705,7 @@ public enum ScannerMovieLooseAndArtwork {
         var unmatchedForBatch: [CloudEntry] = []
 
         for item in looseVideos {
-            if Task.isCancelled { return seen }
+            guard await ScanPauseGate.canContinue() else { return seen }
             let (stem, _) = MediaParser.splitNameExt(item.fileName)
             let parsed = MediaParser.parse(stem)
             let epPair: (Int?, Int)?
@@ -743,12 +747,13 @@ public enum ScannerMovieLooseAndArtwork {
                 if let m = await tmdb.movie(stem: stemHasTitle ? stem : dir.fileName, fallbackNames: movieFallbacks, fallbackId: sh.id) {
                     info = m
                 } else {
+                    guard await ScanPauseGate.canContinue() else { return seen }
                     info = await tmdb.show(names: tvCandidateNames, fixedId: sh.id).0
                 }
             } else {
                 info = await tmdb.movie(stem: stemHasTitle ? stem : dir.fileName, fallbackNames: movieFallbacks, fallbackId: nil)
             }
-            if Task.isCancelled { return seen }
+            guard await ScanPauseGate.canContinue() else { return seen }
             preResolved[item.fileId] = (info, epPair)
             if let info { await Scanner.didRecognize(info, folder: dir, file: item, distinctFile: true) }
             if info == nil && forced == nil {
@@ -759,9 +764,10 @@ public enum ScannerMovieLooseAndArtwork {
         if unmatchedForBatch.count >= 2 && AppSettings.shared.aiEnabled {
             let batchItems = unmatchedForBatch.map { AiBatchPlanner.BatchItem(id: $0.fileId, folderName: dir.fileName, fileName: $0.fileName) }
             for chunk in AiBatchPlanner.planBatches(batchItems, maxPerBatch: AiBatchPlanner.maxBatchSize) {
-                if Task.isCancelled { return seen }
+                guard await ScanPauseGate.canContinue() else { return seen }
                 let guesses = await AiBatchPlanner.recognizeBatch(folderName: dir.fileName, fileNames: chunk.map(\.fileName))
                 for (idx, bItem) in chunk.enumerated() {
+                    guard await ScanPauseGate.canContinue() else { return seen }
                     guard let g = guesses[idx], !g.title.isEmpty, g.confidence >= AppSettings.shared.aiConfig.autoTriggerThreshold else { continue }
                     let yr = g.year.flatMap(Int.init)
                     // 直接查询 TmdbClient 核验批量猜测，绝不重入 HybridRecognitionOrchestrator 造成二次 AI 调用或双记诊断
@@ -770,6 +776,7 @@ public enum ScannerMovieLooseAndArtwork {
                         : await TmdbClient.shared.searchMovie(query: g.title, year: yr)
                     if let top = HybridRecognitionOrchestrator.rerankCandidates(query: g.title, year: yr, candidates: candidates).first,
                        SequelDisambiguator.scoreCandidate(query: g.title, queryYear: yr, candidate: top) >= 35 {
+                        guard await ScanPauseGate.canContinue() else { return seen }
                         let detailed = top.kind == "movie" ? (await TmdbClient.shared.movieDetails(id: top.id) ?? top) : top
                         await HybridRecognitionOrchestrator.onAiVerifiedMatch(rawName: bItem.fileName, verified: detailed)
                         let existingEp = preResolved[bItem.id]?.epPair
@@ -789,12 +796,13 @@ public enum ScannerMovieLooseAndArtwork {
         }
         var variety: [String: VarietyEpisodes.Decision] = [:]
         for (show, files) in byShow {
-            if Task.isCancelled { return seen }
+            guard await ScanPauseGate.canContinue() else { return seen }
             var hints: [String: Int] = [:]
             if let s = MediaParser.seasonFromName(dir.fileName) { for file in files { hints[file.fileId] = s } }
             variety.merge(await VarietyEpisodes.resolve(files, hints: hints, show: show, tmdb: tmdb), uniquingKeysWith: { a, _ in a })
         }
         for item in looseVideos {
+            guard await ScanPauseGate.canContinue() else { return seen }
             let (stem, ext) = MediaParser.splitNameExt(item.fileName)
             seen += 1
             let parsedRange = MediaParser.parse(stem)

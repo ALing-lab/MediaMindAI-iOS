@@ -42,6 +42,7 @@ enum MainRoute: Hashable {
 public struct AppRootView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var path: [MainRoute] = []
+    @State private var previewFilter: PreviewAccountFilter = .all
     @State private var taskFilter: TasksTabView.TaskFilterTab = .active
     @State private var runningDisplay = RunningDisplayState()
     // Only the requesting scene presents the sheet and pushes scan progress.
@@ -60,6 +61,7 @@ public struct AppRootView: View {
 
     public var body: some View {
         let request = scanManager.policyRequest(in: windowToken)
+        let failure = scanManager.failure(in: windowToken)
         mainContent
         .onChange(of: splashFinished && scenePhase == .active, initial: true) { _, ready in
             if ready, Self.helpWindow == nil, FirstLaunchHelp.isPending(in: .standard) {
@@ -70,11 +72,12 @@ public struct AppRootView: View {
         .sheet(isPresented: $showCloudHelp) {
             CloudHelpSheet().onAppear { FirstLaunchHelp.didAppear(in: .standard) }
         }
-        .overlay(alignment: .bottom) {
-            if path.isEmpty && !scanManager.showsProgress(in: windowToken) {
-                scanResultBanner.padding(.bottom, bannerInset)
-            }
-        }
+        .alert("扫描失败", isPresented: Binding(
+            get: { failure != nil },
+            set: { if !$0, let failure { scanManager.dismissFailure(failure) } }
+        ), presenting: failure) { _ in
+            Button("好", role: .cancel) {}
+        } message: { Text($0.text) }
         .sheet(item: Binding(
             get: { request },
             set: { next in if next == nil, let request { scanManager.dismissPolicy(request) } }
@@ -102,20 +105,12 @@ public struct AppRootView: View {
         }
         .onChange(of: selectedTab) { old, tab in
             if old == .tasks && tab != .tasks { runningDisplay.leftTasksTab() }
-            if tab == .preview, scanManager.notice(in: windowToken)?.success == true {
-                scanManager.dismissBanner(in: windowToken)
-            }
         }
     }
 
     private var showingPreview: Bool {
         if case .preview = path.first { return true }
         return false
-    }
-
-    private var bannerInset: CGFloat {
-        if !directories.isEmpty { return 64 }
-        return sizeClass == .regular || !path.isEmpty ? 24 : 100
     }
 
     private func showTaskCenter() {
@@ -126,7 +121,8 @@ public struct AppRootView: View {
     }
 
     private func showPreview() {
-        scanManager.dismissBanner(in: windowToken)
+        scanManager.hideProgress(in: windowToken)
+        previewFilter = .all
         directories.removeAll()
         path.removeAll()
         selectMainTab(.preview)
@@ -145,7 +141,7 @@ public struct AppRootView: View {
         return TabPageContainer(home: wide ? AnyView(wideHome) : AnyView(tabs),
                                 first: wide ? nil : path.first, atFirst: path.count == 1,
                                 onBack: showsScan ? { scanManager.hideProgress(in: windowToken) } : returnHome,
-                                makePage: pageStack, showsScan: showsScan, scanWindow: windowToken,
+                                makePage: pageStack, showsScan: showsScan, scanWindow: windowToken, showPreview: showPreview,
                                 directories: directories, navigate: navigate)
             .ignoresSafeArea()
     }
@@ -210,7 +206,7 @@ public struct AppRootView: View {
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 if tab == .cloud || (tab == .preview && scanManager.isScanning) {
-                    ToolbarItem(placement: .topBarTrailing) {
+                    ToolbarItem(placement: tab == .cloud ? .topBarTrailing : .topBarLeading) {
                         Button {
                             scanManager.showProgress(in: windowToken)
                         } label: {
@@ -279,7 +275,7 @@ public struct AppRootView: View {
         switch tab {
         case .cloud: CloudTabView(openDirectory: openDirectory)
         case .preview: PreviewWorkspaceView(open: openFromHome,
-            onSubmission: { taskFilter = .active }, showTaskCenter: showTaskCenter)
+            onSubmission: { taskFilter = .active }, showTaskCenter: showTaskCenter, accountFilter: $previewFilter)
         case .tasks: TasksTabView(selectedTab: $taskFilter, display: runningDisplay, open: openFromHome)
         case .settings: SettingsTabView { openFromHome(.settings($0)) }
         }
@@ -311,62 +307,6 @@ public struct AppRootView: View {
             PreviewTabView(planId: planID, initialWorkID: workID, onReturn: returnHome) {
                 taskFilter = .active
             }
-        }
-    }
-
-    private var dismissScanBanner: some View {
-        Button { scanManager.dismissBanner(in: windowToken) } label: {
-            Image(systemName: "xmark")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 32, height: 32)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("关闭扫描提示")
-    }
-
-    @ViewBuilder
-    private var scanResultBanner: some View {
-        if let notice = scanManager.notice(in: windowToken), notice.success {
-            HStack(spacing: 10) {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(MMTheme.greenOk)
-                Text(notice.text)
-                    .font(.caption.weight(.medium))
-                    .lineLimit(2)
-                Spacer(minLength: 6)
-                if selectedTab != .preview {
-                    Button("查看预览", action: showPreview)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(MMTheme.accent)
-                        .buttonStyle(.plain)
-                }
-                dismissScanBanner
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().strokeBorder(MMTheme.greenOk.opacity(0.32), lineWidth: 0.8))
-            .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
-            .padding(.horizontal, 16)
-            .transition(.move(edge: .bottom).combined(with: .opacity))
-        } else if let notice = scanManager.notice(in: windowToken) {
-            HStack(spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(MMTheme.redErr)
-                Text(notice.text)
-                    .font(.caption)
-                    .foregroundStyle(MMTheme.redErr)
-                    .lineLimit(2)
-                Spacer(minLength: 6)
-                dismissScanBanner
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .padding(.horizontal, 16)
-            .transition(.move(edge: .bottom).combined(with: .opacity))
         }
     }
 }

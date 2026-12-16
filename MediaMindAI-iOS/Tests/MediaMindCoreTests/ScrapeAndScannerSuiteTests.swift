@@ -2839,10 +2839,14 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let store = PlanAndTaskStore(storageURL: dir); store.savePlan(makeSamplePlan())
         let before = store.plans.map(\.id)
         let drive = ReadProbeDrive()
+        var progress: [ScanStageProgress] = []
         do {
-            _ = try await ScanPlanUpdater.scan(roots: [PlanRoot(folderId: "0", name: "")], drive: drive, store: store, preflightTmdb: false)
+            _ = try await ScanPlanUpdater.scan(roots: [PlanRoot(folderId: "0", name: "")], drive: drive, store: store,
+                preflightTmdb: false, onStageProgress: { progress.append($0) })
             XCTFail("读取失败不能提交")
         } catch { XCTAssertEqual(store.plans.map(\.id), before) }
+        XCTAssertEqual(progress.last?.stage, .reading)
+        XCTAssertTrue(progress.allSatisfy { $0.completed == 0 && $0.total == nil })
         let proxy = ScanSnapshotDrive(drive)
         do { _ = try await proxy.rename(fileId: "x", newName: "y"); XCTFail("扫描代理不能写入") } catch { }
         let writes = await drive.writes; XCTAssertEqual(writes, 0)
@@ -3353,6 +3357,67 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
 
     // MARK: - 5. 模拟云盘端到端 Scanner.scan 与 Scanner.replanGroup
 
+    @MainActor
+    func testScanStageProgressCountsActualReadsAndFinishesAfterCommit() async throws {
+        let storage = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let store = PlanAndTaskStore(storageURL: storage)
+        let show = CloudEntry(fileId: "show", fileName: "Show", isDir: true, parentFileId: "0")
+        let episodes = (1...3).map {
+            CloudEntry(fileId: "e\($0)", fileName: "Show.S01E0\($0).mkv", isDir: false, size: 100, parentFileId: "show")
+        }
+        let drive = IncrementalCountingDrive(["0": [show], "show": episodes], kind: .p123)
+        let provider = MockScannerTmdb(movies: [:], shows: ["show": MatchInfo(kind: "tv", id: 777, title: "Show")],
+                                      seasonCounts: [777: [1: episodes.count]])
+        var events: [ScanStageProgress] = []
+        _ = try await ScanPlanUpdater.scan(roots: [], drive: drive, store: store, tmdbProvider: provider,
+            preflightTmdb: false, onStageProgress: { progress in
+                events.append(progress)
+                if progress.stage == .checking && progress.isComplete {
+                    XCTAssertEqual(store.plans.first?.accountId, drive.accountId)
+                }
+            })
+
+        let reads = events.filter { $0.stage == .reading }
+        let recognition = events.filter { $0.stage == .recognizing }
+        let checks = events.filter { $0.stage == .checking }
+        XCTAssertEqual(events, reads + recognition + checks)
+        for stage in [reads, recognition, checks] {
+            XCTAssertEqual(stage.last?.isComplete, true)
+            XCTAssertEqual(stage.last?.completed, stage.last?.total)
+            XCTAssertFalse(stage.dropLast().contains(where: \.isComplete))
+            XCTAssertEqual(stage.map(\.completed), stage.map(\.completed).sorted())
+        }
+        XCTAssertEqual(drive.reads, ["0", "show"], "进度统计应复用扫描快照")
+        XCTAssertTrue(reads.dropLast().contains { $0.completed > 0 })
+        XCTAssertTrue(reads.dropLast().allSatisfy { $0.total == nil })
+        XCTAssertEqual(reads.last?.completed, drive.reads.count)
+        XCTAssertEqual(recognition.first?.total, episodes.count)
+        XCTAssertEqual(recognition.last?.completed, episodes.count)
+        XCTAssertTrue(checks.dropLast().contains { $0.completed > 0 })
+    }
+
+    @MainActor
+    func testScanStageProgressDoesNotFinishWhenCommitFails() async throws {
+        let storage = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        try Data("not-a-directory".utf8).write(to: storage)
+        let store = PlanAndTaskStore(storageURL: storage)
+        let provider = MockScannerTmdb(movies: [:], shows: [:], seasonCounts: [:])
+        var events: [ScanStageProgress] = []
+        do {
+            _ = try await ScanPlanUpdater.scan(roots: [], drive: MockScrapeDrive(tree: [:]), store: store,
+                tmdbProvider: provider, preflightTmdb: false, onStageProgress: { events.append($0) })
+            XCTFail("计划存储目录不可用时不能提交")
+        } catch {
+            let check = try XCTUnwrap(events.last)
+            XCTAssertEqual(check.stage, .checking)
+            XCTAssertFalse(events.contains { $0.stage == .checking && $0.isComplete })
+            XCTAssertLessThan(check.completed, try XCTUnwrap(check.total))
+            XCTAssertTrue(store.plans.isEmpty)
+        }
+    }
+
     private actor PreviewGateTmdb: ScannerTmdbProvider {
         let secondStarted: XCTestExpectation
         private var gate: CheckedContinuation<Void, Never>?
@@ -3385,6 +3450,142 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
     }
 
     @MainActor
+    private func waitForScanPause(_ gate: ScanPauseGate, file: StaticString = #filePath, line: UInt = #line) async {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !gate.hasWaiters && ContinuousClock.now < deadline { await Task.yield() }
+        XCTAssertTrue(gate.hasWaiters, "扫描未在检查点挂起", file: file, line: line)
+    }
+
+    @MainActor
+    private func completedScan(_ scan: Task<ScrapePlan, Error>) async throws -> ScrapePlan {
+        let finished = expectation(description: "扫描应在继续或取消后结束")
+        var result: Result<ScrapePlan, Error>?
+        Task {
+            result = await scan.result
+            finished.fulfill()
+        }
+        await fulfillment(of: [finished], timeout: 3)
+        if result == nil { scan.cancel() }
+        return try XCTUnwrap(result).get()
+    }
+
+    @MainActor
+    func testCancellingPausedScanStopsDirectoryReadsAndReleasesAccount() async throws {
+        let storage = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let store = PlanAndTaskStore(storageURL: storage)
+        let child = CloudEntry(fileId: "child", fileName: "Movies", isDir: true, parentFileId: "0")
+        let drive = IncrementalCountingDrive(["0": [child], "child": []], kind: .p123)
+        let provider = MockScannerTmdb(movies: [:], shows: [:], seasonCounts: [:])
+        let gate = ScanPauseGate()
+        var events: [ScanStageProgress] = []
+        let scan = Task {
+            try await ScanPlanUpdater.scan(roots: [], drive: drive, store: store, tmdbProvider: provider,
+                preflightTmdb: false, pauseGate: gate, onStageProgress: { progress in
+                    events.append(progress)
+                    if progress.stage == .reading && progress.completed == 1 { gate.pause() }
+                })
+        }
+        defer { scan.cancel(); gate.resume() }
+        await waitForScanPause(gate)
+        let paused = events
+        scan.cancel()
+        do {
+            _ = try await completedScan(scan)
+            XCTFail("取消后不能提交")
+        } catch { XCTAssertTrue(error is CancellationError) }
+        XCTAssertFalse(gate.hasWaiters)
+        XCTAssertEqual(drive.reads, ["0"])
+        XCTAssertEqual(events, paused)
+        XCTAssertTrue(store.plans.isEmpty)
+        XCTAssertTrue(PlanAndTaskStore(storageURL: storage).plans.isEmpty)
+        _ = try await completedScan(Task {
+            try await ScanPlanUpdater.scan(roots: [], drive: drive, store: store, tmdbProvider: provider, preflightTmdb: false)
+        })
+        XCTAssertEqual(drive.reads, ["0", "0", "child"])
+    }
+
+    @MainActor
+    func testPausedScanRetainsLivePreviewAndResumesWithoutBlockingAnotherAccount() async throws {
+        let storage = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let store = PlanAndTaskStore(storageURL: storage)
+        let original = makeSamplePlan()
+        store.savePlan(original)
+        let files = ["First", "Second"].map {
+            CloudEntry(fileId: $0, fileName: "\($0).2020.mkv", isDir: false, size: 10, parentFileId: "0")
+        }
+        let drive = MockScrapeDrive(tree: ["0": files], accountId: original.accountId)
+        let secondStarted = expectation(description: "第二部电影识别中")
+        let provider = PreviewGateTmdb(secondStarted: secondStarted)
+        let gate = ScanPauseGate()
+        var titles: [String] = []
+        var events: [ScanStageProgress] = []
+        let scan = Task {
+            try await ScanPlanUpdater.scan(roots: [], drive: drive, store: store, tmdbProvider: provider,
+                preflightTmdb: false, pauseGate: gate, onStageProgress: { progress in
+                    events.append(progress)
+                    if progress.stage == .checking && progress.completed + 1 == progress.total { gate.pause() }
+                }) { titles.append($0.title) }
+        }
+        defer { scan.cancel(); gate.resume() }
+        await fulfillment(of: [secondStarted], timeout: 3)
+        let paused = events
+        gate.pause()
+        await provider.release()
+        await waitForScanPause(gate)
+        let other = MockScrapeDrive(tree: ["0": [files[0]]], accountId: "other")
+        let otherPlan = try await completedScan(Task {
+            try await ScanPlanUpdater.scan(roots: [], drive: other, store: store, tmdbProvider: provider, preflightTmdb: false)
+        })
+        XCTAssertEqual(titles, ["First"])
+        XCTAssertEqual(events, paused, "暂停期间返回的识别结果不能提前推进进度")
+        XCTAssertEqual(store.plans.first { $0.id == original.id }, original)
+
+        gate.resume()
+        await waitForScanPause(gate)
+        XCTAssertEqual(titles, ["First", "Second"])
+        XCTAssertEqual(events.last?.stage, .checking)
+        XCTAssertEqual(events.last?.isComplete, false)
+        XCTAssertEqual(PlanAndTaskStore(storageURL: storage).plans.first { $0.id == original.id }, original)
+        gate.resume()
+        let committed = try await completedScan(scan)
+        XCTAssertEqual(titles, ["First", "Second"])
+        XCTAssertEqual(events.filter { $0.stage == .checking && $0.isComplete }.count, 1)
+        XCTAssertEqual(committed.groups.map(\.title), titles)
+        XCTAssertEqual(store.plans.first { $0.id == original.id }, committed)
+        XCTAssertEqual(store.plans.first { $0.accountId == other.accountId }, otherPlan)
+    }
+
+    @MainActor
+    func testResumingScanAtCommitRechecksPlanEditedWhilePaused() async throws {
+        let storage = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let store = PlanAndTaskStore(storageURL: storage)
+        var existing = makeSamplePlan()
+        store.savePlan(existing)
+        let drive = MockScrapeDrive(tree: [:], accountId: existing.accountId)
+        let gate = ScanPauseGate()
+        let scan = Task {
+            try await ScanPlanUpdater.scan(roots: [], drive: drive, store: store, preflightTmdb: false,
+                pauseGate: gate, onStageProgress: { progress in
+                    if progress.stage == .checking && progress.completed + 1 == progress.total { gate.pause() }
+                })
+        }
+        defer { scan.cancel(); gate.resume() }
+        await waitForScanPause(gate)
+        existing.groups[0].title = "暂停期间手动修改"
+        store.savePlan(existing)
+        gate.resume()
+        do {
+            _ = try await completedScan(scan)
+            XCTFail("继续扫描不能覆盖暂停时的修改")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("计划或执行状态已变化")) }
+        XCTAssertEqual(store.plans, [existing])
+        XCTAssertEqual(PlanAndTaskStore(storageURL: storage).plans, [existing])
+    }
+
+    @MainActor
     func testWorkspaceStreamsFirstWorkBeforeSecondRecognitionAndOtherAccountCommits() async throws {
         let storage = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: storage) }
@@ -3400,13 +3601,21 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let gate = PreviewGateTmdb(secondStarted: secondStarted)
         var fromA: [(title: String, fileId: String?)] = []
         var fromB: [(title: String, fileId: String?)] = []
+        var progressA: [ScanStageProgress] = []
+        var progressB: [ScanStageProgress] = []
         let scanning = Task {
-            try await ScanPlanUpdater.scan(roots: roots, drive: a, store: store, tmdbProvider: gate, preflightTmdb: false) {
+            try await ScanPlanUpdater.scan(roots: roots, drive: a, store: store, tmdbProvider: gate,
+                preflightTmdb: false, onStageProgress: { progressA.append($0) }) {
                 fromA.append(($0.title, $0.fileId))
             }
         }
         await fulfillment(of: [secondStarted], timeout: 3)
         XCTAssertEqual(fromA.map(\.title), ["First"])
+        let pausedProgress = progressA
+        XCTAssertEqual(pausedProgress.last?.stage, .recognizing)
+        XCTAssertEqual(pausedProgress.last?.isComplete, false)
+        XCTAssertEqual(pausedProgress.last?.completed, 1)
+        XCTAssertEqual(pausedProgress.last?.total, 2)
         XCTAssertEqual(store.plans, [oldPlan], "A's staged result must not become executable")
 
         let btmdb = MockScannerTmdb(movies: ["first": MatchInfo(kind: "movie", id: 3, title: "Other First", year: "2020")],
@@ -3417,9 +3626,12 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         } catch {
             XCTAssertTrue(error.localizedDescription.contains("已有扫描"))
         }
-        let readyB = try await ScanPlanUpdater.scan(roots: roots, drive: b, store: store, tmdbProvider: btmdb, preflightTmdb: false) {
+        let readyB = try await ScanPlanUpdater.scan(roots: roots, drive: b, store: store, tmdbProvider: btmdb,
+            preflightTmdb: false, onStageProgress: { progressB.append($0) }) {
             fromB.append(($0.title, $0.fileId))
         }
+        XCTAssertEqual(progressB.last?.stage, .checking)
+        XCTAssertEqual(progressB.last?.isComplete, true)
         XCTAssertEqual(fromB.map(\.title), ["Other First"])
         XCTAssertEqual(fromA.first?.fileId, firstFile.fileId)
         XCTAssertEqual(fromA.first?.fileId, fromB.first?.fileId, "Physical IDs may be equal in separate accounts")
@@ -3433,8 +3645,61 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             XCTFail("A's cancellation must not commit a result")
         } catch { XCTAssertTrue(error is CancellationError) }
         XCTAssertEqual(fromA.map(\.title), ["First"], "Late callbacks after cancellation must not update preview")
+        XCTAssertEqual(progressA, pausedProgress, "其他账号的提交与取消后的迟到结果都不能推进原扫描")
         XCTAssertEqual(store.plans.first(where: { $0.accountId == a.accountId }), oldPlan)
         XCTAssertEqual(store.plans.first(where: { $0.accountId == b.accountId }), readyB)
+    }
+
+    @MainActor
+    func testRemovingPreviewRequiresCurrentSnapshotAndRetainsSiblingPlans() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PlanAndTaskStore(storageURL: dir)
+        let first = makeSamplePlan()
+        store.savePlan(first)
+        for (id, account) in [("second", first.accountId), ("other", "acct_2")] {
+            store.savePlan(ScrapePlan(id: id, accountId: account, provider: first.provider,
+                createdAt: first.createdAt, roots: first.roots, groups: first.groups, actions: first.actions, flags: []))
+        }
+        let shown = try XCTUnwrap(store.pendingPlan(id: first.id))
+        var updated = shown
+        updated.groups[0].title = "重新识别后的作品"
+        try store.saveEditedPlan(updated, original: shown)
+        XCTAssertThrowsError(try store.removePendingPreview(expected: shown))
+        XCTAssertEqual(store.pendingPlans.count, 3)
+        let current = try XCTUnwrap(store.pendingPlan(id: first.id))
+        try store.removePendingPreview(expected: current)
+        XCTAssertThrowsError(try store.removePendingPreview(expected: current))
+        let reloaded = PlanAndTaskStore(storageURL: dir)
+        XCTAssertEqual(Set(reloaded.pendingPlans.map(\.id)), ["second", "other"])
+        XCTAssertEqual(reloaded.plans.count, 3)
+        XCTAssertTrue(reloaded.tasks.isEmpty)
+    }
+
+    func testPreviewSummarySeparatesUnmatchedFromReview() {
+        let movie = sharedDirectoryPlan().groups[0]
+        var review = movie
+        review.confirmRequired = true
+        var unknown = movie
+        unknown.kind = "unmatched"
+        XCTAssertEqual(PreviewWorkspaceScope.summary([]), "已识别：0")
+        XCTAssertEqual(PreviewWorkspaceScope.summary([movie, review]), "已识别：2")
+        XCTAssertEqual(PreviewWorkspaceScope.summary([unknown]), "已识别：0  未识别：1")
+        XCTAssertEqual(PreviewWorkspaceScope.summary([movie, review, movie, movie, movie, unknown, unknown]), "已识别：5  未识别：2")
+    }
+
+    func testPreviewFilterKeepsAccountsDistinctAcrossProviders() {
+        let accounts: [(String, ProviderKind?)] = [("A", .p123), ("B", .p123), ("C", .guangya), ("D", .webdav), ("old", nil)]
+        func ids(_ filter: PreviewAccountFilter) -> [String] {
+            accounts.filter { filter.includes($0.0, provider: $0.1) }.map { $0.0 }
+        }
+        XCTAssertEqual(ids(.all), ["A", "B", "C", "D", "old"])
+        XCTAssertEqual(ids(.provider(.p123)), ["A", "B"])
+        XCTAssertEqual(ids(.provider(.guangya)), ["C"])
+        XCTAssertEqual(ids(.provider(.webdav)), ["D"])
+        XCTAssertEqual(ids(.account("B")), ["B"])
+        XCTAssertEqual(ids(.account("old")), ["old"])
+        XCTAssertTrue(ids(.account("missing")).isEmpty)
     }
 
     func testWorkspaceScopeKeepsReviewedSubsetAndSubmittedSourcesSeparate() {

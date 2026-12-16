@@ -278,6 +278,7 @@ public enum ScannerTvAndBdmv {
         episodeGroupName: String? = nil,
         hooks: ScannerTvAndBdmvHooks
     ) async throws -> Int {
+        try await ScanPauseGate.checkpoint()
         guard visited.insert(folder.fileId).inserted else { return 0 }
         if StandardNaming.isBdmvRoot(directChildDirNames: items.filter { $0.isDir }.map { $0.fileName }) {
             return await planBdmvFolder(
@@ -342,8 +343,10 @@ public enum ScannerTvAndBdmv {
         // 纯 TMDB 标签目录（无片名且未写 tv/movie 前缀）：按电影查不到时自动尝试按剧集 ID 查询
         if match0 == nil && !resolvedIsTv, let doneId, tagHint?.kind == nil,
            TitleDeobfuscator.extract(folder.fileName).queries.isEmpty {
+            try await ScanPauseGate.checkpoint()
             let asMovie = await tmdb.movieInfo(id: doneId)
             if asMovie == nil {
+                try await ScanPauseGate.checkpoint()
                 let (asTv, _) = await tmdb.show(names: [], fixedId: doneId)
                 if asTv != nil { resolvedIsTv = true }
             }
@@ -407,11 +410,13 @@ public enum ScannerTvAndBdmv {
         } else if let remembered {
             show = remembered
         } else {
+            try await ScanPauseGate.checkpoint()
             let (m, idx) = await tmdb.show(names: names, fixedId: hintId)
             matchedBy = idx
             show = m
         }
 
+        try await ScanPauseGate.checkpoint()
         guard let show else {
             let gid = "unmatched-\(folder.fileId)"
             groups.append(PlanGroup(
@@ -434,6 +439,7 @@ public enum ScannerTvAndBdmv {
         }
 
         await Scanner.didRecognize(show, folder: folder)
+        try await ScanPauseGate.checkpoint()
         let gid = "tv-\(show.id)-\(folder.fileId)"
         let folderClean = MediaParser.parse(folder.fileName).cleanTitle
         let titleNorms = [show.title, folderClean].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { $0.count >= 2 }
@@ -460,6 +466,7 @@ public enum ScannerTvAndBdmv {
         for n in tree {
             let hint = n.chain().compactMap { ScannerTreeEngine.seasonOfDir($0.entry.fileName) }.first
             for f in n.items where ScannerTreeEngine.isVideo(f) {
+                try await ScanPauseGate.checkpoint()
                 let (stem, ext) = MediaParser.splitNameExt(f.fileName)
                 let normalizedEntry = f.parentFileId == nil
                     ? CloudEntry(fileId: f.fileId, fileName: f.fileName, isDir: f.isDir, size: f.size, parentFileId: n.id, etag: f.etag, contentHash: f.contentHash, hashAlgorithm: f.hashAlgorithm)
@@ -523,6 +530,7 @@ public enum ScannerTvAndBdmv {
 
         // ② 剧场版：按电影匹配 TMDB，命中则在剧集旁边建电影目录，未命中降级为特别篇
         for v in movieCands {
+            try await ScanPauseGate.checkpoint()
             let parent = folder.parentFileId
             let qClean = MediaParser.parse(v.stem).cleanTitle
             let q = qClean.isEmpty ? show.title : qClean
@@ -554,6 +562,7 @@ public enum ScannerTvAndBdmv {
 
         let groupMap: [EpisodeMapping.EpisodeKey: EpisodeMapping.EpisodeKey]
         if let egId = episodeGroupId {
+            try await ScanPauseGate.checkpoint()
             groupMap = await tmdb.episodeGroupMap(groupId: egId)
             if groupMap.isEmpty {
                 flags.append("剧集组「\(episodeGroupName ?? egId)」数据不可用，已按默认播出顺序编号：\(folder.fileName)")
@@ -572,6 +581,7 @@ public enum ScannerTvAndBdmv {
                 vids[i].metadataEpisode = original[i].episode
             }
         } else if strategy != .original {
+            try await ScanPauseGate.checkpoint()
             let counts = await tmdb.seasonCounts(showId: show.id)
             let original = vids.map { EpisodeMapping.EpisodeKey(season: $0.season, episode: $0.episode) }
             do {
@@ -677,6 +687,7 @@ public enum ScannerTvAndBdmv {
 
         var conflictedIds = Set<String>()
         for v in vids {
+            try await ScanPauseGate.checkpoint()
             guard let t = v.target else { continue }
             ensureTaken(for: t)
             let base = StandardNaming.episodeFileBase(

@@ -1,5 +1,63 @@
 import Foundation
 
+/// 一次扫描及其结构化子任务共用同一个暂停点。仅暂停时分配等待者，不轮询。
+public final class ScanPauseGate: @unchecked Sendable {
+    @TaskLocal fileprivate static var current: ScanPauseGate?
+    private let lock = NSLock()
+    private var paused = false
+    private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+
+    public init() {}
+    public var isPaused: Bool { lock.withLock { paused } }
+    var hasWaiters: Bool { lock.withLock { !waiters.isEmpty } }
+
+    public func pause() { lock.withLock { paused = true } }
+
+    public func resume() {
+        let pending = lock.withLock {
+            paused = false
+            defer { waiters = [:] }
+            return waiters
+        }
+        for waiter in pending.values { waiter.resume() }
+    }
+
+    public func waitIfPaused(isolation: isolated (any Actor)? = #isolation) async throws {
+        try Task.checkCancellation()
+        while isPaused {
+            let id = UUID()
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { waiter in
+                    // 取消或继续可能先于登记。锁内复核，由取走等待者的一方在锁外唤醒。
+                    let queued = lock.withLock {
+                        guard paused, !Task.isCancelled else { return false }
+                        waiters[id] = waiter
+                        return true
+                    }
+                    if !queued { waiter.resume() }
+                }
+            } onCancel: {
+                self.lock.withLock { self.waiters.removeValue(forKey: id) }?.resume()
+            }
+            try Task.checkCancellation()
+        }
+    }
+
+    static func checkpoint(isolation: isolated (any Actor)? = #isolation) async throws {
+        if let current { try await current.waitIfPaused(isolation: isolation) }
+        else { try Task.checkCancellation() }
+    }
+
+    /// 不抛错的识别器沿用取消时提前返回的约定，外层扫描统一抛出 CancellationError。
+    static func canContinue() async -> Bool { (try? await checkpoint()) != nil }
+
+    /// 切回主线程后再核实，避免在排队期间暂停却仍推送新作品或进度。
+    @MainActor fileprivate static func publish<T: Sendable>(_ value: T, to handler: @MainActor @Sendable (T) -> Void) async throws {
+        try await checkpoint()
+        handler(value)
+    }
+}
+
 /// 默认生产级 TMDB 扫描提供者（1:1 对标 Android `Scanner.RealTmdb`，融合 `TmdbClient` + `HybridRecognitionOrchestrator`）。
 public struct RealScannerTmdbProvider: ScannerTmdbProvider {
     public let tmdb: TmdbClient
@@ -15,6 +73,7 @@ public struct RealScannerTmdbProvider: ScannerTmdbProvider {
             return (hit, 0)
         }
         for (idx, raw) in names.enumerated() {
+            guard await ScanPauseGate.canContinue() else { return (nil, -1) }
             let parsed = MediaParser.parse(raw)
             // 先执行无 AI 的常规解析 + TMDB 检索；仅在最后一个候选名允许触发一次 AI 兜底，避免多候选名重复扣预算
             let allowAi = (idx == names.count - 1)
@@ -28,6 +87,7 @@ public struct RealScannerTmdbProvider: ScannerTmdbProvider {
             ), hit.kind == "tv" {
                 return (hit, idx)
             }
+            guard await ScanPauseGate.canContinue() else { return (nil, -1) }
             let candidates = await tmdb.searchTv(query: parsed.cleanTitle, year: parsed.year)
             if let best = HybridRecognitionOrchestrator.rerankCandidates(
                 query: parsed.cleanTitle,
@@ -47,6 +107,7 @@ public struct RealScannerTmdbProvider: ScannerTmdbProvider {
         }
         let all = ([stem] + fallbackNames).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         for (idx, raw) in all.enumerated() {
+            guard await ScanPauseGate.canContinue() else { return nil }
             let parsed = MediaParser.parse(raw)
             let allowAi = (idx == all.count - 1)
             if let hit = await HybridRecognitionOrchestrator.resolve(
@@ -59,6 +120,7 @@ public struct RealScannerTmdbProvider: ScannerTmdbProvider {
             ), hit.kind == "movie" {
                 return hit
             }
+            guard await ScanPauseGate.canContinue() else { return nil }
             let candidates = await tmdb.searchMovie(query: parsed.cleanTitle, year: parsed.year)
             if let best = HybridRecognitionOrchestrator.rerankCandidates(
                 query: parsed.cleanTitle,
@@ -66,7 +128,7 @@ public struct RealScannerTmdbProvider: ScannerTmdbProvider {
                 candidates: candidates
             ).first,
                SequelDisambiguator.scoreCandidate(query: parsed.cleanTitle, queryYear: parsed.year, candidate: best) >= 45 {
-                if best.collectionId == nil, let detailed = await tmdb.movieDetails(id: best.id) {
+                if best.collectionId == nil, await ScanPauseGate.canContinue(), let detailed = await tmdb.movieDetails(id: best.id) {
                     return detailed
                 }
                 return best
@@ -91,20 +153,45 @@ public struct RealScannerTmdbProvider: ScannerTmdbProvider {
            let p = detail.collectionPosterPath, !p.isEmpty {
             return p
         }
+        guard await ScanPauseGate.canContinue() else { return nil }
         return await tmdb.collectionPoster(collectionId: collectionId)
     }
 
     public func seasonCounts(showId: Int) async -> [Int: Int] {
-        await tmdb.tvSeasonCounts(id: showId)
+        guard await ScanPauseGate.canContinue() else { return [:] }
+        return await tmdb.tvSeasonCounts(id: showId)
     }
 
     public func varietyEpisodes(showId: Int, season: Int) async -> [EpisodeMeta] {
-        await tmdb.varietyEpisodes(tvId: showId, season: season)
+        guard await ScanPauseGate.canContinue() else { return [] }
+        return await tmdb.varietyEpisodes(tvId: showId, season: season)
     }
 
     public func episodeGroupMap(groupId: String) async -> [EpisodeMapping.Episode: EpisodeMapping.Episode] {
         let subs = await tmdb.tvEpisodeGroupDetails(groupId: groupId)
         return EpisodeStrategyMapper.groupMap(groups: subs)
+    }
+}
+
+/// 目录按实际读取数、识别按源视频和原盘、核对按已完成的步骤计数。nil 表示总量仍未知。
+public struct ScanStageProgress: Equatable, Sendable {
+    public enum Stage: CaseIterable, Sendable { case reading, recognizing, checking }
+    public typealias Handler = @MainActor @Sendable (Self) -> Void
+    public let stage: Stage
+    public let completed: Int
+    public let total: Int?
+    public var isComplete: Bool { total == completed }
+}
+
+/// 仅在有新数据时合并密集回调。首项及阶段切换即时发布。
+private struct ScanProgressThrottle {
+    private var next = ContinuousClock.now
+
+    mutating func shouldPublish() -> Bool {
+        let now = ContinuousClock.now
+        guard now >= next else { return false }
+        next = now + .milliseconds(100)
+        return true
     }
 }
 
@@ -136,8 +223,9 @@ public enum Scanner {
         let id: RecognizedWork.Source
         if distinctFile, let file { id = .file(file.fileId) }
         else { id = .folder(folder.fileId, match.kind, match.id) }
-        await recognitionHandler(RecognizedWork(id: id, title: match.title, year: match.year, posterPath: match.posterPath,
-            sourceLabel: file?.fileName ?? folder.fileName, fileId: file?.fileId))
+        let work = RecognizedWork(id: id, title: match.title, year: match.year, posterPath: match.posterPath,
+            sourceLabel: file?.fileName ?? folder.fileName, fileId: file?.fileId)
+        try? await ScanPauseGate.publish(work, to: recognitionHandler)
     }
 
     public static func scan(
@@ -155,6 +243,7 @@ public enum Scanner {
         preflightTmdb: Bool = false,
         persistResult: Bool = true,
         onProgress: ProgressHandler? = nil,
+        onProcessed: (@MainActor @Sendable (Int) -> Void)? = nil,
         onRecognition: RecognitionHandler? = nil
     ) async throws -> ScrapePlan {
         try await HybridRecognitionOrchestrator.withScanBudget {
@@ -172,6 +261,7 @@ public enum Scanner {
         let fullScrape = taskPolicy?.fullScrape ?? global.fullScrape
         let provider: any ScannerTmdbProvider = tmdbProvider ?? RealScannerTmdbProvider(tmdb: tmdb, ai: ai)
         if preflightTmdb {
+            try await ScanPauseGate.checkpoint()
             onProgress?("检查 TMDB 连接…", 0)
             if case .failure(let err) = await tmdb.test() {
                 throw err
@@ -204,15 +294,19 @@ public enum Scanner {
             }
         }
 
+        func didProcess(_ count: Int) async throws {
+            if let onProcessed { try await ScanPauseGate.publish(count, to: onProcessed) }
+        }
+
         func walkContainer(dir: CloudEntry, items: [CloudEntry], depth: Int) async throws -> Int {
-            try Task.checkCancellation()
+            try await ScanPauseGate.checkpoint()
             guard visited.insert(dir.fileId).inserted else { return 0 }
             var seen = 0
             var taken = Set(items.map { $0.fileName.lowercased() })
 
             if items.contains(where: { ScannerTreeEngine.isVideo($0) }) {
                 onProgress?("匹配散文件：\(dir.fileName)", scannedCount)
-                seen += await ScannerMovieLooseAndArtwork.planLooseFiles(
+                let batch = await ScannerMovieLooseAndArtwork.planLooseFiles(
                     dir: dir,
                     items: items,
                     tmdb: provider,
@@ -222,11 +316,13 @@ public enum Scanner {
                     flags: &flags,
                     taken: &taken
                 )
+                seen += batch
+                try await didProcess(batch)
             }
 
             let childDirs = items.filter { $0.isDir && !ScannerTreeEngine.ignoredDir($0.fileName) }
             for chunkStart in stride(from: 0, to: childDirs.count, by: prefetchWidth) {
-                try Task.checkCancellation()
+                try await ScanPauseGate.checkpoint()
                 let slice = Array(childDirs[chunkStart..<min(chunkStart + prefetchWidth, childDirs.count)])
                 var prefetchedMap: [String: [CloudEntry]] = [:]
                 if slice.count > 1 {
@@ -243,7 +339,7 @@ public enum Scanner {
                 }
 
                 for d0 in slice {
-                    try Task.checkCancellation()
+                    try await ScanPauseGate.checkpoint()
                     var rememberedHint: MatchInfo? = nil
                     if rememberHistory {
                         let pathMode = drive.kind.idsArePaths
@@ -285,6 +381,7 @@ public enum Scanner {
                         ? CloudEntry(fileId: d0.fileId, fileName: d0.fileName, isDir: true, size: d0.size, parentFileId: dir.fileId)
                         : d0
                     dirPathMap[d.fileId] = ScannerTreeEngine.joinDirPath(parent: dirPathMap[dir.fileId] ?? dir.fileName, name: d.fileName)
+                    try await ScanPauseGate.checkpoint()
                     onProgress?("读取目录：\(d.fileName)", scannedCount + seen)
                     let kids: [CloudEntry]
                     if let cached = prefetchedMap[d.fileId] {
@@ -294,8 +391,9 @@ public enum Scanner {
                     }
 
                     if let seasonNum = ScannerTreeEngine.seasonOfDir(d.fileName) {
+                        try await ScanPauseGate.checkpoint()
                         onProgress?("匹配季目录：\(d.fileName)", scannedCount + seen)
-                        seen += await ScannerMovieLooseAndArtwork.planDirAsShowOrMovie(
+                        let batch = await ScannerMovieLooseAndArtwork.planDirAsShowOrMovie(
                             folder: d,
                             items: kids,
                             defaultSeason: seasonNum,
@@ -306,6 +404,8 @@ public enum Scanner {
                             flags: &flags,
                             parentFolderName: dir.fileName
                         )
+                        seen += batch
+                        try await didProcess(batch)
                         continue
                     }
 
@@ -316,8 +416,9 @@ public enum Scanner {
                     )
                     switch role {
                     case .title:
+                        try await ScanPauseGate.checkpoint()
                         onProgress?("匹配 TMDB：\(d.fileName)", scannedCount + seen)
-                        seen += try await ScannerTvAndBdmv.planTitleFolder(
+                        let batch = try await ScannerTvAndBdmv.planTitleFolder(
                             folder: d,
                             items: kids,
                             drive: drive,
@@ -332,6 +433,8 @@ public enum Scanner {
                             strategy: defaultTvStrategy,
                             hooks: tvHooks
                         )
+                        seen += batch
+                        try await didProcess(batch)
                     case .container:
                         if depth < maxRecursionDepth {
                             seen += try await walkContainer(dir: d, items: kids, depth: depth + 1)
@@ -345,7 +448,7 @@ public enum Scanner {
         }
 
         for root in effectiveRoots {
-            try Task.checkCancellation()
+            try await ScanPauseGate.checkpoint()
             onProgress?("扫描：\(root.name)", scannedCount)
             let groupStart = groups.count
             let items = try await drive.list(folderId: root.folderId)
@@ -375,7 +478,7 @@ public enum Scanner {
                 scannedCount += try await walkContainer(dir: rootEntry, items: items, depth: 0)
             } else {
                 var rootTaken = Set<String>()
-                scannedCount += try await ScannerTvAndBdmv.planTitleFolder(
+                let batch = try await ScannerTvAndBdmv.planTitleFolder(
                     folder: rootEntry,
                     items: items,
                     drive: drive,
@@ -389,6 +492,8 @@ public enum Scanner {
                     strategy: defaultTvStrategy,
                     hooks: tvHooks
                 )
+                scannedCount += batch
+                try await didProcess(batch)
             }
 
             for i in groupStart..<groups.count {
@@ -396,7 +501,7 @@ public enum Scanner {
             }
         }
 
-        try Task.checkCancellation()
+        try await ScanPauseGate.checkpoint()
         // 回填 folderPath 到每个 PlanGroup 与 PlanAction
         let rootNameById = Dictionary(effectiveRoots.map { ($0.folderId, dirPathMap[$0.folderId] ?? $0.name) }, uniquingKeysWith: { _, last in last })
         for i in groups.indices where (groups[i].folderPath ?? "").isEmpty {
@@ -448,7 +553,7 @@ public enum Scanner {
         }
 
         // 原子持久化至独立 PlanStore
-        try Task.checkCancellation()
+        try await ScanPauseGate.checkpoint()
         if persistResult { _ = try? PlanStore.shared.save(plan) }
         return plan
         }
@@ -669,23 +774,34 @@ public actor ScanSnapshotDrive: CloudDrive {
     private let base: any CloudDrive
     private var listings: [String: [CloudEntry]] = [:]
     private var parents: [String: String] = [:]
+    private var readCount = 0
+    private var throttle = ScanProgressThrottle()
     public init(_ base: any CloudDrive) {
         self.base = base; kind = base.kind; accountId = base.accountId; rootId = base.rootId
         approvalBinding = base.approvalBinding; isLanEndpoint = base.isLanEndpoint; trashSupport = base.trashSupport
     }
     public func list(folderId: String) async throws -> [CloudEntry] {
+        try await ScanPauseGate.checkpoint()
         if let cached = listings[folderId] { return cached }
         let entries = try await base.list(folderId: folderId)
         listings[folderId] = entries
         for entry in entries { parents[entry.fileId] = folderId }
+        try await ScanPauseGate.checkpoint()
         return entries
     }
     public func parentIdOf(fileId: String) async throws -> String? {
+        try await ScanPauseGate.checkpoint()
         if let parent = parents[fileId] { return parent }
         return try await base.parentIdOf(fileId: fileId)
     }
     public func read(roots: [PlanRoot]) async throws {
+        _ = try await read(roots: roots, onStageProgress: nil)
+    }
+    @discardableResult
+    fileprivate func read(roots: [PlanRoot], onStageProgress: ScanStageProgress.Handler?,
+                          countSources: Bool = false) async throws -> (folders: Int, sources: Int) {
         var visited = Set<String>(), queue = roots.map { ($0.folderId, 0) }, count = 0
+        var sources = 0
         for root in roots {
             if let parent = root.parentId { parents[root.folderId] = parent }
             var current = root.folderId, seen = Set<String>()
@@ -700,13 +816,30 @@ public actor ScanSnapshotDrive: CloudDrive {
             let (folder, depth) = queue.removeFirst()
             guard visited.insert(folder).inserted else { continue }
             guard visited.count <= 2000 && depth <= 64 else { throw DriveError.invalidInput("扫描范围过大，请拆分目录；旧计划未更新") }
+            let fresh = listings[folder] == nil
             let entries = try await list(folderId: folder)
             count += entries.count
             guard count <= 200_000 else { throw DriveError.invalidInput("扫描文件过多，请拆分目录；旧计划未更新") }
+            if fresh, let onStageProgress {
+                readCount += 1
+                if throttle.shouldPublish() {
+                    try await ScanPauseGate.publish(.init(stage: .reading, completed: readCount, total: nil), to: onStageProgress)
+                }
+            }
             // 原盘由既有规划器整体保护，不读取其中的 Extras 等附属视频子树。
-            if StandardNaming.isBdmvRoot(directChildDirNames: entries.filter(\.isDir).map(\.fileName)) { continue }
-            queue += entries.filter { $0.isDir && !ScannerTreeEngine.ignoredDir($0.fileName) && !["BDMV", "CERTIFICATE"].contains($0.fileName.uppercased()) }.map { ($0.fileId, depth + 1) }
+            let folders = entries.filter(\.isDir)
+            if StandardNaming.isBdmvRoot(directChildDirNames: folders.map(\.fileName)) {
+                sources += 1
+                continue
+            }
+            if countSources, onStageProgress != nil {
+                sources += entries.lazy.filter(ScannerTreeEngine.isVideo).count
+            }
+            for child in folders where !ScannerTreeEngine.ignoredDir(child.fileName) && !["BDMV", "CERTIFICATE"].contains(child.fileName.uppercased()) {
+                queue.append((child.fileId, depth + 1))
+            }
         }
+        return (readCount, sources)
     }
     public func captured() -> (listings: [String: [CloudEntry]], parents: [String: String]) { (listings, parents) }
     public func overlay(_ historical: [String: [CloudEntry]], outside roots: [PlanRoot], graph: [String: String]) {
@@ -808,6 +941,8 @@ public enum ScanPlanUpdater {
                                       onProgress: Scanner.ProgressHandler? = nil, store injectedStore: PlanAndTaskStore? = nil,
                                       tmdbProvider: (any ScannerTmdbProvider)? = nil, preflightTmdb: Bool = true,
                                       expectedPolicy: PlanPolicySnapshot? = nil,
+                                      pauseGate: ScanPauseGate? = nil,
+                                      onStageProgress: ScanStageProgress.Handler? = nil,
                                       onRecognition: Scanner.RecognitionHandler? = nil) async throws -> ScrapePlan {
         let store = injectedStore ?? PlanAndTaskStore.shared
         let domain = ObjectIdentifier(store)
@@ -839,15 +974,20 @@ public enum ScanPlanUpdater {
                 if testReservations[domain]?.isEmpty == true { testReservations.removeValue(forKey: domain) }
             }
         }
-        return try await HybridRecognitionOrchestrator.withScanBudget {
+        return try await ScanPauseGate.$current.withValue(pauseGate) {
+        try await HybridRecognitionOrchestrator.withScanBudget {
         let currentDefaults = PlanPolicySnapshot.capture(accountId: drive.accountId)
         let roots = roots.isEmpty ? [PlanRoot(folderId: drive.rootId, name: "根目录")] : roots
         let revision = try store.scanRevision(accountId: drive.accountId)
         let oldPlans = store.pendingPlans(accountId: drive.accountId)
         let snapshot = ScanSnapshotDrive(drive)
+        try await ScanPauseGate.checkpoint()
         onProgress?("核对目录与文件变化…", 0)
-        try await snapshot.read(roots: roots)
+        try await ScanPauseGate.checkpoint()
+        onStageProgress?(.init(stage: .reading, completed: 0, total: nil))
+        try await snapshot.read(roots: roots, onStageProgress: onStageProgress)
         let fresh = await snapshot.captured()
+        try await ScanPauseGate.checkpoint()
         var parents = fresh.parents
         let active = activePlans(drive.accountId, store: store)
         for plan in oldPlans + active {
@@ -930,10 +1070,39 @@ public enum ScanPlanUpdater {
             }
             await snapshot.overlay(listing, outside: roots, graph: parents)
         }
-        try await snapshot.read(roots: union)
+        let counts = try await snapshot.read(roots: union, onStageProgress: onStageProgress, countSources: true)
+        try await ScanPauseGate.checkpoint()
+        var recognize = onRecognition
+        var processed: (@MainActor @Sendable (Int) -> Void)?
+        if let onStageProgress {
+            onStageProgress(.init(stage: .reading, completed: counts.folders, total: counts.folders))
+            try await ScanPauseGate.checkpoint()
+            onStageProgress(.init(stage: .recognizing, completed: 0, total: counts.sources > 0 ? counts.sources : nil))
+            // 散片命中即可推进。整批结束时以实际处理数结算，包含未命中、多集作品，避免重复计数。
+            var settled = 0, matched = 0, published = 0
+            var throttle = ScanProgressThrottle()
+            @MainActor func publish() {
+                let count = settled + matched
+                guard !Task.isCancelled, pauseGate?.isPaused != true, count > published, count < counts.sources, throttle.shouldPublish() else { return }
+                published = count
+                onStageProgress(.init(stage: .recognizing, completed: count, total: counts.sources))
+            }
+            recognize = { work in
+                guard !Task.isCancelled else { return }
+                onRecognition?(work)
+                if work.fileId != nil { matched += 1; publish() }
+            }
+            processed = { count in
+                settled += count
+                matched = 0
+                publish()
+            }
+        }
+        try await ScanPauseGate.checkpoint()
         var plan = try await Scanner.scan(roots: union, drive: snapshot, tmdbProvider: tmdbProvider,
             policySnapshot: selected.snapshot, planAdaptiveArchive: false,
-            preflightTmdb: preflightTmdb, persistResult: false, onProgress: onProgress, onRecognition: onRecognition)
+            preflightTmdb: preflightTmdb, persistResult: false, onProgress: onProgress,
+            onProcessed: processed, onRecognition: recognize)
         guard !plan.flags.contains(where: { $0.contains("只扫描了前") || $0.contains("目录层级太深") }) else {
             throw DriveError.invalidInput("本次扫描未覆盖完整目录，请拆分目录；旧计划未更新")
         }
@@ -957,6 +1126,18 @@ public enum ScanPlanUpdater {
             let label = sample.count > 60 ? "\(sample.prefix(57))…" : sample
             throw DriveError.invalidInput("部分源视频未进入识别计划（共 \(missing.count) 个，含「\(label)」），不能安全判断删除或合并，请核对后重扫，旧计划未更新")
         }
+        try await ScanPauseGate.checkpoint()
+        onStageProgress?(.init(stage: .recognizing, completed: counts.sources, total: counts.sources))
+        @MainActor func checking(_ steps: Int) async throws {
+            try await ScanPauseGate.checkpoint()
+            onStageProgress?(.init(stage: .checking, completed: steps, total: 4))
+            // 核对步骤大多同步执行，在步骤间让主线程处理暂停或取消。
+            if let pauseGate {
+                await Task.yield()
+                try await pauseGate.waitIfPaused()
+            }
+        }
+        try await checking(0)
         let allOldFiles = files(affected.reduce(into: [String: [CloudEntry]]()) { result, old in
             result.merge(old.scanListings ?? [:], uniquingKeysWith: { first, _ in first })
         })
@@ -978,9 +1159,11 @@ public enum ScanPlanUpdater {
                 ?? action.destLabel ?? ""
             return "\(source)|\(action.op)|\(action.kind)|\(action.newName)|\(destination)"
         }
+        try await checking(1) // 核对新旧文件身份
         var deselectedArchiveGroups = Set<String>()
         var deselectedArchiveFolders = Set<String>()
         for freshGroup in plan.groups {
+            try await ScanPauseGate.checkpoint()
             let ids = fileIds(freshGroup, plan: plan)
             let matches = affected.flatMap { old in old.groups.map { (old, $0) } }.filter { old, group in
                 !fileIds(group, plan: old).intersection(Set(ids.map(original))).isEmpty || (group.folderId != nil && group.folderId == freshGroup.folderId)
@@ -1105,6 +1288,7 @@ public enum ScanPlanUpdater {
                 for index in plan.actions.indices where plan.actions[index].groupId == freshGroup.id { plan.actions[index].selected = false }
             }
         }
+        try await checking(2) // 核对作品匹配和原有选择
         let unselected = Set(plan.actions.filter {
             !$0.selected && ($0.enabled || $0.artworkScanState?.alreadyPresent != true)
         }.map(\.id))
@@ -1126,7 +1310,8 @@ public enum ScanPlanUpdater {
             }
         }
         plan.actions = PlanSelection.selectingReferencedCategories(in: plan.actions)
-        try Task.checkCancellation()
+        try await checking(3) // 核对归档和操作选择
+        // 恢复后再核验账号和计划；核验、读取保留操作与提交之间不让出主线程。
         if injectedStore == nil, !drive.approvalBinding.isEmpty,
            drive.approvalBinding != AccountStore.shared.approvalBinding(for: drive.accountId) {
             throw DriveError.invalidInput("此网盘账号的凭据或连接地址已变化，旧预览未更新，请重新扫描")
@@ -1197,9 +1382,12 @@ public enum ScanPlanUpdater {
             throw DriveError.invalidInput("合并后存在重复操作身份，请先处理原计划的目录冲突；旧卡片未覆盖")
         }
         committed = committed.applyingRenameOnly()
+        try Task.checkCancellation()
         try store.commitScan(committed, replacing: Set(affected.map(\.id)))
+        if !Task.isCancelled { onStageProgress?(.init(stage: .checking, completed: 4, total: 4)) }
         if injectedStore == nil { _ = try? PlanStore.shared.save(committed) }
         return committed
+        }
         }
     }
 }

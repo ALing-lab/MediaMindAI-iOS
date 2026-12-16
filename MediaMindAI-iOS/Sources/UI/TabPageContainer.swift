@@ -57,6 +57,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
     let makePage: (MainRoute, @escaping (Bool) -> Void) -> AnyView
     var showsScan = false
     var scanWindow: NSObject? = nil
+    var showPreview: () -> Void = {}
     var directories: [CloudFolderRoute] = []
     var navigate: CloudFolderRoute.Navigate = { _, _ in }
 
@@ -99,6 +100,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
         private var reduceMotion = false
         private var onBack: (() -> Void)?
         private weak var scanWindow: NSObject?
+        private var showPreview: () -> Void = {}
         private var edgeStart = false
         private var dragOrigin: CGFloat = 0
 
@@ -178,6 +180,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
             self.reduceMotion = reduceMotion
             onBack = state.onBack
             scanWindow = state.scanWindow
+            showPreview = state.showPreview
             navigate = state.navigate
             atFirst = state.atFirst
 
@@ -227,7 +230,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
             let host: Host
             switch level {
             case .folder(let route): host = Host(rootView: route.screen(navigate: navigate))
-            case .scan: host = Host(rootView: AnyView(ScanProgressScreen(window: scanWindow)))
+            case .scan: host = Host(rootView: AnyView(ScanProgressScreen(window: scanWindow, showPreview: showPreview)))
             case .detail: return home // 由 update 中的 makePage 创建。
             }
             hosts[level] = host

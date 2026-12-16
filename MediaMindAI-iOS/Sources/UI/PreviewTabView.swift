@@ -9,9 +9,10 @@ struct PreviewWorkspaceView: View {
     @State private var store = PlanAndTaskStore.shared
     @State private var accounts = AccountStore.shared
     @State private var scan = BackgroundScanManager.shared
-    @State private var accountFilter: String?
+    @Binding var accountFilter: PreviewAccountFilter
     @State private var chosen = Set<WorkKey>()
     @State private var reviewedPlans: [String: ScrapePlan] = [:]
+    @State private var removal: (plan: ScrapePlan, name: String)?
     @State private var message: String?
 
     private struct WorkKey: Hashable {
@@ -23,16 +24,20 @@ struct PreviewWorkspaceView: View {
     private struct Source: Identifiable {
         let id: String
         let label: String
-        let provider: String
+        let provider: ProviderKind?
         let plans: [ScrapePlan]
         let scans: [BackgroundScanSession]
+
+        var name: String { "\(provider?.label ?? "云盘") · \(label)" }
     }
 
     var body: some View {
         let plans = store.pendingPlans.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
         let sources = makeSources(plans)
+        let visible = sources.filter { accountFilter.includes($0.id, provider: $0.provider) }
+        let visibleIDs = Set(visible.map(\.id))
         let hasTask = ExecutionEngine.shared.isRunning || ExecutionEngine.shared.activeSessionId != nil
-        let hiddenCount = accountFilter.map { account in chosen.filter { $0.account != account }.count } ?? 0
+        let hiddenCount = accountFilter == .all ? 0 : chosen.lazy.filter { !visibleIDs.contains($0.account) }.count
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
                 if sources.isEmpty {
@@ -40,8 +45,7 @@ struct PreviewWorkspaceView: View {
                         description: Text("在云盘中扫描目录，识别出的作品会在这里显示。"))
                         .frame(maxWidth: .infinity)
                 } else {
-                    if sources.count > 1 { sourceFilter(sources) }
-                    ForEach(sources.filter { accountFilter == nil || accountFilter == $0.id }) { source in
+                    ForEach(visible) { source in
                         sourceSection(source)
                     }
                 }
@@ -49,14 +53,22 @@ struct PreviewWorkspaceView: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
-        .scrollBounceBehavior(.basedOnSize)
+        .scrollBounceBehavior(.always, axes: .vertical)
         .softTopScrollEdge()
-        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .background {
+            ZStack(alignment: .top) {
+                Color(.systemGroupedBackground).ignoresSafeArea()
+                TopAmbientGlow()
+            }
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) { sourceFilter(sources) }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !chosen.isEmpty || hasTask {
                 VStack(spacing: 2) {
                     if hiddenCount > 0 {
-                        Button { accountFilter = nil } label: {
+                        Button { selectFilter(.all) } label: {
                             HStack {
                                 Label("有 \(hiddenCount) 部已选作品被筛选隐藏", systemImage: "eye.slash")
                                 Spacer()
@@ -82,7 +94,7 @@ struct PreviewWorkspaceView: View {
                             }
                             .frame(minHeight: 44)
                             Button(hasTask ? "加入整理 · \(chosen.count) 部" : "执行 · \(chosen.count) 部") {
-                                submit(plans: plans)
+                                submit(plans: plans, visibleIDs: visibleIDs)
                             }
                             .buttonStyle(.borderedProminent)
                             .disabled(hiddenCount > 0)
@@ -96,8 +108,16 @@ struct PreviewWorkspaceView: View {
                 .background(.regularMaterial)
             }
         }
-        .onChange(of: sources.map(\.id)) { _, ids in
-            if let accountFilter, !ids.contains(accountFilter) { self.accountFilter = nil }
+        .onChange(of: visible.isEmpty && accountFilter != .all) { _, missing in
+            if missing { accountFilter = .all }
+        }
+        .alert("移出这组预览？", isPresented: Binding(
+            get: { removal != nil }, set: { if !$0 { removal = nil } }
+        ), presenting: removal) { target in
+            Button("移出这组预览", role: .destructive) { remove(target.plan) }
+            Button("取消", role: .cancel) {}
+        } message: { target in
+            Text("仅将「\(target.name)」的 \(target.plan.groups.count) 部作品移出预览。不删除云盘文件或历史记录。")
         }
         .alert("预览与整理", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
             Button("好", role: .cancel) {}
@@ -118,44 +138,87 @@ struct PreviewWorkspaceView: View {
             let provider = account?.provider ?? ProviderKind.ofOrNull(ready.first?.provider)
             let sameLabel = accounts.accounts.filter { $0.provider == account?.provider && $0.label == account?.label }.count > 1
             let name = account.map { $0.label + (sameLabel ? " · \(id.suffix(4))" : "") } ?? "已移除账号 · \(id.suffix(4))"
-            return Source(id: id, label: name, provider: provider?.label ?? "云盘", plans: ready, scans: active)
+            return Source(id: id, label: name, provider: provider, plans: ready, scans: active)
         }
         // Stable provider order; accounts of that provider retain device-list order.
-        return ProviderKind.allCases.map(\.label).flatMap { label in rows.filter { $0.provider == label } }
-            + rows.filter { $0.provider == "云盘" }
+        return ProviderKind.allCases.flatMap { kind in rows.filter { $0.provider == kind } }
+            + rows.filter { $0.provider == nil }
+    }
+
+    private func selectFilter(_ filter: PreviewAccountFilter) {
+        $accountFilter.withSelectionFeedback(AppHaptics.selectionChanged).wrappedValue = filter
+    }
+
+    private func filterOption(_ filter: PreviewAccountFilter, title: String) -> some View {
+        Button { selectFilter(filter) } label: {
+            if filter == accountFilter { Label(title, systemImage: "checkmark") }
+            else { Text(title) }
+        }
+        .accessibilityAddTraits(filter == accountFilter ? .isSelected : [])
     }
 
     private func sourceFilter(_ sources: [Source]) -> some View {
-        AppActionMenu {
-            Button("全部账号") { accountFilter = nil }
-            ForEach(sources) { source in
-                Button("\(source.provider) · \(source.label)") { accountFilter = source.id }
-            }
-        } label: {
-            Label(sources.first(where: { $0.id == accountFilter })?.label ?? "全部账号",
-                  systemImage: "line.3.horizontal.decrease")
-                .font(.subheadline.weight(.semibold))
-                .frame(minHeight: 44)
+        let kind: ProviderKind?
+        let title: String
+        let value: String
+        switch accountFilter {
+        case .all:
+            (kind, title, value) = (nil, "全部账号", "全部账号")
+        case .provider(let provider):
+            (kind, title, value) = (provider, provider.label, provider.label)
+        case .account(let id):
+            let source = sources.first { $0.id == id }
+            (kind, title, value) = (source?.provider, source?.label ?? "全部账号", source?.name ?? "全部账号")
         }
+        return AppActionMenu {
+            filterOption(.all, title: "全部账号")
+            ForEach(ProviderKind.allCases) { provider in
+                if sources.filter({ $0.provider == provider }).count > 1 || accountFilter == .provider(provider) {
+                    filterOption(.provider(provider), title: "\(provider.label) · 全部账号")
+                }
+            }
+            ForEach(sources) { source in filterOption(.account(source.id), title: source.name) }
+        } label: {
+            HStack(spacing: 6) {
+                if let kind {
+                    ProviderBadgeIcon(kind: kind, size: 22)
+                } else {
+                    Image(systemName: "line.3.horizontal.decrease")
+                }
+                Text(title).lineLimit(1).truncationMode(.middle).minimumScaleFactor(0.8)
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(kind.map(MMTheme.providerColor) ?? MMTheme.accent)
+            .frame(minWidth: 44, maxWidth: 120, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .disabled(sources.isEmpty)
+        .accessibilityLabel("筛选云盘和账号")
+        .accessibilityValue(value)
         .accessibilityIdentifier("previewAccountFilter")
     }
 
     @ViewBuilder
     private func sourceSection(_ source: Source) -> some View {
-        let represented = PreviewWorkspaceScope.representedSources(in: source.plans)
-        Section {
-            ForEach(source.plans) { plan in
-                previewPlanHeader(plan)
+        ForEach(Array(source.plans.enumerated()), id: \.element.id) { index, plan in
+            Section {
                 planRows(plan)
+            } header: {
+                let suffix = source.plans.count > 1 ? " · 第 \(index + 1) 组" : ""
+                previewPlanHeader(plan, name: source.name + suffix)
             }
+        }
+        if !source.scans.isEmpty {
+            let represented = PreviewWorkspaceScope.representedSources(in: source.plans)
             ForEach(source.scans) { session in
                 VStack(alignment: .leading, spacing: 3) {
-                    Label(session.isCancelling ? "正在取消扫描…" : "正在扫描 · \(session.source)", systemImage: "viewfinder")
-                        .font(.subheadline.weight(.semibold))
-                    Text(session.progressText).font(.caption).foregroundStyle(.secondary)
+                    Label(source.name, systemImage: "viewfinder").font(.headline)
+                    Text(session.isCancelling ? "正在取消扫描…" : session.isPaused ? "扫描已暂停" : "正在扫描 · \(session.progressText)")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 .padding(.vertical, 4)
                 .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isHeader)
                 if !session.isCancelling {
                     ForEach(session.works) { work in
                         if !represented.contains(work.id), work.fileId.map({ !represented.contains(.file($0)) }) ?? true {
@@ -167,36 +230,63 @@ struct PreviewWorkspaceView: View {
                     }
                 }
             }
-        } header: {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("\(source.provider) · \(source.label)").font(.headline)
-                Text("\(source.plans.reduce(0) { $0 + $1.groups.count }) 部已核对").font(.caption).foregroundStyle(.secondary)
-            }
-            .padding(.top, 8)
-            .accessibilityAddTraits(.isHeader)
         }
     }
 
-    private func previewPlanHeader(_ plan: ScrapePlan) -> some View {
-        let roots = plan.roots.map(\.name).joined(separator: "、")
-        let source = roots.isEmpty ? "扫描来源" : roots
+    private func previewPlanHeader(_ plan: ScrapePlan, name: String) -> some View {
+        let summary = PreviewWorkspaceScope.summary(plan.groups)
         return HStack(spacing: 8) {
-            Text(source).font(.caption).foregroundStyle(.secondary)
-                .lineLimit(1).accessibilityAddTraits(.isHeader)
-            Spacer()
-            ConfirmedButton("移出这组预览", question: "移出这组预览？",
-                message: "「\(source)」的 \(plan.groups.count) 部待整理作品将从预览移出。不删除云盘文件或历史记录。") {
-                    do {
-                        try store.removePendingPreview(expected: plan)
-                        chosen = chosen.filter { $0.plan != plan.id }
-                        reviewedPlans.removeValue(forKey: plan.id)
-                    } catch { message = error.localizedDescription }
+            Button {
+                AppHaptics.navigationRowOpened()
+                open(.preview(plan.id))
+            } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        Text(name).font(.headline).lineLimit(2).truncationMode(.middle)
+                        Image(systemName: "chevron.forward").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    }
+                    Text(summary).font(.caption).foregroundStyle(.secondary)
                 }
-                .font(.caption)
-                .frame(minHeight: 44)
-                .disabled(scan.session(accountId: plan.accountId) != nil ||
-                    TaskQueue.shared.items.contains { $0.planId == plan.id })
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(name)
+            .accessibilityValue(summary)
+            .accessibilityHint("查看这组作品的完整识别结果")
+            .accessibilityAddTraits(.isHeader)
+
+            Button(role: .destructive) {
+                removal = (plan, name)
+            } label: {
+                Image(systemName: "minus.circle")
+                    .font(.title3)
+                    .foregroundStyle(.red)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("移出这组预览，\(name)")
+            .accessibilityHint("确认后仅移出这组预览，不删除云盘文件或历史记录")
+            .disabled(removalBlocked(plan))
         }
+        .padding(.top, 8)
+    }
+
+    private func removalBlocked(_ plan: ScrapePlan) -> Bool {
+        scan.session(accountId: plan.accountId) != nil || TaskQueue.shared.items.contains { $0.planId == plan.id }
+    }
+
+    private func remove(_ plan: ScrapePlan) {
+        guard !removalBlocked(plan) else {
+            message = "该账号正在扫描或这组作品已有排队操作，请稍后再试。"
+            return
+        }
+        do {
+            try store.removePendingPreview(expected: plan)
+            chosen = chosen.filter { $0.plan != plan.id }
+            reviewedPlans.removeValue(forKey: plan.id)
+        } catch { message = error.localizedDescription }
     }
 
     @ViewBuilder
@@ -277,8 +367,8 @@ struct PreviewWorkspaceView: View {
         AppHaptics.selectionChanged()
     }
 
-    private func submit(plans: [ScrapePlan]) {
-        guard accountFilter.map({ account in chosen.allSatisfy { $0.account == account } }) ?? true else { return }
+    private func submit(plans: [ScrapePlan], visibleIDs: Set<String>) {
+        guard accountFilter == .all || chosen.allSatisfy({ visibleIDs.contains($0.account) }) else { return }
         let requests = Dictionary(grouping: chosen, by: \.plan)
         var failures: [String] = []
         var accepted = false

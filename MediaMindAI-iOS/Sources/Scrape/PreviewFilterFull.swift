@@ -1,8 +1,29 @@
 import Foundation
 
+enum PreviewAccountFilter: Equatable {
+    case all
+    case provider(ProviderKind)
+    case account(String)
+
+    func includes(_ id: String, provider: ProviderKind?) -> Bool {
+        switch self {
+        case .all: return true
+        case .provider(let kind): return provider == kind
+        case .account(let selected): return id == selected
+        }
+    }
+}
+
 /// Stable input for the standalone workspace: keep the reviewed action selection,
 /// scope it to explicitly chosen works, and let the execution engine expand dependencies.
 enum PreviewWorkspaceScope {
+    // 与扫描完成提示使用相同口径。已命中但需要确认的作品仍显示「待确认」。
+    static func summary(_ groups: [PlanGroup]) -> String {
+        let unmatched = groups.reduce(0) { $0 + ($1.kind == "unmatched" ? 1 : 0) }
+        let matched = "已识别：\(groups.count - unmatched)"
+        return unmatched == 0 ? matched : matched + "  未识别：\(unmatched)"
+    }
+
     static func actions(in plan: ScrapePlan, workIds: Set<String>? = nil) -> [PlanAction] {
         let allowed = Set(plan.groups.filter {
             !$0.needsManualMatchReview && (workIds?.contains($0.id) ?? true)

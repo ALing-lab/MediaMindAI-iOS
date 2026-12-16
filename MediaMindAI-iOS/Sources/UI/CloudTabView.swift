@@ -10,25 +10,64 @@ final class BackgroundScanSession: Identifiable {
     let account: DriveAccount
     let binding: String
     let roots: [PlanRoot]
+    let source: String
     weak var window: NSObject?
-    var progressText = "正在连接网盘…"
-    fileprivate(set) var isCancelling = false
-    fileprivate(set) var works: [Scanner.RecognizedWork] = []
+    private(set) var progressText = "正在连接网盘…"
+    private(set) var progress: [ScanStageProgress.Stage: ScanStageProgress] = [:]
+    fileprivate let pauseGate = ScanPauseGate()
+    fileprivate enum State { case running, paused, cancelling, complete, dismissed }
+    fileprivate var state = State.running
+    var isPaused: Bool { state == .paused }
+    var isCancelling: Bool { state == .cancelling }
+    var isComplete: Bool { state == .complete }
+    var isDismissed: Bool { state == .dismissed }
+    private(set) var works: [Scanner.RecognizedWork] = []
     @ObservationIgnored private var seen = Set<Scanner.RecognizedWork.Source>()
 
     init(account: DriveAccount, binding: String, roots: [PlanRoot], window: NSObject?) {
         self.account = account
         self.binding = binding
         self.roots = roots
+        source = roots.map(\.name).joined(separator: "、")
         self.window = window
     }
 
+    fileprivate func finish(_ plan: ScrapePlan) {
+        progressText = PreviewWorkspaceScope.summary(plan.groups)
+        state = .complete
+    }
+
+    fileprivate func endSession() {
+        if !isComplete { state = .dismissed }
+        // 多账号页面可能仍在显示，及时释放临时作品和去重记录。
+        works.removeAll()
+        seen.removeAll()
+    }
+
     fileprivate func recognize(_ work: Scanner.RecognizedWork) {
-        guard !isCancelling, seen.insert(work.id).inserted else { return }
+        guard state == .running, seen.insert(work.id).inserted else { return }
         works.append(work)
     }
 
-    var source: String { roots.map(\.name).joined(separator: "、") }
+    fileprivate func update(_ value: ScanStageProgress) {
+        guard state == .running, !Task.isCancelled, progress[value.stage] != value else { return }
+        progress[value.stage] = value
+        let text: String
+        switch value.stage {
+        case .reading:
+            text = "正在查找视频和原盘…"
+        case .recognizing:
+            text = works.last.map { "已识别《\($0.title)》" } ?? "正在识别影视文件结构…"
+        case .checking:
+            switch value.completed {
+            case 0: text = "正在核对源文件…"
+            case 1: text = "正在核对匹配和原有选择…"
+            case 2: text = "正在核对归档规则和计划版本…"
+            default: text = value.isComplete ? "扫描完成" : "正在保存扫描计划…"
+            }
+        }
+        if progressText != text { progressText = text }
+    }
 }
 
 /// 返回目录或切换底栏只隐藏进度；取消以唯一运行 ID 为准。
@@ -58,20 +97,20 @@ public final class BackgroundScanManager {
         }
     }
 
-    struct Notice: Identifiable {
+    struct Failure: Identifiable {
         let id = UUID()
+        weak var window: NSObject?
         let text: String
-        let success: Bool
     }
 
+    // 各窗口只保留自己打开时的扫描。完成后可继续查看，不占用扫描队列。
     private struct Presentation {
         weak var window: NSObject?
-        let focused: UUID?
-        let followsScans: Bool
+        let sessions: [BackgroundScanSession]
     }
 
     private var presentations: [ObjectIdentifier: Presentation] = [:]
-    private var notices: [ObjectIdentifier: Notice] = [:]
+    private var failures: [Failure] = []
     private var policyRequests: [PolicyRequest] = []
     public var policyOptions: [ScanPolicyOption] { policyRequests.filter { $0.window != nil }.flatMap(\.options) }
     public var isScanning: Bool { !sessions.isEmpty }
@@ -90,7 +129,7 @@ public final class BackgroundScanManager {
         guard let window else { return }
         presentations = presentations.filter { $0.value.window != nil }
         presentations[ObjectIdentifier(window)] = Presentation(
-            window: window, focused: accountId.flatMap { session(accountId: $0)?.id }, followsScans: isScanning
+            window: window, sessions: accountId.map { id in sessions.filter { $0.account.id == id } } ?? sessions
         )
     }
 
@@ -98,9 +137,9 @@ public final class BackgroundScanManager {
         if let window { presentations.removeValue(forKey: ObjectIdentifier(window)) }
     }
 
-    func focusedSession(in window: NSObject?) -> UUID? {
-        guard let window else { return nil }
-        return presentations[ObjectIdentifier(window)]?.focused
+    func progressSessions(in window: NSObject?) -> [BackgroundScanSession] {
+        guard let window, let page = presentations[ObjectIdentifier(window)], page.window === window else { return [] }
+        return page.sessions
     }
 
     func policyRequest(in window: NSObject) -> PolicyRequest? {
@@ -119,22 +158,16 @@ public final class BackgroundScanManager {
             window: request.window, expectedBinding: request.binding, expectedPolicy: choice.snapshot)
     }
 
-    func notice(in window: NSObject) -> Notice? { notices[ObjectIdentifier(window)] }
+    func failure(in window: NSObject) -> Failure? { failures.first { $0.window === window } }
 
-    func dismissBanner(in window: NSObject) {
-        notices.removeValue(forKey: ObjectIdentifier(window))
+    func dismissFailure(_ failure: Failure) {
+        failures.removeAll { $0.id == failure.id || $0.window == nil }
     }
 
-    private func showNotice(_ text: String, success: Bool, window: NSObject?) {
+    private func reportFailure(_ text: String, window: NSObject?) {
         guard let window else { return }
-        let key = ObjectIdentifier(window)
-        let notice = Notice(text: text, success: success)
-        notices[key] = notice
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(success ? 4 : 8))
-            guard self?.notices[key]?.id == notice.id else { return }
-            self?.notices.removeValue(forKey: key)
-        }
+        failures.removeAll { $0.window == nil }
+        failures.append(Failure(window: window, text: text))
     }
 
     @discardableResult
@@ -145,20 +178,19 @@ public final class BackgroundScanManager {
             return false
         }
         guard sessions.count < Self.maxSessions else {
-            showNotice("最多同时扫描 \(Self.maxSessions) 个账号，请等待其中一项完成", success: false, window: window)
+            reportFailure("最多同时扫描 \(Self.maxSessions) 个账号，请等待其中一项完成", window: window)
             return false
         }
         guard let current = AccountStore.shared.get(id: account.id), current.provider == account.provider else {
-            showNotice("找不到此网盘账号，请重新打开目录", success: false, window: window)
+            reportFailure("找不到此网盘账号，请重新打开目录", window: window)
             return false
         }
         let binding = AccountStore.shared.approvalBinding(for: account.id)
         guard expectedBinding == nil || binding == expectedBinding else {
-            showNotice("网盘登录或连接地址已变化，请重新打开目录后再扫描", success: false, window: window)
+            reportFailure("网盘登录或连接地址已变化，请重新打开目录后再扫描", window: window)
             return false
         }
         policyRequests.removeAll { $0.account.id == current.id || $0.window == nil }
-        if let window { dismissBanner(in: window) }
         let session = BackgroundScanSession(account: current, binding: binding, roots: roots, window: window)
         sessions.append(session)
         showProgress(in: window, accountId: current.id)
@@ -167,9 +199,9 @@ public final class BackgroundScanManager {
             defer {
                 tasks[session.id] = nil
                 sessions.removeAll { $0.id == session.id }
-                presentations = presentations.filter { _, presentation in
-                    presentation.window != nil && presentation.focused != session.id
-                        && (isScanning || !presentation.followsScans)
+                session.endSession()
+                presentations = presentations.filter { _, page in
+                    page.window != nil && (page.sessions.isEmpty || page.sessions.contains { !$0.isDismissed })
                 }
             }
             do {
@@ -180,33 +212,37 @@ public final class BackgroundScanManager {
                     throw DriveError.invalidInput("网盘登录或连接地址已变化，请重新打开目录后再扫描")
                 }
                 let plan = try await ScanPlanUpdater.scan(roots: roots, drive: drive, policyChoice: policyChoice,
-                    onProgress: { [weak session] message, count in
-                        Task { @MainActor in
-                            guard let session, !session.isCancelling else { return }
-                            let text = "\(message)（已发现 \(count) 个视频）"
-                            if session.progressText != text { session.progressText = text }
-                        }
-                    }, expectedPolicy: expectedPolicy, onRecognition: { [weak session] work in session?.recognize(work) })
-                let unmatched = plan.groups.filter { $0.kind == "unmatched" }.count
-                let matched = plan.groups.count - unmatched
-                let report = unmatched > 0 ? "找到 \(matched) 部作品，\(unmatched) 组待确认" : "找到 \(matched) 部作品"
-                showNotice("\(session.account.label)：扫描完成，\(report)", success: true, window: session.window)
+                    expectedPolicy: expectedPolicy, pauseGate: session.pauseGate,
+                    onStageProgress: { [weak session] in session?.update($0) },
+                    onRecognition: { [weak session] work in session?.recognize(work) })
+                session.finish(plan)
             } catch let conflict as ScanPolicyConflict {
                 if !Task.isCancelled, session.window != nil {
                     policyRequests.append(PolicyRequest(session: session, options: conflict.options))
                 }
             } catch {
                 if !Task.isCancelled {
-                    showNotice("\(session.account.label)：\(error.localizedDescription)", success: false, window: session.window)
+                    reportFailure("\(session.account.label)：\(error.localizedDescription)", window: session.window)
                 }
             }
         }
         return true
     }
 
+    func togglePause(id: UUID) {
+        guard let session = sessions.first(where: { $0.id == id }), !session.isCancelling, !session.isComplete else { return }
+        if session.isPaused {
+            session.state = .running
+            session.pauseGate.resume()
+        } else {
+            session.pauseGate.pause()
+            session.state = .paused
+        }
+    }
+
     func cancel(id: UUID) {
         guard let session = sessions.first(where: { $0.id == id }), !session.isCancelling else { return }
-        session.isCancelling = true
+        session.state = .cancelling
         tasks[id]?.cancel()
     }
 }
@@ -2144,79 +2180,141 @@ private struct ArchiveFolderRoute {
     }
 }
 
-/// 文件来源和目录共用同一个子页。退出只关闭页面，不改变扫描任务。
-struct ScanProgressScreen: View {
-    @Environment(\.colorScheme) private var scheme
+private struct ScanProgressLine: View {
+    let title: String
+    let unit: String
+    let progress: ScanStageProgress?
+    let state: BackgroundScanSession.State
     @Environment(\.scenePhase) private var scenePhase
-    private let scan = BackgroundScanManager.shared
-    let window: NSObject?
-    // 固定进场时的版式，扫描结束退场时不闪现空状态。
-    @State private var tracking = BackgroundScanManager.shared.isScanning
+    @ReduceDecorativeMotion private var reduceMotion
 
-    private var visibleSessions: [BackgroundScanSession] {
-        guard let focused = scan.focusedSession(in: window) else { return scan.sessions }
-        return scan.sessions.filter { $0.id == focused }
+    private var status: String {
+        guard let progress else { return "等待中" }
+        if progress.isComplete {
+            return progress.completed == 0 ? "无待处理项" : "\(progress.completed) \(unit)"
+        }
+        guard let total = progress.total else {
+            if progress.stage == .reading { return "已读 \(progress.completed) \(unit)" }
+            return state == .paused ? "等待继续" : "正在检查"
+        }
+        return "\(progress.completed) / \(total) \(unit)"
+    }
+
+    private var fraction: CGFloat {
+        guard let progress, let total = progress.total else { return 0 }
+        return total > 0 ? min(1, CGFloat(progress.completed) / CGFloat(total)) : 1
     }
 
     var body: some View {
+        let complete = progress?.isComplete == true
+        let active = progress != nil && !complete && (state == .running || state == .paused)
+        let animate = scenePhase == .active && !reduceMotion && (state == .running || state == .complete)
+        let stage = complete ? "已完成" : (state == .paused ? "已暂停" : "进行中")
+        VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Text(title)
+                    .fontWeight(active ? .semibold : .regular)
+                    .foregroundStyle(progress == nil ? Color.secondary : Color.primary)
+                    .layoutPriority(1)
+                Spacer(minLength: 0)
+                if complete {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(MMTheme.accent)
+                } else if active {
+                    Image(systemName: state == .paused ? "pause.fill" : "arrow.triangle.2.circlepath")
+                        .foregroundStyle(state == .paused ? Color.gray : MMTheme.accent)
+                        .modifier(ActivityRotation(rotating: animate))
+                }
+                Text(status).foregroundStyle(.secondary).monospacedDigit().multilineTextAlignment(.trailing)
+            }
+            .font(.footnote)
+            GeometryReader { bar in
+                Capsule().fill(Color.primary.opacity(0.08))
+                    .overlay(alignment: .leading) {
+                        if active && progress?.total == nil {
+                            // 尚未遍历完目录树，虚线和活动图标不暗示百分比。
+                            Path { path in
+                                path.move(to: CGPoint(x: 0, y: bar.size.height / 2))
+                                path.addLine(to: CGPoint(x: bar.size.width, y: bar.size.height / 2))
+                            }
+                            .stroke(MMTheme.accent, style: StrokeStyle(lineWidth: 3, dash: [5, 5]))
+                        } else {
+                            Capsule().fill(MMTheme.accent)
+                                .frame(width: bar.size.width * fraction)
+                                .animation(animate ? .smooth(duration: 0.18) : nil, value: fraction)
+                        }
+                    }
+            }
+            .frame(height: 5)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(title))
+        .accessibilityValue(Text(complete || active ? "\(stage)，\(status)" : status))
+    }
+}
+
+/// 只让当前账号的进度变化刷新它自己的三行。
+private struct ScanSessionProgress: View {
+    let session: BackgroundScanSession
+
+    private var status: String {
+        if session.isCancelling { return "正在取消…" }
+        if session.isPaused { return "当前进度已保留" }
+        return session.progressText
+    }
+
+    var body: some View {
+        VStack(spacing: 16) {
+            ScanProgressLine(title: "读取目录", unit: "个", progress: session.progress[.reading], state: session.state)
+            ScanProgressLine(title: "识别片源", unit: "项", progress: session.progress[.recognizing], state: session.state)
+            ScanProgressLine(title: "核对计划", unit: "步", progress: session.progress[.checking], state: session.state)
+            Text(status).foregroundStyle(.secondary).lineLimit(2)
+        }
+        .font(.footnote)
+    }
+}
+
+/// 文件来源和目录共用同一个子页。退出只关闭页面，不改变扫描任务。
+struct ScanProgressScreen: View {
+    @Environment(\.colorScheme) private var scheme
+    private let scan = BackgroundScanManager.shared
+    private let window: NSObject?
+    private let sessions: [BackgroundScanSession]
+    let showPreview: () -> Void
+
+    init(window: NSObject?, showPreview: @escaping () -> Void) {
+        self.window = window
+        self.showPreview = showPreview
+        sessions = BackgroundScanManager.shared.progressSessions(in: window)
+    }
+
+    private var visibleSessions: [BackgroundScanSession] {
+        // 退场期间保留页面内容，避免闪现空状态。
+        let remaining = sessions.filter { !$0.isDismissed }
+        return remaining.isEmpty ? sessions : remaining
+    }
+
+    var body: some View {
+        let visible = visibleSessions
+        let backLabel = visible.contains { $0.state == .running } ? "返回并继续后台扫描" : "返回"
         NavigationStack {
             GeometryReader { bounds in
-                let diameter = min(220, bounds.size.width * 0.5, bounds.size.height * 0.38)
+                let diameter = max(44, min(220, bounds.size.width * 0.5, bounds.size.height * 0.38))
                 ScrollView {
                     VStack(spacing: 0) {
-                        ZStack {
-                            Circle().stroke(MMTheme.accent.opacity(0.16), lineWidth: 4)
-                            if tracking {
-                                Circle().trim(from: 0, to: 0.25)
-                                    .stroke(MMTheme.accent, lineWidth: 4)
-                                    .rotationEffect(.degrees(-135))
-                                    .modifier(ActivityRotation(rotating: visibleSessions.contains(where: { !$0.isCancelling }) && scenePhase != .background))
-                            }
-                            folderTree
-                                .frame(width: diameter * 0.25, height: diameter * 0.25)
-                        }
-                        .frame(width: diameter, height: diameter)
-                        .accessibilityHidden(true)
-
-                        Text(tracking ? "扫描目录" : "暂无扫描任务")
-                            .font(.title2.bold())
-                            .accessibilityAddTraits(.isHeader)
-                            .padding(.top, 36)
-                        Text(tracking ? "正在识别影视文件结构" : "进入云盘目录，轻点「扫描当前目录」，或勾选文件夹后轻点「扫描已选」。")
-                            .font(.body)
-                            .foregroundStyle(.secondary)
-                            .padding(.top, 14)
-
-                        if tracking {
-                            // 总量未知，三条线仅作示意，不把已发现的视频数换算成百分比。
-                            VStack(spacing: 12) {
-                                ForEach([CGFloat(0.70), 0.52, 0.34], id: \.self) { fraction in
-                                    GeometryReader { bar in
-                                        Capsule().fill(Color.primary.opacity(0.06))
-                                            .overlay(alignment: .leading) {
-                                                Capsule().fill(MMTheme.accent.opacity(0.64))
-                                                    .frame(width: bar.size.width * fraction)
-                                            }
-                                    }
-                                    .frame(height: 11)
-                                }
-                            }
-                            .accessibilityHidden(true)
-                            .padding(.top, 32)
-                            ForEach(visibleSessions) { session in
-                                VStack(spacing: 6) {
-                                    Text(session.account.label).font(.subheadline.weight(.semibold))
-                                    Text(session.source).lineLimit(2)
-                                    Text(session.isCancelling ? "正在取消…" : session.progressText)
-                                        .monospacedDigit()
-                                    if visibleSessions.count > 1 {
-                                        Button("取消此扫描", role: .destructive) { scan.cancel(id: session.id) }
-                                            .disabled(session.isCancelling)
-                                    }
-                                }
-                                .font(.footnote)
+                        if visible.isEmpty {
+                            ScanProgressCircle(diameter: diameter, state: nil)
+                            Text("暂无扫描任务")
+                                .font(.title2.bold())
+                                .accessibilityAddTraits(.isHeader)
+                                .padding(.top, 36)
+                            Text("进入云盘目录，轻点「扫描当前目录」，或勾选文件夹后轻点「扫描已选」。")
+                                .font(.body)
                                 .foregroundStyle(.secondary)
-                                .padding(.top, 22)
+                                .padding(.top, 14)
+                        } else {
+                            ForEach(visible) { session in
+                                if session.id != visible.first?.id { Divider().padding(.vertical, 20) }
+                                progress(for: session, diameter: diameter, multiple: visible.count > 1)
                             }
                         }
                     }
@@ -2228,6 +2326,23 @@ struct ScanProgressScreen: View {
                 }
                 .scrollBounceBehavior(.basedOnSize)
             }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if !visible.isEmpty {
+                    Button(action: showPreview) {
+                        Text("查看预览")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: 420, minHeight: 44)
+                            .foregroundStyle(Color.black)
+                            .background(MMTheme.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("scanShowPreview")
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity)
+                    .background(.bar)
+                }
+            }
             .background((scheme == .dark ? Color(red: 0.065, green: 0.05, blue: 0.04)
                                          : Color(uiColor: .systemBackground)).ignoresSafeArea())
             .navigationBarTitleDisplayMode(.inline)
@@ -2236,18 +2351,105 @@ struct ScanProgressScreen: View {
                     Button { scan.hideProgress(in: window) } label: {
                         Image(systemName: "chevron.backward").fontWeight(.semibold)
                     }
-                    .accessibilityLabel(tracking ? "返回并继续后台扫描" : "返回云盘主页")
+                    .accessibilityLabel(visible.isEmpty ? "返回云盘主页" : backLabel)
                 }
-                if tracking, visibleSessions.count == 1, let session = visibleSessions.first {
+                if visible.count == 1, let session = visible.first, !session.isComplete {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("取消扫描", role: .destructive) { scan.cancel(id: session.id) }
-                            .disabled(session.isCancelling)
+                            .disabled(session.isCancelling || session.isDismissed)
                     }
                 }
             }
             .accessibilityAction(.escape) { scan.hideProgress(in: window) }
         }
         .tint(Color(uiColor: .label))
+    }
+
+    // 总览中每个圆圈只控制旁边的账号，某项完成后不把操作转给另一项。
+    private func progress(for session: BackgroundScanSession, diameter: CGFloat, multiple: Bool) -> some View {
+        let account = session.account
+        let duplicate = sessions.contains { $0.id != session.id && $0.account.label == account.label }
+        let name = duplicate ? "\(account.label) · \(account.id.suffix(4))" : account.label
+        let title = session.isComplete ? "扫描完成" : (session.isPaused ? "扫描已暂停" : "扫描目录")
+        let action = session.isComplete ? "查看预览" : (session.isPaused ? "继续扫描" : "暂停扫描")
+        let disabled = session.isCancelling || session.isDismissed
+        let layout = multiple ? AnyLayout(HStackLayout(spacing: 18)) : AnyLayout(VStackLayout(spacing: 24))
+        return VStack(spacing: 18) {
+            layout {
+                Button {
+                    if session.isComplete { showPreview() }
+                    else { scan.togglePause(id: session.id) }
+                } label: {
+                    ScanProgressCircle(diameter: multiple ? 76 : diameter, state: session.state)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(disabled)
+                .accessibilityLabel(action)
+                .accessibilityValue("\(name)，\(title)")
+                .accessibilityHint(session.isComplete ? "打开预览页查看扫描结果" : "")
+                .accessibilityIdentifier("scanSessionControl")
+
+                VStack(alignment: multiple ? .leading : .center, spacing: 6) {
+                    Text(title)
+                        .font(multiple ? .headline : .title2.bold())
+                        .accessibilityAddTraits(.isHeader)
+                    Text("轻点圆圈\(action)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .opacity(disabled ? 0 : 1)
+                        .accessibilityHidden(true)
+                    Text(name).font(.subheadline.weight(.semibold))
+                    Text(session.source).font(.footnote).lineLimit(2).foregroundStyle(.secondary)
+                }
+                .multilineTextAlignment(multiple ? .leading : .center)
+                .frame(maxWidth: .infinity, alignment: multiple ? .leading : .center)
+            }
+            ScanSessionProgress(session: session)
+            if multiple && !session.isComplete {
+                Button(role: .destructive) { scan.cancel(id: session.id) } label: {
+                    Text("取消此扫描").frame(minHeight: 44).contentShape(Rectangle())
+                }
+                .disabled(disabled)
+                .accessibilityLabel("取消\(name)的扫描")
+            }
+        }
+    }
+}
+
+private struct ScanProgressCircle: View {
+    let diameter: CGFloat
+    let state: BackgroundScanSession.State?
+    @Environment(\.scenePhase) private var scenePhase
+    @ReduceDecorativeMotion private var reduceMotion
+
+    var body: some View {
+        let complete = state == .complete
+        let tone = state == .paused ? Color.gray : MMTheme.accent
+        let animate = scenePhase == .active && !reduceMotion
+        let swap: AnyTransition = animate ? .scale(scale: 0.88).combined(with: .opacity) : .identity
+        ZStack {
+            Circle().stroke(complete || state == .paused ? tone : tone.opacity(0.16), lineWidth: 4)
+            if state == .running {
+                Circle().trim(from: 0, to: 0.25)
+                    .stroke(tone, lineWidth: 4)
+                    .rotationEffect(.degrees(-135))
+                    .modifier(ActivityRotation(rotating: animate))
+            }
+            if complete {
+                Image(systemName: "checkmark")
+                    .font(.system(size: diameter * 0.34, weight: .bold, design: .rounded))
+                    .transition(swap)
+            } else {
+                folderTree
+                    .frame(width: diameter * 0.25, height: diameter * 0.25)
+                    .transition(swap)
+            }
+        }
+        .foregroundStyle(tone)
+        .frame(width: diameter, height: diameter)
+        .animation(animate ? .smooth(duration: 0.26) : nil, value: complete)
+        .accessibilityHidden(state == nil)
     }
 
     private var folderTree: some View {
@@ -2269,6 +2471,5 @@ struct ScanProgressScreen: View {
                 .font(.system(size: side * 0.42, weight: .bold))
             }
         }
-        .foregroundStyle(MMTheme.accent)
     }
 }

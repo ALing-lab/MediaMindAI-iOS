@@ -169,6 +169,7 @@ final class TabPageTransitionTests: XCTestCase {
         XCTAssertEqual(target(100, 166), 1)
     }
 
+    @MainActor
     func testEveryDriveKeepsRootAndFavoriteInOneNavigationPath() throws {
         for provider in ProviderKind.allCases {
             let account = DriveAccount(provider: provider, label: provider.label)
