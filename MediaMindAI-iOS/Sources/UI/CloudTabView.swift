@@ -425,7 +425,7 @@ private struct CloudHomeButton: UIViewRepresentable {
         var go: ((Int?) -> Void)?
         private var card: UIVisualEffectView?
         private lazy var list = UIView()
-        private var highlighted: Int?
+        private var highlightedParentIndex: Int?
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
@@ -438,7 +438,7 @@ private struct CloudHomeButton: UIViewRepresentable {
             self.card = nil
             list.removeFromSuperview()
             list.subviews.forEach { $0.removeFromSuperview() }
-            highlighted = nil
+            highlightedParentIndex = nil
         }
 
         // 系统菜单可能在松手后继续展示。这里由同一次长按负责展开、滑选和取消。
@@ -488,9 +488,9 @@ private struct CloudHomeButton: UIViewRepresentable {
                     let fraction = (point.y - card.frame.minY) / card.bounds.height
                     list.frame.origin.y = fraction * (card.bounds.height - list.bounds.height)
                 }
-                guard highlighted != target else { return }
-                if let highlighted { list.subviews[highlighted].backgroundColor = nil }
-                highlighted = target
+                guard highlightedParentIndex != target else { return }
+                if let highlightedParentIndex { list.subviews[highlightedParentIndex].backgroundColor = nil }
+                highlightedParentIndex = target
                 if let target {
                     list.subviews[target].backgroundColor = .tertiaryLabel
                     AppHaptics.selectionChanged()
