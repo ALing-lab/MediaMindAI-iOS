@@ -1315,7 +1315,7 @@ struct MaterialScrollMarker: UIViewRepresentable {
     func updateUIView(_ view: UIView, context: Context) {}
 }
 
-/// Interpolate a page fraction using the preview's actual laid-out width.
+/// Match the 12 pt gap between examples without shrinking either page at rest.
 private struct PreviewPageOffset: GeometryEffect {
     var distance: CGFloat
     var animatableData: CGFloat {
@@ -1324,7 +1324,7 @@ private struct PreviewPageOffset: GeometryEffect {
     }
 
     func effectValue(size: CGSize) -> ProjectionTransform {
-        ProjectionTransform(CGAffineTransform(translationX: distance * size.width, y: 0))
+        ProjectionTransform(CGAffineTransform(translationX: distance * (size.width + 12), y: 0))
     }
 }
 
