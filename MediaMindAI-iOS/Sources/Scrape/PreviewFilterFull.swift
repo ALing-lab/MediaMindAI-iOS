@@ -248,7 +248,7 @@ enum PreviewWorkspaceScope {
         let note: String
         let poster: String?
 
-        init(title: String, year: String, poster: String?, kind: String, grid: Bool,
+        init(title: String, year: String, poster: String?, kind: String,
              info: CardInfo?, metadata: CardMetadata?) {
             var name = title
             var detail = year
@@ -260,11 +260,12 @@ enum PreviewWorkspaceScope {
                     if let movie = metadata, !movie.name.isEmpty { name = movie.name }
                     detail = metadata?.year ?? ""
                 } else {
-                    detail = grid && count > 1 ? "系列 \(count) 部" : "系列"
+                    detail = count > 1 ? "系列 · \(count) 部" : "系列"
                 }
             } else if kind == "tv" {
-                if grid && count > 1 { detail = "\(count) 季" }
-                if case let .season(_, number) = info?.lookup {
+                if count > 1 {
+                    detail = "\(count) 季"
+                } else if case let .season(_, number) = info?.lookup {
                     let season = metadata?.name ?? (number > 1 ? "第\(number)季" : "")
                     if !season.isEmpty && !name.hasSuffix(season) {
                         name = season.hasPrefix(name) ? season : name + " " + season

@@ -339,10 +339,10 @@ private struct PreviewWorkCard: View {
     var body: some View {
         let lookup = info?.lookup
         let heading = PreviewWorkspaceScope.CardHeading(title: title, year: year, poster: poster, kind: kind,
-            grid: grid, info: info, metadata: loaded?.key == lookup ? loaded?.value : nil)
-        let count = info?.count ?? 0
+            info: info, metadata: loaded?.key == lookup ? loaded?.value : nil)
         let versions = info?.multipleVersions == true
         let files = info?.scannedFiles?.summary
+        let accessible = dynamicTypeSize.isAccessibilitySize
         Group {
             if grid {
                 VStack(alignment: .leading, spacing: 6) {
@@ -350,16 +350,20 @@ private struct PreviewWorkCard: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(heading.title)
                             .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
                             .truncationMode(.tail)
-                        HStack(spacing: 4) {
+                        let noteLayout = accessible
+                            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                            : AnyLayout(HStackLayout(spacing: 4))
+                        noteLayout {
                             Text(heading.note.isEmpty ? (kind == "unmatched" ? "待确认" : "—") : heading.note)
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
-                            Spacer(minLength: 0)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if !accessible { Spacer(minLength: 0) }
                             if versions { MultiVersionIcon().fixedSize() }
                         }
                     }
-                    .lineLimit(1)
                 }
             } else {
                 HStack(spacing: 12) {
@@ -367,7 +371,6 @@ private struct PreviewWorkCard: View {
                     // 常规字号四行约 84 pt，与封面等高。缺行时紧凑居中，大字或统计换行时自然增高。
                     VStack(alignment: .leading, spacing: !path.isEmpty && files != nil ? 7 : 4) {
                         // 辅助字号下，年份和多版本图标可能挤掉整个片名，改为纵排。
-                        let accessible = dynamicTypeSize.isAccessibilitySize
                         let headingLayout = accessible
                             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
                             : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 5))
@@ -380,7 +383,8 @@ private struct PreviewWorkCard: View {
                                 Text(heading.note)
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
-                                    .fixedSize()
+                                    .lineLimit(accessible ? nil : 1)
+                                    .fixedSize(horizontal: !accessible, vertical: true)
                             }
                             if versions {
                                 MultiVersionIcon(inList: true)
@@ -388,7 +392,6 @@ private struct PreviewWorkCard: View {
                                     .alignmentGuide(.firstTextBaseline) { $0.height * 0.82 }
                             }
                         }
-                        .padding(.trailing, count > 1 ? 30 : 0)
                         Group {
                             if !path.isEmpty {
                                 HStack(spacing: 4) {
@@ -411,16 +414,12 @@ private struct PreviewWorkCard: View {
                 .padding(.vertical, 6)
                 .padding(.horizontal, 12)
                 .background(Color(.secondarySystemGroupedBackground))
-                .overlay(alignment: .topTrailing) {
-                    if count > 1 { PreviewCountCorner(count: count) }
-                }
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
         }
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel([heading.title, heading.note,
-            !grid && count > 1 ? "\(count) " + (kind == "tv" ? "季" : "部") : "",
             versions ? "多版本" : "", path, files ?? "", status].filter { !$0.isEmpty }.joined(separator: "，"))
         .task(id: lookup) {
             guard let lookup, loaded?.key != lookup, let value = await lookup.load(), !Task.isCancelled else { return }
@@ -436,36 +435,6 @@ private struct PreviewWorkCard: View {
                               placeholderSystemName: kind == "tv" ? "tv" : "film", allowRetry: false)
             }
             .clipShape(RoundedRectangle(cornerRadius: grid ? 13 : 8, style: .continuous))
-    }
-}
-
-/// 与卡片共用外侧圆角，数字沿三角形内心居中。
-private struct PreviewCountCorner: View {
-    let count: Int
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        let side: CGFloat = count < 10 ? 42 : (count < 100 ? 48 : 54)
-        Path { path in
-            path.move(to: .zero)
-            path.addLine(to: CGPoint(x: side, y: 0))
-            path.addLine(to: CGPoint(x: side, y: side))
-            path.closeSubpath()
-        }
-        .fill(MMTheme.accent)
-        .brightness(scheme == .dark ? -0.04 : 0)
-        .overlay {
-            Text(String(count))
-                .font(.system(size: count < 10 ? 17 : 15, weight: .heavy, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(Color(white: 0.10))
-                .lineLimit(1)
-                .minimumScaleFactor(0.5)
-                .frame(width: side * 0.48)
-                .position(x: side * 0.69, y: side * 0.31)
-        }
-        .frame(width: side, height: side)
-        .allowsHitTesting(false)
     }
 }
 

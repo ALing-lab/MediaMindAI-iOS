@@ -3961,7 +3961,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertEqual(variants["g1"]?.multipleVersions, true)
     }
 
-    func testPreviewCollectionHidesFirstMovieYearInBothLayouts() async throws {
+    func testPreviewCollectionUsesSharedCountAndHidesFirstMovieYear() async throws {
         var plan = makeSamplePlan()
         plan.groups[0].kind = "collection"
         plan.actions = [previewVideo("长津湖.mp4"), previewVideo("水门桥.mp4", id: 43)]
@@ -3969,13 +3969,26 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let info = try XCTUnwrap(cards["g1"])
         XCTAssertNil(info.lookup)
         for title in ["长津湖（系列）", "长津湖 (系列)", "长津湖系列", "长津湖"] {
-            for grid in [false, true] {
-                let label = PreviewWorkspaceScope.CardHeading(title: title, year: "2021", poster: nil,
-                    kind: "collection", grid: grid, info: info, metadata: nil)
-                XCTAssertEqual(label.title, "长津湖")
-                XCTAssertEqual(label.note, grid ? "系列 2 部" : "系列")
-            }
+            let label = PreviewWorkspaceScope.CardHeading(title: title, year: "2021", poster: nil,
+                kind: "collection", info: info, metadata: nil)
+            XCTAssertEqual(label.title, "长津湖")
+            XCTAssertEqual(label.note, "系列 · 2 部")
         }
+    }
+
+    func testPreviewCardHeadingDoesNotInventSingleOrUnresolvedCounts() {
+        func note(kind: String, count: Int?) -> String {
+            let info = count.map { PreviewWorkspaceScope.CardInfo(status: "已识别", count: $0, multipleVersions: true) }
+            return PreviewWorkspaceScope.CardHeading(title: "作品", year: "2026", poster: nil,
+                kind: kind, info: info, metadata: nil).note
+        }
+        XCTAssertEqual(note(kind: "movie", count: 0), "2026")
+        XCTAssertEqual(note(kind: "collection", count: nil), "系列")
+        XCTAssertEqual(note(kind: "collection", count: 0), "系列")
+        XCTAssertEqual(note(kind: "collection", count: 1), "")
+        XCTAssertEqual(note(kind: "tv", count: 0), "2026")
+        XCTAssertEqual(note(kind: "tv", count: 1), "2026")
+        XCTAssertEqual(note(kind: "tv", count: 5), "5 季")
     }
 
     func testPreviewSingleMovieRestoresOnlyRemainingMember() async throws {
@@ -3991,7 +4004,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertTrue(info.multipleVersions)
         let metadata = PreviewWorkspaceScope.CardMetadata(name: "哈利波特与密室", year: "2002", poster: "/second.jpg")
         let label = PreviewWorkspaceScope.CardHeading(title: "哈利波特（系列）", year: "2001", poster: "/first.jpg",
-            kind: "collection", grid: true, info: info, metadata: metadata)
+            kind: "collection", info: info, metadata: metadata)
         XCTAssertEqual(label.title, metadata.name)
         XCTAssertEqual(label.note, "2002")
         XCTAssertEqual(label.poster, metadata.poster)
@@ -4010,12 +4023,12 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let metadata = try XCTUnwrap(PreviewWorkspaceScope.CardMetadata.season(3, from: payload))
         XCTAssertNil(PreviewWorkspaceScope.CardMetadata.season(2, from: payload))
         let label = PreviewWorkspaceScope.CardHeading(title: "喜欢你我也是", year: "2019", poster: "/show.jpg",
-            kind: "tv", grid: true, info: info, metadata: metadata)
+            kind: "tv", info: info, metadata: metadata)
         XCTAssertEqual(label.title, "喜欢你我也是 第3季")
         XCTAssertEqual(label.note, "2022")
         XCTAssertEqual(label.poster, "/s3.jpg")
         let fallback = PreviewWorkspaceScope.CardHeading(title: "喜欢你我也是", year: "2019", poster: "/show.jpg",
-            kind: "tv", grid: true, info: info, metadata: nil)
+            kind: "tv", info: info, metadata: nil)
         XCTAssertTrue(fallback.note.isEmpty)
         XCTAssertEqual(fallback.poster, "/show.jpg")
     }
@@ -4030,7 +4043,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertEqual(info.count, 2)
         XCTAssertNil(info.lookup)
         let label = PreviewWorkspaceScope.CardHeading(title: "节目", year: "2019", poster: "/show.jpg",
-            kind: "tv", grid: true, info: info, metadata: nil)
+            kind: "tv", info: info, metadata: nil)
         XCTAssertEqual(label.note, "2 季")
         XCTAssertEqual(label.title, "节目")
     }
@@ -4222,7 +4235,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let metadata = try XCTUnwrap(PreviewWorkspaceScope.CardMetadata.season(1, from: payload))
         XCTAssertTrue(metadata.name.isEmpty)
         let movie = PreviewWorkspaceScope.CardHeading(title: "哈利波特与魔法石", year: "2001", poster: nil,
-            kind: "movie", grid: true, info: nil, metadata: nil)
+            kind: "movie", info: nil, metadata: nil)
         XCTAssertEqual(movie.title, "哈利波特与魔法石")
         XCTAssertEqual(movie.note, "2001")
     }
