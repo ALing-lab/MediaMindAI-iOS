@@ -313,6 +313,7 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
     @Binding var selection: Value
     let values: [Value]
     var commitOnRelease = false
+    var preselectOnMount = false
     let title: (Value) -> String
 
     @MainActor
@@ -334,12 +335,25 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
+    private var modelIndex: Int { values.firstIndex(of: selection) ?? UISegmentedControl.noSegment }
+
     func makeUIView(context: Context) -> UISegmentedControl {
+        makeControl(context.coordinator)
+    }
+
+    func makeControl(_ coordinator: Coordinator) -> UISegmentedControl {
         let control = UISegmentedControl(items: values.map(title))
-        context.coordinator.pan = NativeSegmentPan(control: control, commitOnRelease: commitOnRelease) {
-            [weak coordinator = context.coordinator] index in coordinator?.selected(index)
+        coordinator.pan = NativeSegmentPan(control: control, commitOnRelease: commitOnRelease) {
+            [weak coordinator] index in coordinator?.selected(index)
         }
-        control.addAction(UIAction { [weak control, coordinator = context.coordinator] _ in
+        if preselectOnMount {
+            // 从静音轨道切回时，原生控件挂载前就对齐当前选择，不补播切换。
+            let index = modelIndex
+            UIView.performWithoutAnimation { control.selectedSegmentIndex = index }
+            coordinator.pan?.modelIndex = index
+            coordinator.lastModelIndex = index
+        }
+        control.addAction(UIAction { [weak control] _ in
             guard let control else { return }
             coordinator.pan?.selectionChanged(to: control.selectedSegmentIndex)
         }, for: .valueChanged)
@@ -361,7 +375,7 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
                 control.setTitle(text, forSegmentAt: index)
             }
         }
-        let index = values.firstIndex(of: selection) ?? UISegmentedControl.noSegment
+        let index = modelIndex
         // A page can redraw on every drag sample. Let UIKit track the pressed
         // thumb until the bound selection actually changes.
         if context.coordinator.pan?.active != true && (!control.isTracking || context.coordinator.lastModelIndex != index) {
@@ -386,22 +400,25 @@ struct SettingSegments<Value: Hashable>: View {
     let label: String
     @Binding var selection: Value
     let values: [Value]
+    let preselectOnMount: Bool
     let title: (Value) -> String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var motion = PageMotion()
     @State private var release = MediaPageMovement()
 
-    init(_ label: String, selection: Binding<Value>, values: [Value],
+    init(_ label: String, selection: Binding<Value>, values: [Value], preselectOnMount: Bool = false,
          title: @escaping (Value) -> String) {
         self.label = label
         _selection = selection
         self.values = values
+        self.preselectOnMount = preselectOnMount
         self.title = title
     }
 
     var body: some View {
         if AppSettings.shared.hapticsEnabled {
-            NativeSegments(label: label, selection: $selection, values: values, title: title)
+            NativeSegments(label: label, selection: $selection, values: values,
+                           preselectOnMount: preselectOnMount, title: title)
         } else {
             MotionSegments(pages: values, selection: $selection, motion: motion, title: title)
                 .accessibilityLabel(label)

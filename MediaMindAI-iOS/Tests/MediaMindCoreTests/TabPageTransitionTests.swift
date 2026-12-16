@@ -670,6 +670,36 @@ final class ResultHeaderLayoutTests: XCTestCase {
 }
 
 final class SwipeLandingTests: XCTestCase {
+    @MainActor
+    func testRestoredThemeSegmentsStartAtCurrentValueAndAcceptNextSelection() {
+        let modes = AppThemeMode.allCases
+        var theme = AppThemeMode.dark
+        var writes = 0
+        let binding = Binding(get: { theme }, set: { theme = $0; writes += 1 })
+        let ordinary = NativeSegments(label: "筛选", selection: binding, values: modes) { $0.label }
+        let original = ordinary.makeCoordinator()
+        let normal = ordinary.makeControl(original)
+        XCTAssertEqual(normal.selectedSegmentIndex, UISegmentedControl.noSegment)
+        NativeSegments<AppThemeMode>.dismantleUIView(normal, coordinator: original)
+
+        let picker = NativeSegments(label: "外观主题", selection: binding, values: modes,
+                                    preselectOnMount: true) { $0.label }
+        for (index, mode) in modes.enumerated() {
+            theme = mode // 静音时已选定，恢复原生控件不应再写入或从旧位置起步。
+            let coordinator = picker.makeCoordinator()
+            let control = picker.makeControl(coordinator)
+            XCTAssertEqual(control.selectedSegmentIndex, index)
+            XCTAssertEqual(coordinator.pan?.modelIndex, index)
+            XCTAssertEqual(writes, index)
+            let next = (index + 2) % modes.count
+            control.selectedSegmentIndex = next
+            control.sendActions(for: .valueChanged)
+            XCTAssertEqual(theme, modes[next])
+            XCTAssertEqual(writes, index + 1)
+            NativeSegments<AppThemeMode>.dismantleUIView(control, coordinator: coordinator)
+        }
+    }
+
     func testShortSegmentDragsInBothDirectionsAndReturn() {
         for cell: CGFloat in [94, 128, 178, 360] {
             XCTAssertEqual(SwipeLanding.segment(position: 0.27, origin: 0, count: 3, cell: cell), 1)
