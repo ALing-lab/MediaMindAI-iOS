@@ -3973,22 +3973,29 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
                 kind: "collection", info: info, metadata: nil)
             XCTAssertEqual(label.title, "长津湖")
             XCTAssertEqual(label.note, "系列 · 2 部")
+            XCTAssertEqual(label.notePrefix, "系列 · ")
+            XCTAssertEqual(label.quantity, "2 部")
         }
     }
 
     func testPreviewCardHeadingDoesNotInventSingleOrUnresolvedCounts() {
-        func note(kind: String, count: Int?) -> String {
+        let examples: [(String, Int?, String, String?)] = [
+            ("movie", 0, "2026", nil),
+            ("collection", nil, "系列", nil),
+            ("collection", 0, "系列", nil),
+            ("collection", 1, "", nil),
+            ("tv", 0, "2026", nil),
+            ("tv", 1, "2026", nil),
+            ("tv", 5, "", "5 季")
+        ]
+        for (kind, count, prefix, quantity) in examples {
             let info = count.map { PreviewWorkspaceScope.CardInfo(status: "已识别", count: $0, multipleVersions: true) }
-            return PreviewWorkspaceScope.CardHeading(title: "作品", year: "2026", poster: nil,
-                kind: kind, info: info, metadata: nil).note
+            let label = PreviewWorkspaceScope.CardHeading(title: "作品", year: "2026", poster: nil,
+                kind: kind, info: info, metadata: nil)
+            XCTAssertEqual(label.notePrefix, prefix)
+            XCTAssertEqual(label.quantity, quantity)
+            XCTAssertEqual(label.note, prefix + (quantity ?? ""))
         }
-        XCTAssertEqual(note(kind: "movie", count: 0), "2026")
-        XCTAssertEqual(note(kind: "collection", count: nil), "系列")
-        XCTAssertEqual(note(kind: "collection", count: 0), "系列")
-        XCTAssertEqual(note(kind: "collection", count: 1), "")
-        XCTAssertEqual(note(kind: "tv", count: 0), "2026")
-        XCTAssertEqual(note(kind: "tv", count: 1), "2026")
-        XCTAssertEqual(note(kind: "tv", count: 5), "5 季")
     }
 
     func testPreviewSingleMovieRestoresOnlyRemainingMember() async throws {

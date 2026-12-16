@@ -310,8 +310,8 @@ private struct MultiVersionIcon: View {
     @ScaledMetric private var size: CGFloat
 
     init(inList: Bool = false) {
-        // 图案占画布 78/96，列表用 21 pt 画布，让可见部分约为标题的 17 pt。
-        _size = ScaledMetric(wrappedValue: inList ? 21 : 17, relativeTo: inList ? .headline : .subheadline)
+        // 图案占画布 78/96，列表用 27.1 pt 画布匹配标题默认的 22 pt。
+        _size = ScaledMetric(wrappedValue: inList ? 27.1 : 17, relativeTo: inList ? .title2 : .subheadline)
     }
 
     var body: some View {
@@ -333,6 +333,7 @@ private struct PreviewWorkCard: View {
     let status: String
     var kind = ""
     var info: PreviewWorkspaceScope.CardInfo?
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var loaded: (key: PreviewWorkspaceScope.CardLookup, value: PreviewWorkspaceScope.CardMetadata)?
 
@@ -356,7 +357,7 @@ private struct PreviewWorkCard: View {
                             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
                             : AnyLayout(HStackLayout(spacing: 4))
                         noteLayout {
-                            Text(heading.note.isEmpty ? (kind == "unmatched" ? "待确认" : "—") : heading.note)
+                            headingNote(heading)
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -368,19 +369,18 @@ private struct PreviewWorkCard: View {
             } else {
                 HStack(spacing: 12) {
                     cover(heading.poster).frame(width: 56)
-                    // 常规字号四行约 84 pt，与封面等高。缺行时紧凑居中，大字或统计换行时自然增高。
-                    VStack(alignment: .leading, spacing: !path.isEmpty && files != nil ? 7 : 4) {
+                    VStack(alignment: .leading, spacing: 4) {
                         // 辅助字号下，年份和多版本图标可能挤掉整个片名，改为纵排。
                         let headingLayout = accessible
                             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
                             : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 5))
                         headingLayout {
                             Text(heading.title)
-                                .font(.headline)
+                                .font(.title2.weight(.semibold))
                                 .lineLimit(accessible ? nil : 1)
                                 .truncationMode(.tail)
                             if !heading.note.isEmpty {
-                                Text(heading.note)
+                                headingNote(heading)
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(accessible ? nil : 1)
@@ -406,7 +406,7 @@ private struct PreviewWorkCard: View {
                             }
                             Text(status)
                         }
-                        .font(.caption)
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -425,6 +425,19 @@ private struct PreviewWorkCard: View {
             guard let lookup, loaded?.key != lookup, let value = await lookup.load(), !Task.isCancelled else { return }
             loaded = (lookup, value)
         }
+    }
+
+    private func headingNote(_ heading: PreviewWorkspaceScope.CardHeading) -> Text {
+        guard let quantity = heading.quantity else {
+            return Text(heading.note.isEmpty ? (kind == "unmatched" ? "待确认" : "—") : heading.note)
+        }
+        var text = AttributedString(heading.notePrefix)
+        var highlight = AttributedString(quantity)
+        // 小字号用深一点的橙色，保留浅色背景下的字形对比。
+        highlight.swiftUI.foregroundColor = colorScheme == .dark
+            ? MMTheme.accent : Color(red: 0x9E / 255.0, green: 0x47 / 255.0, blue: 0)
+        text.append(highlight)
+        return Text(text)
     }
 
     private func cover(_ path: String?) -> some View {
