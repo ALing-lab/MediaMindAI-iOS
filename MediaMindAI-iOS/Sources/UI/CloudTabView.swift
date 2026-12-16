@@ -428,9 +428,133 @@ enum CloudBackMenu {
         let row = Int((point.y - frame.minY) / frame.height * CGFloat(count))
         return count - 1 - min(row, count - 1)
     }
+
+    // 卡片收起时允许导航立即开始。每次长按独立持有内容，旧动画不会清掉新高亮。
+    @MainActor
+    final class Panel {
+        let surface = UIVisualEffectView(effect: nil)
+        let list = UIView()
+        let highlight = UIView()
+        private let frame: CGRect
+        private let anchor: CGRect
+        private let count: Int
+        private let reduceMotion: Bool
+        private let reduceTransparency: Bool
+        private var selection: Int?
+        private static let options: UIView.AnimationOptions = [.allowUserInteraction, .beginFromCurrentState, .curveEaseOut]
+
+        init(parents: [String], frame: CGRect, anchor: CGRect, style: UIUserInterfaceStyle,
+             reduceMotion: Bool, reduceTransparency: Bool) {
+            self.frame = frame
+            self.anchor = anchor
+            self.count = parents.count
+            self.reduceMotion = reduceMotion
+            self.reduceTransparency = reduceTransparency
+            surface.overrideUserInterfaceStyle = style
+            surface.isUserInteractionEnabled = false
+            surface.accessibilityElementsHidden = true
+            surface.frame = reduceMotion ? frame : anchor
+            if #available(iOS 26.0, *) {
+                surface.cornerConfiguration = .uniformCorners(radius: .fixed(Double(CloudBackMenu.cornerRadius)))
+            } else {
+                surface.layer.cornerRadius = CloudBackMenu.cornerRadius
+                surface.layer.cornerCurve = .continuous
+            }
+            surface.clipsToBounds = true
+            list.frame = CGRect(x: 0, y: 0, width: frame.width, height: CGFloat(count) * 44)
+            list.alpha = 0
+            surface.contentView.addSubview(list)
+            highlight.backgroundColor = .systemFill
+            highlight.layer.cornerRadius = 10
+            highlight.layer.cornerCurve = .continuous
+            highlight.alpha = 0
+            list.addSubview(highlight)
+            for (index, name) in parents.enumerated() {
+                let label = UILabel(frame: rowFrame(index).insetBy(dx: 16, dy: 0))
+                label.text = name
+                label.font = .preferredFont(forTextStyle: .body)
+                label.adjustsFontSizeToFitWidth = true
+                label.minimumScaleFactor = 0.8
+                label.lineBreakMode = .byTruncatingMiddle
+                list.addSubview(label)
+            }
+        }
+
+        private func rowFrame(_ index: Int) -> CGRect {
+            CGRect(x: 0, y: CGFloat(count - index - 1) * 44, width: frame.width, height: 44)
+        }
+
+        private var material: UIVisualEffect? {
+            if reduceTransparency { return nil }
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *), !reduceMotion {
+                return UIGlassEffect(style: .regular)
+            }
+            #endif
+            return UIBlurEffect(style: .systemUltraThinMaterial)
+        }
+
+        func show(in window: UIWindow) {
+            window.addSubview(surface)
+            surface.layoutIfNeeded()
+            // 只淡入内容和系统效果，不对 UIVisualEffectView 整体调 alpha。
+            UIView.animate(withDuration: reduceMotion ? 0.14 : 0.28, delay: 0, options: Self.options) {
+                self.surface.frame = self.frame
+                self.surface.effect = self.material
+                if self.reduceTransparency { self.surface.backgroundColor = .secondarySystemBackground }
+                self.list.alpha = 1
+            }
+        }
+
+        func dismiss(animated: Bool) {
+            guard animated else { surface.removeFromSuperview(); return }
+            UIView.animate(withDuration: reduceMotion ? 0.12 : 0.22, delay: 0,
+                           options: [.allowUserInteraction, .beginFromCurrentState, .curveEaseInOut]) {
+                if !self.reduceMotion { self.surface.frame = self.anchor }
+                self.list.alpha = 0
+                self.surface.effect = nil
+                if self.reduceTransparency { self.surface.backgroundColor = .clear }
+            } completion: { [surface] _ in
+                surface.removeFromSuperview()
+            }
+        }
+
+        // 动画中的表层位置不参与命中。松手时重新按最终菜单范围计算，不能使用滞后的高亮。
+        func target(at point: CGPoint) -> Int? {
+            CloudBackMenu.target(at: point, in: frame, count: count)
+        }
+
+        func track(_ point: CGPoint) {
+            let next = target(at: point)
+            if next != nil, list.bounds.height > frame.height {
+                let fraction = (point.y - frame.minY) / frame.height
+                list.frame.origin.y = fraction * (frame.height - list.bounds.height)
+            }
+            guard selection != next else { return }
+            let previous = selection
+            selection = next
+            if let next {
+                let destination = rowFrame(next).insetBy(dx: 5, dy: 3)
+                if previous == nil || reduceMotion {
+                    highlight.frame = destination
+                    if reduceMotion { highlight.alpha = 0 }
+                }
+                UIView.animate(withDuration: reduceMotion ? 0.08 : 0.15, delay: 0, options: Self.options) {
+                    self.highlight.frame = destination
+                    self.highlight.alpha = 1
+                }
+                AppHaptics.selectionChanged()
+            } else {
+                UIView.animate(withDuration: 0.10, delay: 0, options: Self.options) {
+                    self.highlight.alpha = 0
+                }
+            }
+        }
+    }
 }
 
 private struct CloudHomeButton: UIViewRepresentable {
+    @ReduceDecorativeMotion private var reduceMotion
     let parents: [String]
     let go: (Int?) -> Void
 
@@ -449,6 +573,12 @@ private struct CloudHomeButton: UIViewRepresentable {
     func updateUIView(_ button: BackButton, context: Context) {
         button.isEnabled = context.environment.isEnabled
         button.go = go
+        let reduceTransparency = context.environment.accessibilityReduceTransparency
+        if !button.isEnabled || button.reduceMotion != reduceMotion || button.reduceTransparency != reduceTransparency {
+            button.dismiss()
+        }
+        button.reduceMotion = reduceMotion
+        button.reduceTransparency = reduceTransparency
         guard button.parents != parents else { return }
         button.dismiss()
         button.parents = parents
@@ -464,27 +594,18 @@ private struct CloudHomeButton: UIViewRepresentable {
     final class BackButton: UIButton {
         var parents: [String] = []
         var go: ((Int?) -> Void)?
-        private var card: UIVisualEffectView?
-        private lazy var list = UIView()
-        private lazy var rowHighlight = UIView()
-        private var highlightedParentIndex: Int?
-
-        private func rowFrame(for index: Int) -> CGRect {
-            CGRect(x: 0, y: CGFloat(parents.count - index - 1) * 44, width: list.bounds.width, height: 44)
-        }
+        var reduceMotion = false
+        var reduceTransparency = false
+        private var card: CloudBackMenu.Panel?
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
             if window == nil { dismiss() }
         }
 
-        func dismiss() {
-            guard let card else { return }
-            card.removeFromSuperview()
-            self.card = nil
-            list.removeFromSuperview()
-            list.subviews.forEach { $0.removeFromSuperview() }
-            highlightedParentIndex = nil
+        func dismiss(animated: Bool = false) {
+            card?.dismiss(animated: animated)
+            card = nil
         }
 
         // 系统菜单可能在松手后继续展示。这里由同一次长按负责展开、滑选和取消。
@@ -500,58 +621,22 @@ private struct CloudHomeButton: UIViewRepresentable {
                 let y = anchor.maxY + 6
                 let height = min(44 * CGFloat(min(parents.count, 7)), safe.maxY - y)
                 guard width > 0, height > 0 else { return }
-                let panel = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterial))
-                panel.overrideUserInterfaceStyle = traitCollection.userInterfaceStyle
-                // 材质重绘时也保留随外观变化的半透明灰底。
-                panel.contentView.backgroundColor = UIColor.systemGray5.withAlphaComponent(0.75)
-                panel.frame = CGRect(x: min(max(safe.minX, anchor.minX), safe.maxX - width), y: y,
-                                     width: width, height: height)
-                panel.layer.cornerRadius = CloudBackMenu.cornerRadius
-                panel.clipsToBounds = true
-                panel.isUserInteractionEnabled = false
-                panel.accessibilityElementsHidden = true
-                list.frame = CGRect(x: 0, y: 0, width: width, height: CGFloat(parents.count) * 44)
-                panel.contentView.addSubview(list)
-                // 只移动独立高亮层，避免清空标签背景时遮黑下方的系统材质。
-                rowHighlight.backgroundColor = .systemFill
-                rowHighlight.isOpaque = false
-                rowHighlight.isUserInteractionEnabled = false
-                rowHighlight.isHidden = true
-                list.addSubview(rowHighlight)
-                for (index, name) in parents.enumerated() {
-                    let label = UILabel(frame: rowFrame(for: index))
-                    label.isOpaque = false
-                    label.text = "　" + name
-                    label.font = .preferredFont(forTextStyle: .body)
-                    label.adjustsFontSizeToFitWidth = true
-                    label.minimumScaleFactor = 0.8
-                    list.addSubview(label)
-                }
+                let frame = CGRect(x: min(max(safe.minX, anchor.minX), safe.maxX - width), y: y,
+                                   width: width, height: height)
+                let panel = CloudBackMenu.Panel(parents: parents, frame: frame, anchor: anchor,
+                                                style: traitCollection.userInterfaceStyle,
+                                                reduceMotion: reduceMotion, reduceTransparency: reduceTransparency)
                 card = panel
-                window.addSubview(panel)
+                panel.show(in: window)
                 AppHaptics.navigationRowOpened()
-            case .changed, .ended:
-                guard let card else { return }
-                let point = gesture.location(in: window)
-                let target = CloudBackMenu.target(at: point, in: card.frame, count: parents.count)
-                if gesture.state == .ended {
-                    dismiss()
-                    if let target { go?(target) }
-                    return
-                }
-                if target != nil, list.bounds.height > card.bounds.height {
-                    let fraction = (point.y - card.frame.minY) / card.bounds.height
-                    list.frame.origin.y = fraction * (card.bounds.height - list.bounds.height)
-                }
-                guard highlightedParentIndex != target else { return }
-                highlightedParentIndex = target
-                rowHighlight.isHidden = target == nil
-                if let target {
-                    rowHighlight.frame = rowFrame(for: target)
-                    AppHaptics.selectionChanged()
-                }
+            case .changed:
+                card?.track(gesture.location(in: window))
+            case .ended:
+                let target = card?.target(at: gesture.location(in: window))
+                dismiss(animated: true)
+                if let target { go?(target) }
             default:
-                dismiss()
+                dismiss(animated: true)
             }
         }
     }
@@ -589,6 +674,108 @@ private struct CloudAccountAction {
         self.symbol = symbol
         self.destructive = destructive
         self.perform = perform
+    }
+}
+
+private struct QuietAccountMenu: View {
+    let actions: [CloudAccountAction]
+    @State private var open = false
+    @State private var pending: CloudAccountAction?
+    @Namespace private var list
+    @State private var frames: [String: CGRect] = [:]
+    @State private var bounds: CGRect = .zero
+    @GestureState private var touch: CGPoint?
+
+    var body: some View {
+        Button { open = true } label: {
+            Image(systemName: "ellipsis")
+                .rotationEffect(.degrees(90))
+                .font(.body.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("更多账号操作")
+        .popover(isPresented: $open, attachmentAnchor: .point(.trailing)) {
+            let drag = DragGesture(minimumDistance: 0, coordinateSpace: .named(list))
+            ViewThatFits(in: .vertical) {
+                rows
+                    .fixedSize(horizontal: false, vertical: true)
+                    .highPriorityGesture(drag
+                        .updating($touch) { value, point, _ in point = value.location }
+                        .onEnded { finish(at: $0.location) })
+                ScrollView { rows }
+                    .scrollDisabled(touch != nil)
+                    .highPriorityGesture(LongPressGesture(minimumDuration: 0.3).sequenced(before: drag)
+                        .updating($touch) { phase, point, _ in
+                            if case .second(true, let value?) = phase { point = value.location }
+                        }
+                        .onEnded { phase in
+                            if case .second(true, let value?) = phase { finish(at: value.location) }
+                        })
+            }
+            .frame(idealWidth: 260)
+            .coordinateSpace(name: list)
+            .onGeometryChange(for: CGRect.self) { CGRect(origin: .zero, size: $0.size) } action: { bounds = $0 }
+            .presentationCompactAdaptation(.popover)
+            .onDisappear {
+                // 等卡片释放后再弹出重命名或删除确认框。
+                let action = pending
+                pending = nil
+                action?.perform()
+            }
+        }
+    }
+
+    private var rows: some View {
+        let highlighted = pending?.title ?? touch.flatMap { item(at: $0)?.title }
+        return VStack(alignment: .leading, spacing: 0) {
+            ForEach(actions, id: \.title) { item in
+                if item.destructive { Divider() }
+                Button(role: item.destructive ? .destructive : nil) { choose(item) } label: {
+                    Label(item.title, systemImage: item.symbol)
+                        .foregroundStyle(item.destructive ? Color.red : Color.primary)
+                        .padding(.horizontal, 12)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(CloudMenuRowStyle(highlighted: highlighted == item.title, tracking: touch != nil))
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(list)) } action: { frame in
+                    frames[item.title] = frame
+                }
+            }
+        }
+        .padding(8)
+    }
+
+    private func item(at point: CGPoint) -> CloudAccountAction? {
+        guard bounds.contains(point) else { return nil }
+        return actions.first { frames[$0.title]?.contains(point) == true }
+    }
+
+    private func finish(at point: CGPoint) {
+        if let action = item(at: point) { choose(action) }
+    }
+
+    private func choose(_ item: CloudAccountAction) {
+        guard open, pending == nil else { return }
+        pending = item
+        open = false
+    }
+}
+
+private struct CloudMenuRowStyle: ButtonStyle {
+    let highlighted: Bool
+    let tracking: Bool
+    var inset: CGFloat = 0
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.background {
+            RoundedRectangle(cornerRadius: 10)
+                .fill(highlighted || (!tracking && configuration.isPressed) ? Color.primary.opacity(0.12) : .clear)
+                .padding(.horizontal, inset)
+        }
     }
 }
 
@@ -877,26 +1064,11 @@ struct CloudTabView: View {
                 deleteTarget = (account, store.approvalBinding(for: account.id))
             }
         ]
-        if AppSettings.shared.hapticsEnabled {
+        if AppSettings.shared.reduceMotionEnabled {
+            QuietAccountMenu(actions: actions)
+        } else {
             CloudAccountMenuButton(actions: actions)
                 .frame(width: 44, height: 44)
-        } else {
-            AppActionMenu {
-                ForEach(actions, id: \.title) { item in
-                    if item.destructive { Divider() }
-                    Button(role: item.destructive ? .destructive : nil, action: item.perform) {
-                        Label(item.title, systemImage: item.symbol)
-                    }
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .rotationEffect(.degrees(90))
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("更多账号操作")
         }
     }
 
@@ -1586,7 +1758,28 @@ private struct CloudDirectoryBrowserView: View {
         .contentShape(Rectangle())
     }
 
+    @ViewBuilder
     private var archiveShortcut: some View {
+        let presented = Binding(get: { !archiveChoices.isEmpty }, set: { if !$0 { archiveChoices = [] } })
+        if settings.reduceMotionEnabled {
+            // 尖角指向归档行。已设置目录时，从右侧的更多按钮打开。
+            let anchor = archiveTarget == nil ? UnitPoint.bottom : UnitPoint.bottomTrailing
+            archiveShortcutRow.popover(isPresented: presented, attachmentAnchor: .point(anchor), arrowEdge: .top) {
+                archiveMenu(quiet: true)
+                    .frame(idealWidth: 260)
+                    .presentationCompactAdaptation(.popover)
+            }
+        } else {
+            archiveShortcutRow.popover(isPresented: presented) {
+                archiveMenu(quiet: false)
+                    .frame(idealWidth: 300)
+                    .modifier(ArchiveDestinationSurface())
+                    .presentationCompactAdaptation(.popover)
+            }
+        }
+    }
+
+    private var archiveShortcutRow: some View {
         HStack(spacing: 0) {
             if let target = archiveTarget {
                 Button {
@@ -1609,7 +1802,7 @@ private struct CloudDirectoryBrowserView: View {
                 .disabled(isOpeningArchive || target.isInDuplicateRetentionZone || target.folderId == currentFolder.id)
 
                 Divider().frame(height: 20)
-                AppActionMenu(animatesQuietSelectionDismissal: false) {
+                AppActionMenu(quietSelection: .afterInstantDismissal) {
                     Button("更换归档目录", systemImage: "folder.badge.plus") {
                         requestArchiveSetup()
                     }
@@ -1640,21 +1833,20 @@ private struct CloudDirectoryBrowserView: View {
                 .disabled(isOpeningArchive)
             }
         }
-        .popover(isPresented: Binding(get: { !archiveChoices.isEmpty }, set: { if !$0 { archiveChoices = [] } })) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("设置归档目录").font(.headline).padding(.horizontal)
-                Text("此后「\(account.label)」的新计划将归档到")
-                    .font(.subheadline).foregroundStyle(.secondary).padding(.horizontal)
-                ArchiveDestinationRows(choices: archiveChoices) { choice in
-                    if let choice { saveArchiveTarget(choice) }
-                    archiveChoices = []
-                }
+    }
+
+    private func archiveMenu(quiet: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("设置归档目录").font(.headline).padding(.horizontal)
+            Text("此后「\(account.label)」的新计划将归档到")
+                .font(.subheadline).foregroundStyle(.secondary).padding(.horizontal)
+            ArchiveDestinationRows(choices: archiveChoices, quiet: quiet) { choice in
+                if let choice { saveArchiveTarget(choice) }
+                archiveChoices = []
             }
-            .padding(.vertical)
-            .frame(idealWidth: 300)
-            .tint(MMTheme.accent)
-            .presentationCompactAdaptation(.popover)
         }
+        .padding(.vertical, quiet ? 8 : 16)
+        .tint(MMTheme.accent)
     }
 
     private func folderRow(_ entry: CloudEntry) -> some View {
@@ -1920,8 +2112,28 @@ private struct CloudDirectoryBrowserView: View {
     }
 }
 
+private struct ArchiveDestinationSurface: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *), !reduceTransparency {
+            // 只替换弹层底材，避免系统默认背景与玻璃叠加。
+            content
+                .glassEffect(.regular, in: ContainerRelativeShape())
+                .presentationBackground(.clear)
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
 private struct ArchiveDestinationRows: View {
     let choices: [ArchiveTargetDirectory]
+    let quiet: Bool
     let choose: (ArchiveTargetDirectory?) -> Void
 
     @ScaledMetric(relativeTo: .body) private var scaledRowHeight: CGFloat = 44
@@ -1930,8 +2142,9 @@ private struct ArchiveDestinationRows: View {
     @GestureState private var tracking = false
     @GestureState private var highlighted: Int?
 
-    init(choices: [ArchiveTargetDirectory], choose: @escaping (ArchiveTargetDirectory?) -> Void) {
+    init(choices: [ArchiveTargetDirectory], quiet: Bool, choose: @escaping (ArchiveTargetDirectory?) -> Void) {
         self.choices = choices
+        self.quiet = quiet
         self.choose = choose
     }
 
@@ -1988,6 +2201,9 @@ private struct ArchiveDestinationRows: View {
                 folders
             }
             button(index: choices.count, title: "取消", isCancel: true)
+                .overlay(alignment: .top) {
+                    if quiet { Divider().padding(.horizontal, 8).allowsHitTesting(false) }
+                }
         }
         .contentShape(Rectangle())
     }
@@ -1997,26 +2213,38 @@ private struct ArchiveDestinationRows: View {
             ForEach(Array(choices.enumerated()), id: \.element.folderId) { index, choice in
                 button(index: index, title: choice.displayPath.split(separator: "/").last.map(String.init) ?? choice.displayPath,
                        locked: choice.isInDuplicateRetentionZone)
-                    .overlay(alignment: .bottom) { Divider().padding(.horizontal).allowsHitTesting(false) }
+                    .overlay(alignment: .bottom) {
+                        if !quiet {
+                            Divider().padding(.horizontal).allowsHitTesting(false)
+                        }
+                    }
             }
         }
     }
 
     private func button(index: Int, title: String, isCancel: Bool = false, locked: Bool = false) -> some View {
         Button(role: isCancel ? .cancel : nil) { select(index) } label: {
-            Text(title)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .padding(.horizontal, 28)
-                .frame(maxWidth: .infinity)
-                .frame(height: rowHeight)
-                .overlay(alignment: .trailing) {
-                    if locked { Image(systemName: "lock").padding(.trailing, 12) }
+            Group {
+                if quiet {
+                    Label(title, systemImage: isCancel ? "xmark" : (locked ? "lock" : "folder"))
+                        .padding(.horizontal, 20)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Text(title)
+                        .padding(.horizontal, 28)
+                        .frame(maxWidth: .infinity)
+                        .overlay(alignment: .trailing) {
+                            if locked { Image(systemName: "lock").padding(.trailing, 12) }
+                        }
                 }
-                .foregroundStyle(isCancel ? Color.primary : MMTheme.accent)
-                .contentShape(Rectangle())
+            }
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(height: rowHeight)
+            .foregroundStyle(quiet || isCancel ? Color.primary : MMTheme.accent)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(ArchiveChoiceStyle(highlighted: highlighted == index, tracking: tracking))
+        .buttonStyle(CloudMenuRowStyle(highlighted: highlighted == index, tracking: tracking, inset: 8))
         .disabled(locked)
         .opacity(locked ? 0.4 : 1)
     }
@@ -2036,19 +2264,6 @@ private struct ArchiveDestinationRows: View {
             choose(nil)
         } else if choices.indices.contains(index), !choices[index].isInDuplicateRetentionZone {
             choose(choices[index])
-        }
-    }
-
-    private struct ArchiveChoiceStyle: ButtonStyle {
-        let highlighted: Bool
-        let tracking: Bool
-
-        func makeBody(configuration: Configuration) -> some View {
-            configuration.label.background {
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(highlighted || (!tracking && configuration.isPressed) ? Color.primary.opacity(0.12) : .clear)
-                    .padding(.horizontal, 8)
-            }
         }
     }
 }

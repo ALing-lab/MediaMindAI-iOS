@@ -6,6 +6,39 @@ import SwiftUI
 @testable import MediaMindAI
 
 final class TabPageTransitionTests: XCTestCase {
+    @MainActor
+    func testPreviewFilterCommitsBeforeQuietPopoverDisappears() {
+        var showing = true
+        var deferred: (() -> Void)?
+        let open = Binding(get: { showing }, set: { showing = $0 })
+        let pending = Binding(get: { deferred }, set: { deferred = $0 })
+        var selected = PreviewAccountFilter.all
+        for target in [PreviewAccountFilter.account("A"), .provider(.p123), .all, .account("B")] {
+            showing = true
+            QuietMenuSelection.immediate.choose({ selected = target }, open: open, pending: pending)
+            XCTAssertEqual(selected, target)
+            XCTAssertFalse(showing)
+            XCTAssertNil(deferred)
+            QuietMenuSelection.immediate.choose({ XCTFail("重复提交") }, open: open, pending: pending)
+        }
+    }
+
+    @MainActor
+    func testQuietMenusOpeningDialogsStillWaitForDismissal() {
+        for mode in [QuietMenuSelection.afterDismissal, .afterInstantDismissal] {
+            var showing = true
+            var deferred: (() -> Void)?
+            let open = Binding(get: { showing }, set: { showing = $0 })
+            let pending = Binding(get: { deferred }, set: { deferred = $0 })
+            var calls = 0
+            mode.choose({ calls += 1 }, open: open, pending: pending)
+            XCTAssertFalse(showing)
+            XCTAssertEqual(calls, 0)
+            deferred?()
+            XCTAssertEqual(calls, 1)
+        }
+    }
+
     func testBothSurfacesUseTheSameProgress() {
         for width: CGFloat in [320, 375, 390, 428, 744, 1024] {
             let size = CGSize(width: width, height: 926)
@@ -167,6 +200,79 @@ final class TabPageTransitionTests: XCTestCase {
             XCTAssertNil(target(CGFloat(x), CGFloat(y)))
         }
         XCTAssertEqual(target(100, 166), 1)
+    }
+
+    @MainActor
+    func testCloudBackPanelUsesSystemMaterialAndTracksReleaseIndependentlyOfHighlight() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let anchor = CGRect(x: 16, y: 58, width: 44, height: 44)
+        let frame = CGRect(x: 16, y: 108, width: 260, height: 88)
+        for reduced in [false, true] {
+            for opaque in [false, true] {
+                let menu = CloudBackMenu.Panel(parents: ["根目录", "上级"], frame: frame, anchor: anchor,
+                                               style: .dark, reduceMotion: reduced, reduceTransparency: opaque)
+                XCTAssertEqual(menu.surface.frame, reduced ? frame : anchor)
+                UIView.performWithoutAnimation { menu.show(in: window) }
+                XCTAssertEqual(menu.surface.frame, frame)
+                XCTAssertTrue(menu.surface.superview === window)
+                XCTAssertEqual(menu.surface.overrideUserInterfaceStyle, .dark)
+                XCTAssertFalse(menu.surface.isUserInteractionEnabled)
+                if opaque {
+                    XCTAssertNil(menu.surface.effect)
+                    XCTAssertNotNil(menu.surface.backgroundColor)
+                } else if #available(iOS 26.0, *), !reduced {
+                    XCTAssertTrue(menu.surface.effect is UIGlassEffect)
+                } else {
+                    XCTAssertTrue(menu.surface.effect is UIBlurEffect)
+                }
+
+                let first = CGPoint(x: 60, y: 130)
+                let last = CGPoint(x: 60, y: 174)
+                XCTAssertEqual(menu.highlight.alpha, 0)
+                menu.track(first)
+                XCTAssertEqual(menu.highlight.frame.midY, 22)
+                XCTAssertEqual(menu.target(at: last), 0)
+                menu.track(last)
+                XCTAssertEqual(menu.highlight.frame.midY, 66)
+                menu.track(.zero)
+                XCTAssertEqual(menu.highlight.alpha, 0)
+                XCTAssertNil(menu.target(at: anchor.origin))
+                menu.track(first)
+                XCTAssertEqual(menu.highlight.alpha, 1)
+                XCTAssertEqual(menu.target(at: first), 1)
+                menu.dismiss(animated: false)
+                XCTAssertNil(menu.surface.superview)
+            }
+        }
+    }
+
+    @MainActor
+    func testCloudBackPanelDeepScrollAndReopenDuringDismissal() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let frame = CGRect(x: 8, y: 100, width: 260, height: 308)
+        let anchor = CGRect(x: 8, y: 50, width: 44, height: 44)
+        let parents = (0..<32).map { "目录\($0)" }
+        func panel() -> CloudBackMenu.Panel {
+            CloudBackMenu.Panel(parents: parents, frame: frame, anchor: anchor,
+                                style: .light, reduceMotion: false, reduceTransparency: false)
+        }
+        let old = panel()
+        old.show(in: window)
+        let bottom = CGPoint(x: frame.midX, y: frame.maxY - 1)
+        old.track(bottom)
+        XCTAssertEqual(old.target(at: bottom), 0)
+        XCTAssertLessThan(old.list.frame.minY, 0)
+        old.dismiss(animated: true)
+        let next = panel()
+        next.show(in: window)
+        defer { next.dismiss(animated: false) }
+        try await Task.sleep(for: .milliseconds(450))
+        XCTAssertNil(old.surface.superview)
+        XCTAssertTrue(next.surface.superview === window)
+        XCTAssertEqual(next.list.frame.minY, 0)
+        XCTAssertEqual(next.highlight.alpha, 0)
     }
 
     @MainActor

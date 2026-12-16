@@ -1889,9 +1889,34 @@ struct ConfirmedButton: View {
     }
 }
 
+/// 筛选只更新当前页面。需要另开弹窗的操作仍在弹层退出后执行。
+enum QuietMenuSelection {
+    case immediate
+    case afterDismissal
+    case afterInstantDismissal
+
+    @MainActor
+    func choose(_ action: @escaping () -> Void, open isOpen: Binding<Bool>, pending: Binding<(() -> Void)?>) {
+        guard isOpen.wrappedValue, pending.wrappedValue == nil else { return }
+        switch self {
+        case .immediate:
+            withoutViewAnimation {
+                action()
+                isOpen.wrappedValue = false
+            }
+        case .afterDismissal:
+            pending.wrappedValue = action
+            isOpen.wrappedValue = false
+        case .afterInstantDismissal:
+            pending.wrappedValue = action
+            withoutViewAnimation { isOpen.wrappedValue = false }
+        }
+    }
+}
+
 /// Use the platform's slide-to-select menu when feedback is enabled.
 struct AppActionMenu<Actions: View, Title: View>: View {
-    var animatesQuietSelectionDismissal = true
+    var quietSelection: QuietMenuSelection = .afterDismissal
     @ViewBuilder let actions: () -> Actions
     @ViewBuilder let label: () -> Title
     @State private var open = false
@@ -1902,7 +1927,7 @@ struct AppActionMenu<Actions: View, Title: View>: View {
         } else {
             Button { open = true } label: { label() }
                 .buttonStyle(.plain)
-                .modifier(QuietMenuPresentation(open: $open, animatesSelectionDismissal: animatesQuietSelectionDismissal, actions: actions))
+                .modifier(QuietMenuPresentation(open: $open, selection: quietSelection, actions: actions))
         }
     }
 }
@@ -1910,7 +1935,7 @@ struct AppActionMenu<Actions: View, Title: View>: View {
 struct QuietMenuPresentation<Actions: View>: ViewModifier {
     @Binding var open: Bool
     var presentsBelow = false
-    var animatesSelectionDismissal = true
+    var selection: QuietMenuSelection = .afterDismissal
     @ViewBuilder let actions: () -> Actions
     @State private var pending: (() -> Void)?
 
@@ -1940,14 +1965,7 @@ struct QuietMenuPresentation<Actions: View>: ViewModifier {
         VStack(alignment: .leading, spacing: 0) { actions() }
             .padding(8)
             .buttonStyle(QuietMenuItemStyle { action in
-                guard pending == nil else { return }
-                pending = action
-                if animatesSelectionDismissal {
-                    open = false
-                } else {
-                    // Release the popover presenter before the selected action presents its dialog.
-                    withoutViewAnimation { open = false }
-                }
+                selection.choose(action, open: $open, pending: $pending)
             })
     }
 }

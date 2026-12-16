@@ -7,13 +7,10 @@ struct PreviewWorkspaceView: View {
     @State private var store = PlanAndTaskStore.shared
     @State private var accounts = AccountStore.shared
     @State private var scan = BackgroundScanManager.shared
-    @Binding var accountFilter: PreviewAccountFilter
-    @AppStorage("previewGridLayout") private var grid = false
-    @ReduceDecorativeMotion private var reduceMotion
-    @State private var removal: (plans: [ScrapePlan], name: String)?
-    @State private var message: String?
+    // 只传递绑定，在子视图读取选中值。切换账号无需重新投影、排序所有扫描计划。
+    let accountFilter: Binding<PreviewAccountFilter>
 
-    private struct Source: Identifiable {
+    fileprivate struct Source: Identifiable {
         let id: String
         let label: String
         let provider: ProviderKind?
@@ -25,6 +22,48 @@ struct PreviewWorkspaceView: View {
     var body: some View {
         let plans = store.pendingPlans.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
         let sources = makeSources(plans)
+        PreviewFilteredWorkspace(open: open, sources: sources, accountFilter: accountFilter)
+    }
+
+    private func makeSources(_ plans: [ScrapePlan]) -> [Source] {
+        let plansByAccount = Dictionary(grouping: plans) {
+            PreviewWorkspaceScope.accountKey(provider: $0.provider, accountID: $0.accountId)
+        }
+        let scansByAccount = Dictionary(grouping: scan.sessions) { PreviewWorkspaceScope.accountKey($0.account) }
+        let deviceOrder = accounts.accounts.map(PreviewWorkspaceScope.accountKey)
+        let keys = Set(plansByAccount.keys).union(scansByAccount.keys)
+        let ordered = deviceOrder.filter { keys.contains($0) } + keys.subtracting(deviceOrder).sorted()
+        let byTitle = Dictionary(grouping: accounts.accounts, by: PreviewWorkspaceScope.accountTitle)
+        let rows = ordered.map { key in
+            let ready = plansByAccount[key] ?? []
+            let session = scansByAccount[key]?.first
+            let account = accounts.accounts.first { PreviewWorkspaceScope.accountKey($0) == key } ?? session?.account
+            let provider = account?.provider ?? ProviderKind.ofOrNull(ready.first?.provider)
+            let label = account?.label ?? "已移除账号 · \((ready.first?.accountId ?? "").suffix(4))"
+            let title = account.map(PreviewWorkspaceScope.accountTitle) ?? "\(provider?.label ?? "云盘") · \(label)"
+            let suffix = (byTitle[title]?.count ?? 0) > 1 ? " · \((account?.id ?? key).suffix(4))" : ""
+            return Source(id: key, label: label + suffix, provider: provider, plans: ready, session: session,
+                          name: title + suffix)
+        }
+        // Stable provider order; accounts of that provider retain device-list order.
+        return ProviderKind.allCases.flatMap { kind in rows.filter { $0.provider == kind } }
+            + rows.filter { $0.provider == nil }
+    }
+}
+
+private struct PreviewFilteredWorkspace: View {
+    typealias Source = PreviewWorkspaceView.Source
+    let open: (MainRoute) -> Void
+    let sources: [Source]
+    @State private var store = PlanAndTaskStore.shared
+    @State private var scan = BackgroundScanManager.shared
+    @Binding var accountFilter: PreviewAccountFilter
+    @AppStorage("previewGridLayout") private var grid = false
+    @ReduceDecorativeMotion private var reduceMotion
+    @State private var removal: (plans: [ScrapePlan], name: String)?
+    @State private var message: String?
+
+    var body: some View {
         let visible = sources.filter { accountFilter.includes($0.id, provider: $0.provider) }
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
@@ -83,31 +122,6 @@ struct PreviewWorkspaceView: View {
         .accessibilityIdentifier("previewWorkspace")
     }
 
-    private func makeSources(_ plans: [ScrapePlan]) -> [Source] {
-        let plansByAccount = Dictionary(grouping: plans) {
-            PreviewWorkspaceScope.accountKey(provider: $0.provider, accountID: $0.accountId)
-        }
-        let scansByAccount = Dictionary(grouping: scan.sessions) { PreviewWorkspaceScope.accountKey($0.account) }
-        let deviceOrder = accounts.accounts.map(PreviewWorkspaceScope.accountKey)
-        let keys = Set(plansByAccount.keys).union(scansByAccount.keys)
-        let ordered = deviceOrder.filter { keys.contains($0) } + keys.subtracting(deviceOrder).sorted()
-        let byTitle = Dictionary(grouping: accounts.accounts, by: PreviewWorkspaceScope.accountTitle)
-        let rows = ordered.map { key in
-            let ready = plansByAccount[key] ?? []
-            let session = scansByAccount[key]?.first
-            let account = accounts.accounts.first { PreviewWorkspaceScope.accountKey($0) == key } ?? session?.account
-            let provider = account?.provider ?? ProviderKind.ofOrNull(ready.first?.provider)
-            let label = account?.label ?? "已移除账号 · \((ready.first?.accountId ?? "").suffix(4))"
-            let title = account.map(PreviewWorkspaceScope.accountTitle) ?? "\(provider?.label ?? "云盘") · \(label)"
-            let suffix = (byTitle[title]?.count ?? 0) > 1 ? " · \((account?.id ?? key).suffix(4))" : ""
-            return Source(id: key, label: label + suffix, provider: provider, plans: ready, session: session,
-                          name: title + suffix)
-        }
-        // Stable provider order; accounts of that provider retain device-list order.
-        return ProviderKind.allCases.flatMap { kind in rows.filter { $0.provider == kind } }
-            + rows.filter { $0.provider == nil }
-    }
-
     private func selectFilter(_ filter: PreviewAccountFilter) {
         $accountFilter.withSelectionFeedback(AppHaptics.selectionChanged).wrappedValue = filter
     }
@@ -133,7 +147,7 @@ struct PreviewWorkspaceView: View {
             let source = sources.first { $0.id == id }
             (kind, title, value) = (source?.provider, source?.label ?? "全部账号", source?.name ?? "全部账号")
         }
-        return AppActionMenu {
+        return AppActionMenu(quietSelection: .immediate) {
             filterOption(.all, title: "全部账号")
             ForEach(ProviderKind.allCases) { provider in
                 if sources.filter({ $0.provider == provider }).count > 1 || accountFilter == .provider(provider) {
@@ -143,11 +157,14 @@ struct PreviewWorkspaceView: View {
             ForEach(sources) { source in filterOption(.account(source.id), title: source.name) }
         } label: {
             HStack(spacing: 6) {
-                if let kind {
-                    ProviderBadgeIcon(kind: kind, size: 22)
-                } else {
-                    Image(systemName: "line.3.horizontal.decrease")
+                Group {
+                    if let kind {
+                        ProviderBadgeIcon(kind: kind, size: 22)
+                    } else {
+                        Image(systemName: "line.3.horizontal.decrease")
+                    }
                 }
+                .fixedSize()
                 Text(title).lineLimit(1).truncationMode(.middle).minimumScaleFactor(0.8)
             }
             .font(.subheadline.weight(.semibold))
@@ -155,6 +172,8 @@ struct PreviewWorkspaceView: View {
             .frame(minWidth: 44, maxWidth: 120, minHeight: 44)
             .contentShape(Rectangle())
         }
+        // 顶栏按图标与账号名的合计宽度布局，避免普通按钮被压成单图标宽度。
+        .fixedSize(horizontal: true, vertical: false)
         .disabled(sources.isEmpty)
         .accessibilityLabel("筛选云盘和账号")
         .accessibilityValue(value)
