@@ -306,16 +306,54 @@ private struct PreviewCards<Content: View>: View {
     }
 }
 
-private struct MultiVersionIcon: View {
-    @ScaledMetric(relativeTo: .subheadline) private var size: CGFloat = 17
+private struct WorkBadge: View {
+    enum Kind {
+        case quantity(Int, String)
+        case multipleVersions
+    }
+
+    let kind: Kind
+    @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
+
+    private var color: Color {
+        switch kind {
+        case .quantity: Color(red: 0xF5 / 255.0, green: 0x79 / 255.0, blue: 0x0C / 255.0)
+        case .multipleVersions: Color(red: 0x95 / 255.0, green: 0x55 / 255.0, blue: 0xB2 / 255.0)
+        }
+    }
 
     var body: some View {
-        Image("MultiVersion")
-            .renderingMode(.original)
-            .resizable()
-            .interpolation(.high)
-            .frame(width: size, height: size)
-            .accessibilityLabel("多版本")
+        Group {
+            switch kind {
+            case let .quantity(count, unit):
+                HStack(spacing: 2 * scale) {
+                    Text(String(count))
+                        .font(.system(size: 11.5 * scale, weight: .semibold, design: .rounded))
+                    Text(unit)
+                }
+            case .multipleVersions:
+                Text("多版本")
+            }
+        }
+        .font(.system(size: 10.5 * scale, weight: .medium))
+        .foregroundStyle(.white)
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
+        .frame(width: 39 * scale, height: 17 * scale)
+        .background(color, in: Capsule())
+        .fixedSize()
+    }
+}
+
+private struct WorkMetadataRow<Content: View>: View {
+    let spacing: CGFloat
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: spacing, content: content)
+            VStack(alignment: .leading, spacing: 4, content: content)
+        }
     }
 }
 
@@ -328,7 +366,6 @@ private struct PreviewWorkCard: View {
     let status: String
     var kind = ""
     var info: PreviewWorkspaceScope.CardInfo?
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .body) private var listScale: CGFloat = 1
     @State private var loaded: (key: PreviewWorkspaceScope.CardLookup, value: PreviewWorkspaceScope.CardMetadata)?
@@ -349,16 +386,18 @@ private struct PreviewWorkCard: View {
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
                             .truncationMode(.tail)
-                        let noteLayout = accessible
-                            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
-                            : AnyLayout(HStackLayout(spacing: 4))
-                        noteLayout {
-                            headingNote(heading)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            if !accessible { Spacer(minLength: 0) }
-                            if versions { MultiVersionIcon().fixedSize() }
+                        WorkMetadataRow(spacing: 4) {
+                            if !heading.detail.isEmpty || heading.amount == nil {
+                                Text(heading.detail.isEmpty ? (kind == "unmatched" ? "待确认" : "—") : heading.detail)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let amount = heading.amount {
+                                WorkBadge(kind: .quantity(amount.count, amount.unit))
+                            }
+                            if versions {
+                                WorkBadge(kind: .multipleVersions)
+                            }
                         }
                     }
                 }
@@ -425,42 +464,12 @@ private struct PreviewWorkCard: View {
                     .fixedSize(horizontal: !accessible, vertical: true)
             }
             if let amount = heading.amount {
-                listBadge(Color(red: 0xF5 / 255.0, green: 0x79 / 255.0, blue: 0x0C / 255.0)) {
-                    HStack(spacing: 2 * listScale) {
-                        Text(String(amount.count))
-                            .font(.system(size: 11.5 * listScale, weight: .semibold, design: .rounded))
-                        Text(amount.unit)
-                    }
-                }
+                WorkBadge(kind: .quantity(amount.count, amount.unit))
             }
             if versions {
-                listBadge(Color(red: 0x95 / 255.0, green: 0x55 / 255.0, blue: 0xB2 / 255.0)) { Text("多版本") }
+                WorkBadge(kind: .multipleVersions)
             }
         }
-    }
-
-    private func listBadge<Label: View>(_ color: Color, @ViewBuilder label: () -> Label) -> some View {
-        label()
-            .font(.system(size: 10.5 * listScale, weight: .medium))
-            .foregroundStyle(.white)
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
-            .frame(width: 39 * listScale, height: 17 * listScale)
-            .background(color, in: Capsule())
-            .fixedSize()
-    }
-
-    private func headingNote(_ heading: PreviewWorkspaceScope.CardHeading) -> Text {
-        guard let quantity = heading.quantity else {
-            return Text(heading.note.isEmpty ? (kind == "unmatched" ? "待确认" : "—") : heading.note)
-        }
-        var text = AttributedString(heading.notePrefix)
-        var highlight = AttributedString(quantity)
-        // 小字号用深一点的橙色，保留浅色背景下的字形对比。
-        highlight.swiftUI.foregroundColor = colorScheme == .dark
-            ? MMTheme.accent : Color(red: 0x9E / 255.0, green: 0x47 / 255.0, blue: 0)
-        text.append(highlight)
-        return Text(text)
     }
 
     private func cover(_ path: String?) -> some View {
@@ -2419,7 +2428,7 @@ private struct MediaGroupCardRow: View {
                                     .foregroundStyle(.secondary)
                             }
 
-                            HStack(spacing: 10) {
+                            WorkMetadataRow(spacing: 10) {
                                 HStack(spacing: 4) {
                                     Image(systemName: "film")
                                         .font(.caption2)
@@ -2444,7 +2453,7 @@ private struct MediaGroupCardRow: View {
                                 }
 
                                 if hasMultiVersion {
-                                    MultiVersionIcon()
+                                    WorkBadge(kind: .multipleVersions)
                                 }
                             }
 
