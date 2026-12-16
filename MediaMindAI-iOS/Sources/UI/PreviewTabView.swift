@@ -381,8 +381,7 @@ private struct PreviewWorkCard: View {
                             if let files {
                                 Text(files)
                                     .lineLimit(1)
-                                    .allowsTightening(true)
-                                    .minimumScaleFactor(0.5)
+                                    .truncationMode(.tail)
                                     .frame(height: 17 * listScale)
                             }
                             Text(status)
