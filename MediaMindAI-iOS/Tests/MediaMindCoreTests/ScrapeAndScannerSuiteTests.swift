@@ -4228,7 +4228,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
     }
 
     func testWorkspaceScanBudgetsAreIndependentAndReplansCannotResetABudget() async {
-        func consumeBudget() async -> [Bool] {
+        @Sendable func consumeBudget() async -> [Bool] {
             await HybridRecognitionOrchestrator.withScanBudget {
                 var config = AiRecognizerConfig()
                 config.maxCallsPerScan = 1

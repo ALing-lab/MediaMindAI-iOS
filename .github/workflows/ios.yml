@@ -5,27 +5,30 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: 'Runner image: xcode-27 (iOS 27 SDK) or macos-15 (fallback when the xcode-27 preview pool is busy)'
+        description: 'Runner image: xcode-27 (iOS 27 SDK) or macos-26 (fallback with iOS 26 SDK)'
         required: true
         default: 'xcode-27'
         type: choice
         options:
           - xcode-27
+          - macos-26
           - macos-15
           - macos-15-intel
 
 jobs:
   build:
     runs-on: ${{ inputs.runner || 'xcode-27' }}
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Core logic tests (SwiftPM, macOS)
         working-directory: MediaMindAI-iOS
-        run: swift test
+        run: swift test 2>&1 | tee "$RUNNER_TEMP/core.log"
 
       - name: Build unsigned app
-        if: ${{ !cancelled() }}
         working-directory: MediaMindAI-iOS
         run: |
           xcodebuild build \
@@ -34,18 +37,25 @@ jobs:
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$RUNNER_TEMP/release.log"
+
+      - name: Verify warning-free build
+        run: |
+          test -s "$RUNNER_TEMP/core.log"
+          test -s "$RUNNER_TEMP/release.log"
+          if grep -Ei '[w]arning:|##\[warning\]' "$RUNNER_TEMP/core.log" "$RUNNER_TEMP/release.log"; then
+            echo "::error::Resolve all build warnings before packaging the IPA."
+            exit 1
+          fi
 
       - name: Package unsigned IPA
-        if: ${{ !cancelled() }}
         working-directory: MediaMindAI-iOS
         run: |
           mkdir Payload
           cp -r build/Build/Products/Release-iphoneos/*.app Payload/
           zip -r MediaMindAI-unsigned.ipa Payload
 
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
+      - uses: actions/upload-artifact@v7
         with:
           name: unsigned-ipa
           path: MediaMindAI-iOS/MediaMindAI-unsigned.ipa

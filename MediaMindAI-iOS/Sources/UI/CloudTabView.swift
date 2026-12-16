@@ -200,7 +200,7 @@ public final class BackgroundScanManager {
         sessions.append(session)
         showProgress(in: window, accountId: current.id)
 
-        tasks[session.id] = Task {
+        tasks[session.id] = Task { [session] in
             defer {
                 tasks[session.id] = nil
                 sessions.removeAll { $0.id == session.id }
