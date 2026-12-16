@@ -4033,19 +4033,43 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertEqual(label.title, "节目")
     }
 
-    func testPreviewResultChoicesStayWithinAccountAndPreferLatestPlan() {
+    @MainActor
+    func testUnifiedResultsScopeSelectionSearchAndStaleBatchEdits() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PlanAndTaskStore(storageURL: dir)
         let first = makeSamplePlan()
         func copy(_ id: String, _ accountID: String, _ provider: String) -> ScrapePlan {
-            ScrapePlan(id: id, accountId: accountID, provider: provider,
-                createdAt: first.createdAt.addingTimeInterval(1), roots: first.roots,
+            ScrapePlan(id: id, accountId: accountID, provider: provider, createdAt: Date(), roots: first.roots,
                 groups: first.groups, actions: first.actions, flags: [])
         }
-        let second = copy("second", first.accountId, first.provider)
-        let unrelated = [copy("other", "other-account", first.provider), copy("different", first.accountId, "another-provider")]
-        XCTAssertTrue(PreviewWorkspaceScope.planChoices(for: first, in: [first] + unrelated).isEmpty)
-        let choices = PreviewWorkspaceScope.planChoices(for: second, in: [first, second] + unrelated)
-        XCTAssertEqual(choices.map(\.id), [second.id, first.id])
-        XCTAssertNotEqual(choices.first?.name, choices.last?.name)
+        var second = copy("second", first.accountId, first.provider)
+        second.groups[0].title = "唯一搜索结果"
+        second.groups[0].confirmRequired = true
+        let key = PreviewWorkspaceScope.accountKey(provider: first.provider, accountID: first.accountId)
+        for draft in [first, second, copy("other", "other", first.provider), copy("otherDrive", first.accountId, "another")] {
+            store.savePlan(draft)
+        }
+        let drafts = store.pendingDrafts(accountKey: key)
+        XCTAssertEqual(Set(drafts.map(\.id)), [first.id, second.id])
+        let page = PreviewWorkspaceScope.Results(drafts)
+        let rows = page.ready + page.manual
+        XCTAssertEqual(Set(rows.map(\.id)).count, drafts.flatMap(\.groups).count)
+        XCTAssertEqual(page.sections(manual: true, category: "电影", query: " 唯一搜索 ").flatMap(\.works).map(\.id.plan), [second.id])
+        XCTAssertTrue(page.sections(manual: false, category: nil, query: "唯一搜索").isEmpty)
+        let edits = drafts.map { draft -> (ScrapePlan, ScrapePlan) in
+            var revised = draft
+            revised.flags.append("批量修改")
+            return (draft, revised)
+        }
+        var changed = first
+        changed.flags.append("更新")
+        store.savePlan(changed)
+        XCTAssertThrowsError(try store.saveEdits(edits))
+        XCTAssertFalse(store.pendingDrafts(accountKey: key).contains { $0.flags.contains("批量修改") })
+        store.savePlan(first)
+        try store.saveEdits(edits)
+        XCTAssertEqual(PlanAndTaskStore(storageURL: dir).pendingDrafts(accountKey: key).filter { $0.flags.contains("批量修改") }.count, 2)
     }
 
     func testPreviewSingleTitleKeepsOfficialTitleAndNoExtraSeasonLabel() throws {

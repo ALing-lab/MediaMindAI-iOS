@@ -164,12 +164,12 @@ struct PreviewWorkspaceView: View {
         let works = PreviewWorkspaceScope.works(in: source.plans)
         let represented = source.session == nil ? [] : PreviewWorkspaceScope.representedSources(in: source.plans)
         return Section {
-            PreviewAccountCards(plans: source.plans, works: works, session: source.session,
+            PreviewAccountCards(accountKey: source.id, plans: source.plans, works: works, session: source.session,
                                 represented: represented, grid: grid, open: open)
         } header: {
             VStack(alignment: .leading, spacing: 0) {
-                if let latest = source.plans.last {
-                    accountHeader(source, latest: latest)
+                if !source.plans.isEmpty {
+                    accountHeader(source)
                     Text(PreviewWorkspaceScope.summary(works.map(\.group)))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -183,11 +183,11 @@ struct PreviewWorkspaceView: View {
         }
     }
 
-    private func accountHeader(_ source: Source, latest: ScrapePlan) -> some View {
+    private func accountHeader(_ source: Source) -> some View {
         HStack(spacing: 8) {
             Button {
                 AppHaptics.navigationRowOpened()
-                open(.preview(latest.id, choices: PreviewWorkspaceScope.planChoices(for: latest, in: source.plans)))
+                open(.preview(source.id))
             } label: {
                 HStack(spacing: 5) {
                     Text(source.name).font(.headline).lineLimit(1).truncationMode(.middle)
@@ -236,6 +236,7 @@ struct PreviewWorkspaceView: View {
 
 /// 各次扫描共用一个网格，跨计划连续排版。临时卡片仍不可操作。
 private struct PreviewAccountCards: View {
+    let accountKey: String
     let plans: [ScrapePlan]
     let works: [PreviewWorkspaceScope.Work]
     let session: BackgroundScanSession?
@@ -253,7 +254,7 @@ private struct PreviewAccountCards: View {
                 let info = details[work.id.plan]?[group.id]
                 Button {
                     AppHaptics.navigationRowOpened()
-                    open(.preview(work.id.plan, workID: group.id))
+                    open(.preview(accountKey, workID: work.id))
                 } label: {
                     PreviewWorkCard(grid: grid, title: group.title.isEmpty ? group.folderName : group.title,
                                     year: group.year, path: work.path, poster: group.posterPath,
@@ -459,30 +460,12 @@ private struct PreviewCountCorner: View {
 
 /// 识别结果预览、作品策略调整、冲突预警、批量手动修正与保留区。
 struct PreviewTabView: View {
-    let planId: String
-    let initialWorkID: String?
-    let choices: [PreviewWorkspaceScope.PlanChoice]
+    private typealias Work = PreviewWorkspaceScope.Work
+    private typealias Results = PreviewWorkspaceScope.Results
+    let accountKey: String
+    let initialWorkID: PreviewWorkspaceScope.Work.ID?
     let onReturn: () -> Void
     let onStartExecution: () -> Void
-    @State private var selectedPlanID: String?
-
-    var body: some View {
-        let id = selectedPlanID ?? planId
-        // 同账号多次扫描直接打开原结果页。切换计划时重建本页临时选择，禁止跨计划提交。
-        PreviewPlanContent(planId: id, initialWorkID: selectedPlanID == nil ? initialWorkID : nil,
-                           choices: choices, onReturn: onReturn, onStartExecution: onStartExecution,
-                           selectPlan: { selectedPlanID = $0 })
-            .id(id)
-    }
-}
-
-private struct PreviewPlanContent: View {
-    let planId: String
-    let initialWorkID: String?
-    let choices: [PreviewWorkspaceScope.PlanChoice]
-    let onReturn: () -> Void
-    let onStartExecution: () -> Void
-    let selectPlan: (String) -> Void
     @Environment(\.layoutDirection) private var layoutDirection
     @ReduceDecorativeMotion private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -499,11 +482,12 @@ private struct PreviewPlanContent: View {
     @State private var manualActionHeight: CGFloat = 0
     @State private var searchBarHeight: CGFloat = 0
     @State private var manualTab = false
-    @State private var detailGroup: PlanGroup?
+    @State private var detailGroup: Work?
     @State private var didOpenInitialWork = false
     private struct RematchRequest: Identifiable {
         let id = UUID()
-        let groups: [PlanGroup]
+        let works: [Work]
+        let drafts: [ScrapePlan]
         let season: Int?
         var actionID: String? = nil
     }
@@ -511,7 +495,7 @@ private struct PreviewPlanContent: View {
     @State private var rematchRequest: RematchRequest?
     @State private var rematchApplying = false
     @State private var rematchError: String?
-    @State private var editingStrategyGroup: PlanGroup?
+    @State private var editingStrategyGroup: Work?
     @State private var strategyEpisodeGroups: [TmdbEpisodeGroupSummary] = []
     @State private var strategyLoadEpoch = 0
     @State private var strategyApplying = false
@@ -519,17 +503,44 @@ private struct PreviewPlanContent: View {
     @State private var categoryFilter: String?
     @State private var searchQuery = ""
     @State private var filmPolicyRequest: FilmPolicyRequest?
-    @State private var batchScrapeEdit: BatchScrapeEdit?
+    private struct BatchReview: Identifiable {
+        let id = UUID()
+        let mode: BatchScrapeEdit.Mode
+        let edits: [BatchScrapeEdit]
+        var count: Int { edits.reduce(0) { $0 + $1.changes.count } }
+        var conflicts: [BatchScrapeEdit.Change] { edits.flatMap(\.conflicts) }
+    }
+
+    @State private var batchScrapeEdit: BatchReview?
     @State private var batchScrapeNotice: String?
-    @State private var showingNamingConflicts = false
-    @State private var showRenameScope = false
+    @State private var conflictSource: ScrapePlan?
+    @State private var renameSource: String?
     @State private var renameScopeError: String?
     @State private var parking = false
-    @State private var batchSelectedManualIds: Set<String> = []
+    @State private var batchSelectedManualIds: Set<Work.ID> = []
     @State private var errorMsg: String?
 
-    private var activePlan: ScrapePlan? {
-        planStore.pendingPlan(id: planId)
+    private var drafts: [ScrapePlan] { planStore.pendingDrafts(accountKey: accountKey) }
+
+    private func source(_ id: String) -> ScrapePlan? {
+        guard let draft = planStore.pendingPlan(id: id),
+              PreviewWorkspaceScope.accountKey(provider: draft.provider, accountID: draft.accountId) == accountKey else { return nil }
+        return draft
+    }
+
+    private struct CardSource {
+        let plan: ScrapePlan
+        let actions: [String: [PlanAction]]
+        let movies: [String: PreviewVersions.MoviePreview]
+        let archiveCleared: Bool
+
+        init(plan: ScrapePlan, target: ArchiveTargetDirectory?) {
+            self.plan = plan
+            let pending = PreviewVersions.pendingActionsByGroup(in: plan)
+            actions = pending
+            movies = PreviewVersions.moviePreviews(plan: plan, actionsByGroup: pending)
+            archiveCleared = plan.archiveTargetWasCleared(target)
+        }
     }
 
     private var compactCapsuleHeight: CGFloat { max(27, expandedCapsuleHeight - 5) }
@@ -537,19 +548,17 @@ private struct PreviewPlanContent: View {
 
     private var previewPageContent: some View {
         Group {
-            if let plan = activePlan {
-                let ready = plan.groups.filter { !$0.needsManualMatchReview }
-                let manual = plan.groups.filter(\.needsManualMatchReview)
-                let readyGroups = PreviewSectionGrouping.sections(plan: plan, groups: ready, bySource: false)
-                let readySections = visibleSections(readyGroups, isManual: false)
-                let manualSections = visibleSections(PreviewSectionGrouping.sections(plan: plan, groups: manual, bySource: false), isManual: true)
-                let actionsByGroup = PreviewVersions.pendingActionsByGroup(in: plan)
-                let moviePreviews = PreviewVersions.moviePreviews(plan: plan, actionsByGroup: actionsByGroup)
-                let categories = manualTab ? [] : readyGroups.map(\.title)
-                let visibleReadyIds = Set(readySections.flatMap { $0.groups.map(\.id) })
+            let drafts = self.drafts
+            if let first = drafts.first {
+                let results = Results(drafts)
+                let readySections = results.sections(manual: false, category: categoryFilter, query: searchQuery)
+                let manualSections = results.sections(manual: true, category: nil, query: searchQuery)
+                let categories = manualTab ? [] : results.filters
+                let visibleReadyIds = Set(readySections.flatMap { $0.works.map(\.id) })
                 let settings = AppSettings.shared
-                let archiveCleared = plan.archiveTargetWasCleared(settings.archiveTargets[plan.accountId])
-                let archiveConfigured = settings.policies(for: plan.accountId).hasArchiveTarget(for: plan.accountId)
+                let target = settings.archiveTargets[first.accountId]
+                let cards = results.sources.mapValues { CardSource(plan: $0, target: target) }
+                let archiveConfigured = settings.policies(for: first.accountId).hasArchiveTarget(for: first.accountId)
                 let bar = previewTopBar()
                 let backdrop = previewBarBackground
                 ZStack(alignment: .bottom) {
@@ -569,7 +578,14 @@ private struct PreviewPlanContent: View {
                                             if !isManual, let categoryFilter {
                                                 categoryChip(categoryFilter).padding(.horizontal, 20)
                                             }
-                                            previewWarnings(plan, archiveCleared: archiveCleared, isManual: isManual)
+                                            if let errorMsg {
+                                                Text(errorMsg).font(.footnote).foregroundStyle(MMTheme.redErr).padding(.horizontal, 20)
+                                            }
+                                            if !isManual {
+                                                ForEach(drafts) { draft in
+                                                    previewWarnings(draft, archiveCleared: cards[draft.id]?.archiveCleared == true)
+                                                }
+                                            }
                                             if sections.isEmpty {
                                                 ContentUnavailableView(
                                                     isManual && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -577,9 +593,7 @@ private struct PreviewPlanContent: View {
                                                     systemImage: "magnifyingglass"
                                                 )
                                             }
-                                            resultCards(plan: plan, sections: sections, isManual: isManual, actionsByGroup: actionsByGroup,
-                                                        moviePreviews: moviePreviews, showManagedArchive: !archiveCleared,
-                                                        currentArchiveConfigured: archiveConfigured)
+                                            resultCards(cards, sections: sections, isManual: isManual, currentArchiveConfigured: archiveConfigured)
                                         }
                                         .padding(.bottom, 12)
                                     }
@@ -603,7 +617,7 @@ private struct PreviewPlanContent: View {
                                 if let layout {
                                     PreviewStatusCapsule(
                                         manualSelected: $manualTab, motion: resultMotion, pageIndex: layout.pageIndex,
-                                        readyCount: ready.count, manualCount: manual.count,
+                                        readyCount: results.ready.count, manualCount: results.manual.count,
                                         trackHeight: layout.height, fontSize: capsuleFontSize,
                                         labelScale: 1 - layout.progress / max(1, capsuleFontSize)
                                     )
@@ -622,7 +636,7 @@ private struct PreviewPlanContent: View {
                                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { searchBarHeight = $0 }
                         }
                         if !searchFocused {
-                            bottomActions(plan: plan, manual: manual, visibleIds: visibleReadyIds)
+                            bottomActions(drafts: drafts, results: results, visibleIds: visibleReadyIds)
                                 .allowsHitTesting(manualTab == settledManualTab)
                                 .accessibilityHidden(manualTab != settledManualTab)
                         }
@@ -657,7 +671,9 @@ private struct PreviewPlanContent: View {
             .onAppear {
                 guard !didOpenInitialWork, let initialWorkID else { return }
                 didOpenInitialWork = true
-                if let group = activePlan?.groups.first(where: { $0.id == initialWorkID }) { detailGroup = group }
+                if let plan = source(initialWorkID.plan), let group = plan.groups.first(where: { $0.id == initialWorkID.group }) {
+                    detailGroup = Work(id: initialWorkID, group: group, root: plan.roots.first?.name)
+                }
             }
             .onDisappear(perform: endSearchEditing)
             .sheet(item: $rematchRequest, onDismiss: {
@@ -667,7 +683,8 @@ private struct PreviewPlanContent: View {
                 rematchSheet(for: request)
                     .interactiveDismissDisabled(rematchApplying)
             }
-            .sheet(item: $editingStrategyGroup) { grp in
+            .sheet(item: $editingStrategyGroup) { work in
+                let grp = work.group
                 EpisodeStrategySheet(
                     current: EpisodeStrategy.fromId(grp.episodeStrategy),
                     applying: strategyApplying,
@@ -675,10 +692,10 @@ private struct PreviewPlanContent: View {
                     episodeGroups: strategyEpisodeGroups,
                     selectedEpisodeGroupId: grp.episodeGroupId,
                     onConfirm: { picked in
-                        applyEpisodeStrategy(group: grp, strategy: picked, episodeGroupId: nil)
+                        applyEpisodeStrategy(work: work, strategy: picked, episodeGroupId: nil)
                     },
                     onSelectEpisodeGroup: { gid in
-                        applyEpisodeStrategy(group: grp, strategy: EpisodeStrategy.fromId(grp.episodeStrategy), episodeGroupId: gid)
+                        applyEpisodeStrategy(work: work, strategy: EpisodeStrategy.fromId(grp.episodeStrategy), episodeGroupId: gid)
                     }
                 )
                 .interactiveDismissDisabled(strategyApplying)
@@ -690,10 +707,8 @@ private struct PreviewPlanContent: View {
                     }
                 }
             }
-            .sheet(isPresented: $showingNamingConflicts) {
-                if let plan = activePlan { NamingConflictDetails(plan: plan) }
-            }
-            .sheet(isPresented: $showRenameScope, onDismiss: { renameScopeError = nil }) {
+            .sheet(item: $conflictSource) { NamingConflictDetails(plan: $0) }
+            .sheet(isPresented: Binding(get: { renameSource != nil }, set: { if !$0 { renameSource = nil } }), onDismiss: { renameScopeError = nil }) {
                 renameScopeReview
             }
             .sheet(item: $batchScrapeEdit, onDismiss: { batchScrapeNotice = nil }) { edit in
@@ -711,39 +726,9 @@ private struct PreviewPlanContent: View {
 
     private var previewHeader: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("识别结果")
-                    .font(.largeTitle.bold())
-                    .accessibilityAddTraits(.isHeader)
-                    .layoutPriority(1)
-                if let current = choices.first(where: { $0.id == planId }) {
-                    Spacer(minLength: 4)
-                    AppActionMenu {
-                        ForEach(choices) { choice in
-                            Button {
-                                guard choice.id != planId, let current = activePlan,
-                                      let next = planStore.pendingPlan(id: choice.id),
-                                      next.provider == current.provider, next.accountId == current.accountId else { return }
-                                AppHaptics.selectionChanged()
-                                selectPlan(choice.id)
-                            } label: {
-                                if choice.id == planId { Label(choice.name, systemImage: "checkmark") }
-                                else { Text(choice.name) }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(current.name).lineLimit(1).truncationMode(.middle)
-                            Image(systemName: "chevron.down")
-                        }
-                        .font(.footnote.weight(.semibold))
-                        .frame(minHeight: 44)
-                    }
-                    .accessibilityLabel("切换扫描计划")
-                    .accessibilityValue(current.name)
-                    .accessibilityHint("只整理当前计划中勾选的作品")
-                }
-            }
+            Text("识别结果")
+                .font(.largeTitle.bold())
+                .accessibilityAddTraits(.isHeader)
             Color.clear
                 .frame(height: expandedCapsuleHeight)
                 .accessibilityHidden(true)
@@ -809,50 +794,45 @@ private struct PreviewPlanContent: View {
     }
 
     @ViewBuilder
-    private func previewWarnings(_ plan: ScrapePlan, archiveCleared: Bool, isManual: Bool) -> some View {
-        if !isManual {
-            let conflicts = ConflictDetector.detect(in: plan.actions)
-            if let conflict = conflicts.first {
-                Button {
-                    showingNamingConflicts = true
-                } label: {
-                    Label("检测到 \(conflicts.count) 处命名冲突（如：\(conflict.targetName)），查看来源", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption).foregroundStyle(.orange).multilineTextAlignment(.leading)
-                        .frame(minHeight: 44)
-                }
-                .buttonStyle(.plain)
-                .padding(.horizontal, 20)
+    private func previewWarnings(_ plan: ScrapePlan, archiveCleared: Bool) -> some View {
+        let conflicts = ConflictDetector.detect(in: plan.actions)
+        if let conflict = conflicts.first {
+            Button {
+                conflictSource = plan
+            } label: {
+                Label("检测到 \(conflicts.count) 处命名冲突（如：\(conflict.targetName)），查看来源", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange).multilineTextAlignment(.leading)
+                    .frame(minHeight: 44)
             }
-            if !plan.renameOnlyGroupIds.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    if let renameWarning = renameOnlyWarning(in: plan) {
-                        Label(renameWarning, systemImage: "exclamationmark.triangle")
-                            .font(.caption).foregroundStyle(.orange)
-                    }
-                    Button("查看和勾选改名操作", systemImage: "list.bullet") { showRenameScope = true }
-                        .font(.footnote.weight(.semibold))
-                }
-                .padding(.horizontal, 20)
-            }
-            let submitted = Set(plan.submittedActionIds ?? [])
-            if archiveCleared && plan.actions.contains(where: {
-                !$0.done && !submitted.contains($0.id) && AdaptiveDirectoryPlanner.isManagedArchiveAction($0)
-            }) {
-                Label("此账号的归档目录设置已清除，请重新扫描以更新归档相关操作", systemImage: "archivebox")
-                    .font(.caption).foregroundStyle(.orange).padding(.horizontal, 20)
-            } else if !archiveCleared {
-                if plan.hasUnverifiedArchiveActions {
-                    Label(AdaptiveDirectoryPlanner.unverifiedTargetMessage, systemImage: "folder.badge.questionmark")
-                        .font(.caption).foregroundStyle(.orange).padding(.horizontal, 20)
-                }
-                if let archiveError = plan.flags.first(where: { $0.hasPrefix("自适应目录：无法读取") }) {
-                    Label(archiveError, systemImage: "folder.badge.questionmark")
-                        .font(.caption).foregroundStyle(.orange).padding(.horizontal, 20)
-                }
-            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 20)
         }
-        if let errorMsg {
-            Text(errorMsg).font(.footnote).foregroundStyle(MMTheme.redErr).padding(.horizontal, 20)
+        if !plan.renameOnlyGroupIds.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                if let renameWarning = renameOnlyWarning(in: plan) {
+                    Label(renameWarning, systemImage: "exclamationmark.triangle")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+                Button("查看和勾选改名操作", systemImage: "list.bullet") { renameSource = plan.id }
+                    .font(.footnote.weight(.semibold))
+            }
+            .padding(.horizontal, 20)
+        }
+        let submitted = Set(plan.submittedActionIds ?? [])
+        if archiveCleared && plan.actions.contains(where: {
+            !$0.done && !submitted.contains($0.id) && AdaptiveDirectoryPlanner.isManagedArchiveAction($0)
+        }) {
+            Label("此账号的归档目录设置已清除，请重新扫描以更新归档相关操作", systemImage: "archivebox")
+                .font(.caption).foregroundStyle(.orange).padding(.horizontal, 20)
+        } else if !archiveCleared {
+            if plan.hasUnverifiedArchiveActions {
+                Label(AdaptiveDirectoryPlanner.unverifiedTargetMessage, systemImage: "folder.badge.questionmark")
+                    .font(.caption).foregroundStyle(.orange).padding(.horizontal, 20)
+            }
+            if let archiveError = plan.flags.first(where: { $0.hasPrefix("自适应目录：无法读取") }) {
+                Label(archiveError, systemImage: "folder.badge.questionmark")
+                    .font(.caption).foregroundStyle(.orange).padding(.horizontal, 20)
+            }
         }
     }
 
@@ -961,7 +941,7 @@ private struct PreviewPlanContent: View {
         searchQuery = ""
     }
 
-    private func openPreviewDetail(_ group: PlanGroup) {
+    private func openPreviewDetail(_ group: Work) {
         guard detailGroup == nil else { return }
         AppHaptics.navigationRowOpened()
         let wasEditingSearch = searchFocused
@@ -973,26 +953,22 @@ private struct PreviewPlanContent: View {
         detailGroup = group
     }
 
-    private func previewDetail(for group: PlanGroup) -> some View {
-        MediaDetailView(
-            planId: planId,
+    private func previewDetail(for work: Work) -> some View {
+        let group = work.group
+        return MediaDetailView(
+            planId: work.id.plan,
             groupId: group.id,
-            onRematch: {
-                let latest = activePlan?.groups.first(where: { $0.id == group.id }) ?? group
-                presentRematch(groups: [latest])
-            },
-            onEditPolicy: {
-                presentFilmPolicy(groupId: group.id)
-            },
+            onRematch: { presentRematch([work]) },
+            onEditPolicy: { presentFilmPolicy(work.id) },
             onEditEpisodeStrategy: group.kind == "tv" ? {
-                let latest = activePlan?.groups.first(where: { $0.id == group.id }) ?? group
+                guard let latest = source(work.id.plan)?.groups.first(where: { $0.id == group.id }) else { return }
                 strategyError = nil
                 strategyEpisodeGroups = []
-                editingStrategyGroup = latest
+                editingStrategyGroup = Work(id: work.id, group: latest, root: work.root)
                 if let tid = latest.tmdbId {
                     strategyLoadEpoch += 1
                     let epoch = strategyLoadEpoch
-                    let targetGid = group.id
+                    let targetGid = work.id
                     Task {
                         let loaded = await TmdbClient.shared.tvEpisodeGroups(tvId: tid)
                         await MainActor.run {
@@ -1007,79 +983,82 @@ private struct PreviewPlanContent: View {
         .toolbar(.visible, for: .navigationBar)
     }
 
-    private func visibleSections(_ grouped: [PreviewSectionGrouping.Section], isManual: Bool) -> [PreviewSectionGrouping.Section] {
-        grouped.compactMap { section in
-            if !isManual, let categoryFilter, section.title != categoryFilter { return nil }
-            let matches = PreviewFilter.apply(groups: section.groups, kind: .all, query: searchQuery)
-            return matches.isEmpty ? nil : .init(key: section.key, title: section.title, groups: matches)
+    private func setVisibleSelection(_ selected: Bool, groupIds: Set<Work.ID>) {
+        let grouped = Dictionary(grouping: groupIds, by: \.plan)
+        let edits = drafts.compactMap { plan -> (ScrapePlan, ScrapePlan)? in
+            guard let keys = grouped[plan.id] else { return nil }
+            let groups = Set(keys.map(\.group))
+            let submitted = Set(plan.submittedActionIds ?? [])
+            let ids = plan.actions.filter {
+                groups.contains($0.groupId) && !submitted.contains($0.id) && PlanSelection.executable($0)
+            }.map(\.id)
+            return ids.isEmpty ? nil : (plan, PlanSelection.set(plan: plan, ids: ids, on: selected))
         }
-    }
-
-    private func setVisibleSelection(_ selected: Bool, groupIds: Set<String>) {
-        guard let plan = activePlan else { return }
-        let submitted = Set(plan.submittedActionIds ?? [])
-        let actions = plan.actions.filter {
-            groupIds.contains($0.groupId) && !submitted.contains($0.id) && PlanSelection.executable($0)
-        }
-        guard !actions.isEmpty else { return }
-        planStore.savePendingPlan(PlanSelection.set(plan: plan, ids: actions.map(\.id), on: selected))
+        do { try planStore.saveEdits(edits) }
+        catch { errorMsg = error.localizedDescription }
     }
 
     @ViewBuilder
-    private func resultCards(plan: ScrapePlan, sections: [PreviewSectionGrouping.Section], isManual: Bool,
-                             actionsByGroup: [String: [PlanAction]], moviePreviews: [String: PreviewVersions.MoviePreview],
-                             showManagedArchive: Bool, currentArchiveConfigured: Bool) -> some View {
+    private func resultCards(_ sources: [String: CardSource], sections: [PreviewWorkspaceScope.ResultSection],
+                             isManual: Bool, currentArchiveConfigured: Bool) -> some View {
         ForEach(sections) { sec in
             Section {
-                ForEach(sec.groups) { group in
-                    let groupActions = actionsByGroup[group.id] ?? []
-                    let archivePreview = LibraryDestination.cardPreview(
-                        for: group, actions: groupActions, plan: plan, showManagedArchive: showManagedArchive,
-                        currentArchiveConfigured: currentArchiveConfigured
-                    )
-                    MediaGroupCardRow(
-                        group: group,
-                        actions: groupActions,
-                        archivePreview: archivePreview,
-                        moviePreview: moviePreviews[group.id],
-                        isManualMode: isManual,
-                        reviewSource: { plan.manualMatchSource(for: group) },
-                        isBatchSelected: batchSelectedManualIds.contains(group.id),
-                        onToggleBatchManual: {
-                            if batchSelectedManualIds.contains(group.id) {
-                                batchSelectedManualIds.remove(group.id)
-                            } else {
-                                batchSelectedManualIds.insert(group.id)
-                            }
-                        },
-                        onToggleGroup: { on in toggleGroup(groupId: group.id, selected: on) },
-                        onRematch: { season in
-                            presentRematch(groups: [group], season: season)
-                        },
-                        onReviewEpisode: { action in
-                            rematchRequest = RematchRequest(groups: [group], season: nil, actionID: action.id)
-                        },
-                        onParkRetention: {
-                            parkToRetention(plan: plan, group: group, actions: groupActions)
-                        },
-                        onOpenDetail: { openPreviewDetail(group) }
-                    )
-                    .padding(.horizontal, 12)
-                    .padding(.top, 12)
-                    .background(Color(.secondarySystemGroupedBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .shadow(color: .black.opacity(0.04), radius: 6, y: 2)
-                    .padding(.horizontal, 20)
-                    .id(group.id)
+                ForEach(sec.works) { work in
+                    if let source = sources[work.id.plan] {
+                        resultCard(work, source: source, isManual: isManual, currentArchiveConfigured: currentArchiveConfigured)
+                    }
                 }
             } header: {
-                Text("\(sec.title) · \(sec.groups.count)")
+                Text("\(sec.title) · \(sec.works.count)")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .accessibilityAddTraits(.isHeader)
                     .padding(.horizontal, 24)
             }
         }
+    }
+
+    private func resultCard(_ work: Work, source: CardSource, isManual: Bool, currentArchiveConfigured: Bool) -> some View {
+        let plan = source.plan
+        let group = work.group
+        let groupActions = source.actions[group.id] ?? []
+        let archivePreview = LibraryDestination.cardPreview(
+            for: group, actions: groupActions, plan: plan, showManagedArchive: !source.archiveCleared,
+            currentArchiveConfigured: currentArchiveConfigured
+        )
+        return MediaGroupCardRow(
+            group: group,
+            actions: groupActions,
+            archivePreview: archivePreview,
+            moviePreview: source.movies[group.id],
+            isManualMode: isManual,
+            reviewSource: { plan.manualMatchSource(for: group) },
+            isBatchSelected: batchSelectedManualIds.contains(work.id),
+            onToggleBatchManual: {
+                if batchSelectedManualIds.contains(work.id) {
+                    batchSelectedManualIds.remove(work.id)
+                } else {
+                    batchSelectedManualIds.insert(work.id)
+                }
+            },
+            onToggleGroup: { on in toggleGroup(work.id, selected: on) },
+            onRematch: { season in
+                presentRematch([work], season: season)
+            },
+            onReviewEpisode: { action in
+                presentRematch([work], actionID: action.id)
+            },
+            onParkRetention: {
+                parkToRetention(plan: plan, group: group, actions: groupActions)
+            },
+            onOpenDetail: { openPreviewDetail(work) }
+        )
+        .padding(.horizontal, 12)
+        .padding(.top, 12)
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .shadow(color: .black.opacity(0.04), radius: 6, y: 2)
+        .padding(.horizontal, 20)
     }
 
     private func bottomInset(manual: Bool) -> CGFloat {
@@ -1089,14 +1068,14 @@ private struct PreviewPlanContent: View {
     }
 
     @ViewBuilder
-    private func bottomActions(plan: ScrapePlan, manual: [PlanGroup], visibleIds: Set<String>) -> some View {
+    private func bottomActions(drafts: [ScrapePlan], results: Results, visibleIds: Set<Work.ID>) -> some View {
         let hasBatch = !batchSelectedManualIds.isEmpty
         if hasBatch {
             HStack {
                 Text("已选 \(batchSelectedManualIds.count) 组待确认项").font(.subheadline).foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    presentRematch(groups: manual.filter { batchSelectedManualIds.contains($0.id) })
+                    presentRematch(results.manual.filter { batchSelectedManualIds.contains($0.id) })
                 } label: {
                     Text("批量匹配 (\(batchSelectedManualIds.count))")
                         .fontWeight(.semibold)
@@ -1111,17 +1090,17 @@ private struct PreviewPlanContent: View {
                                       settled: settledManualTab, height: $manualActionHeight))
         }
         Group {
-            let ids = Set(ExecutionEngine.executableActionIds(plan: plan)).subtracting(planStore.reservedActionIds(planId: plan.id))
-            let selectedGroups = Set(plan.actions.filter { ids.contains($0.id) }.map(\.groupId))
-                .intersection(plan.groups.map(\.id))
+            let selectedGroups = results.selected
             let hiddenCount = selectedGroups.subtracting(visibleIds).count
-            let submitted = Set(plan.submittedActionIds ?? [])
-            let visibleActions = plan.actions.filter {
-                visibleIds.contains($0.groupId) && !submitted.contains($0.id) && PlanSelection.executable($0)
+            let visibleActions = drafts.flatMap { plan in
+                let submitted = Set(plan.submittedActionIds ?? [])
+                return plan.actions.filter {
+                    visibleIds.contains(.init(plan: plan.id, group: $0.groupId)) && !submitted.contains($0.id) && PlanSelection.executable($0)
+                }
             }
-            let canBatchScrape = plan.hasSelectedWorksForBatchScrape
-            let isRunning = ExecutionEngine.shared.isRunning
-            let actionTitle = isRunning ? "加入队列" : "立即执行"
+            let canBatchScrape = drafts.contains(where: \.hasSelectedWorksForBatchScrape)
+            let isRunning = ExecutionEngine.shared.activeSessionId != nil
+            let actionTitle = isRunning ? "追加到当前任务" : "立即执行"
             VStack(spacing: 5) {
                 if hiddenCount > 0 {
                     Button {
@@ -1165,12 +1144,12 @@ private struct PreviewPlanContent: View {
                     .disabled(visibleActions.isEmpty && !canBatchScrape)
 
                     Button {
-                        execute(plan: plan)
+                        execute(drafts)
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: isRunning ? "text.badge.plus" : "play.fill")
                             Text(selectedGroups.isEmpty ? actionTitle : "\(actionTitle) · \(selectedGroups.count) 部")
-                                .monospacedDigit()
+                                .lineLimit(1).minimumScaleFactor(0.8).monospacedDigit()
                                 .contentTransition(reduceMotion ? .identity : .numericText(value: Double(selectedGroups.count)))
                                 .transaction(value: selectedGroups.isEmpty) { $0.animation = nil }
                                 .animation(reduceMotion ? nil : .smooth(duration: 0.26), value: selectedGroups.count)
@@ -1178,11 +1157,11 @@ private struct PreviewPlanContent: View {
                         .font(.footnote.weight(.semibold))
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: .infinity, minHeight: 44)
-                        .foregroundStyle(ids.isEmpty ? Color(.secondaryLabel) : Color.black)
-                        .background(ids.isEmpty ? Color(.tertiarySystemFill) : MMTheme.accent, in: Capsule())
+                        .foregroundStyle(selectedGroups.isEmpty ? Color(.secondaryLabel) : Color.black)
+                        .background(selectedGroups.isEmpty ? Color(.tertiarySystemFill) : MMTheme.accent, in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .disabled(ids.isEmpty)
+                    .disabled(selectedGroups.isEmpty)
                     .accessibilityHint(hiddenCount > 0 ? "也包含被筛选隐藏的已勾选作品" : "")
                 }
             }
@@ -1207,7 +1186,7 @@ private struct PreviewPlanContent: View {
     private var renameScopeReview: some View {
         NavigationStack {
             List {
-                if let plan = activePlan {
+                if let id = renameSource, let plan = source(id) {
                     let modeGroups = plan.renameOnlyGroupIds
                     let submitted = Set(plan.submittedActionIds ?? [])
                     let candidates = Dictionary(grouping: plan.actions.filter { action in
@@ -1243,14 +1222,14 @@ private struct PreviewPlanContent: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { showRenameScope = false }
+                    Button("完成") { renameSource = nil }
                 }
             }
         }
     }
 
     private func updateRenameSelection(_ actionId: String, selected: Bool) {
-        guard let plan = activePlan, !(plan.submittedActionIds ?? []).contains(actionId),
+        guard let id = renameSource, let plan = source(id), !(plan.submittedActionIds ?? []).contains(actionId),
               plan.actions.contains(where: { $0.id == actionId && $0.op == "rename" && PlanSelection.executable($0) }) else { return }
         do {
             let updated = PlanSelection.set(plan: plan, ids: [actionId], on: selected)
@@ -1262,10 +1241,11 @@ private struct PreviewPlanContent: View {
     }
 
     private func prepareBatchScraping(_ mode: BatchScrapeEdit.Mode) {
-        guard let plan = activePlan else { return }
-        let fallback = plan.policySnapshot ?? PlanPolicySnapshot.capture(accountId: plan.accountId)
-        let edit = BatchScrapeEdit(plan: plan, mode: mode, fallback: fallback)
-        guard !edit.changes.isEmpty else {
+        let edits = drafts.map { plan in
+            BatchScrapeEdit(plan: plan, mode: mode, fallback: plan.policySnapshot ?? .capture(accountId: plan.accountId))
+        }.filter { !$0.changes.isEmpty }
+        let edit = BatchReview(mode: mode, edits: edits)
+        guard !edits.isEmpty else {
             batchScrapeNotice = "已勾选作品无需应用这项设置。"
             return
         }
@@ -1276,10 +1256,11 @@ private struct PreviewPlanContent: View {
         }
     }
 
-    private func applyBatchScraping(_ edit: BatchScrapeEdit, includingConflicts: Bool) {
-        guard let updated = edit.applying(includingConflicts: includingConflicts) else { return }
+    private func applyBatchScraping(_ edit: BatchReview, includingConflicts: Bool) {
         do {
-            try planStore.saveEditedPlan(updated, original: edit.original)
+            try planStore.saveEdits(edit.edits.compactMap { draft in
+                draft.applying(includingConflicts: includingConflicts).map { (draft.original, $0) }
+            })
             batchScrapeNotice = nil
             batchScrapeEdit = nil
         } catch {
@@ -1287,9 +1268,9 @@ private struct PreviewPlanContent: View {
         }
     }
 
-    private func batchScrapeReview(_ edit: BatchScrapeEdit) -> some View {
+    private func batchScrapeReview(_ edit: BatchReview) -> some View {
         let conflicts = edit.conflicts
-        let unaffectedCount = edit.changes.count - conflicts.count
+        let unaffectedCount = edit.count - conflicts.count
         return NavigationStack {
             List {
                 Section {
@@ -1303,7 +1284,7 @@ private struct PreviewPlanContent: View {
                             applyBatchScraping(edit, includingConflicts: false)
                         }
                     }
-                    Button("应用到全部 \(edit.changes.count) 部") {
+                    Button("应用到全部 \(edit.count) 部") {
                         applyBatchScraping(edit, includingConflicts: true)
                     }
                     if let batchScrapeNotice {
@@ -1311,7 +1292,8 @@ private struct PreviewPlanContent: View {
                     }
                 }
                 Section("受影响作品（\(conflicts.count) 部）") {
-                    ForEach(conflicts) { change in
+                    ForEach(conflicts.indices, id: \.self) { index in
+                        let change = conflicts[index]
                         VStack(alignment: .leading, spacing: 4) {
                             Text(change.group.title.isEmpty ? change.group.folderName : change.group.title)
                             if let path = change.group.folderPath, !path.isEmpty {
@@ -1335,17 +1317,17 @@ private struct PreviewPlanContent: View {
         }
     }
 
-    private func presentFilmPolicy(groupId: String) {
-        guard let plan = activePlan, let group = plan.groups.first(where: { $0.id == groupId }) else { return }
+    private func presentFilmPolicy(_ id: Work.ID) {
+        guard let plan = source(id.plan), let group = plan.groups.first(where: { $0.id == id.group }) else { return }
         let snapshot = plan.policySnapshot ?? PlanPolicySnapshot.capture(accountId: plan.accountId)
         let hasInventory = plan.actions.contains { $0.groupId == group.id && $0.artworkScanState != nil }
-        filmPolicyRequest = FilmPolicyRequest(group: group, fallback: snapshot, baseline: snapshot.applying(plan.taskPolicy),
+        filmPolicyRequest = FilmPolicyRequest(draftID: plan.id, group: group, fallback: snapshot, baseline: snapshot.applying(plan.taskPolicy),
             hasArtworkInventory: hasInventory)
     }
 
     private func applyFilmPolicy(_ request: FilmPolicyRequest, override: PolicyOverride?, previous: PolicyOverride?) throws {
         let group = request.group
-        guard let activePlan, let current = activePlan.groups.first(where: { $0.id == group.id }) else {
+        guard let activePlan = source(request.draftID), let current = activePlan.groups.first(where: { $0.id == group.id }) else {
             throw DriveError.invalidInput("作品已从当前计划移除，请重新打开预览")
         }
         let currentBaseline = (activePlan.policySnapshot ?? request.fallback).applying(activePlan.taskPolicy)
@@ -1357,14 +1339,14 @@ private struct PreviewPlanContent: View {
         try PlanAndTaskStore.shared.saveEditedPlan(edited, original: activePlan)
     }
 
-    private func execute(plan: ScrapePlan) {
-        guard let acct = AccountStore.shared.accounts.first(where: { $0.id == plan.accountId }) else {
+    private func execute(_ drafts: [ScrapePlan]) {
+        guard let plan = drafts.first, let acct = AccountStore.shared.accounts.first(where: { $0.id == plan.accountId }) else {
             errorMsg = "找不到对应的云盘账号"
             return
         }
         do {
             let drive = try AccountStore.shared.buildDrive(for: acct)
-            if ExecutionEngine.shared.enqueueOrStart(plan: plan, drive: drive) {
+            if ExecutionEngine.shared.submitSelection(from: drafts, drive: drive) {
                 onStartExecution()
                 onReturn()
             } else {
@@ -1388,7 +1370,7 @@ private struct PreviewPlanContent: View {
         }
         guard !parking else { return }
         let targets = actions.filter { !$0.done && ($0.fileId ?? "").isEmpty == false }
-        guard !targets.isEmpty, let current = activePlan, current.accountId == plan.accountId,
+        guard !targets.isEmpty, let current = source(plan.id), current.accountId == plan.accountId,
               current.groups.contains(where: { $0.id == group.id }) else {
             errorMsg = "计划已变化或没有可移动的文件，请重新打开预览"
             return
@@ -1434,32 +1416,42 @@ private struct PreviewPlanContent: View {
     }
 
 
-    private func toggleGroup(groupId: String, selected: Bool) {
-        guard let plan = activePlan else { return }
+    private func toggleGroup(_ id: Work.ID, selected: Bool) {
+        guard let plan = source(id.plan) else { return }
         let submitted = Set(plan.submittedActionIds ?? [])
-        let ids = PlanSelection.groupIds(plan: plan, groupId: groupId).filter { !submitted.contains($0) }
+        let ids = PlanSelection.groupIds(plan: plan, groupId: id.group).filter { !submitted.contains($0) }
         PlanAndTaskStore.shared.savePendingPlan(PlanSelection.set(plan: plan, ids: ids, on: selected))
     }
 
-    private func presentRematch(groups: [PlanGroup], season: Int? = nil) {
-        guard !groups.isEmpty else { return }
-        rematchRequest = RematchRequest(groups: groups, season: season)
+    private func presentRematch(_ works: [Work], season: Int? = nil, actionID: String? = nil) {
+        guard !works.isEmpty else { return }
+        let ids = Set(works.map(\.id.plan))
+        let originals = drafts.filter { ids.contains($0.id) }
+        let latest = Dictionary(uniqueKeysWithValues: PreviewWorkspaceScope.works(in: originals).map { ($0.id, $0) })
+        let current = works.compactMap { latest[$0.id] }
+        guard current.count == works.count else {
+            errorMsg = "识别结果已更新，请重新选择作品"
+            return
+        }
+        rematchRequest = RematchRequest(works: current, drafts: originals, season: season, actionID: actionID)
     }
 
     @ViewBuilder
     private func rematchSheet(for request: RematchRequest) -> some View {
-        if let primary = request.groups.first, let plan = activePlan {
-            let groupIds = Set(request.groups.map(\.id))
-            let submitted = Set(plan.submittedActionIds ?? [])
-            let hasSubmittedActions = plan.actions.contains { action in
-                submitted.contains(action.id) && groupIds.contains(action.groupId)
+        if let primary = request.works.first?.group {
+            let bySource = Dictionary(grouping: request.works, by: \.id.plan)
+            let hasSubmittedActions = request.drafts.contains { draft in
+                let submitted = Set(draft.submittedActionIds ?? [])
+                let groups = Set((bySource[draft.id] ?? []).map(\.id.group))
+                return draft.actions.contains { submitted.contains($0.id) && groups.contains($0.groupId) }
             }
-            let useTargetMode = request.actionID != nil || request.groups.contains { $0.kind == "unmatched" } || request.season != nil || hasSubmittedActions
-            let targets = useTargetMode
-                ? buildMatchTargetGroups(for: request.groups, plan: plan, seasonFilter: request.season, actionID: request.actionID)
-                : []
+            let useTargets = request.actionID != nil || request.season != nil || hasSubmittedActions
+                || request.works.contains { $0.group.kind == "unmatched" }
+            let targets: [MatchTargetGroup] = useTargets ? request.drafts.flatMap { draft in
+                buildMatchTargetGroups(for: bySource[draft.id] ?? [], plan: draft, seasonFilter: request.season, actionID: request.actionID)
+            } : []
             let parsed = MediaParser.parse(primary.folderName)
-            if useTargetMode && targets.isEmpty {
+            if useTargets && targets.isEmpty {
                 rematchUnavailable("没有可重新识别的剩余视频",
                     detail: "已提交的文件可在历史任务中查看，剩余操作仍可在原计划预览。")
             } else {
@@ -1470,16 +1462,14 @@ private struct PreviewPlanContent: View {
                     applying: $rematchApplying,
                     applyError: $rematchError,
                     targetGroups: targets,
-                    sources: request.groups.compactMap { group in
-                        let target = targets.first { item in
-                            item.key == (request.season.map { "\(group.id)-s\($0)" } ?? group.id)
-                        }
-                        if useTargetMode && target == nil { return nil }
-                        return plan.manualMatchSource(for: group, restrictedTo: target.map { Set($0.actionIds) })
+                    sources: request.works.compactMap { work in
+                        let target = targets.first { $0.key == work.id.key }
+                        guard (!useTargets || target != nil), let plan = request.drafts.first(where: { $0.id == work.id.plan }) else { return nil }
+                        return plan.manualMatchSource(for: work.group, restrictedTo: target.map { Set($0.actionIds) }, identity: work.id.key)
                     },
-                    onApply: { match in applyManualMatch(groups: request.groups, match: match) },
-                    onApplyGroups: useTargetMode ? { match, overrides in
-                        applyManualMatch(groups: request.groups, match: match, overrides: overrides)
+                    onApply: { match in applyManualMatch(request, match: match) },
+                    onApplyGroups: useTargets ? { match, overrides in
+                        applyManualMatch(request, match: match, overrides: overrides)
                     } : nil
                 )
             }
@@ -1495,8 +1485,9 @@ private struct PreviewPlanContent: View {
         }
     }
 
-    private func buildMatchTargetGroups(for groups: [PlanGroup], plan: ScrapePlan, seasonFilter: Int? = nil, actionID: String? = nil) -> [MatchTargetGroup] {
-        return groups.compactMap { grp in
+    private func buildMatchTargetGroups(for works: [Work], plan: ScrapePlan, seasonFilter: Int? = nil, actionID: String? = nil) -> [MatchTargetGroup] {
+        return works.compactMap { work in
+            let grp = work.group
             let allFiles = plan.manualMatchActions(groupId: grp.id)
             let fileActions: [PlanAction]
             if let actionID {
@@ -1516,7 +1507,7 @@ private struct PreviewPlanContent: View {
             let basePath = grp.folderPath ?? grp.folderName
             let displayPath = seasonFilter.map { "\(basePath) · \($0 == 0 ? "特别篇" : "第 \($0) 季")" } ?? basePath
             return MatchTargetGroup(
-                key: seasonFilter.map { "\(grp.id)-s\($0)" } ?? grp.id,
+                key: work.id.key,
                 folderPath: displayPath,
                 actionIds: fileActions.map(\.id),
                 files: files,
@@ -1528,67 +1519,73 @@ private struct PreviewPlanContent: View {
         }
     }
 
-    private func applyManualMatch(groups: [PlanGroup], match: MatchInfo, overrides: [GroupMatchOverride] = []) {
-        if let plan = activePlan,
-           let acct = AccountStore.shared.accounts.first(where: { $0.id == plan.accountId }),
-           let drive = try? AccountStore.shared.buildDrive(for: acct) {
-            rematchApplying = true
-            rematchError = nil
-            Task {
-                do {
-                    var cur = plan
-                    let hasFileOverrides = overrides.contains { !$0.actionIds.isEmpty }
-                    let beforeFlags = Set(cur.flags)
-                    if hasFileOverrides {
-                        cur = try await Scanner.replanTargetGroups(plan: cur, targets: overrides, info: match, drive: drive)
-                    } else {
-                        for grp in groups {
-                            cur = try await Scanner.replanGroup(plan: cur, groupId: grp.id, info: match, drive: drive)
-                        }
-                    }
-                    let newFailFlag = cur.flags.first(where: { !beforeFlags.contains($0) && $0.contains("批量识别未完成") })
-                    await MainActor.run {
-                        do { try PlanAndTaskStore.shared.saveEditedPlan(cur, original: plan) }
-                        catch { rematchApplying = false; rematchError = error.localizedDescription; return }
-                        batchSelectedManualIds.removeAll()
-                        rematchApplying = false
-                        if let failMsg = newFailFlag {
-                            rematchError = failMsg
-                        } else {
-                            rematchError = nil
-                            rematchRequest = nil
-                        }
-                    }
-                } catch {
-                    await MainActor.run {
-                        rematchApplying = false
-                        rematchError = error.localizedDescription
-                    }
-                }
+    private func applyManualMatch(_ request: RematchRequest, match: MatchInfo, overrides: [GroupMatchOverride] = []) {
+        guard let first = request.drafts.first, !rematchApplying else { return }
+        let account = AccountStore.shared.accounts.first { $0.id == first.accountId }
+        let drive = account.flatMap { try? AccountStore.shared.buildDrive(for: $0) }
+        if drive == nil {
+            if request.drafts.contains(where: { $0.withPolicySnapshot(.capture(accountId: $0.accountId)).hasConfiguredArchiveTarget }) {
+                rematchError = "无法连接云盘核对归档目录，请检查账号后重试。"
+                return
             }
-            return
+            if request.works.contains(where: { $0.group.confirmRequired }) {
+                rematchError = "需要连接此计划的云盘账号才能重新核对文件并更新整理操作。"
+                return
+            }
         }
-        if let activePlan, activePlan.withPolicySnapshot(.capture(accountId: activePlan.accountId)).hasConfiguredArchiveTarget {
-            rematchError = "无法连接云盘核对归档目录，请检查账号后重试。"
-            return
+        rematchApplying = true
+        rematchError = nil
+        Task {
+            defer { rematchApplying = false }
+            do {
+                let bySource = Dictionary(grouping: request.works, by: \.id.plan)
+                let useTargets = overrides.contains { !$0.actionIds.isEmpty }
+                var edits: [(ScrapePlan, ScrapePlan)] = []
+                for original in request.drafts {
+                    guard let works = bySource[original.id] else { continue }
+                    var cur = original
+                    if let drive {
+                        guard original.provider == drive.kind.rawValue,
+                              original.scanBinding?.isEmpty != false || original.scanBinding == drive.approvalBinding else {
+                            throw DriveError.invalidInput("云盘账号已变化，请重新扫描后再匹配")
+                        }
+                        if useTargets {
+                            let keys = Set(works.map(\.id.key))
+                            let targets = overrides.filter { keys.contains($0.key) }
+                            guard !targets.isEmpty else { continue }
+                            cur = try await Scanner.replanTargetGroups(plan: cur, targets: targets, info: match, drive: drive)
+                        } else {
+                            for work in works {
+                                cur = try await Scanner.replanGroup(plan: cur, groupId: work.group.id, info: match, drive: drive)
+                            }
+                        }
+                    } else {
+                        cur = applyManualMatchLocalFallback(original, groups: works.map(\.group), match: match)
+                    }
+                    if let failure = cur.flags.first(where: { !original.flags.contains($0) && $0.contains("批量识别未完成") }) {
+                        throw DriveError.invalidInput(failure)
+                    }
+                    edits.append((original, cur))
+                }
+                try planStore.saveEdits(edits)
+                batchSelectedManualIds.removeAll()
+                rematchRequest = nil
+            } catch {
+                rematchError = error.localizedDescription
+            }
         }
-        if groups.contains(where: \.confirmRequired) {
-            rematchError = "需要连接此计划的云盘账号才能重新核对文件并更新整理操作。"
-            return
-        }
-        applyManualMatchLocalFallback(groups: groups, match: match)
-        batchSelectedManualIds.removeAll()
-        rematchRequest = nil
     }
 
-    private func applyEpisodeStrategy(group: PlanGroup, strategy: EpisodeStrategy, episodeGroupId: String?) {
-        guard var plan = activePlan,
-              let acct = AccountStore.shared.accounts.first(where: { $0.id == plan.accountId }),
+    private func applyEpisodeStrategy(work: Work, strategy: EpisodeStrategy, episodeGroupId: String?) {
+        let group = work.group
+        guard let original = source(work.id.plan),
+              let acct = AccountStore.shared.accounts.first(where: { $0.id == original.accountId }),
               let drive = try? AccountStore.shared.buildDrive(for: acct),
               let tmdbId = group.tmdbId else {
             strategyError = "缺少有效云盘账号或 TMDB ID，无法切换剧集策略"
             return
         }
+        var plan = original
         if let idx = plan.groups.firstIndex(where: { $0.id == group.id }) {
             plan.groups[idx].episodeStrategy = strategy.rawValue
             plan.groups[idx].episodeGroupId = episodeGroupId
@@ -1621,11 +1618,11 @@ private struct PreviewPlanContent: View {
                     episodeGroupName: pickedGroupName
                 )
                 await MainActor.run {
-                    do { try PlanAndTaskStore.shared.saveEditedPlan(replanned, original: targetPlan) }
+                    do { try PlanAndTaskStore.shared.saveEditedPlan(replanned, original: original) }
                     catch { strategyApplying = false; strategyError = error.localizedDescription; return }
                     strategyApplying = false
-                    if editingStrategyGroup?.id == group.id, let updated = replanned.groups.first(where: { $0.id == group.id }) {
-                        editingStrategyGroup = updated
+                    if editingStrategyGroup?.id == work.id, let updated = replanned.groups.first(where: { $0.id == group.id }) {
+                        editingStrategyGroup = Work(id: work.id, group: updated, root: work.root)
                     }
                 }
             } catch {
@@ -1637,8 +1634,7 @@ private struct PreviewPlanContent: View {
         }
     }
 
-    private func applyManualMatchLocalFallback(groups: [PlanGroup], match: MatchInfo) {
-        guard let activePlan else { return }
+    private func applyManualMatchLocalFallback(_ activePlan: ScrapePlan, groups: [PlanGroup], match: MatchInfo) -> ScrapePlan {
         let snapshot = activePlan.policySnapshot ?? .capture(accountId: activePlan.accountId)
         var plan = activePlan.withPolicySnapshot(snapshot)
         let global = snapshot.defaults
@@ -1738,7 +1734,7 @@ private struct PreviewPlanContent: View {
                 await AiRuleDistiller.shared.distill(pattern: cleanPat, targetTitle: match.title, mediaType: match.kind, tmdbId: match.id)
             }
         }
-        PlanAndTaskStore.shared.savePendingPlan(plan)
+        return plan
     }
 }
 
@@ -2000,6 +1996,7 @@ struct PlannedArchivePathsView: View {
 }
 
 private struct FilmPolicyRequest: Identifiable {
+    let draftID: String
     let group: PlanGroup
     let fallback: PlanPolicySnapshot
     let baseline: PlanPolicySnapshot

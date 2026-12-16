@@ -477,6 +477,19 @@ public final class TaskQueue {
         _ = try insert(item)
     }
 
+    /// 同一次勾选涉及多个扫描来源时，所有授权一起落盘后才允许调度。
+    func enqueueBatch(_ batch: [(plan: ScrapePlan, ids: [String], approval: QueuedExecutionApproval)],
+                      sessionId: String) throws {
+        try verifyArchive(items, at: fileUrl)
+        let additions = batch.map { entry in
+            var item = queueItem(plan: entry.plan, actionIds: entry.ids, retryOfRunId: nil, retryRootRunId: nil)
+            item.approval = entry.approval
+            item.executionSessionId = sessionId
+            return item
+        }
+        try write(items + additions)
+    }
+
     private func queueItem(plan: ScrapePlan, actionIds: [String], retryOfRunId: String?, retryRootRunId: String?) -> QueuedTaskItem {
         QueuedTaskItem(planId: plan.id, accountId: plan.accountId, provider: plan.provider,
             sourceLabel: plan.roots.map(\.name).joined(separator: "、"), actionCount: actionIds.count,

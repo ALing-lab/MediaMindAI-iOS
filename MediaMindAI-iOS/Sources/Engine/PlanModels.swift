@@ -896,17 +896,21 @@ public final class PlanAndTaskStore {
     }
 
     private func plansReplacing(_ plan: ScrapePlan) -> [ScrapePlan] {
-        var plan = plan
         var updated = plans
         if let index = updated.firstIndex(where: { $0.id == plan.id }) {
-            let visible = Set(plan.groups.map(\.id))
-            let stillReferenced = Set(plan.actions.map(\.groupId))
-            plan.groups += updated[index].groups.filter { !visible.contains($0.id) && stillReferenced.contains($0.id) }
-            updated[index] = plan
+            updated[index] = preservingReferencedGroups(plan, from: updated[index])
         } else {
             updated.insert(plan, at: 0)
         }
         return updated
+    }
+
+    private func preservingReferencedGroups(_ plan: ScrapePlan, from original: ScrapePlan) -> ScrapePlan {
+        var plan = plan
+        let visible = Set(plan.groups.map(\.id))
+        let stillReferenced = Set(plan.actions.map(\.groupId))
+        plan.groups += original.groups.filter { !visible.contains($0.id) && stillReferenced.contains($0.id) }
+        return plan
     }
 
     public func deletePlan(id: String) {
@@ -971,11 +975,29 @@ public final class PlanAndTaskStore {
     }
 
     public func saveEditedPlan(_ edited: ScrapePlan, original: ScrapePlan) throws {
-        guard edited.id == original.id, let current = plans.first(where: { $0.id == original.id }),
-              let pending = pendingEntry(current) else { throw DriveError.invalidInput("计划已被合并或开始执行，请重新打开预览") }
-        guard pending == original else { throw DriveError.invalidInput("计划已更新，本次旧识别结果未覆盖新计划，请重新打开预览") }
-        guard !reintroducesSubmittedSource(edited, current: current) else { throw DriveError.invalidInput("识别结果包含已提交的源文件，请从历史任务重试该文件，或重新打开预览识别剩余文件") }
-        let next = plansReplacing(mergingPendingPlan(edited.consolidatingLegacyTaskPolicy(), into: current))
+        try saveEdits([(original, edited)])
+    }
+
+    /// 一次批量修改只发布一次，任何来源过期时都不覆盖新结果。
+    func saveEdits(_ edits: [(original: ScrapePlan, edited: ScrapePlan)]) throws {
+        guard let first = edits.first else { return }
+        let indices = Dictionary(uniqueKeysWithValues: plans.indices.map { (plans[$0].id, $0) })
+        var next = plans
+        var seen = Set<String>()
+        for (original, edited) in edits {
+            guard edited.id == original.id, edited.accountId == first.original.accountId, edited.provider == first.original.provider,
+                  original.accountId == edited.accountId, original.provider == edited.provider,
+                  let index = indices[original.id], seen.insert(original.id).inserted,
+                  let pending = pendingEntry(plans[index]) else {
+                throw DriveError.invalidInput("计划已被合并或开始执行，请重新打开预览")
+            }
+            guard pending == original else { throw DriveError.invalidInput("计划已更新，本次旧识别结果未覆盖新计划，请重新打开预览") }
+            let current = plans[index]
+            guard !reintroducesSubmittedSource(edited, current: current) else {
+                throw DriveError.invalidInput("识别结果包含已提交的源文件，请从历史任务重试该文件，或重新打开预览识别剩余文件")
+            }
+            next[index] = preservingReferencedGroups(mergingPendingPlan(edited.consolidatingLegacyTaskPolicy(), into: current), from: current)
+        }
         try JSONEncoder().encode(next).write(to: plansFile, options: .atomic)
         plans = next
     }
@@ -1036,6 +1058,12 @@ public final class PlanAndTaskStore {
 
     func pendingPlans(accountId: String) -> [ScrapePlan] {
         plans.compactMap { $0.accountId == accountId ? pendingEntry($0) : nil }
+    }
+
+    func pendingDrafts(accountKey: String) -> [ScrapePlan] {
+        plans.compactMap {
+            PreviewWorkspaceScope.accountKey(provider: $0.provider, accountID: $0.accountId) == accountKey ? pendingEntry($0) : nil
+        }
     }
 
     public func markExecutionStarted(_ plan: ScrapePlan, requested: [String], runId: String) -> ScrapePlan {

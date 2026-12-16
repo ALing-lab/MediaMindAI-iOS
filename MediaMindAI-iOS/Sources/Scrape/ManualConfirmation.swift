@@ -117,7 +117,7 @@ extension PlanGroup {
 }
 
 extension ScrapePlan {
-    func manualMatchSource(for group: PlanGroup, restrictedTo ids: Set<String>? = nil) -> ManualMatchSource {
+    func manualMatchSource(for group: PlanGroup, restrictedTo ids: Set<String>? = nil, identity: String? = nil) -> ManualMatchSource {
         let eligible = manualMatchActions(groupId: group.id).filter { ids?.contains($0.id) ?? true }
         var sampleAction: PlanAction?
         var sampleName: String?
@@ -145,9 +145,9 @@ extension ScrapePlan {
                 path = parentPath
             }
             let folderName = path.split(separator: "/").last.map(String.init) ?? ""
-            return ManualMatchSource(id: group.id, folderName: folderName, folderPath: path, sampleName: sampleName)
+            return ManualMatchSource(id: identity ?? group.id, folderName: folderName, folderPath: path, sampleName: sampleName)
         }
-        return ManualMatchSource(id: group.id, folderName: group.folderName,
+        return ManualMatchSource(id: identity ?? group.id, folderName: group.folderName,
                                  folderPath: group.folderPath ?? group.folderName, sampleName: sampleName)
     }
 }

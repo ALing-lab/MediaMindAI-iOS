@@ -25,27 +25,12 @@ enum PreviewWorkspaceScope {
         accountKey(provider: account.provider.rawValue, accountID: account.id)
     }
 
-    struct PlanChoice: Identifiable, Hashable {
-        let id: String
-        let name: String
-    }
-
-    /// 目录同名时用序号区分，不把相邻计划的操作合进当前计划。
-    static func planChoices(for plan: ScrapePlan, in pending: [ScrapePlan]) -> [PlanChoice] {
-        let same = pending.filter { $0.accountId == plan.accountId && $0.provider == plan.provider }
-        guard same.count > 1 else { return [] }
-        return same.sorted { ($0.createdAt, $0.id) > ($1.createdAt, $1.id) }.enumerated().map { index, item in
-            let label = item.roots.first?.name ?? ""
-            let name = label.isEmpty ? (item.groups.first?.title ?? "扫描计划") : label
-            return PlanChoice(id: item.id, name: "\(index + 1)/\(same.count) · \(name)")
-        }
-    }
-
-    /// 仅合并展示；操作、详情和持久化仍使用原计划及其作品 ID。
-    struct Work: Identifiable {
+    /// 同一账号的扫描草稿共用一页，来源 ID 只用于定位原始文件和策略。
+    struct Work: Identifiable, Hashable {
         struct ID: Hashable {
             let plan: String
             let group: String
+            var key: String { "\(plan.utf8.count):\(plan)\(group)" }
         }
         let id: ID
         let group: PlanGroup
@@ -60,6 +45,59 @@ enum PreviewWorkspaceScope {
     static func works(in plans: [ScrapePlan]) -> [Work] {
         plans.flatMap { plan in
             plan.groups.map { Work(id: .init(plan: plan.id, group: $0.id), group: $0, root: plan.roots.first?.name) }
+        }
+    }
+
+    struct ResultSection: Identifiable {
+        let title: String
+        let works: [Work]
+        var id: String { title }
+    }
+
+    struct Results {
+        let sources: [String: ScrapePlan]
+        let ready: [Work]
+        let manual: [Work]
+        let selected: Set<Work.ID>
+        private let categories: [Work.ID: String]
+
+        init(_ drafts: [ScrapePlan]) {
+            sources = Dictionary(uniqueKeysWithValues: drafts.map { ($0.id, $0) })
+            var selection = Set<Work.ID>()
+            var labels: [Work.ID: String] = [:]
+            for draft in drafts {
+                let ids = Set(ExecutionEngine.executableActionIds(plan: draft))
+                for action in draft.actions where ids.contains(action.id) {
+                    selection.insert(.init(plan: draft.id, group: action.groupId))
+                }
+                for group in draft.groups {
+                    labels[.init(plan: draft.id, group: group.id)] = PreviewSectionGrouping.category(plan: draft, group: group)
+                }
+            }
+            let all = works(in: drafts).sorted {
+                if $0.group.id == $1.group.id && $0.group.title == $1.group.title { return $0.id.plan < $1.id.plan }
+                return PreviewSectionGrouping.ordered($0.group, $1.group)
+            }
+            categories = labels
+            manual = all.filter { $0.group.needsManualMatchReview }
+            ready = all.filter { !$0.group.needsManualMatchReview }
+            selected = selection.intersection(ready.map(\.id))
+        }
+
+        var filters: [String] {
+            let labels = Set(ready.compactMap { categories[$0.id] })
+            return PreviewSectionGrouping.order.filter(labels.contains)
+        }
+
+        func sections(manual isManual: Bool, category: String?, query: String) -> [ResultSection] {
+            let query = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let matches = (isManual ? manual : ready).filter {
+                (isManual || category == nil || categories[$0.id] == category) && PreviewFilter.matches($0.group, query: query)
+            }
+            let buckets = Dictionary(grouping: matches) { categories[$0.id] ?? "待手动确认" }
+            return PreviewSectionGrouping.order.compactMap { title in
+                buckets[title].map { ResultSection(title: title, works: $0) }
+            }
         }
     }
 
@@ -545,24 +583,26 @@ public enum PreviewSectionGrouping {
         if !["movie", "tv", "collection"].contains(group.kind) || group.confirmRequired {
             return "待手动确认"
         }
-        let srcName = source(plan: plan, group: group)?.name ?? ""
-        let combined = "\(group.title) \(srcName)"
+        let combined = "\(group.title) \(sourceName)"
         if combined.contains("纪录片") || combined.localizedCaseInsensitiveContains("documentary") { return "纪录片" }
         if combined.contains("演唱会") || combined.localizedCaseInsensitiveContains("concert") { return "演唱会" }
         if combined.contains("综艺") || combined.localizedCaseInsensitiveContains("variety") { return "综艺" }
         return group.kind == "tv" ? "剧集" : "电影"
     }
 
+    static let order = ["电影", "剧集", "综艺", "合集", "纪录片", "演唱会", "待手动确认"]
+    private static let zhLocale = Locale(identifier: "zh_Hans_CN")
+
+    static func ordered(_ a: PlanGroup, _ b: PlanGroup) -> Bool {
+        let left = a.title.isEmpty ? a.folderName : a.title
+        let right = b.title.isEmpty ? b.folderName : b.title
+        let cmp = left.compare(right, options: [], range: nil, locale: zhLocale)
+        return cmp == .orderedSame ? a.id < b.id : cmp == .orderedAscending
+    }
+
     public static func sections(plan: ScrapePlan, groups: [PlanGroup], bySource: Bool) -> [Section] {
-        let zhLocale = Locale(identifier: "zh_Hans_CN")
-        let sorted = groups.sorted { a, b in
-            let ta = a.title.isEmpty ? a.folderName : a.title
-            let tb = b.title.isEmpty ? b.folderName : b.title
-            let cmp = ta.compare(tb, options: [], range: nil, locale: zhLocale)
-            return cmp != .orderedSame ? (cmp == .orderedAscending) : (a.id < b.id)
-        }
+        let sorted = groups.sorted(by: ordered)
         if !bySource {
-            let order = ["电影", "剧集", "综艺", "合集", "纪录片", "演唱会", "待手动确认"]
             return order.compactMap { type in
                 let list = sorted.filter { category(plan: plan, group: $0) == type }
                 return list.isEmpty ? nil : Section(key: "type:\(type)", title: type, groups: list)
@@ -625,13 +665,13 @@ public enum PreviewFilter {
             case .warning: kindOk = (g.warn != nil && !(g.warn ?? "").isEmpty) || g.kind == "unmatched"
             case .customPolicy: kindOk = FilmOverride(g.policyOverride).policy != nil
             }
-            guard kindOk else { return false }
-            guard !q.isEmpty else { return true }
-            return g.title.lowercased().contains(q)
-                || g.folderName.lowercased().contains(q)
-                || g.year.contains(q)
-                || (g.tmdbId.map { "\($0)".contains(q) } ?? false)
+            return kindOk && matches(g, query: q)
         }
+    }
+
+    static func matches(_ g: PlanGroup, query: String) -> Bool {
+        query.isEmpty || g.title.lowercased().contains(query) || g.folderName.lowercased().contains(query)
+            || g.year.contains(query) || (g.tmdbId.map { String($0).contains(query) } ?? false)
     }
 }
 

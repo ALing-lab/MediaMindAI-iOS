@@ -324,7 +324,8 @@ public final class ExecutionEngine {
         let byId = Dictionary(plan.actions.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
         let awaitingReview = Set(plan.groups.filter(\.needsManualMatchReview).map(\.id))
         var seen = Set<String>()
-        return (requested ?? plan.actions.filter { $0.selected && !(plan.submittedActionIds ?? []).contains($0.id) }.map(\.id)).filter { id in
+        let submitted = Set(plan.submittedActionIds ?? [])
+        return (requested ?? plan.actions.filter { $0.selected && !submitted.contains($0.id) }.map(\.id)).filter { id in
             guard seen.insert(id).inserted, let action = byId[id] else { return false }
             return !awaitingReview.contains(action.groupId) && PlanSelection.executable(action) && execOps.contains(action.op)
         }
@@ -634,6 +635,58 @@ public final class ExecutionEngine {
     func previewChanges(in plan: ScrapePlan, actionIds: [String]? = nil) throws -> ExecutionChangeSummary {
         let submission = try prepareSubmission(plan: plan, requested: actionIds, retryOfRunId: nil)
         return ExecutionChangeSummary(plan: submission.plan, writeIds: submission.requestedIds)
+    }
+
+    /// 用户点击执行才创建一轮任务。扫描草稿只保留各自的依赖、快照和回滚边界。
+    func submitSelection(from drafts: [ScrapePlan], drive: any CloudDrive) -> Bool {
+        let selected = drafts.compactMap { draft -> (ScrapePlan, [String])? in
+            let ids = Self.executableActionIds(plan: draft)
+            return ids.isEmpty ? nil : (draft, ids)
+        }
+        guard let (first, _) = selected.first else {
+            lastStartError = "请先勾选可整理的作品"
+            return false
+        }
+        if selected.count == 1 { return enqueueOrStart(plan: first, drive: drive) }
+        guard !isRollingBack, undoSessionId == nil, !isCancellingSession else {
+            lastStartError = "正在停止或撤销任务，请等待后再执行"
+            return false
+        }
+        let store = PlanAndTaskStore.shared
+        var seen = Set<String>()
+        var sources = Set<String>()
+        do {
+            let batch = try selected.map { draft, ids in
+                guard seen.insert(draft.id).inserted, draft.accountId == drive.accountId, draft.provider == drive.kind.rawValue,
+                      draft.scanBinding?.isEmpty != false || draft.scanBinding == drive.approvalBinding,
+                      store.pendingPlan(id: draft.id) == draft,
+                      let raw = store.plans.first(where: { $0.id == draft.id }),
+                      !historyBindingMismatch(raw, drive: drive) else {
+                    throw DriveError.invalidInput("预览或账号已变化，请重新核对已勾选的作品")
+                }
+                let prepared = try prepareSubmission(plan: raw, requested: ids, retryOfRunId: nil)
+                let files = Set(prepared.plan.actions.compactMap { action in
+                    action.kind == "file" && prepared.scopeIds.contains(action.id) ? action.fileId : nil
+                })
+                guard sources.isDisjoint(with: files) else {
+                    throw DriveError.invalidInput("不同扫描结果包含相同的源文件，请重新扫描共同目录后再执行")
+                }
+                sources.formUnion(files)
+                return (prepared.plan, prepared.originalIds, try prepared.approval(driveBinding: drive.approvalBinding))
+            }
+            let current = activeSessionId
+            let session = current ?? UUID().uuidString
+            try TaskQueue.shared.enqueueBatch(batch, sessionId: session)
+            if current == nil { pauseRequested = false }
+            lastStartError = nil
+            resultSessionId = nil
+            dispatchSessionId = session
+            drainExecutionQueue()
+            return true
+        } catch {
+            lastStartError = error.localizedDescription
+            return false
+        }
     }
 
     @discardableResult

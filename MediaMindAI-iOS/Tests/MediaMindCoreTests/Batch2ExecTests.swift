@@ -548,6 +548,88 @@ final class Batch2ExecTests: XCTestCase {
         return plan
     }
 
+    private func scanDraft(_ drive: RecoveryDrive, files: [Int]) -> ScrapePlan {
+        var draft = executionSessionPlan(drive: drive, count: files.max()!)
+        draft.groups = draft.groups.filter { files.contains($0.tmdbId!) }
+        draft.actions = draft.actions.filter { files.contains($0.tmdbId!) }
+        return draft
+    }
+
+    @MainActor
+    func testMultipleScansSubmitTogetherAppendDuringRunAndStartNewRoundAfterDrain() async throws {
+        let engine = ExecutionEngine.shared, store = PlanAndTaskStore.shared
+        let gate = RecoveryGate()
+        let drive = RecoveryDrive(count: 4, heldRenameFile: "file-1", renameGate: gate)
+        var a = scanDraft(drive, files: [1, 3]), b = scanDraft(drive, files: [2, 4])
+        a.actions[1].selected = false
+        b.actions[1].selected = false
+        let key = PreviewWorkspaceScope.accountKey(provider: a.provider, accountID: a.accountId)
+        let previous = engine.driveResolver
+        engine.driveResolver = { $0 == drive.accountId ? drive : nil }
+        defer {
+            Task { await gate.release() }
+            cleanRecoveryPlan(a); cleanRecoveryPlan(b)
+            engine.driveResolver = previous
+        }
+        try store.commitScan(b, replacing: [])
+        try store.commitScan(a, replacing: [])
+        XCTAssertFalse(store.tasks.contains { $0.accountId == drive.accountId })
+        XCTAssertNil(engine.activeSessionId)
+        let initial = store.pendingDrafts(accountKey: key)
+        XCTAssertEqual(PreviewWorkspaceScope.Results(initial).selected.count, 2)
+        XCTAssertTrue(engine.submitSelection(from: initial, drive: drive), engine.lastStartError ?? "")
+        let first = try XCTUnwrap(engine.activeSessionId)
+        let entered = await waitForRecoveryState { await gate.isEntered }
+        XCTAssertTrue(entered)
+        XCTAssertFalse(engine.submitSelection(from: initial, drive: drive))
+        XCTAssertEqual(TaskQueue.shared.items.filter { $0.executionSessionId == first }.count, 1)
+        let remainder = store.pendingDrafts(accountKey: key)
+        XCTAssertEqual(Set(remainder.flatMap { $0.groups.map(\.id) }), ["group-3", "group-4"])
+        let next = try XCTUnwrap(remainder.first { $0.id == a.id })
+        try store.saveEditedPlan(PlanSelection.set(plan: next, ids: ["work-3"], on: true), original: next)
+        XCTAssertTrue(engine.submitSelection(from: store.pendingDrafts(accountKey: key), drive: drive))
+        XCTAssertEqual(TaskQueue.shared.items.filter { $0.executionSessionId == first }.count, 2)
+        await gate.release()
+        let drained = await waitForRecoveryState { !engine.isRunning && engine.activeSessionId == nil }
+        XCTAssertTrue(drained, engine.blockingQueueMessage ?? "")
+        let runs = store.tasks.filter { $0.executionSessionId == first }
+        XCTAssertEqual(runs.count, 3)
+        XCTAssertEqual(TaskRunHistory.sessionRepresentatives(in: runs).count, 1)
+        XCTAssertTrue(runs.allSatisfy(\.isSuccessful))
+        for i in 1...3 { XCTAssertEqual(drive.renameCount("file-\(i)"), 1) }
+        XCTAssertEqual(drive.renameCount("file-4"), 0)
+        let last = try XCTUnwrap(store.pendingDrafts(accountKey: key).first)
+        try store.saveEditedPlan(PlanSelection.set(plan: last, ids: ["work-4"], on: true), original: last)
+        XCTAssertTrue(engine.submitSelection(from: store.pendingDrafts(accountKey: key), drive: drive))
+        let second = try XCTUnwrap(engine.activeSessionId)
+        XCTAssertNotEqual(first, second)
+        let finished = await waitForRecoveryState { !engine.isRunning && engine.activeSessionId == nil }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(drive.renameCount("file-4"), 1)
+        XCTAssertEqual(TaskRunHistory.sessionRepresentatives(in: store.tasks.filter { $0.accountId == drive.accountId }).count, 2)
+        XCTAssertTrue(store.pendingDrafts(accountKey: key).isEmpty)
+        engine.dismissSessionResult(id: second)
+    }
+
+    @MainActor
+    func testMultiSourceSubmissionRejectsStaleOrOverlappingDraftBeforeStartingAnyWork() throws {
+        let engine = ExecutionEngine.shared, store = PlanAndTaskStore.shared
+        let drive = RecoveryDrive(count: 2)
+        let a = scanDraft(drive, files: [1]), b = scanDraft(drive, files: [2]), overlap = scanDraft(drive, files: [1])
+        for draft in [a, b, overlap] { store.savePlan(draft) }
+        defer { cleanRecoveryPlan(a); cleanRecoveryPlan(b); cleanRecoveryPlan(overlap) }
+        let first = try XCTUnwrap(store.pendingPlan(id: a.id))
+        let stale = try XCTUnwrap(store.pendingPlan(id: b.id))
+        var changed = b
+        changed.actions[0].newName = "different.mkv"
+        store.savePlan(changed)
+        XCTAssertFalse(engine.submitSelection(from: [first, stale], drive: drive))
+        XCTAssertFalse(engine.submitSelection(from: [first, try XCTUnwrap(store.pendingPlan(id: overlap.id))], drive: drive))
+        XCTAssertFalse(store.tasks.contains { $0.accountId == drive.accountId })
+        XCTAssertFalse(TaskQueue.shared.items.contains { $0.accountId == drive.accountId })
+        XCTAssertEqual(drive.renameCount("file-1"), 0)
+    }
+
     @MainActor
     func testExecutionSessionAppendsScopedPreviewAndRunsIndependentAccounts() async throws {
         let engine = ExecutionEngine.shared, store = PlanAndTaskStore.shared

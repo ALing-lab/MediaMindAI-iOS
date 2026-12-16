@@ -36,7 +36,7 @@ public enum MainTab: String, CaseIterable, Identifiable {
 enum MainRoute: Hashable {
     case settings(SettingsRoute)
     indirect case task(TaskDetailRoute)
-    case preview(String, workID: String? = nil, choices: [PreviewWorkspaceScope.PlanChoice] = [])
+    case preview(String, workID: PreviewWorkspaceScope.Work.ID? = nil)
 }
 
 public struct AppRootView: View {
@@ -291,8 +291,8 @@ public struct AppRootView: View {
             }
         case .task(let detail):
             CompletedTaskDetailScreen(run: detail.run)
-        case .preview(let planID, let workID, let choices):
-            PreviewTabView(planId: planID, initialWorkID: workID, choices: choices, onReturn: returnHome) {
+        case .preview(let accountKey, let workID):
+            PreviewTabView(accountKey: accountKey, initialWorkID: workID, onReturn: returnHome) {
                 taskFilter = .active
             }
         }
