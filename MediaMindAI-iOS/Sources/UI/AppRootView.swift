@@ -36,9 +36,7 @@ public enum MainTab: String, CaseIterable, Identifiable {
 enum MainRoute: Hashable {
     case settings(SettingsRoute)
     indirect case task(TaskDetailRoute)
-    case preview(String, workID: String? = nil)
-    case previewAccount(provider: String, accountID: String)
-    case previewAccountWork(PreviewAccountWork)
+    case preview(String, workID: String? = nil, choices: [PreviewWorkspaceScope.PlanChoice] = [])
 }
 
 public struct AppRootView: View {
@@ -293,101 +291,10 @@ public struct AppRootView: View {
             }
         case .task(let detail):
             CompletedTaskDetailScreen(run: detail.run)
-        case .previewAccount(let provider, let accountID):
-            PreviewAccountResults(provider: provider, accountID: accountID) { work in
-                guard path.last == route else { return }
-                path.append(.previewAccountWork(work))
-            }
-        case .previewAccountWork(let work):
-            let back: () -> Void = {
-                guard path.last == route else { return }
-                path.removeLast()
-            }
-            PreviewTabView(work: work, onReturn: back) { taskFilter = .active }
-                .accessibilityAction(.escape, back)
-        case .preview(let planID, let workID):
-            PreviewTabView(planId: planID, initialWorkID: workID, onReturn: returnHome) {
+        case .preview(let planID, let workID, let choices):
+            PreviewTabView(planId: planID, initialWorkID: workID, choices: choices, onReturn: returnHome) {
                 taskFilter = .active
             }
         }
-    }
-}
-
-/// 仅合并浏览范围，执行仍使用原计划的选择、规则和账号绑定。
-struct PreviewAccountWork: Hashable {
-    let provider: String
-    let accountID: String
-    let id: PreviewWorkspaceScope.Work.ID
-    let manual: Bool
-
-    func matches(_ plan: ScrapePlan) -> Bool {
-        plan.provider == provider && plan.accountId == accountID && plan.id == id.plan
-            && plan.groups.contains { $0.id == id.group }
-    }
-}
-
-private struct PreviewAccountResults: View {
-    let provider: String
-    let accountID: String
-    let open: (PreviewAccountWork) -> Void
-    @State private var store = PlanAndTaskStore.shared
-    @State private var changed = false
-
-    var body: some View {
-        let plans = store.pendingPlans(accountId: accountID).filter { $0.provider == provider }
-            .sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
-        let works = PreviewWorkspaceScope.works(in: plans)
-        List {
-            if works.isEmpty {
-                ContentUnavailableView("暂无待执行内容", systemImage: "film")
-            } else {
-                Section {
-                    ForEach(works) { work in
-                        resultRow(work)
-                    }
-                } header: {
-                    Text("点作品打开对应的整理计划。勾选、批量调整和执行仅限该计划。")
-                }
-            }
-        }
-        .softTopScrollEdge()
-        .navigationTitle("识别结果")
-        .alert("预览已变化，请核对后再试", isPresented: $changed) {
-            Button("好", role: .cancel) {}
-        }
-    }
-
-    private func resultRow(_ work: PreviewWorkspaceScope.Work) -> some View {
-        let group = work.group
-        let title = group.title.isEmpty ? group.folderName : group.title
-        return Button {
-            let target = PreviewAccountWork(provider: provider, accountID: accountID, id: work.id,
-                                            manual: group.needsManualMatchReview)
-            guard let plan = store.pendingPlan(id: work.id.plan), target.matches(plan),
-                  plan.groups.contains(group) else { changed = true; return }
-            AppHaptics.navigationRowOpened()
-            open(target)
-        } label: {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(group.year.isEmpty ? title : "\(title) (\(group.year))").font(.headline)
-                    if !work.path.isEmpty {
-                        Text(work.path).font(.caption).foregroundStyle(.secondary)
-                            .lineLimit(1).truncationMode(.middle)
-                    }
-                    if group.needsManualMatchReview {
-                        Text("待手动识别").font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                Spacer(minLength: 4)
-                Image(systemName: "chevron.forward")
-                    .font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
-                    .accessibilityHidden(true)
-            }
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint("打开对应的整理计划，核对并勾选作品")
     }
 }

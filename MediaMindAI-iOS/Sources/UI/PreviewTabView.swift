@@ -168,10 +168,12 @@ struct PreviewWorkspaceView: View {
                                 represented: represented, grid: grid, open: open)
         } header: {
             VStack(alignment: .leading, spacing: 0) {
-                if let first = source.plans.first {
-                    let summary = PreviewWorkspaceScope.summary(works.map(\.group))
-                    accountHeader(source, first: first, summary: summary)
-                    Text(summary).font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
+                if let latest = source.plans.last {
+                    accountHeader(source, latest: latest)
+                    Text(PreviewWorkspaceScope.summary(works.map(\.group)))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("previewRecognitionSummary")
                 } else {
                     Label(source.name, systemImage: "viewfinder").font(.headline).accessibilityAddTraits(.isHeader)
                 }
@@ -181,28 +183,24 @@ struct PreviewWorkspaceView: View {
         }
     }
 
-    private func accountHeader(_ source: Source, first: ScrapePlan, summary: String) -> some View {
+    private func accountHeader(_ source: Source, latest: ScrapePlan) -> some View {
         HStack(spacing: 8) {
             Button {
                 AppHaptics.navigationRowOpened()
-                if source.plans.count == 1 {
-                    open(.preview(first.id))
-                } else {
-                    open(.previewAccount(provider: first.provider, accountID: first.accountId))
-                }
+                open(.preview(latest.id, choices: PreviewWorkspaceScope.planChoices(for: latest, in: source.plans)))
             } label: {
                 HStack(spacing: 5) {
                     Text(source.name).font(.headline).lineLimit(1).truncationMode(.middle)
                     Image(systemName: "chevron.forward").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 }
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(source.name)
-            .accessibilityValue(summary)
-            .accessibilityHint("查看此账号的完整识别结果")
+            .accessibilityHint("查看识别结果")
             .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
 
             Button(role: .destructive) {
                 removal = (source.plans, source.name)
@@ -260,9 +258,7 @@ private struct PreviewAccountCards: View {
                     PreviewWorkCard(grid: grid, title: group.title.isEmpty ? group.folderName : group.title,
                                     year: group.year, path: work.path, poster: group.posterPath,
                                     status: info?.status ?? (group.needsManualMatchReview ? "待确认" : "已识别"),
-                                    series: group.kind == "tv", count: info?.count ?? 0,
-                                    multipleVersions: info?.multipleVersions == true,
-                                    scannedFiles: info?.scannedFiles)
+                                    kind: group.kind, info: info)
                 }
                 .buttonStyle(.plain)
                 .accessibilityHint("查看作品详情")
@@ -302,16 +298,10 @@ private struct PreviewScanProgress: View {
 private struct PreviewCards<Content: View>: View {
     let grid: Bool
     @ViewBuilder let content: () -> Content
-    @Environment(\.dynamicTypeSize) private var typeSize
-
-    private var columnCount: Int {
-        guard grid, typeSize < .accessibility3 else { return 1 }
-        return typeSize.isAccessibilitySize ? 2 : 4
-    }
 
     var body: some View {
-        let column = GridItem(.flexible(), spacing: 8, alignment: .top)
-        LazyVGrid(columns: Array(repeating: column, count: columnCount), spacing: grid ? 8 : 12, content: content)
+        let column = GridItem(.flexible(minimum: 0), spacing: 12, alignment: .top)
+        LazyVGrid(columns: Array(repeating: column, count: grid ? 3 : 1), spacing: grid ? 16 : 12, content: content)
     }
 }
 
@@ -335,105 +325,164 @@ private struct PreviewWorkCard: View {
     let path: String
     let poster: String?
     let status: String
-    var series = false
-    var count = 0
-    var multipleVersions = false
-    var scannedFiles: PreviewWorkspaceScope.ScannedFiles?
+    var kind = ""
+    var info: PreviewWorkspaceScope.CardInfo?
+    @State private var loaded: (key: PreviewWorkspaceScope.CardLookup, value: PreviewWorkspaceScope.CardMetadata)?
 
     var body: some View {
-        let layout = grid ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
-                          : AnyLayout(HStackLayout(spacing: 12))
-        layout {
-            cover
-            VStack(alignment: .leading, spacing: grid ? 2 : 4) {
-                HStack(alignment: .firstTextBaseline, spacing: grid ? 2 : 4) {
-                    Text(year.isEmpty ? title : "\(title) (\(year))")
-                        .font((grid ? Font.caption : .subheadline).weight(.semibold))
-                        .lineLimit(2)
-                        .foregroundStyle(.primary)
-                    if grid && count > 1 && multipleVersions {
-                        // 窄卡片里两个标记上下排，给片名留出宽度。
-                        VStack(spacing: 0) { markers }
-                    } else {
-                        markers
+        let lookup = info?.lookup
+        let heading = PreviewWorkspaceScope.CardHeading(title: title, year: year, poster: poster, kind: kind,
+            grid: grid, info: info, metadata: loaded?.key == lookup ? loaded?.value : nil)
+        let count = info?.count ?? 0
+        let versions = info?.multipleVersions == true
+        let files = info?.scannedFiles?.summary
+        Group {
+            if grid {
+                VStack(alignment: .leading, spacing: 6) {
+                    cover(heading.poster)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(heading.title)
+                            .font(.subheadline.weight(.semibold))
+                            .truncationMode(.tail)
+                        HStack(spacing: 4) {
+                            Text(heading.note.isEmpty ? (kind == "unmatched" ? "待确认" : "—") : heading.note)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 0)
+                            if versions { MultiVersionIcon().fixedSize() }
+                        }
                     }
+                    .lineLimit(1)
                 }
-                if !path.isEmpty {
-                    HStack(spacing: grid ? 2 : 4) {
-                        Image(systemName: "folder").accessibilityHidden(true)
-                        Text(PreviewWorkspaceScope.compactPath(path, grid: grid))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .accessibilityLabel(path)
+            } else {
+                HStack(spacing: 12) {
+                    // 原 72 + 12 × 2，现 84 + 6 × 2。文字区仍按原来的行距自然增高。
+                    cover(heading.poster).frame(width: 56).padding(.vertical, 6)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            Text(heading.title)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            if !heading.note.isEmpty {
+                                Text(heading.note)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize()
+                            }
+                            if versions {
+                                MultiVersionIcon()
+                                    .fixedSize()
+                                    .alignmentGuide(.firstTextBaseline) { $0.height * 0.82 }
+                            }
+                        }
+                        .padding(.trailing, count > 1 ? 30 : 0)
+                        Group {
+                            if !path.isEmpty {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "folder")
+                                    Text(PreviewWorkspaceScope.compactPath(path))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                            }
+                            if let files {
+                                Text(files).fixedSize(horizontal: false, vertical: true)
+                            }
+                            Text(status)
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 12)
                 }
-                if let scannedFiles {
-                    let count = "已扫描 \(scannedFiles.count) 个文件"
-                    let size = scannedFiles.sizeLabel
-                    let full = count + (size.map { " · " + $0 } ?? "")
-                    let displayCount = grid ? "\(scannedFiles.count)个" : count
-                    let inlineSize = grid ? size?.replacingOccurrences(of: " ", with: "") : size
-                    ViewThatFits(in: .horizontal) {
-                        Text(displayCount + (inlineSize.map { " · " + $0 } ?? ""))
-                            .lineLimit(1)
-                            .fixedSize()
-                        Text(displayCount + (size.map { "\n" + $0 } ?? ""))
-                            .lineLimit(nil)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(full)
+                .padding(.horizontal, 12)
+                .background(Color(.secondarySystemGroupedBackground))
+                .overlay(alignment: .topTrailing) {
+                    if count > 1 { PreviewCountCorner(count: count) }
                 }
-                Text(status)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
-            .font(grid ? .caption2 : .caption)
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(grid ? 5 : 0)
         }
-        .padding(grid ? 0 : 12)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
-    }
-
-    @ViewBuilder private var markers: some View {
-        if count > 1 {
-            Text(String(count))
-                .font(.system(grid ? .caption2 : .caption, design: .rounded, weight: .bold))
-                .foregroundStyle(MMTheme.accent)
-                .fixedSize()
-                .accessibilityLabel(series ? "\(count) 季" : "\(count) 部电影")
-        }
-        if multipleVersions {
-            MultiVersionIcon()
-                .fixedSize()
-                .alignmentGuide(.firstTextBaseline) { $0.height * 0.82 }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel([heading.title, heading.note,
+            !grid && count > 1 ? "\(count) " + (kind == "tv" ? "季" : "部") : "",
+            versions ? "多版本" : "", path, files ?? "", status].filter { !$0.isEmpty }.joined(separator: "，"))
+        .task(id: lookup) {
+            guard let lookup, loaded?.key != lookup, let value = await lookup.load(), !Task.isCancelled else { return }
+            loaded = (lookup, value)
         }
     }
 
-    private var cover: some View {
+    private func cover(_ path: String?) -> some View {
         Color.secondary.opacity(0.10)
             .aspectRatio(2.0 / 3.0, contentMode: .fit)
-            .frame(width: grid ? nil : 48)
             .overlay {
-                TmdbImageView(url: poster.flatMap { AppSettings.shared.imageUrl(path: $0, size: grid ? "w342" : "w185") },
-                              placeholderSystemName: series ? "tv" : "film", allowRetry: false)
-                    .accessibilityHidden(true)
+                TmdbImageView(url: path.flatMap { AppSettings.shared.imageUrl(path: $0, size: grid ? "w342" : "w185") },
+                              placeholderSystemName: kind == "tv" ? "tv" : "film", allowRetry: false)
             }
-            .clipShape(RoundedRectangle(cornerRadius: grid ? 0 : 7, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: grid ? 13 : 8, style: .continuous))
+    }
+}
+
+/// 与卡片共用外侧圆角，数字沿三角形内心居中。
+private struct PreviewCountCorner: View {
+    let count: Int
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let side: CGFloat = count < 10 ? 42 : (count < 100 ? 48 : 54)
+        Path { path in
+            path.move(to: .zero)
+            path.addLine(to: CGPoint(x: side, y: 0))
+            path.addLine(to: CGPoint(x: side, y: side))
+            path.closeSubpath()
+        }
+        .fill(MMTheme.accent)
+        .brightness(scheme == .dark ? -0.04 : 0)
+        .overlay {
+            Text(String(count))
+                .font(.system(size: count < 10 ? 17 : 15, weight: .heavy, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(Color(white: 0.10))
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
+                .frame(width: side * 0.48)
+                .position(x: side * 0.69, y: side * 0.31)
+        }
+        .frame(width: side, height: side)
+        .allowsHitTesting(false)
     }
 }
 
 /// 识别结果预览、作品策略调整、冲突预警、批量手动修正与保留区。
-public struct PreviewTabView: View {
-    public let onStartExecution: () -> Void
-    private let planId: String
-    private let initialWorkID: String?
-    private var focusedWork: PreviewAccountWork?
-    private let onReturn: (() -> Void)?
-    @Environment(\.dismiss) private var dismiss
+struct PreviewTabView: View {
+    let planId: String
+    let initialWorkID: String?
+    let choices: [PreviewWorkspaceScope.PlanChoice]
+    let onReturn: () -> Void
+    let onStartExecution: () -> Void
+    @State private var selectedPlanID: String?
+
+    var body: some View {
+        let id = selectedPlanID ?? planId
+        // 同账号多次扫描直接打开原结果页。切换计划时重建本页临时选择，禁止跨计划提交。
+        PreviewPlanContent(planId: id, initialWorkID: selectedPlanID == nil ? initialWorkID : nil,
+                           choices: choices, onReturn: onReturn, onStartExecution: onStartExecution,
+                           selectPlan: { selectedPlanID = $0 })
+            .id(id)
+    }
+}
+
+private struct PreviewPlanContent: View {
+    let planId: String
+    let initialWorkID: String?
+    let choices: [PreviewWorkspaceScope.PlanChoice]
+    let onReturn: () -> Void
+    let onStartExecution: () -> Void
+    let selectPlan: (String) -> Void
     @Environment(\.layoutDirection) private var layoutDirection
     @ReduceDecorativeMotion private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -442,20 +491,6 @@ public struct PreviewTabView: View {
     @State private var showSearch = false
     @State private var wantsSearchFocus = false
     @FocusState private var searchFocused: Bool
-
-    public init(planId: String, initialWorkID: String? = nil, onReturn: (() -> Void)? = nil, onStartExecution: @escaping () -> Void = {}) {
-        self.planId = planId
-        self.initialWorkID = initialWorkID
-        self.onReturn = onReturn
-        self.onStartExecution = onStartExecution
-    }
-
-    init(work: PreviewAccountWork, onReturn: @escaping () -> Void, onStartExecution: @escaping () -> Void) {
-        self.init(planId: work.id.plan, onReturn: onReturn, onStartExecution: onStartExecution)
-        focusedWork = work
-        _manualTab = State(initialValue: work.manual)
-        _settledManualTab = State(initialValue: work.manual)
-    }
 
     @State private var planStore = PlanAndTaskStore.shared
     @State private var settledManualTab = false
@@ -494,8 +529,7 @@ public struct PreviewTabView: View {
     @State private var errorMsg: String?
 
     private var activePlan: ScrapePlan? {
-        guard let plan = planStore.pendingPlan(id: planId), focusedWork?.matches(plan) != false else { return nil }
-        return plan
+        planStore.pendingPlan(id: planId)
     }
 
     private var compactCapsuleHeight: CGFloat { max(27, expandedCapsuleHeight - 5) }
@@ -553,11 +587,6 @@ public struct PreviewTabView: View {
                                 .scrollTargetBehavior(ResultListScrollBehavior())
                                 .scrollBounceBehavior(.always, axes: .vertical)
                                 .scrollIndicators(.automatic, axes: .vertical)
-                                .onAppear {
-                                    guard !didOpenInitialWork, let work = focusedWork, work.manual == isManual else { return }
-                                    didOpenInitialWork = true
-                                    scroll.scrollTo(work.id.group, anchor: .center)
-                                }
                                 .onChange(of: categoryFilter) { _, _ in
                                     if !isManual { scroll.scrollTo(PreviewScrollAnchor.top, anchor: .top) }
                                 }
@@ -617,15 +646,7 @@ public struct PreviewTabView: View {
         }
     }
 
-    public var body: some View {
-        if onReturn != nil {
-            previewScreen
-        } else {
-            NavigationStack { previewScreen }
-        }
-    }
-
-    private var previewScreen: some View {
+    var body: some View {
         previewPageContent
             .disabled(parking)
             .overlay { if parking { ProgressView("正在移入保留区…").padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)) } }
@@ -690,9 +711,39 @@ public struct PreviewTabView: View {
 
     private var previewHeader: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("识别结果")
-                .font(.largeTitle.bold())
-                .accessibilityAddTraits(.isHeader)
+            HStack {
+                Text("识别结果")
+                    .font(.largeTitle.bold())
+                    .accessibilityAddTraits(.isHeader)
+                    .layoutPriority(1)
+                if let current = choices.first(where: { $0.id == planId }) {
+                    Spacer(minLength: 4)
+                    AppActionMenu {
+                        ForEach(choices) { choice in
+                            Button {
+                                guard choice.id != planId, let current = activePlan,
+                                      let next = planStore.pendingPlan(id: choice.id),
+                                      next.provider == current.provider, next.accountId == current.accountId else { return }
+                                AppHaptics.selectionChanged()
+                                selectPlan(choice.id)
+                            } label: {
+                                if choice.id == planId { Label(choice.name, systemImage: "checkmark") }
+                                else { Text(choice.name) }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(current.name).lineLimit(1).truncationMode(.middle)
+                            Image(systemName: "chevron.down")
+                        }
+                        .font(.footnote.weight(.semibold))
+                        .frame(minHeight: 44)
+                    }
+                    .accessibilityLabel("切换扫描计划")
+                    .accessibilityValue(current.name)
+                    .accessibilityHint("只整理当前计划中勾选的作品")
+                }
+            }
             Color.clear
                 .frame(height: expandedCapsuleHeight)
                 .accessibilityHidden(true)
@@ -717,18 +768,14 @@ public struct PreviewTabView: View {
                                     topBarHeight: topBarHeight, compactHeight: compactCapsuleHeight)
     }
 
-    private func returnToTasks() {
-        if let onReturn { onReturn() } else { dismiss() }
-    }
-
     private var previewBackButton: some View {
-        Button(action: returnToTasks) {
+        Button(action: onReturn) {
             Image(systemName: "chevron.left")
                 .foregroundStyle(Color(uiColor: .label))
                 .modifier(PreviewNavigationButtonSurface())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(focusedWork == nil ? "返回预览" : "返回账号识别结果")
+        .accessibilityLabel("返回预览")
     }
 
     private func previewTopBar() -> some View {
@@ -1319,7 +1366,7 @@ public struct PreviewTabView: View {
             let drive = try AccountStore.shared.buildDrive(for: acct)
             if ExecutionEngine.shared.enqueueOrStart(plan: plan, drive: drive) {
                 onStartExecution()
-                returnToTasks()
+                onReturn()
             } else {
                 errorMsg = ExecutionEngine.shared.lastStartError
             }

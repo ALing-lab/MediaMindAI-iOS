@@ -25,6 +25,22 @@ enum PreviewWorkspaceScope {
         accountKey(provider: account.provider.rawValue, accountID: account.id)
     }
 
+    struct PlanChoice: Identifiable, Hashable {
+        let id: String
+        let name: String
+    }
+
+    /// 目录同名时用序号区分，不把相邻计划的操作合进当前计划。
+    static func planChoices(for plan: ScrapePlan, in pending: [ScrapePlan]) -> [PlanChoice] {
+        let same = pending.filter { $0.accountId == plan.accountId && $0.provider == plan.provider }
+        guard same.count > 1 else { return [] }
+        return same.sorted { ($0.createdAt, $0.id) > ($1.createdAt, $1.id) }.enumerated().map { index, item in
+            let label = item.roots.first?.name ?? ""
+            let name = label.isEmpty ? (item.groups.first?.title ?? "扫描计划") : label
+            return PlanChoice(id: item.id, name: "\(index + 1)/\(same.count) · \(name)")
+        }
+    }
+
     /// 仅合并展示；操作、详情和持久化仍使用原计划及其作品 ID。
     struct Work: Identifiable {
         struct ID: Hashable {
@@ -54,13 +70,12 @@ enum PreviewWorkspaceScope {
         return unmatched == 0 ? matched : matched + "  未识别：\(unmatched)"
     }
 
-    /// 列表保留两级，网格保留一级。显示端再按可用宽度从中间截断。
-    static func compactPath(_ path: String, grid: Bool) -> String {
+    /// 列表路径显示最后两级，完整路径仍供旁白和详情使用。
+    static func compactPath(_ path: String) -> String {
         let parts = path.split(separator: "/")
-        let depth = grid ? 1 : 2
         guard !parts.isEmpty else { return path }
-        let prefix = parts.count > depth ? "…/" : (path.hasPrefix("/") ? "/" : "")
-        return prefix + parts.suffix(depth).joined(separator: "/")
+        let prefix = parts.count > 2 ? "…/" : (path.hasPrefix("/") ? "/" : "")
+        return prefix + parts.suffix(2).joined(separator: "/")
     }
 
     struct ScannedFiles: Sendable {
@@ -71,9 +86,13 @@ enum PreviewWorkspaceScope {
             bytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .decimal) }
         }
 
+        var summary: String {
+            "已扫描 \(count) 个文件" + (sizeLabel.map { " · " + $0.replacingOccurrences(of: " ", with: "\u{00a0}") } ?? "")
+        }
+
         mutating func record(_ size: Int64?) {
             if size != nil { count += 1 }
-            // 123 列表旧记录用 0 表示缺失。没有所有有效字节数就不显示部分总量。
+            // 云盘目录中 0 也可能是未知大小。没有所有有效字节数就不显示部分总量。
             guard let size, size > 0, let bytes else { self.bytes = nil; return }
             let sum = bytes.addingReportingOverflow(size)
             self.bytes = sum.overflow ? nil : sum.partialValue
@@ -82,7 +101,7 @@ enum PreviewWorkspaceScope {
 
     /// 只统计快照中可归到该作品的物理文件，不根据共享目录或原盘目录推算总量。
     private static func scannedFiles(in plan: ScrapePlan) -> [String: ScannedFiles] {
-        guard plan.provider == ProviderKind.p123.rawValue,
+        guard ProviderKind.ofOrNull(plan.provider) != nil,
               let listings = plan.scanListings, !listings.isEmpty else { return [:] }
         let submitted = plan.submittedSourceIds
         let kinds: Set = ["file", "subtitle", "companion", "unmatched"]
@@ -112,11 +131,96 @@ enum PreviewWorkspaceScope {
         return summaries.filter { $0.value.count > 0 }
     }
 
+    /// 只为可见的单季、单片卡片补资料。沿用 TMDB 的缓存和同请求合并，不读取云盘。
+    enum CardLookup: Hashable, Sendable {
+        case season(show: Int, number: Int)
+        case movie(Int)
+
+        func load(using client: TmdbClient = .shared) async -> CardMetadata? {
+            guard !Task.isCancelled else { return nil }
+            switch self {
+            case let .season(show, number):
+                // 剧集详情已经包含季摘要，不请求逐集数据。
+                guard let data = await client.get(path: "/tv/\(show)"), !Task.isCancelled else { return nil }
+                return CardMetadata.season(number, from: data)
+            case let .movie(id):
+                guard let movie = await client.movieDetails(id: id) else { return nil }
+                return CardMetadata(name: movie.title, year: movie.year, poster: movie.posterPath)
+            }
+        }
+    }
+
+    struct CardMetadata: Sendable {
+        let name: String
+        let year: String
+        let poster: String?
+
+        static func season(_ number: Int, from data: Data) -> Self? {
+            guard let show = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let seasons = show["seasons"] as? [[String: Any]],
+                  let row = seasons.first(where: { $0["season_number"] as? Int == number }) else { return nil }
+            let multiple = number > 1 || (show["number_of_seasons"] as? Int ?? 0) > 1
+                || seasons.contains { ($0["season_number"] as? Int ?? 0) > 1 }
+            let label = (row["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = label.isEmpty || label == "Season \(number)" ? "第\(number)季" : label
+            let year = String((row["air_date"] as? String ?? "").prefix(4))
+            return Self(name: multiple ? name : "", year: year.count == 4 && Int(year) != nil ? year : "",
+                        poster: row["poster_path"] as? String)
+        }
+    }
+
+    /// 仅供预览展示，不改写作品识别、归档名称或执行计划。
+    struct CardHeading {
+        let title: String
+        let note: String
+        let poster: String?
+
+        init(title: String, year: String, poster: String?, kind: String, grid: Bool,
+             info: CardInfo?, metadata: CardMetadata?) {
+            var name = title
+            var detail = year
+            let count = info?.count ?? 0
+            if kind == "collection" {
+                // 跨目录合并的合集会保留首部电影的年份，不能把它作为整个系列的上映年。
+                name = Self.collectionTitle(title)
+                if count == 1 {
+                    if let movie = metadata, !movie.name.isEmpty { name = movie.name }
+                    detail = metadata?.year ?? ""
+                } else {
+                    detail = grid && count > 1 ? "系列 \(count) 部" : "系列"
+                }
+            } else if kind == "tv" {
+                if grid && count > 1 { detail = "\(count) 季" }
+                if case let .season(_, number) = info?.lookup {
+                    let season = metadata?.name ?? (number > 1 ? "第\(number)季" : "")
+                    if !season.isEmpty && !name.hasSuffix(season) {
+                        name = season.hasPrefix(name) ? season : name + " " + season
+                    }
+                    detail = metadata?.year ?? ""
+                    if detail.isEmpty && number == 1 { detail = year }
+                }
+            }
+            self.title = name
+            self.note = detail
+            self.poster = metadata?.poster.flatMap { $0.isEmpty ? nil : $0 } ?? poster
+        }
+
+        private static func collectionTitle(_ title: String) -> String {
+            let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            for suffix in ["（系列）", "(系列)", "系列", " Collection"] where clean.hasSuffix(suffix) {
+                let base = clean.dropLast(suffix.count).trimmingCharacters(in: .whitespaces)
+                if !base.isEmpty { return base }
+            }
+            return clean
+        }
+    }
+
     struct CardInfo: Sendable {
         let status: String
         var count: Int = 0
         var multipleVersions = false
         var scannedFiles: ScannedFiles?
+        var lookup: CardLookup?
     }
 
     // 用计划快照和分组设置驱动计算。布局切换、滚动和扫描进度均不参与。
@@ -140,12 +244,24 @@ enum PreviewWorkspaceScope {
                 switch group.kind {
                 case "tv":
                     let seasons = PreviewVersions.seasonBuckets(items, folder: group.folderName, grouped: grouped)
-                    info.count = seasons.lazy.filter { $0.season > 0 && $0.uniqueEpisodes > 0 }.count
+                    // 整理策略可能把多季合在一个目标季，封面仍以实际识别的季为准。
+                    var numbers = Set<Int>()
+                    for bucket in seasons where bucket.uniqueEpisodes > 0 {
+                        for file in bucket.items where file.op != "unmatched" {
+                            let number = file.metadataSeason ?? bucket.season
+                            if number > 0 { numbers.insert(number) }
+                        }
+                    }
+                    info.count = numbers.count
+                    if numbers.count == 1, let number = numbers.first, let show = group.tmdbId, show > 0 {
+                        info.lookup = .season(show: show, number: number)
+                    }
                     info.multipleVersions = seasons.contains(where: \.hasMultiVersion)
                 case "collection":
                     let collection = PreviewVersions.collectionInfo(items, folder: group.folderName)
                     info.count = collection.count
                     info.multipleVersions = collection.multipleVersions
+                    info.lookup = collection.singleID.map(CardLookup.movie)
                 case "movie":
                     info.multipleVersions = (movies[group.id]?.versions.count ?? 0) > 1
                 default:
@@ -867,7 +983,7 @@ enum PreviewVersions {
     }
 
     /// 电影合集按实际成员的 TMDB 身份计算。只在同一部内判断版本，避免把续集和分盘当成版本。
-    static func collectionInfo(_ actions: [PlanAction], folder: String) -> (count: Int, multipleVersions: Bool) {
+    static func collectionInfo(_ actions: [PlanAction], folder: String) -> (count: Int, multipleVersions: Bool, singleID: Int?) {
         var members = Set<Int>()
         var files: [Int: [File]] = [:]
         for action in actions where action.kind == "folder" && action.mediaKind == "movie" && action.fileId != nil {
@@ -878,7 +994,8 @@ enum PreviewVersions {
             members.insert(id)
             files[id, default: []].append(File(action: action, releaseDirectory: folder))
         }
-        return (members.count, files.values.contains { $0.count > 1 && movieVersions($0).count > 1 })
+        let multi = files.values.contains { $0.count > 1 && movieVersions($0).count > 1 }
+        return (members.count, multi, members.count == 1 ? members.first : nil)
     }
 
     struct SeasonBucket: Identifiable {
