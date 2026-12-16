@@ -592,6 +592,7 @@ struct PreviewTabView: View {
                         .overlayPreferenceValue(PreviewPageBounds.self) { anchors in
                             GeometryReader { geometry in
                                 let layout = capsuleLayout(anchors, in: geometry)
+                                fixedPreviewTitle(layout)
                                 bar.background(alignment: .top) {
                                     backdrop.opacity(Double(layout?.progress ?? 0))
                                 }
@@ -633,11 +634,13 @@ struct PreviewTabView: View {
                     }
             }
         }
-        .background {
-            ZStack(alignment: .top) {
-                Color(.systemGroupedBackground).ignoresSafeArea()
-                TopAmbientGlow()
-            }
+        .background { previewBackground }
+    }
+
+    private var previewBackground: some View {
+        ZStack(alignment: .top) {
+            Color(.systemGroupedBackground).ignoresSafeArea()
+            TopAmbientGlow()
         }
     }
 
@@ -709,33 +712,47 @@ struct PreviewTabView: View {
             }
     }
 
+    private var previewTitle: some View {
+        Text("识别结果")
+            .font(.largeTitle.bold())
+            .accessibilityAddTraits(.isHeader)
+            .padding(.horizontal, 20)
+            .padding(.top, topBarHeight + 6)
+    }
+
     private var previewHeader: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("识别结果")
-                .font(.largeTitle.bold())
-                .accessibilityAddTraits(.isHeader)
-            Color.clear
-                .frame(height: expandedCapsuleHeight)
-                .accessibilityHidden(true)
-        }
-        .padding(.horizontal, 20)
-        .padding(.top, topBarHeight + 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        // 每个列表只保留标题占位，滚动锚点和动态字号的高度不变。
+        previewTitle.hidden()
+            .padding(.bottom, expandedCapsuleHeight + PreviewCapsuleLayout.titleGap)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityHidden(true)
+    }
+
+    private func fixedPreviewTitle(_ layout: PreviewCapsuleLayout?) -> some View {
+        previewTitle
+            .offset(y: layout?.titleOffsetY ?? 0)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(alignment: .top) {
+                if let layout, layout.titleNeedsBackdrop {
+                    previewBackground.frame(height: layout.titleBottomY, alignment: .top)
+                        .clipped()
+                        .accessibilityHidden(true)
+                }
+            }
+            .clipped()
+            .opacity(layout?.titleVisible == false ? 0 : 1)
+            .allowsHitTesting(false)
+            .accessibilityHidden(layout?.titleVisible == false)
+            .transaction { $0.animation = nil }
     }
 
     private func capsuleLayout(_ anchors: PreviewPageBounds.Value, in geometry: GeometryProxy) -> PreviewCapsuleLayout? {
         // Resolve both axes together so the capsule never uses the previous scroll sample.
-        let ready = anchors[false].map { geometry[$0] }
-        let manual = anchors[true].map { geometry[$0] }
-        guard let page = ready ?? manual, page.width > 0 else { return nil }
-        let pageIndex = PreviewCapsuleLayout.pageIndex(pageMidX: page.midX, width: page.width,
-                                                      viewportMidX: geometry.size.width / 2,
-                                                      isManual: anchors[false] == nil,
-                                                      rtl: layoutDirection == .rightToLeft)
-        return PreviewCapsuleLayout(pageIndex: pageIndex,
-                                    ready: ready ?? page, manual: manual ?? page,
-                                    expandedHeight: expandedCapsuleHeight, viewportWidth: geometry.size.width,
-                                    topBarHeight: topBarHeight, compactHeight: compactCapsuleHeight)
+        PreviewCapsuleLayout(ready: anchors[false].map { geometry[$0] },
+                             manual: anchors[true].map { geometry[$0] },
+                             expandedHeight: expandedCapsuleHeight, viewportWidth: geometry.size.width,
+                             topBarHeight: topBarHeight, compactHeight: compactCapsuleHeight,
+                             rtl: layoutDirection == .rightToLeft)
     }
 
     private var previewBackButton: some View {
@@ -1819,27 +1836,44 @@ private struct PreviewPageBounds: PreferenceKey {
     }
 }
 
-private struct PreviewCapsuleLayout {
+struct PreviewCapsuleLayout {
+    static let titleGap: CGFloat = 8
     let centerY: CGFloat
     let width: CGFloat
     let height: CGFloat
     let progress: CGFloat
     let pageIndex: CGFloat
+    let titleOffsetY: CGFloat
+    let titleBottomY: CGFloat
+    let titleNeedsBackdrop: Bool
+    var titleVisible: Bool { titleBottomY > 0 }
 
-    static func pageIndex(pageMidX: CGFloat, width: CGFloat, viewportMidX: CGFloat, isManual: Bool, rtl: Bool) -> CGFloat {
-        let displacement = (viewportMidX - pageMidX) / width
-        return min(1, max(0, (isManual ? 1 : 0) + (rtl ? -displacement : displacement)))
-    }
-
-    init(pageIndex: CGFloat, ready: CGRect, manual: CGRect,
-         expandedHeight: CGFloat, viewportWidth: CGFloat, topBarHeight: CGFloat, compactHeight: CGFloat) {
+    init?(ready: CGRect?, manual: CGRect?,
+          expandedHeight: CGFloat, viewportWidth: CGFloat, topBarHeight: CGFloat, compactHeight: CGFloat,
+          rtl: Bool) {
+        guard let page = ready ?? manual, page.width > 0 else { return nil }
+        let displacement = (viewportWidth / 2 - page.midX) / page.width
+        let pageIndex = min(1, max(0, (ready == nil ? 1 : 0) + (rtl ? -displacement : displacement)))
         self.pageIndex = pageIndex
+        let ready = ready ?? page
+        let manual = manual ?? page
+        func betweenPages(_ start: CGFloat, _ end: CGFloat) -> CGFloat {
+            start + (end - start) * pageIndex
+        }
+
+        // 深滚的列表最多算完全折叠；切换时共用标题不叠在另一页的作品上。
+        let titleInset = expandedHeight + Self.titleGap
+        let titleBottom = betweenPages(max(0, ready.maxY - titleInset), max(0, manual.maxY - titleInset))
+        titleBottomY = titleBottom
+        titleOffsetY = titleBottom - (betweenPages(ready.height, manual.height) - titleInset)
+        titleNeedsBackdrop = titleBottom > 0 && pageIndex > 0 && pageIndex < 1
+            && titleBottom > min(ready.maxY, manual.maxY)
         let dockY = topBarHeight / 2
         let half = expandedHeight / 2
         let restingCenterY = ready.height - half + (manual.height - ready.height) * pageIndex
         let start = max(dockY, ready.maxY - half)
         let end = max(dockY, manual.maxY - half)
-        let capsuleCenterY = start + (end - start) * pageIndex
+        let capsuleCenterY = betweenPages(start, end)
         let expandedWidth = min(520, max(0, viewportWidth - 40))
         let distanceToDock = max(1, restingCenterY - dockY)
         let amount = min(1, max(0, (restingCenterY - capsuleCenterY) / distanceToDock))

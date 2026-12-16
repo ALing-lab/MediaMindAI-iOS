@@ -619,6 +619,56 @@ final class PreviewInteractionTests: XCTestCase {
     }
 }
 
+final class ResultHeaderLayoutTests: XCTestCase {
+    func testTitleUsesOnlyVerticalScrollWhilePagingInEitherDirection() throws {
+        let offsets: [(CGFloat, CGFloat)] = [(-6, -6), (-6, -150), (-150, -6), (-6, -5_000), (-5_000, -6)]
+        for width: CGFloat in [320, 430, 744] {
+            for direction: CGFloat in [-1, 1] {
+                for step in 0...20 {
+                    let index = CGFloat(step) / 20
+                    let readyX = -direction * width * index
+                    let manualX = direction * width * (1 - index)
+                    for (readyY, manualY) in offsets {
+                        let ready = CGRect(x: readyX, y: readyY, width: width, height: 144)
+                        let manual = CGRect(x: manualX, y: manualY, width: width, height: 144)
+                        let layout = try XCTUnwrap(PreviewCapsuleLayout(ready: ready, manual: manual,
+                            expandedHeight: 34, viewportWidth: width, topBarHeight: 52, compactHeight: 29,
+                            rtl: direction < 0))
+                        XCTAssertEqual(layout.pageIndex, index, accuracy: 0.001)
+                        let titleExtent = 144 - 34 - PreviewCapsuleLayout.titleGap
+                        let visibleFraction = (readyY == -6 ? 1 - index : 0) + (manualY == -6 ? index : 0)
+                        let titleBottom = (titleExtent - 6) * visibleFraction
+                        XCTAssertEqual(layout.titleOffsetY, titleBottom - titleExtent, accuracy: 0.001)
+                        XCTAssertEqual(layout.titleVisible, visibleFraction > 0)
+                        XCTAssertEqual(layout.titleNeedsBackdrop, manualY != readyY && step > 0 && step < 20)
+                        XCTAssertGreaterThanOrEqual(layout.centerY - layout.height / 2 + 0.001,
+                                                    titleBottom)
+                    }
+                }
+            }
+        }
+    }
+
+    func testSingleResultAnchorRetainsDynamicTypeAndScrollCollapse() throws {
+        for expandedHeight: CGFloat in [32, 64] {
+            let titleBottom: CGFloat = 115 + expandedHeight
+            for offset: CGFloat in [0, -titleBottom + 1, -titleBottom, -6 * titleBottom] {
+                let page = CGRect(x: 0, y: offset, width: 320,
+                                  height: titleBottom + expandedHeight + PreviewCapsuleLayout.titleGap)
+                for manual in [false, true] {
+                    let layout = try XCTUnwrap(PreviewCapsuleLayout(ready: manual ? nil : page,
+                        manual: manual ? page : nil, expandedHeight: expandedHeight, viewportWidth: 320,
+                        topBarHeight: 60, compactHeight: 27, rtl: false))
+                    XCTAssertEqual(layout.pageIndex, manual ? 1 : 0)
+                    XCTAssertEqual(layout.titleOffsetY, max(-titleBottom, offset))
+                    XCTAssertEqual(layout.titleVisible, offset > -titleBottom)
+                    XCTAssertFalse(layout.titleNeedsBackdrop)
+                }
+            }
+        }
+    }
+}
+
 final class SwipeLandingTests: XCTestCase {
     func testShortSegmentDragsInBothDirectionsAndReturn() {
         for cell: CGFloat in [94, 128, 178, 360] {
