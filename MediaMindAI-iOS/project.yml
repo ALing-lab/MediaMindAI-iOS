@@ -7,8 +7,9 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.10"
-    MARKETING_VERSION: "0.5.112"
-    CURRENT_PROJECT_VERSION: "140"
+    ALWAYS_SEARCH_USER_PATHS: NO
+    MARKETING_VERSION: "0.5.113"
+    CURRENT_PROJECT_VERSION: "141"
 targets:
   MediaMindAI:
     type: application
@@ -26,6 +27,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tamu.mediamindai
+        # 新增 App Intents 时恢复元数据提取。
+        LM_SKIP_METADATA_EXTRACTION: YES
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_ACCENT_COLOR_NAME: AccentColor
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

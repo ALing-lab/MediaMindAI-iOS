@@ -619,7 +619,87 @@ final class PreviewInteractionTests: XCTestCase {
     }
 }
 
+final class ResultHeaderLayoutTests: XCTestCase {
+    func testTitleUsesOnlyVerticalScrollWhilePagingInEitherDirection() throws {
+        let offsets: [(CGFloat, CGFloat)] = [(-6, -6), (-6, -150), (-150, -6), (-6, -5_000), (-5_000, -6)]
+        for width: CGFloat in [320, 430, 744] {
+            for direction: CGFloat in [-1, 1] {
+                for step in 0...20 {
+                    let index = CGFloat(step) / 20
+                    let readyX = -direction * width * index
+                    let manualX = direction * width * (1 - index)
+                    for (readyY, manualY) in offsets {
+                        let ready = CGRect(x: readyX, y: readyY, width: width, height: 144)
+                        let manual = CGRect(x: manualX, y: manualY, width: width, height: 144)
+                        let layout = try XCTUnwrap(PreviewCapsuleLayout(ready: ready, manual: manual,
+                            expandedHeight: 34, viewportWidth: width, topBarHeight: 52, compactHeight: 29,
+                            rtl: direction < 0))
+                        XCTAssertEqual(layout.pageIndex, index, accuracy: 0.001)
+                        let titleExtent = 144 - 34 - PreviewCapsuleLayout.titleGap
+                        let visibleFraction = (readyY == -6 ? 1 - index : 0) + (manualY == -6 ? index : 0)
+                        let titleBottom = (titleExtent - 6) * visibleFraction
+                        XCTAssertEqual(layout.titleOffsetY, titleBottom - titleExtent, accuracy: 0.001)
+                        XCTAssertEqual(layout.titleVisible, visibleFraction > 0)
+                        XCTAssertEqual(layout.titleNeedsBackdrop, manualY != readyY && step > 0 && step < 20)
+                        XCTAssertGreaterThanOrEqual(layout.centerY - layout.height / 2 + 0.001,
+                                                    titleBottom)
+                    }
+                }
+            }
+        }
+    }
+
+    func testSingleResultAnchorRetainsDynamicTypeAndScrollCollapse() throws {
+        for expandedHeight: CGFloat in [32, 64] {
+            let titleBottom: CGFloat = 115 + expandedHeight
+            for offset: CGFloat in [0, -titleBottom + 1, -titleBottom, -6 * titleBottom] {
+                let page = CGRect(x: 0, y: offset, width: 320,
+                                  height: titleBottom + expandedHeight + PreviewCapsuleLayout.titleGap)
+                for manual in [false, true] {
+                    let layout = try XCTUnwrap(PreviewCapsuleLayout(ready: manual ? nil : page,
+                        manual: manual ? page : nil, expandedHeight: expandedHeight, viewportWidth: 320,
+                        topBarHeight: 60, compactHeight: 27, rtl: false))
+                    XCTAssertEqual(layout.pageIndex, manual ? 1 : 0)
+                    XCTAssertEqual(layout.titleOffsetY, max(-titleBottom, offset))
+                    XCTAssertEqual(layout.titleVisible, offset > -titleBottom)
+                    XCTAssertFalse(layout.titleNeedsBackdrop)
+                }
+            }
+        }
+    }
+}
+
 final class SwipeLandingTests: XCTestCase {
+    @MainActor
+    func testRestoredThemeSegmentsStartAtCurrentValueAndAcceptNextSelection() {
+        let modes = AppThemeMode.allCases
+        var theme = AppThemeMode.dark
+        var writes = 0
+        let binding = Binding(get: { theme }, set: { theme = $0; writes += 1 })
+        let ordinary = NativeSegments(label: "筛选", selection: binding, values: modes) { $0.label }
+        let original = ordinary.makeCoordinator()
+        let normal = ordinary.makeControl(original)
+        XCTAssertEqual(normal.selectedSegmentIndex, UISegmentedControl.noSegment)
+        NativeSegments<AppThemeMode>.dismantleUIView(normal, coordinator: original)
+
+        let picker = NativeSegments(label: "外观主题", selection: binding, values: modes,
+                                    preselectOnMount: true) { $0.label }
+        for (index, mode) in modes.enumerated() {
+            theme = mode // 静音时已选定，恢复原生控件不应再写入或从旧位置起步。
+            let coordinator = picker.makeCoordinator()
+            let control = picker.makeControl(coordinator)
+            XCTAssertEqual(control.selectedSegmentIndex, index)
+            XCTAssertEqual(coordinator.pan?.modelIndex, index)
+            XCTAssertEqual(writes, index)
+            let next = (index + 2) % modes.count
+            control.selectedSegmentIndex = next
+            control.sendActions(for: .valueChanged)
+            XCTAssertEqual(theme, modes[next])
+            XCTAssertEqual(writes, index + 1)
+            NativeSegments<AppThemeMode>.dismantleUIView(control, coordinator: coordinator)
+        }
+    }
+
     func testShortSegmentDragsInBothDirectionsAndReturn() {
         for cell: CGFloat in [94, 128, 178, 360] {
             XCTAssertEqual(SwipeLanding.segment(position: 0.27, origin: 0, count: 3, cell: cell), 1)
@@ -704,6 +784,25 @@ final class SwipeLandingTests: XCTestCase {
             XCTAssertEqual(SwipeLanding.page(start: 1, travel: -20, width: width, speed: 450), 1)
             XCTAssertEqual(SwipeLanding.page(start: 1, travel: -8, width: width, speed: -800), 1)
             XCTAssertEqual(SwipeLanding.page(start: 0, travel: -80, width: width, speed: -400), 0)
+        }
+    }
+
+    func testDetailCardYieldsVerticalAndDiagonalDragsToThePage() {
+        for x: CGFloat in [-140, -90, 0, 90, 140] {
+            for y: CGFloat in [-100, 100] {
+                XCTAssertFalse(SwipeLanding.canPageDetail(index: 1, count: 3, horizontal: x, vertical: y))
+            }
+        }
+    }
+
+    func testDetailCardOnlyTakesHorizontalDragsWithANeighbor() {
+        for count in [1, 2, 6] {
+            for index in 0..<count {
+                XCTAssertEqual(SwipeLanding.canPageDetail(index: index, count: count, horizontal: -141, vertical: 100),
+                               index > 0)
+                XCTAssertEqual(SwipeLanding.canPageDetail(index: index, count: count, horizontal: 141, vertical: -100),
+                               index + 1 < count)
+            }
         }
     }
 

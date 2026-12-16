@@ -200,7 +200,7 @@ public final class BackgroundScanManager {
         sessions.append(session)
         showProgress(in: window, accountId: current.id)
 
-        tasks[session.id] = Task {
+        tasks[session.id] = Task { [session] in
             defer {
                 tasks[session.id] = nil
                 sessions.removeAll { $0.id == session.id }
@@ -466,7 +466,12 @@ private struct CloudHomeButton: UIViewRepresentable {
         var go: ((Int?) -> Void)?
         private var card: UIVisualEffectView?
         private lazy var list = UIView()
+        private lazy var rowHighlight = UIView()
         private var highlightedParentIndex: Int?
+
+        private func rowFrame(for index: Int) -> CGRect {
+            CGRect(x: 0, y: CGFloat(parents.count - index - 1) * 44, width: list.bounds.width, height: 44)
+        }
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
@@ -496,6 +501,9 @@ private struct CloudHomeButton: UIViewRepresentable {
                 let height = min(44 * CGFloat(min(parents.count, 7)), safe.maxY - y)
                 guard width > 0, height > 0 else { return }
                 let panel = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterial))
+                panel.overrideUserInterfaceStyle = traitCollection.userInterfaceStyle
+                // 材质重绘时也保留随外观变化的半透明灰底。
+                panel.contentView.backgroundColor = UIColor.systemGray5.withAlphaComponent(0.75)
                 panel.frame = CGRect(x: min(max(safe.minX, anchor.minX), safe.maxX - width), y: y,
                                      width: width, height: height)
                 panel.layer.cornerRadius = CloudBackMenu.cornerRadius
@@ -504,9 +512,15 @@ private struct CloudHomeButton: UIViewRepresentable {
                 panel.accessibilityElementsHidden = true
                 list.frame = CGRect(x: 0, y: 0, width: width, height: CGFloat(parents.count) * 44)
                 panel.contentView.addSubview(list)
+                // 只移动独立高亮层，避免清空标签背景时遮黑下方的系统材质。
+                rowHighlight.backgroundColor = .systemFill
+                rowHighlight.isOpaque = false
+                rowHighlight.isUserInteractionEnabled = false
+                rowHighlight.isHidden = true
+                list.addSubview(rowHighlight)
                 for (index, name) in parents.enumerated() {
-                    let row = parents.count - index - 1
-                    let label = UILabel(frame: CGRect(x: 0, y: CGFloat(row) * 44, width: width, height: 44))
+                    let label = UILabel(frame: rowFrame(for: index))
+                    label.isOpaque = false
                     label.text = "　" + name
                     label.font = .preferredFont(forTextStyle: .body)
                     label.adjustsFontSizeToFitWidth = true
@@ -530,10 +544,10 @@ private struct CloudHomeButton: UIViewRepresentable {
                     list.frame.origin.y = fraction * (card.bounds.height - list.bounds.height)
                 }
                 guard highlightedParentIndex != target else { return }
-                if let highlightedParentIndex { list.subviews[highlightedParentIndex].backgroundColor = nil }
                 highlightedParentIndex = target
+                rowHighlight.isHidden = target == nil
                 if let target {
-                    list.subviews[target].backgroundColor = .tertiaryLabel
+                    rowHighlight.frame = rowFrame(for: target)
                     AppHaptics.selectionChanged()
                 }
             default:

@@ -313,6 +313,7 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
     @Binding var selection: Value
     let values: [Value]
     var commitOnRelease = false
+    var preselectOnMount = false
     let title: (Value) -> String
 
     @MainActor
@@ -334,12 +335,25 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
+    private var modelIndex: Int { values.firstIndex(of: selection) ?? UISegmentedControl.noSegment }
+
     func makeUIView(context: Context) -> UISegmentedControl {
+        makeControl(context.coordinator)
+    }
+
+    func makeControl(_ coordinator: Coordinator) -> UISegmentedControl {
         let control = UISegmentedControl(items: values.map(title))
-        context.coordinator.pan = NativeSegmentPan(control: control, commitOnRelease: commitOnRelease) {
-            [weak coordinator = context.coordinator] index in coordinator?.selected(index)
+        coordinator.pan = NativeSegmentPan(control: control, commitOnRelease: commitOnRelease) {
+            [weak coordinator] index in coordinator?.selected(index)
         }
-        control.addAction(UIAction { [weak control, coordinator = context.coordinator] _ in
+        if preselectOnMount {
+            // 从静音轨道切回时，原生控件挂载前就对齐当前选择，不补播切换。
+            let index = modelIndex
+            UIView.performWithoutAnimation { control.selectedSegmentIndex = index }
+            coordinator.pan?.modelIndex = index
+            coordinator.lastModelIndex = index
+        }
+        control.addAction(UIAction { [weak control] _ in
             guard let control else { return }
             coordinator.pan?.selectionChanged(to: control.selectedSegmentIndex)
         }, for: .valueChanged)
@@ -361,7 +375,7 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
                 control.setTitle(text, forSegmentAt: index)
             }
         }
-        let index = values.firstIndex(of: selection) ?? UISegmentedControl.noSegment
+        let index = modelIndex
         // A page can redraw on every drag sample. Let UIKit track the pressed
         // thumb until the bound selection actually changes.
         if context.coordinator.pan?.active != true && (!control.isTracking || context.coordinator.lastModelIndex != index) {
@@ -386,22 +400,25 @@ struct SettingSegments<Value: Hashable>: View {
     let label: String
     @Binding var selection: Value
     let values: [Value]
+    let preselectOnMount: Bool
     let title: (Value) -> String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var motion = PageMotion()
     @State private var release = MediaPageMovement()
 
-    init(_ label: String, selection: Binding<Value>, values: [Value],
+    init(_ label: String, selection: Binding<Value>, values: [Value], preselectOnMount: Bool = false,
          title: @escaping (Value) -> String) {
         self.label = label
         _selection = selection
         self.values = values
+        self.preselectOnMount = preselectOnMount
         self.title = title
     }
 
     var body: some View {
         if AppSettings.shared.hapticsEnabled {
-            NativeSegments(label: label, selection: $selection, values: values, title: title)
+            NativeSegments(label: label, selection: $selection, values: values,
+                           preselectOnMount: preselectOnMount, title: title)
         } else {
             MotionSegments(pages: values, selection: $selection, motion: motion, title: title)
                 .accessibilityLabel(label)
@@ -434,9 +451,9 @@ struct SettingSegments<Value: Hashable>: View {
     }
 }
 
-/// 同一套横滑只装在最近的纵向滚动容器上。命名卡只接收卡内起手，任务列表排除顶部滑块。
+/// 同一套横滑只装在最近的纵向滚动容器上。命名和详情只接收卡内起手，任务列表排除顶部滑块。
 struct TwoPagePan: UIViewRepresentable {
-    enum Area { case card, listOutsideControl }
+    enum Area: Equatable { case card, listOutsideControl, detailCard(count: Int) }
     let area: Area
     let position: () -> CGFloat
     let move: (CGFloat) -> Void
@@ -480,17 +497,26 @@ struct TwoPagePan: UIViewRepresentable {
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            let card = input.area != .listOutsideControl
             guard pan.numberOfTouches == 0, let list = pan.view, let window,
-                  bounds.contains(touch.location(in: self)) == (input.area == .card),
+                  bounds.contains(touch.location(in: self)) == card,
                   !touch.startsInControl else { return false }
-            width = input.area == .card ? bounds.width : list.bounds.width
+            width = card ? bounds.width : list.bounds.width
             sign = effectiveUserInterfaceLayoutDirection == .rightToLeft ? 1 : -1
             startX = touch.location(in: window).x
+            if case .detailCard = input.area {
+                let leadingDistance = sign < 0 ? startX - window.bounds.minX : window.bounds.maxX - startX
+                guard leadingDistance > 32 else { return false }
+            }
             return width > 0
         }
 
         override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
             let velocity = pan.velocity(in: window)
+            if case let .detailCard(count) = input.area {
+                return SwipeLanding.canPageDetail(index: Int(input.position()), count: count,
+                                                  horizontal: velocity.x * sign, vertical: velocity.y)
+            }
             return abs(velocity.x) > abs(velocity.y)
         }
 
@@ -512,9 +538,18 @@ struct TwoPagePan: UIViewRepresentable {
             let travel = (gesture.location(in: window).x - startX) * sign
             switch gesture.state {
             case .began, .changed:
+                if case .detailCard = input.area { return }
                 input.move(min(1, max(0, start + travel / width)))
             case .ended:
-                end(SwipeLanding.page(start: start, travel: travel, width: width, speed: gesture.velocity(in: window).x * sign))
+                let speed = gesture.velocity(in: window).x * sign
+                if case let .detailCard(count) = input.area {
+                    guard input.position() == start,
+                          SwipeLanding.canPageDetail(index: Int(start), count: count, horizontal: travel,
+                                                     vertical: gesture.translation(in: window).y) else { end(nil); return }
+                    end(Int(start) + SwipeLanding.pageStep(travel: travel, width: width, speed: speed))
+                } else {
+                    end(SwipeLanding.page(start: start, travel: travel, width: width, speed: speed))
+                }
             case .cancelled, .failed: end(nil)
             default: break
             }
@@ -564,6 +599,12 @@ enum SwipeLanding {
         // Lower only the first crossing. A long drag still lands on the indicated segment.
         let step = max(1, Int(abs(delta).rounded()))
         return min(count - 1, max(0, origin + (delta < 0 ? -step : step)))
+    }
+
+    /// 详情只在明确横滑且有相邻页时接管；首卡没有上一页时让出返回手势。
+    static func canPageDetail(index: Int, count: Int, horizontal: CGFloat, vertical: CGFloat) -> Bool {
+        guard count > 1, index >= 0, index < count, abs(horizontal) > abs(vertical) * 1.4 else { return false }
+        return horizontal > 0 ? index < count - 1 : index > 0
     }
 
     static func pageStep(travel: CGFloat, width: CGFloat, speed: CGFloat) -> Int {
@@ -1756,6 +1797,44 @@ struct TapOnlyStyle: PrimitiveButtonStyle {
     }
 }
 
+/// 圆圈保持原来的大小和配色，复用目录勾选的填充和勾形动画。
+struct SelectionCircleMark: View {
+    let selected: Bool
+    var showsOutline = true
+    @Environment(\.colorScheme) private var colorScheme
+    @ReduceDecorativeMotion private var reduceMotion
+
+    var body: some View {
+        Image(systemName: "circle")
+            .foregroundStyle(showsOutline ? Color.secondary : .clear)
+            .accessibilityRepresentation {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .accessibilityHidden(!selected && !showsOutline)
+            }
+            .overlay {
+                Image(systemName: "circle.fill")
+                    .foregroundStyle(MMTheme.accent)
+                    .opacity(selected ? 1 : 0)
+                    .accessibilityHidden(true)
+            }
+            .overlay {
+                Image(systemName: "checkmark").fontWeight(.bold).scaleEffect(0.65)
+                    .foregroundStyle(colorScheme == .dark ? Color.black : .white)
+                    .scaleEffect(selected || reduceMotion ? 1 : 0.62)
+                    .opacity(selected ? 1 : 0)
+                    .accessibilityHidden(true)
+            }
+            .animation(reduceMotion ? nil : .smooth(duration: 0.18), value: selected)
+            .transaction {
+                if reduceMotion {
+                    $0.animation = nil
+                    $0.disablesAnimations = true
+                }
+            }
+    }
+
+}
+
 /// 预览和失败重试共用轻点判定，选择范围由各自的业务规则决定。
 struct SelectionButton: View {
     let selected: Bool
@@ -1768,11 +1847,16 @@ struct SelectionButton: View {
             AppHaptics.selectionChanged()
             action()
         } label: {
-            let shape = square ? "square" : "circle"
-            Image(systemName: selected ? "checkmark.\(shape).fill" : shape)
-                .font(.title3)
-                .foregroundStyle(selected ? MMTheme.accent : .secondary)
-                .frame(width: 44, height: 44)
+            Group {
+                if square {
+                    Image(systemName: selected ? "checkmark.square.fill" : "square")
+                        .foregroundStyle(selected ? MMTheme.accent : .secondary)
+                } else {
+                    SelectionCircleMark(selected: selected)
+                }
+            }
+            .font(.title3)
+            .frame(width: 44, height: 44)
         }
         .buttonStyle(TapOnlyStyle())
         .accessibilityLabel((selected ? "取消勾选 " : "勾选 ") + name)

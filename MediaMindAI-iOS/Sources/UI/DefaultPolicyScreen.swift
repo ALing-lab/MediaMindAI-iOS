@@ -491,8 +491,7 @@ public struct DefaultPolicyScreen: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(isSelected ? MMTheme.accent : .secondary)
+                        SelectionCircleMark(selected: isSelected)
                     }
                     .padding(.vertical, 2)
                 }
@@ -872,8 +871,7 @@ public struct NfoFieldsSheet: View {
             isOn.wrappedValue.toggle()
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: isOn.wrappedValue ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(isOn.wrappedValue ? MMTheme.accent : .secondary)
+                SelectionCircleMark(selected: isOn.wrappedValue)
                 Text(label)
                     .font(.subheadline)
                     .foregroundStyle(.primary)
@@ -1317,7 +1315,7 @@ struct MaterialScrollMarker: UIViewRepresentable {
     func updateUIView(_ view: UIView, context: Context) {}
 }
 
-/// Interpolate a page fraction using the preview's actual laid-out width.
+/// Match the 12 pt gap between examples without shrinking either page at rest.
 private struct PreviewPageOffset: GeometryEffect {
     var distance: CGFloat
     var animatableData: CGFloat {
@@ -1326,7 +1324,7 @@ private struct PreviewPageOffset: GeometryEffect {
     }
 
     func effectValue(size: CGSize) -> ProjectionTransform {
-        ProjectionTransform(CGAffineTransform(translationX: distance * size.width, y: 0))
+        ProjectionTransform(CGAffineTransform(translationX: distance * (size.width + 12), y: 0))
     }
 }
 

@@ -510,7 +510,7 @@ public enum StandardNaming {
                                        operation: () async throws -> Result) async rethrows -> Result {
         try await $scopedMoviePrefs.withValue(movie) {
             try await $scopedTvPrefs.withValue(tv) {
-                try await $scopedFullFileSeparator.withValue(fullFileSeparator, operation: operation)
+                try await $scopedFullFileSeparator.withValue(fullFileSeparator) { try await operation() }
             }
         }
     }

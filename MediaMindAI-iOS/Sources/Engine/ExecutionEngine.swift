@@ -1359,7 +1359,7 @@ public final class ExecutionEngine {
             }
         }
         let metrics = ExecutionMetrics()
-        lane.task = ExecutionMetrics.$current.withValue(metrics) { Task {
+        lane.task = ExecutionMetrics.$current.withValue(metrics) { Task { [self] in
             let profile = DriveRateProfile.forDrive(drive)
             let gate = AdaptiveConcurrencyGate(levels: profile.writeConcurrencyLevels)
             let journal = OperationJournal.shared

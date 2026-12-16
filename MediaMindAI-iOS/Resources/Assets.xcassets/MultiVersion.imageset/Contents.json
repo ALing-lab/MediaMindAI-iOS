@@ -1,18 +1,8 @@
 {
   "images": [
     {
-      "filename": "multiversion-light.png",
+      "filename": "multiversion.png",
       "idiom": "universal"
-    },
-    {
-      "filename": "multiversion-dark.png",
-      "idiom": "universal",
-      "appearances": [
-        {
-          "appearance": "luminosity",
-          "value": "dark"
-        }
-      ]
     }
   ],
   "info": {

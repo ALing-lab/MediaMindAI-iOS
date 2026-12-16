@@ -245,13 +245,17 @@ enum PreviewWorkspaceScope {
     /// 仅供预览展示，不改写作品识别、归档名称或执行计划。
     struct CardHeading {
         let title: String
-        let note: String
+        let notePrefix: String
+        let quantity: String?
         let poster: String?
 
-        init(title: String, year: String, poster: String?, kind: String, grid: Bool,
+        var note: String { notePrefix + (quantity ?? "") }
+
+        init(title: String, year: String, poster: String?, kind: String,
              info: CardInfo?, metadata: CardMetadata?) {
             var name = title
             var detail = year
+            var quantity: String?
             let count = info?.count ?? 0
             if kind == "collection" {
                 // 跨目录合并的合集会保留首部电影的年份，不能把它作为整个系列的上映年。
@@ -259,12 +263,17 @@ enum PreviewWorkspaceScope {
                 if count == 1 {
                     if let movie = metadata, !movie.name.isEmpty { name = movie.name }
                     detail = metadata?.year ?? ""
+                } else if count > 1 {
+                    detail = "系列 · "
+                    quantity = "\(count) 部"
                 } else {
-                    detail = grid && count > 1 ? "系列 \(count) 部" : "系列"
+                    detail = "系列"
                 }
             } else if kind == "tv" {
-                if grid && count > 1 { detail = "\(count) 季" }
-                if case let .season(_, number) = info?.lookup {
+                if count > 1 {
+                    detail = ""
+                    quantity = "\(count) 季"
+                } else if case let .season(_, number) = info?.lookup {
                     let season = metadata?.name ?? (number > 1 ? "第\(number)季" : "")
                     if !season.isEmpty && !name.hasSuffix(season) {
                         name = season.hasPrefix(name) ? season : name + " " + season
@@ -274,7 +283,8 @@ enum PreviewWorkspaceScope {
                 }
             }
             self.title = name
-            self.note = detail
+            self.notePrefix = detail
+            self.quantity = quantity
             self.poster = metadata?.poster.flatMap { $0.isEmpty ? nil : $0 } ?? poster
         }
 

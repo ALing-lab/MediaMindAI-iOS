@@ -642,7 +642,7 @@ struct TasksTabView: View {
         .disabled(busy || engine.isRollingBack)
     }
 
-    var body: some View {
+    private var taskPage: some View {
         let live = engine.currentRuns
         let liveIDs = Set(live.map(\.id))
         let runs = store.tasks.filter { !liveIDs.contains($0.id) } + live
@@ -668,7 +668,7 @@ struct TasksTabView: View {
         }.flatMap { $0.lanes.isEmpty ? nil : $0 }
         let sections = TaskSections(session: session, paused: paused, completed: history(visible, active: activeID),
                                     activeCount: activeCount(activeID, paused: paused))
-        taskPageContent(sections, pendingChecks: pending)
+        return taskPageContent(sections, pendingChecks: pending)
             .softTopScrollEdge()
             .toolbar {
                 if selectedTab == .active, let session {
@@ -691,6 +691,10 @@ struct TasksTabView: View {
             } message: { command in
                 Text(command.message)
             }
+    }
+
+    private var taskPageWithRecovery: some View {
+        taskPage
             .sheet(item: $backupChoice) { control in
                 NavigationStack {
                     Form {
@@ -722,6 +726,10 @@ struct TasksTabView: View {
                 let names = control.unverifiedAssetIds.map { id in rows.first(where: { $0.id == id })?.after?.name ?? id }
                 Text("以下旧素材缺少内容摘要，可能包含后续修改。确认后只将当前素材移动到可恢复的撤销保留区，不删除：\n" + names.joined(separator: "\n"))
             }
+    }
+
+    var body: some View {
+        taskPageWithRecovery
             .alert("保留云盘上的素材？", isPresented: Binding(get: { keepUploadChoice != nil }, set: { if !$0 { keepUploadChoice = nil } }), presenting: keepUploadChoice) { row in
                 Button("保留并继续") {
                     Task { await keepUploadAndContinue(row) }

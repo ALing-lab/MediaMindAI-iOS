@@ -137,7 +137,10 @@ struct SettingsTabView: View {
     private var settingsList: some View {
         List {
             Section("外观与交互") {
-                SettingSegments("外观主题", selection: $settings.themeMode, values: AppThemeMode.allCases) { $0.label }
+                SettingSegments("外观主题", selection: $settings.themeMode, values: AppThemeMode.allCases,
+                                preselectOnMount: true) { $0.label }
+                    // 只在更换轨道实现时丢弃旧滑块，不打断同一模式下的轻点、拖动和回弹。
+                    .id(settings.reduceMotionEnabled)
                     .frame(height: max(32, themeControlHeight))
                     .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                 SettingsSwitchRow(title: "减弱动态效果", isOn: reduceMotionPreference, style: QuietSwitchStyle())
