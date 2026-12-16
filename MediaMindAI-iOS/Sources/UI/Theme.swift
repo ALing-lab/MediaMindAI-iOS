@@ -434,9 +434,9 @@ struct SettingSegments<Value: Hashable>: View {
     }
 }
 
-/// 同一套横滑只装在最近的纵向滚动容器上。命名卡只接收卡内起手，任务列表排除顶部滑块。
+/// 同一套横滑只装在最近的纵向滚动容器上。命名和详情只接收卡内起手，任务列表排除顶部滑块。
 struct TwoPagePan: UIViewRepresentable {
-    enum Area { case card, listOutsideControl }
+    enum Area: Equatable { case card, listOutsideControl, detailCard(count: Int) }
     let area: Area
     let position: () -> CGFloat
     let move: (CGFloat) -> Void
@@ -480,17 +480,26 @@ struct TwoPagePan: UIViewRepresentable {
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            let card = input.area != .listOutsideControl
             guard pan.numberOfTouches == 0, let list = pan.view, let window,
-                  bounds.contains(touch.location(in: self)) == (input.area == .card),
+                  bounds.contains(touch.location(in: self)) == card,
                   !touch.startsInControl else { return false }
-            width = input.area == .card ? bounds.width : list.bounds.width
+            width = card ? bounds.width : list.bounds.width
             sign = effectiveUserInterfaceLayoutDirection == .rightToLeft ? 1 : -1
             startX = touch.location(in: window).x
+            if case .detailCard = input.area {
+                let leadingDistance = sign < 0 ? startX - window.bounds.minX : window.bounds.maxX - startX
+                guard leadingDistance > 32 else { return false }
+            }
             return width > 0
         }
 
         override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
             let velocity = pan.velocity(in: window)
+            if case let .detailCard(count) = input.area {
+                return SwipeLanding.canPageDetail(index: Int(input.position()), count: count,
+                                                  horizontal: velocity.x * sign, vertical: velocity.y)
+            }
             return abs(velocity.x) > abs(velocity.y)
         }
 
@@ -512,9 +521,18 @@ struct TwoPagePan: UIViewRepresentable {
             let travel = (gesture.location(in: window).x - startX) * sign
             switch gesture.state {
             case .began, .changed:
+                if case .detailCard = input.area { return }
                 input.move(min(1, max(0, start + travel / width)))
             case .ended:
-                end(SwipeLanding.page(start: start, travel: travel, width: width, speed: gesture.velocity(in: window).x * sign))
+                let speed = gesture.velocity(in: window).x * sign
+                if case let .detailCard(count) = input.area {
+                    guard input.position() == start,
+                          SwipeLanding.canPageDetail(index: Int(start), count: count, horizontal: travel,
+                                                     vertical: gesture.translation(in: window).y) else { end(nil); return }
+                    end(Int(start) + SwipeLanding.pageStep(travel: travel, width: width, speed: speed))
+                } else {
+                    end(SwipeLanding.page(start: start, travel: travel, width: width, speed: speed))
+                }
             case .cancelled, .failed: end(nil)
             default: break
             }
@@ -564,6 +582,12 @@ enum SwipeLanding {
         // Lower only the first crossing. A long drag still lands on the indicated segment.
         let step = max(1, Int(abs(delta).rounded()))
         return min(count - 1, max(0, origin + (delta < 0 ? -step : step)))
+    }
+
+    /// 详情只在明确横滑且有相邻页时接管；首卡没有上一页时让出返回手势。
+    static func canPageDetail(index: Int, count: Int, horizontal: CGFloat, vertical: CGFloat) -> Bool {
+        guard count > 1, index >= 0, index < count, abs(horizontal) > abs(vertical) * 1.4 else { return false }
+        return horizontal > 0 ? index < count - 1 : index > 0
     }
 
     static func pageStep(travel: CGFloat, width: CGFloat, speed: CGFloat) -> Int {

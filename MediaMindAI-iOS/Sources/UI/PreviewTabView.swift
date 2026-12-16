@@ -307,7 +307,12 @@ private struct PreviewCards<Content: View>: View {
 }
 
 private struct MultiVersionIcon: View {
-    @ScaledMetric(relativeTo: .subheadline) private var size: CGFloat = 17
+    @ScaledMetric private var size: CGFloat
+
+    init(inList: Bool = false) {
+        // 图案占画布 78/96，列表用 21 pt 画布，让可见部分约为标题的 17 pt。
+        _size = ScaledMetric(wrappedValue: inList ? 21 : 17, relativeTo: inList ? .headline : .subheadline)
+    }
 
     var body: some View {
         Image("MultiVersion")
@@ -328,6 +333,7 @@ private struct PreviewWorkCard: View {
     let status: String
     var kind = ""
     var info: PreviewWorkspaceScope.CardInfo?
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var loaded: (key: PreviewWorkspaceScope.CardLookup, value: PreviewWorkspaceScope.CardMetadata)?
 
     var body: some View {
@@ -357,22 +363,27 @@ private struct PreviewWorkCard: View {
                 }
             } else {
                 HStack(spacing: 12) {
-                    // 原 72 + 12 × 2，现 84 + 6 × 2。文字区仍按原来的行距自然增高。
-                    cover(heading.poster).frame(width: 56).padding(.vertical, 6)
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    cover(heading.poster).frame(width: 56)
+                    // 常规字号四行约 84 pt，与封面等高。缺行时紧凑居中，大字或统计换行时自然增高。
+                    VStack(alignment: .leading, spacing: !path.isEmpty && files != nil ? 7 : 4) {
+                        // 辅助字号下，年份和多版本图标可能挤掉整个片名，改为纵排。
+                        let accessible = dynamicTypeSize.isAccessibilitySize
+                        let headingLayout = accessible
+                            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 5))
+                        headingLayout {
                             Text(heading.title)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
+                                .font(.headline)
+                                .lineLimit(accessible ? nil : 1)
                                 .truncationMode(.tail)
                             if !heading.note.isEmpty {
                                 Text(heading.note)
-                                    .font(.footnote)
+                                    .font(.subheadline)
                                     .foregroundStyle(.secondary)
                                     .fixedSize()
                             }
                             if versions {
-                                MultiVersionIcon()
+                                MultiVersionIcon(inList: true)
                                     .fixedSize()
                                     .alignmentGuide(.firstTextBaseline) { $0.height * 0.82 }
                             }
@@ -396,8 +407,8 @@ private struct PreviewWorkCard: View {
                         .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 12)
                 }
+                .padding(.vertical, 6)
                 .padding(.horizontal, 12)
                 .background(Color(.secondarySystemGroupedBackground))
                 .overlay(alignment: .topTrailing) {

@@ -707,6 +707,25 @@ final class SwipeLandingTests: XCTestCase {
         }
     }
 
+    func testDetailCardYieldsVerticalAndDiagonalDragsToThePage() {
+        for x: CGFloat in [-140, -90, 0, 90, 140] {
+            for y: CGFloat in [-100, 100] {
+                XCTAssertFalse(SwipeLanding.canPageDetail(index: 1, count: 3, horizontal: x, vertical: y))
+            }
+        }
+    }
+
+    func testDetailCardOnlyTakesHorizontalDragsWithANeighbor() {
+        for count in [1, 2, 6] {
+            for index in 0..<count {
+                XCTAssertEqual(SwipeLanding.canPageDetail(index: index, count: count, horizontal: -141, vertical: 100),
+                               index > 0)
+                XCTAssertEqual(SwipeLanding.canPageDetail(index: index, count: count, horizontal: 141, vertical: -100),
+                               index + 1 < count)
+            }
+        }
+    }
+
     func testPageStepHasOneMirroredThresholdAndIgnoresTinyOrReversedFlicks() {
         for width: CGFloat in [248, 320, 390, 428, 768, 1024] {
             let threshold = min(56, width * 0.16)
