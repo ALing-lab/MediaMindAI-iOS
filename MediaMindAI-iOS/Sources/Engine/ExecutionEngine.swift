@@ -558,7 +558,7 @@ public final class ExecutionEngine {
             retryOfRunId != nil || !reserved.contains($0)
         }
         guard !initialIds.isEmpty else {
-            throw DriveError.invalidInput("没有可执行的操作，请在预览中检查勾选、策略和待手动识别项")
+            throw DriveError.invalidInput("没有可执行的操作，请在「识别结果」检查勾选、策略和待手动识别项")
         }
         if approved != nil && retryOfRunId == nil {
             let selected = Set(plan.actions.filter(\.selected).map(\.id))

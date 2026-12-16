@@ -14,8 +14,7 @@ enum PreviewAccountFilter: Equatable {
     }
 }
 
-/// Stable input for the standalone workspace: keep the reviewed action selection,
-/// scope it to explicitly chosen works, and let the execution engine expand dependencies.
+/// 预览与扫描完成页共用的统计和展示数据。
 enum PreviewWorkspaceScope {
     // 与扫描完成提示使用相同口径。已命中但需要确认的作品仍显示「待确认」。
     static func summary(_ groups: [PlanGroup]) -> String {
@@ -24,15 +23,55 @@ enum PreviewWorkspaceScope {
         return unmatched == 0 ? matched : matched + "  未识别：\(unmatched)"
     }
 
-    static func actions(in plan: ScrapePlan, workIds: Set<String>? = nil) -> [PlanAction] {
-        let allowed = Set(plan.groups.filter {
-            !$0.needsManualMatchReview && (workIds?.contains($0.id) ?? true)
-        }.map(\.id))
-        let submitted = Set(plan.submittedActionIds ?? [])
-        return plan.actions.filter {
-            allowed.contains($0.groupId) && !submitted.contains($0.id)
-                && $0.selected && PlanSelection.executable($0)
-                && $0.kind != AdaptiveDirectoryPlanner.kindCategoryMkdir
+    /// 列表保留两级，网格保留一级。显示端再按可用宽度从中间截断。
+    static func compactPath(_ path: String, grid: Bool) -> String {
+        let parts = path.split(separator: "/")
+        let depth = grid ? 1 : 2
+        guard !parts.isEmpty else { return path }
+        let prefix = parts.count > depth ? "…/" : (path.hasPrefix("/") ? "/" : "")
+        return prefix + parts.suffix(depth).joined(separator: "/")
+    }
+
+    struct CardInfo: Sendable {
+        let status: String
+        var count: Int = 0
+        var multipleVersions = false
+    }
+
+    // 用计划快照和分组设置驱动计算。布局切换、滚动和扫描进度均不参与。
+    struct CardSource: Equatable, Sendable {
+        let plan: ScrapePlan
+        let grouped: Bool
+
+        func details() async -> [String: CardInfo] {
+            guard !Task.isCancelled else { return [:] }
+            let actions = PreviewVersions.pendingActionsByGroup(in: plan)
+            let movies = PreviewVersions.moviePreviews(plan: plan, actionsByGroup: actions)
+            var result: [String: CardInfo] = [:]
+            for group in plan.groups {
+                guard !Task.isCancelled else { return [:] }
+                let items = actions[group.id] ?? []
+                let ready = items.contains {
+                    $0.selected && PlanSelection.executable($0) && $0.kind != AdaptiveDirectoryPlanner.kindCategoryMkdir
+                }
+                var info = CardInfo(status: group.needsManualMatchReview ? "待确认" : (ready ? "可整理" : "已识别"))
+                switch group.kind {
+                case "tv":
+                    let seasons = PreviewVersions.seasonBuckets(items, folder: group.folderName, grouped: grouped)
+                    info.count = seasons.lazy.filter { $0.season > 0 && $0.uniqueEpisodes > 0 }.count
+                    info.multipleVersions = seasons.contains(where: \.hasMultiVersion)
+                case "collection":
+                    let collection = PreviewVersions.collectionInfo(items, folder: group.folderName)
+                    info.count = collection.count
+                    info.multipleVersions = collection.multipleVersions
+                case "movie":
+                    info.multipleVersions = (movies[group.id]?.versions.count ?? 0) > 1
+                default:
+                    break
+                }
+                result[group.id] = info
+            }
+            return result
         }
     }
 
@@ -737,6 +776,100 @@ enum PreviewVersions {
             }
         }
         return candidates.count > 1 ? labeledVersions(candidates) : []
+    }
+
+    static func pendingActionsByGroup(in plan: ScrapePlan) -> [String: [PlanAction]] {
+        let submitted = Set(plan.submittedActionIds ?? [])
+        return Dictionary(grouping: plan.actions.lazy.filter { !submitted.contains($0.id) }, by: \.groupId)
+    }
+
+    /// 电影合集按实际成员的 TMDB 身份计算。只在同一部内判断版本，避免把续集和分盘当成版本。
+    static func collectionInfo(_ actions: [PlanAction], folder: String) -> (count: Int, multipleVersions: Bool) {
+        var members = Set<Int>()
+        var files: [Int: [File]] = [:]
+        for action in actions where action.kind == "folder" && action.mediaKind == "movie" && action.fileId != nil {
+            if let id = action.tmdbId, id > 0 { members.insert(id) }
+        }
+        for action in videoActions(actions) {
+            guard action.op != "unmatched", let id = action.tmdbId, id > 0 else { continue }
+            members.insert(id)
+            files[id, default: []].append(File(action: action, releaseDirectory: folder))
+        }
+        return (members.count, files.values.contains { $0.count > 1 && movieVersions($0).count > 1 })
+    }
+
+    struct SeasonBucket: Identifiable {
+        let season: Int
+        let items: [PlanAction]
+        let rows: [PreviewVersions.EpisodeRow]
+        var uniqueEpisodes: Int { rows.count - pendingCount }
+        let pendingCount: Int
+        let inlineVariety: Bool
+        let hasMultiVersion: Bool
+        let mixedFormats: Bool
+        let expected: ClosedRange<Int>?
+        let versions: [PreviewVersions.Version]
+        var id: Int { season }
+        var label: String { season < 0 ? "季号待确认" : (season == 0 ? "特别篇" : "第 \(season) 季") }
+        var countLabel: String {
+            if pendingCount > 0 { return "\(uniqueEpisodes) 集 · \(pendingCount) 待确认" }
+            if items.count > uniqueEpisodes {
+                return "\(uniqueEpisodes) 集 · \(items.count) 文件"
+            }
+            return "\(items.count)"
+        }
+    }
+
+    static func fileOrder(_ a: PlanAction, _ b: PlanAction) -> Bool {
+        let ea = a.episode ?? Int.max, eb = b.episode ?? Int.max
+        if ea != eb { return ea < eb }
+        let na = a.newName.isEmpty ? a.oldName : a.newName
+        let nb = b.newName.isEmpty ? b.oldName : b.newName
+        return na.localizedStandardCompare(nb) == .orderedAscending
+    }
+
+    static func seasonBuckets(_ actions: [PlanAction], folder: String, grouped: Bool,
+                              expectedEpisodeRange: (Int) -> ClosedRange<Int>? = { _ in nil }) -> [SeasonBucket] {
+        // Resolve missing numbers once per file, never inside the sort comparator.
+        var seasons: [Int: [PlanAction]] = [:]
+        var keys: [String: String] = [:]
+        for action in PreviewVersions.videoActions(actions) {
+            let pending = action.op == "unmatched" && action.blocked != nil
+            let name = action.oldName.isEmpty ? action.newName : action.oldName
+            let parsed = !pending && (action.season == nil || action.episode == nil)
+                ? MediaParser.parse(name, folderHint: folder) : nil
+            let season = action.season ?? parsed?.season ?? (pending ? -1 : 1)
+            if !pending, let episode = action.episode ?? parsed?.episode {
+                keys[action.fileId ?? action.id] = String(format: "S%02dE%02d", season, episode)
+            }
+            seasons[season, default: []].append(action)
+        }
+        func key(_ action: PlanAction) -> String {
+            let id = action.fileId ?? action.id
+            return keys[id] ?? id
+        }
+        return seasons.keys.sorted().map { season in
+            let items = (seasons[season] ?? []).sorted(by: fileOrder)
+            let rows = PreviewVersions.rowsByEpisode(items, episodeKey: key)
+            let pending = items.lazy.filter { $0.op == "unmatched" && $0.blocked != nil }.count
+            let variety = rows.contains { $0.files.count > 1 && $0.files.contains { VarietyTag.parse($0.oldName) != nil } }
+            let needsLabels = !variety && pending == 0 && (grouped || rows.count < items.count)
+            // TMDB counts only affect whether a mixed-format season can be joined.
+            let mixed = needsLabels && Set(items.lazy.map {
+                (($0.oldName.isEmpty ? $0.newName : $0.oldName) as NSString).pathExtension.lowercased()
+            }).count > 1
+            let expected = mixed ? expectedEpisodeRange(season) : nil
+            let versions = needsLabels
+                ? PreviewVersions.episodeVersions(for: items, releaseDirName: folder,
+                                                 expectedEpisodes: expected, episodeKey: key)
+                : []
+            let multi = variety || pending > 0
+                ? rows.contains { $0.files.count > 1 && !$0.partsOnly }
+                : (grouped ? versions.count > 1 : items.count > rows.count)
+            return SeasonBucket(season: season, items: items, rows: rows, pendingCount: pending,
+                                inlineVariety: variety, hasMultiVersion: multi, mixedFormats: mixed,
+                                expected: expected, versions: versions)
+        }
     }
 
     static func moviePreviews(plan: ScrapePlan, actionsByGroup: [String: [PlanAction]]) -> [String: MoviePreview] {

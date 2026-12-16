@@ -3702,17 +3702,83 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertTrue(ids(.account("missing")).isEmpty)
     }
 
-    func testWorkspaceScopeKeepsReviewedSubsetAndSubmittedSourcesSeparate() {
+    func testPreviewCardsIgnoreSubmittedActionsAndKeepExistingSources() async {
         var plan = sharedDirectoryPlan()
-        XCTAssertEqual(PreviewWorkspaceScope.actions(in: plan, workIds: []).map(\.id), [])
-        XCTAssertEqual(PreviewWorkspaceScope.actions(in: plan, workIds: ["g1"]).map(\.id), ["mkdir-B", "move-B"])
-        plan.actions[3].selected = false
-        XCTAssertEqual(PreviewWorkspaceScope.actions(in: plan, workIds: ["g1"]).map(\.id), ["move-B"])
-        XCTAssertTrue(PreviewWorkspaceScope.representedSources(in: [plan]).contains(.file("vid1")))
-        XCTAssertTrue(PreviewWorkspaceScope.representedSources(in: [plan]).contains(.file("vid2")))
-        XCTAssertTrue(PreviewWorkspaceScope.representedSources(in: [plan]).contains(.folder("f1", "movie", 27205)))
+        let info = await PreviewWorkspaceScope.CardSource(plan: plan, grouped: true).details()
+        XCTAssertEqual(info["g1"]?.multipleVersions, false)
+        XCTAssertEqual(info["g1"]?.status, "可整理")
+        let sources = PreviewWorkspaceScope.representedSources(in: [plan])
+        XCTAssertTrue(sources.contains(.file("vid1")))
+        XCTAssertTrue(sources.contains(.file("vid2")))
+        XCTAssertTrue(sources.contains(.folder("f1", "movie", 27205)))
+        plan.submittedActionIds = nil
+        let both = await PreviewWorkspaceScope.CardSource(plan: plan, grouped: true).details()
+        XCTAssertEqual(both["g1"]?.multipleVersions, true)
+        for index in plan.actions.indices { plan.actions[index].selected = false }
+        let unselected = await PreviewWorkspaceScope.CardSource(plan: plan, grouped: true).details()
+        XCTAssertEqual(unselected["g1"]?.status, "已识别")
+        XCTAssertEqual(unselected["g1"]?.multipleVersions, true)
         plan.groups[0].confirmRequired = true
-        XCTAssertTrue(PreviewWorkspaceScope.actions(in: plan, workIds: ["g1"]).isEmpty)
+        let reviewed = await PreviewWorkspaceScope.CardSource(plan: plan, grouped: true).details()
+        XCTAssertEqual(reviewed["g1"]?.status, "待确认")
+    }
+
+    func testPreviewCompactPathKeepsLastFoldersInEachLayout() {
+        let path = "/云盘/下载/测试/节目（2026）/"
+        XCTAssertEqual(PreviewWorkspaceScope.compactPath(path, grid: false), "…/测试/节目（2026）")
+        XCTAssertEqual(PreviewWorkspaceScope.compactPath(path, grid: true), "…/节目（2026）")
+        XCTAssertEqual(PreviewWorkspaceScope.compactPath("电影", grid: true), "电影")
+        XCTAssertEqual(PreviewWorkspaceScope.compactPath("/", grid: false), "/")
+        XCTAssertEqual(PreviewWorkspaceScope.compactPath("/测试/电影", grid: false), "/测试/电影")
+    }
+
+    private func previewVideo(_ name: String, id: Int = 42, file: String? = nil,
+                              season: Int? = nil, episode: Int? = nil, op: String = "rename") -> PlanAction {
+        PlanAction(id: name, op: op, groupId: "g1", fileId: file ?? name, parentId: "f1",
+                   oldName: name, newName: name, destParentId: nil, destRef: nil, kind: "file",
+                   mediaKind: season == nil ? "movie" : "tv", tmdbId: id, season: season,
+                   episode: episode, artworkUrl: nil, selected: true, done: false, error: nil, note: nil)
+    }
+
+    func testPreviewCountsPositiveSeasonsOnceAndDetectsAlternateReleases() async {
+        var plan = makeSamplePlan()
+        plan.groups[0].kind = "tv"
+        plan.actions = [
+            previewVideo("Show.S01E01.HDR.mkv", file: "a", season: 1, episode: 1),
+            previewVideo("move", file: "a", season: 1, episode: 1, op: "move"),
+            previewVideo("Show.S00E01.mkv", season: 0, episode: 1),
+            previewVideo("Show.S01E02.HDR.mkv", season: 1, episode: 2)
+        ]
+        let one = await PreviewWorkspaceScope.CardSource(plan: plan, grouped: true).details()
+        XCTAssertEqual(one["g1"]?.count, 1)
+        XCTAssertEqual(one["g1"]?.multipleVersions, false)
+        plan.actions.append(previewVideo("Show.S03E01.mkv", season: 3, episode: 1))
+        plan.actions.append(previewVideo("Show.S01E01.DV.mkv", season: 1, episode: 1))
+        for grouped in [true, false] {
+            let cards = await PreviewWorkspaceScope.CardSource(plan: plan, grouped: grouped).details()
+            XCTAssertEqual(cards["g1"]?.count, 2)
+            XCTAssertEqual(cards["g1"]?.multipleVersions, true)
+        }
+        plan.actions = ["上", "下"].map { previewVideo("节目.S01E23.第12期\($0).mp4", season: 1, episode: 23) }
+        let split = await PreviewWorkspaceScope.CardSource(plan: plan, grouped: true).details()
+        XCTAssertEqual(split["g1"]?.multipleVersions, false)
+    }
+
+    func testPreviewCollectionCountsTitlesSeparatelyFromDiscsAndVersions() async {
+        var plan = makeSamplePlan()
+        plan.groups[0].kind = "collection"
+        plan.actions = [previewVideo("Film.1080p.Disc1.mkv"), previewVideo("Film.1080p.Disc2.mkv")]
+        let one = await PreviewWorkspaceScope.CardSource(plan: plan, grouped: true).details()
+        XCTAssertEqual(one["g1"]?.count, 1)
+        XCTAssertEqual(one["g1"]?.multipleVersions, false)
+        plan.actions.append(previewVideo("Sequel.1080p.mkv", id: 43))
+        let series = await PreviewWorkspaceScope.CardSource(plan: plan, grouped: true).details()
+        XCTAssertEqual(series["g1"]?.count, 2)
+        XCTAssertEqual(series["g1"]?.multipleVersions, false)
+        plan.actions.append(previewVideo("Sequel.2160p.mkv", id: 43))
+        let variants = await PreviewWorkspaceScope.CardSource(plan: plan, grouped: true).details()
+        XCTAssertEqual(variants["g1"]?.count, 2)
+        XCTAssertEqual(variants["g1"]?.multipleVersions, true)
     }
 
     func testWorkspaceScanBudgetsAreIndependentAndReplansCannotResetABudget() async {

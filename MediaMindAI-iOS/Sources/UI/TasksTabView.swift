@@ -512,7 +512,7 @@ struct TasksTabView: View {
             tab == .active ? "暂无进行中的任务" : "暂无已完成任务",
             systemImage: tab == .active ? "bolt.circle" : "checkmark.circle",
             description: Text(tab == .active
-                              ? "在「预览」选择作品并执行后，整理进度会显示在这里。"
+                              ? "在「预览」点云盘名，进入「识别结果」执行整理后，可在这里查看进度。"
                               : "执行完成或已取消的任务记录会归档在这里，可随时查看日志与一键回滚。")
         )
         .textSelection(.disabled)

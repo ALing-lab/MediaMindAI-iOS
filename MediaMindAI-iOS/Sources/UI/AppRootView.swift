@@ -113,13 +113,6 @@ public struct AppRootView: View {
         return false
     }
 
-    private func showTaskCenter() {
-        directories.removeAll()
-        path.removeAll()
-        selectedTab = .tasks
-        taskFilter = .active
-    }
-
     private func showPreview() {
         scanManager.hideProgress(in: windowToken)
         previewFilter = .all
@@ -206,20 +199,16 @@ public struct AppRootView: View {
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 if tab == .cloud || (tab == .preview && scanManager.isScanning) {
-                    ToolbarItem(placement: tab == .cloud ? .topBarTrailing : .topBarLeading) {
+                    ToolbarItem(placement: .topBarTrailing) {
                         Button {
                             scanManager.showProgress(in: windowToken)
                         } label: {
-                            if tab == .cloud {
-                                Image(systemName: "viewfinder")
-                                    .font(.system(size: 22, weight: .medium))
-                                    .overlay {
-                                        Image(systemName: scanManager.isScanning ? "folder.fill" : "folder")
-                                            .font(.system(size: 11, weight: .semibold))
-                                    }
-                            } else {
-                                Text("扫描进度")
-                            }
+                            Image(systemName: "viewfinder")
+                                .font(.system(size: 22, weight: .medium))
+                                .overlay {
+                                    Image(systemName: scanManager.isScanning ? "folder.fill" : "folder")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
                         }
                         .foregroundStyle(MMTheme.accent)
                         .accessibilityLabel("扫描进度")
@@ -274,8 +263,7 @@ public struct AppRootView: View {
     private func tabContent(_ tab: MainTab) -> some View {
         switch tab {
         case .cloud: CloudTabView(openDirectory: openDirectory)
-        case .preview: PreviewWorkspaceView(open: openFromHome,
-            onSubmission: { taskFilter = .active }, showTaskCenter: showTaskCenter, accountFilter: $previewFilter)
+        case .preview: PreviewWorkspaceView(open: openFromHome, accountFilter: $previewFilter)
         case .tasks: TasksTabView(selectedTab: $taskFilter, display: runningDisplay, open: openFromHome)
         case .settings: SettingsTabView { openFromHome(.settings($0)) }
         }

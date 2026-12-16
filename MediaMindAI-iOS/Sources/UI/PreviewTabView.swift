@@ -4,22 +4,14 @@ import UIKit
 /// The primary preview belongs to the workspace, not a scan or an execution card.
 struct PreviewWorkspaceView: View {
     let open: (MainRoute) -> Void
-    let onSubmission: () -> Void
-    let showTaskCenter: () -> Void
     @State private var store = PlanAndTaskStore.shared
     @State private var accounts = AccountStore.shared
     @State private var scan = BackgroundScanManager.shared
     @Binding var accountFilter: PreviewAccountFilter
-    @State private var chosen = Set<WorkKey>()
-    @State private var reviewedPlans: [String: ScrapePlan] = [:]
+    @AppStorage("previewGridLayout") private var grid = false
+    @ReduceDecorativeMotion private var reduceMotion
     @State private var removal: (plan: ScrapePlan, name: String)?
     @State private var message: String?
-
-    private struct WorkKey: Hashable {
-        let account: String
-        let plan: String
-        let work: String
-    }
 
     private struct Source: Identifiable {
         let id: String
@@ -35,9 +27,6 @@ struct PreviewWorkspaceView: View {
         let plans = store.pendingPlans.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
         let sources = makeSources(plans)
         let visible = sources.filter { accountFilter.includes($0.id, provider: $0.provider) }
-        let visibleIDs = Set(visible.map(\.id))
-        let hasTask = ExecutionEngine.shared.isRunning || ExecutionEngine.shared.activeSessionId != nil
-        let hiddenCount = accountFilter == .all ? 0 : chosen.lazy.filter { !visibleIDs.contains($0.account) }.count
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
                 if sources.isEmpty {
@@ -62,51 +51,21 @@ struct PreviewWorkspaceView: View {
             }
         }
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) { sourceFilter(sources) }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !chosen.isEmpty || hasTask {
-                VStack(spacing: 2) {
-                    if hiddenCount > 0 {
-                        Button { selectFilter(.all) } label: {
-                            HStack {
-                                Label("有 \(hiddenCount) 部已选作品被筛选隐藏", systemImage: "eye.slash")
-                                Spacer()
-                                Text("显示全部").foregroundStyle(MMTheme.accent)
-                            }
-                            .font(.footnote)
-                            .multilineTextAlignment(.leading)
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    HStack(spacing: 12) {
-                        if hasTask {
-                            Button("查看任务", action: showTaskCenter)
-                                .frame(minHeight: 44)
-                        }
-                        Spacer(minLength: 0)
-                        if !chosen.isEmpty {
-                            Button("清空") {
-                                chosen.removeAll()
-                                reviewedPlans.removeAll()
-                            }
-                            .frame(minHeight: 44)
-                            Button(hasTask ? "加入整理 · \(chosen.count) 部" : "执行 · \(chosen.count) 部") {
-                                submit(plans: plans, visibleIDs: visibleIDs)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(hiddenCount > 0)
-                            .accessibilityIdentifier("previewWorkspaceExecute")
-                        }
-                    }
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    $grid.withSelectionFeedback(AppHaptics.selectionChanged).wrappedValue.toggle()
+                } label: {
+                    Image(systemName: grid ? "list.bullet" : "square.grid.2x2")
+                        .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                        .animation(reduceMotion ? nil : .smooth(duration: 0.22), value: grid)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-                .font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 20)
-                .padding(.vertical, 6)
-                .background(.regularMaterial)
+                .accessibilityLabel(grid ? "切换为列表" : "切换为网格")
+                .accessibilityValue(grid ? "网格" : "列表")
+                .accessibilityIdentifier("previewLayoutToggle")
             }
+            ToolbarItem(placement: .topBarTrailing) { sourceFilter(sources) }
         }
         .onChange(of: visible.isEmpty && accountFilter != .all) { _, missing in
             if missing { accountFilter = .all }
@@ -119,7 +78,7 @@ struct PreviewWorkspaceView: View {
         } message: { target in
             Text("仅将「\(target.name)」的 \(target.plan.groups.count) 部作品移出预览。不删除云盘文件或历史记录。")
         }
-        .alert("预览与整理", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
+        .alert("无法移出预览", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
             Button("好", role: .cancel) {}
         } message: { Text(message ?? "") }
         .accessibilityIdentifier("previewWorkspace")
@@ -202,7 +161,7 @@ struct PreviewWorkspaceView: View {
     private func sourceSection(_ source: Source) -> some View {
         ForEach(Array(source.plans.enumerated()), id: \.element.id) { index, plan in
             Section {
-                planRows(plan)
+                PreviewPlanCards(plan: plan, grid: grid, open: open)
             } header: {
                 let suffix = source.plans.count > 1 ? " · 第 \(index + 1) 组" : ""
                 previewPlanHeader(plan, name: source.name + suffix)
@@ -211,24 +170,7 @@ struct PreviewWorkspaceView: View {
         if !source.scans.isEmpty {
             let represented = PreviewWorkspaceScope.representedSources(in: source.plans)
             ForEach(source.scans) { session in
-                VStack(alignment: .leading, spacing: 3) {
-                    Label(source.name, systemImage: "viewfinder").font(.headline)
-                    Text(session.isCancelling ? "正在取消扫描…" : session.isPaused ? "扫描已暂停" : "正在扫描 · \(session.progressText)")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 4)
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(.isHeader)
-                if !session.isCancelling {
-                    ForEach(session.works) { work in
-                        if !represented.contains(work.id), work.fileId.map({ !represented.contains(.file($0)) }) ?? true {
-                            workLabel(title: work.title, year: work.year, path: work.sourceLabel, poster: work.posterPath,
-                                      status: "已识别 · 正在核对目录")
-                                .padding(12)
-                                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
-                        }
-                    }
-                }
+                PreviewScanCards(session: session, name: source.name, represented: represented, grid: grid)
             }
         }
     }
@@ -282,127 +224,173 @@ struct PreviewWorkspaceView: View {
             message = "该账号正在扫描或这组作品已有排队操作，请稍后再试。"
             return
         }
-        do {
-            try store.removePendingPreview(expected: plan)
-            chosen = chosen.filter { $0.plan != plan.id }
-            reviewedPlans.removeValue(forKey: plan.id)
-        } catch { message = error.localizedDescription }
+        do { try store.removePendingPreview(expected: plan) }
+        catch { message = error.localizedDescription }
     }
+}
 
-    @ViewBuilder
-    private func planRows(_ plan: ScrapePlan) -> some View {
-        let actionable = Dictionary(grouping: PreviewWorkspaceScope.actions(in: plan), by: \.groupId)
-        ForEach(plan.groups) { group in
-            let key = WorkKey(account: plan.accountId, plan: plan.id, work: group.id)
-            let selected = chosen.contains(key)
-            let canSelect = actionable[group.id] != nil
-            let title = group.title.isEmpty ? group.folderName : group.title
-            HStack(spacing: 8) {
+private struct PreviewPlanCards: View {
+    let plan: ScrapePlan
+    let grid: Bool
+    let open: (MainRoute) -> Void
+    @State private var details: [String: PreviewWorkspaceScope.CardInfo] = [:]
+
+    var body: some View {
+        let source = PreviewWorkspaceScope.CardSource(plan: plan, grouped: AppSettings.shared.episodeVersionGrouping)
+        PreviewCards(grid: grid) {
+            ForEach(plan.groups) { group in
+                let info = details[group.id]
+                let path = group.folderPath.flatMap { $0.isEmpty ? nil : $0 }
+                    ?? (group.folderName.isEmpty ? (plan.roots.first?.name ?? "") : group.folderName)
                 Button {
                     AppHaptics.navigationRowOpened()
                     open(.preview(plan.id, workID: group.id))
                 } label: {
-                    workLabel(title: title, year: group.year,
-                        path: group.folderPath ?? plan.roots.first?.name ?? group.folderName, poster: group.posterPath,
-                        status: group.needsManualMatchReview ? "待确认" : (canSelect ? "可整理" : "暂无已勾选操作"))
-                        .contentShape(Rectangle())
+                    PreviewWorkCard(grid: grid, title: group.title.isEmpty ? group.folderName : group.title,
+                                    year: group.year, path: path, poster: group.posterPath,
+                                    status: info?.status ?? (group.needsManualMatchReview ? "待确认" : "已识别"),
+                                    series: group.kind == "tv", count: info?.count ?? 0,
+                                    multipleVersions: info?.multipleVersions == true)
                 }
                 .buttonStyle(.plain)
-                if canSelect || selected {
-                    Button {
-                        toggle(key, plan: plan)
-                    } label: {
-                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                            .font(.title3)
-                            .foregroundStyle(selected ? MMTheme.accent : Color.secondary)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(selected ? "取消选择\(title)" : "选择\(title)")
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                }
+                .accessibilityHint("查看作品详情")
             }
-            .padding(12)
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+        }
+        .task(id: source) {
+            let next = await source.details()
+            guard !Task.isCancelled else { return }
+            details = next
         }
     }
+}
 
-    private func workLabel(title: String, year: String, path: String, poster: String?, status: String) -> some View {
-        HStack(spacing: 12) {
-            TmdbImageView(url: poster.flatMap { AppSettings.shared.imageUrl(path: $0, size: "w185") }, allowRetry: false)
-                .frame(width: 38, height: 55)
-                .background(Color.secondary.opacity(0.10))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(year.isEmpty ? title : "\(title) (\(year))")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-                Text(path).lineLimit(2)
+/// 扫描的每次进度变化只刷新当前会话，已核对的作品无需重复计算。
+private struct PreviewScanCards: View {
+    let session: BackgroundScanSession
+    let name: String
+    let represented: Set<Scanner.RecognizedWork.Source>
+    let grid: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Label(name, systemImage: "viewfinder").font(.headline)
+            Text(session.isCancelling ? "正在取消扫描…" : session.isPaused ? "扫描已暂停" : "正在扫描 · \(session.progressText)")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+        if !session.isCancelling {
+            PreviewCards(grid: grid) {
+                ForEach(session.works) { work in
+                    if !represented.contains(work.id), work.fileId.map({ !represented.contains(.file($0)) }) ?? true {
+                        PreviewWorkCard(grid: grid, title: work.title, year: work.year,
+                                        path: work.sourceLabel, poster: work.posterPath,
+                                        status: session.isPaused ? "已识别 · 扫描已暂停" : "已识别 · 正在核对目录")
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct PreviewCards<Content: View>: View {
+    let grid: Bool
+    @ViewBuilder let content: () -> Content
+    @ScaledMetric(relativeTo: .subheadline) private var minimumWidth: CGFloat = 132
+
+    var body: some View {
+        let column = GridItem(grid ? .adaptive(minimum: minimumWidth) : .flexible(), spacing: 12, alignment: .top)
+        LazyVGrid(columns: [column], spacing: 12, content: content)
+    }
+}
+
+private struct MultiVersionIcon: View {
+    @ScaledMetric(relativeTo: .subheadline) private var size: CGFloat = 17
+
+    var body: some View {
+        Image("MultiVersion")
+            .renderingMode(.original)
+            .resizable()
+            .interpolation(.high)
+            .frame(width: size, height: size)
+            .accessibilityLabel("多版本")
+    }
+}
+
+private struct PreviewWorkCard: View {
+    let grid: Bool
+    let title: String
+    let year: String
+    let path: String
+    let poster: String?
+    let status: String
+    var series = false
+    var count = 0
+    var multipleVersions = false
+
+    var body: some View {
+        let layout = grid ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+                          : AnyLayout(HStackLayout(spacing: 12))
+        layout {
+            cover
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(year.isEmpty ? title : "\(title) (\(year))")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(2, reservesSpace: grid)
+                        .foregroundStyle(.primary)
+                    if multipleVersions {
+                        MultiVersionIcon()
+                            .fixedSize()
+                            .alignmentGuide(.firstTextBaseline) { $0.height * 0.82 }
+                    }
+                }
+                if !path.isEmpty {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder").accessibilityHidden(true)
+                        Text(PreviewWorkspaceScope.compactPath(path, grid: grid))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .accessibilityLabel(path)
+                    }
+                }
                 Text(status)
             }
             .font(.caption)
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(grid ? 10 : 0)
         }
+        .padding(grid ? 0 : 12)
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }
 
-    private func toggle(_ key: WorkKey, plan: ScrapePlan) {
-        if chosen.remove(key) != nil {
-            if !chosen.contains(where: { $0.plan == key.plan }) { reviewedPlans.removeValue(forKey: key.plan) }
-        } else {
-            guard store.pendingPlan(id: key.plan) == plan else {
-                message = "作品或规则已更新，请重新勾选。"
-                return
+    private var cover: some View {
+        Color.secondary.opacity(0.10)
+            .aspectRatio(2.0 / 3.0, contentMode: .fit)
+            .frame(width: grid ? nil : 48)
+            .overlay {
+                TmdbImageView(url: poster.flatMap { AppSettings.shared.imageUrl(path: $0, size: grid ? "w342" : "w185") },
+                              placeholderSystemName: series ? "tv" : "film", allowRetry: false)
+                    .accessibilityHidden(true)
             }
-            if let prior = reviewedPlans[key.plan], prior != plan {
-                chosen = chosen.filter { $0.plan != key.plan }
-            }
-            reviewedPlans[key.plan] = plan
-            chosen.insert(key)
-        }
-        AppHaptics.selectionChanged()
-    }
-
-    private func submit(plans: [ScrapePlan], visibleIDs: Set<String>) {
-        guard accountFilter == .all || chosen.allSatisfy({ visibleIDs.contains($0.account) }) else { return }
-        let requests = Dictionary(grouping: chosen, by: \.plan)
-        var failures: [String] = []
-        var accepted = false
-        let ordered = plans.map(\.id) + requests.keys.filter { key in !plans.contains { $0.id == key } }.sorted()
-        for id in ordered {
-            guard let works = requests[id], !works.isEmpty else { continue }
-            guard let plan = store.pendingPlan(id: id), plan == reviewedPlans[id],
-                  works.allSatisfy({ $0.account == plan.accountId }) else {
-                chosen.subtract(works)
-                reviewedPlans.removeValue(forKey: id)
-                failures.append("一组作品或整理规则已更新，请重新勾选。")
-                continue
-            }
-            guard let account = accounts.get(id: plan.accountId), account.provider.rawValue == plan.provider else {
-                failures.append("找不到原网盘账号，未提交这些作品。")
-                continue
-            }
-            do {
-                let ids = PreviewWorkspaceScope.actions(in: plan, workIds: Set(works.map(\.work))).map(\.id)
-                guard !ids.isEmpty else { continue }
-                let drive = try accounts.buildDrive(for: account)
-                if ExecutionEngine.shared.enqueueOrStart(plan: plan, drive: drive, actionIds: ids) {
-                    accepted = true
-                    chosen.subtract(works)
-                    reviewedPlans.removeValue(forKey: id)
-                } else {
-                    failures.append("\(account.label)：\(ExecutionEngine.shared.lastStartError ?? "无法提交，请重新检查预览。")")
+            .clipShape(RoundedRectangle(cornerRadius: grid ? 0 : 7, style: .continuous))
+            .overlay(alignment: .bottomTrailing) {
+                if count > 1 {
+                    Text(String(count))
+                        .font(.system(.caption, design: .rounded, weight: .bold))
+                        .foregroundStyle(MMTheme.accent)
+                        .padding(.horizontal, 4)
+                        .frame(minWidth: 17, minHeight: 17)
+                        .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 5))
+                        .padding(grid ? 6 : 3)
+                        .accessibilityLabel(series ? "\(count) 季" : "\(count) 部电影")
                 }
-            } catch {
-                failures.append("\(account.label)：\(error.localizedDescription)")
             }
-        }
-        if accepted { onSubmission() }
-        if !failures.isEmpty { message = failures.joined(separator: "\n") }
     }
 }
 
@@ -455,8 +443,6 @@ public struct PreviewTabView: View {
     @State private var strategyError: String?
     @State private var categoryFilter: String?
     @State private var searchQuery = ""
-    @State private var copyReceipt: UUID?
-    private var copiedTaskIdentifier: Bool { copyReceipt != nil }
     @State private var filmPolicyRequest: FilmPolicyRequest?
     @State private var batchScrapeEdit: BatchScrapeEdit?
     @State private var batchScrapeNotice: String?
@@ -482,8 +468,7 @@ public struct PreviewTabView: View {
                 let readyGroups = PreviewSectionGrouping.sections(plan: plan, groups: ready, bySource: false)
                 let readySections = visibleSections(readyGroups, isManual: false)
                 let manualSections = visibleSections(PreviewSectionGrouping.sections(plan: plan, groups: manual, bySource: false), isManual: true)
-                let submitted = Set(plan.submittedActionIds ?? [])
-                let actionsByGroup = Dictionary(grouping: plan.actions.filter { !submitted.contains($0.id) }, by: \.groupId)
+                let actionsByGroup = PreviewVersions.pendingActionsByGroup(in: plan)
                 let moviePreviews = PreviewVersions.moviePreviews(plan: plan, actionsByGroup: actionsByGroup)
                 let categories = manualTab ? [] : readyGroups.map(\.title)
                 let visibleReadyIds = Set(readySections.flatMap { $0.groups.map(\.id) })
@@ -520,7 +505,6 @@ public struct PreviewTabView: View {
                                             resultCards(plan: plan, sections: sections, isManual: isManual, actionsByGroup: actionsByGroup,
                                                         moviePreviews: moviePreviews, showManagedArchive: !archiveCleared,
                                                         currentArchiveConfigured: archiveConfigured)
-                                            taskIdentifier(plan)
                                         }
                                         .padding(.bottom, 12)
                                     }
@@ -777,31 +761,6 @@ public struct PreviewTabView: View {
         if let errorMsg {
             Text(errorMsg).font(.footnote).foregroundStyle(MMTheme.redErr).padding(.horizontal, 20)
         }
-    }
-
-    private func taskIdentifier(_ plan: ScrapePlan) -> some View {
-        Button {
-            UIPasteboard.general.string = plan.id
-            copyReceipt = UUID()
-        } label: {
-            Label(copiedTaskIdentifier ? "已复制任务 ID" : "任务 ID：\(plan.id) · \(plan.uniqueMediaCount) 部作品", systemImage: copiedTaskIdentifier ? "checkmark" : "doc.on.doc")
-                .contentTransition(.opacity)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: copiedTaskIdentifier)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 20)
-        .task(id: copyReceipt) {
-            guard let receipt = copyReceipt else { return }
-            do { try await Task.sleep(for: .seconds(1.2)) } catch { return }
-            if copyReceipt == receipt { copyReceipt = nil }
-        }
-        .accessibilityHint(copiedTaskIdentifier ? "已复制任务 ID" : "复制任务 ID")
-
     }
 
     private var searchButton: some View {
@@ -2175,27 +2134,7 @@ private struct MediaGroupCardRow: View {
     }
     @State private var episodeIndex = EpisodeIndex()
 
-    private struct SeasonBucket: Identifiable {
-        let season: Int
-        let items: [PlanAction]
-        let rows: [PreviewVersions.EpisodeRow]
-        var uniqueEpisodes: Int { rows.count - pendingCount }
-        let pendingCount: Int
-        let inlineVariety: Bool
-        let hasMultiVersion: Bool
-        let mixedFormats: Bool
-        let expected: ClosedRange<Int>?
-        let versions: [PreviewVersions.Version]
-        var id: Int { season }
-        var label: String { season < 0 ? "季号待确认" : (season == 0 ? "特别篇" : "第 \(season) 季") }
-        var countLabel: String {
-            if pendingCount > 0 { return "\(uniqueEpisodes) 集 · \(pendingCount) 待确认" }
-            if items.count > uniqueEpisodes {
-                return "\(uniqueEpisodes) 集 · \(items.count) 文件"
-            }
-            return "\(items.count)"
-        }
-    }
+    private typealias SeasonBucket = PreviewVersions.SeasonBucket
 
     private func expectedEpisodeRange(for season: Int) -> ClosedRange<Int>? {
         let strategy = EpisodeStrategy.fromId(group.episodeStrategy)
@@ -2212,14 +2151,6 @@ private struct MediaGroupCardRow: View {
         return (offset + 1)...(offset + count)
     }
 
-    private func fileOrder(_ a: PlanAction, _ b: PlanAction) -> Bool {
-        let ea = a.episode ?? Int.max, eb = b.episode ?? Int.max
-        if ea != eb { return ea < eb }
-        let na = a.newName.isEmpty ? a.oldName : a.newName
-        let nb = b.newName.isEmpty ? b.oldName : b.newName
-        return na.localizedStandardCompare(nb) == .orderedAscending
-    }
-
     private var seasonBuckets: [SeasonBucket] {
         let grouped = AppSettings.shared.episodeVersionGrouping
         let index = episodeIndex
@@ -2228,46 +2159,8 @@ private struct MediaGroupCardRow: View {
             return index.buckets
         }
 
-        // Resolve missing numbers once per file, never inside the sort comparator.
-        var seasons: [Int: [PlanAction]] = [:]
-        var keys: [String: String] = [:]
-        for action in PreviewVersions.videoActions(actions) {
-            let pending = action.op == "unmatched" && action.blocked != nil
-            let name = action.oldName.isEmpty ? action.newName : action.oldName
-            let parsed = !pending && (action.season == nil || action.episode == nil)
-                ? MediaParser.parse(name, folderHint: group.folderName) : nil
-            let season = action.season ?? parsed?.season ?? (pending ? -1 : 1)
-            if !pending, let episode = action.episode ?? parsed?.episode {
-                keys[action.fileId ?? action.id] = String(format: "S%02dE%02d", season, episode)
-            }
-            seasons[season, default: []].append(action)
-        }
-        func key(_ action: PlanAction) -> String {
-            let id = action.fileId ?? action.id
-            return keys[id] ?? id
-        }
-        index.buckets = seasons.keys.sorted().map { season in
-            let items = (seasons[season] ?? []).sorted(by: fileOrder)
-            let rows = PreviewVersions.rowsByEpisode(items, episodeKey: key)
-            let pending = items.lazy.filter { $0.op == "unmatched" && $0.blocked != nil }.count
-            let variety = rows.contains { $0.files.count > 1 && $0.files.contains { VarietyTag.parse($0.oldName) != nil } }
-            let needsLabels = !variety && pending == 0 && (grouped || rows.count < items.count)
-            // TMDB counts only affect whether a mixed-format season can be joined.
-            let mixed = needsLabels && Set(items.lazy.map {
-                (($0.oldName.isEmpty ? $0.newName : $0.oldName) as NSString).pathExtension.lowercased()
-            }).count > 1
-            let expected = mixed ? expectedEpisodeRange(for: season) : nil
-            let versions = needsLabels
-                ? PreviewVersions.episodeVersions(for: items, releaseDirName: group.folderName,
-                                                 expectedEpisodes: expected, episodeKey: key)
-                : []
-            let multi = variety || pending > 0
-                ? rows.contains { $0.files.count > 1 && !$0.partsOnly }
-                : (grouped ? versions.count > 1 : items.count > rows.count)
-            return SeasonBucket(season: season, items: items, rows: rows, pendingCount: pending,
-                                inlineVariety: variety, hasMultiVersion: multi, mixedFormats: mixed,
-                                expected: expected, versions: versions)
-        }
+        index.buckets = PreviewVersions.seasonBuckets(actions, folder: group.folderName, grouped: grouped,
+                                                       expectedEpisodeRange: expectedEpisodeRange(for:))
         index.source = actions
         index.folder = group.folderName
         index.grouped = grouped
@@ -2279,6 +2172,7 @@ private struct MediaGroupCardRow: View {
         let buckets = group.kind == "tv" ? seasonBuckets : []
         let uniqueEpisodeCount = buckets.reduce(0) { $0 + $1.uniqueEpisodes }
         let hasMultiVersion = buckets.contains(where: \.hasMultiVersion) || (moviePreview?.versions.count ?? 0) > 1
+            || (group.kind == "collection" && PreviewVersions.collectionInfo(actions, folder: group.folderName).multipleVersions)
         let previewFileCount = moviePreview?.files.count ?? (group.kind == "tv"
             ? buckets.reduce(0) { $0 + $1.items.count } : PreviewVersions.videoActions(actions).count)
         let archivePaths = archivePreview.paths
@@ -2362,12 +2256,7 @@ private struct MediaGroupCardRow: View {
                                 }
 
                                 if hasMultiVersion {
-                                    Text("多版本")
-                                        .font(.caption2.weight(.medium))
-                                        .foregroundStyle(MMTheme.purpleBadge)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(MMTheme.purpleBadge.opacity(0.14), in: Capsule())
+                                    MultiVersionIcon()
                                 }
                             }
 
@@ -2555,7 +2444,7 @@ private struct MediaGroupCardRow: View {
             let name = action.oldName.isEmpty ? action.newName : action.oldName
             return MediaParser.parse(name, folderHint: group.folderName).season ?? 1
         }
-        return bySeason.keys.sorted().flatMap { (bySeason[$0] ?? []).sorted(by: fileOrder) }
+        return bySeason.keys.sorted().flatMap { (bySeason[$0] ?? []).sorted(by: PreviewVersions.fileOrder) }
     }
 
     @ViewBuilder
