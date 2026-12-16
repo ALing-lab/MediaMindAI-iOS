@@ -436,7 +436,7 @@ public enum HybridRecognitionOrchestrator {
     /// Structured child tasks share the budget of their scan, not another account's scan.
     static func withScanBudget<T>(_ operation: () async throws -> T) async rethrows -> T {
         if scopedBudget != nil { return try await operation() }
-        return try await $scopedBudget.withValue(Budget(), operation: operation)
+        return try await $scopedBudget.withValue(Budget()) { try await operation() }
     }
 
     public static func resetScanBudget() {

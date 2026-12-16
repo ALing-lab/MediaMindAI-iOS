@@ -18,7 +18,7 @@ jobs:
   build:
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Core logic tests (SwiftPM, macOS)
         working-directory: MediaMindAI-iOS
@@ -44,7 +44,7 @@ jobs:
           cp -r build/Build/Products/Release-iphoneos/*.app Payload/
           zip -r MediaMindAI-unsigned.ipa Payload
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: ${{ !cancelled() }}
         with:
           name: unsigned-ipa
