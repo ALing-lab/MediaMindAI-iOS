@@ -14,9 +14,7 @@ public struct MediaDetailView: View {
 
     @State private var planStore = PlanAndTaskStore.shared
     @State private var settings = AppSettings.shared
-    @Environment(\.layoutDirection) private var direction
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var cardWidth: CGFloat = 0
+    @ReduceDecorativeMotion private var reduceMotion
     @State private var currentPageIndex: Int = 0
     @State private var pageSlideForward: Bool = true
     @State private var seasonMetas: [Int: SeasonMeta] = [:]
@@ -369,6 +367,7 @@ public struct MediaDetailView: View {
                         }
                     }
                 }
+                .scrollDisabled(pageList.count == 1)
                 if pageList.count > 1 {
                     Text("\(safeIndex + 1)/\(pageList.count)")
                         .font(.caption2.monospacedDigit())
@@ -433,18 +432,15 @@ public struct MediaDetailView: View {
             }
             .clipped()
             .contentShape(Rectangle())
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { cardWidth = $0 }
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 12, coordinateSpace: .global)
-                    .onEnded { value in
-                        guard pageList.count > 1, value.startLocation.x > 32,
-                              abs(value.translation.width) > abs(value.translation.height) * 1.4 else { return }
-                        let sign: CGFloat = direction == .rightToLeft ? 1 : -1
-                        let step = SwipeLanding.pageStep(travel: value.translation.width * sign, width: cardWidth,
-                                                         speed: value.velocity.width * sign)
-                        select(safeIndex + step)
+            .background {
+                // 单页不安装横滑；多页在起手时把纵滑交还整页 ScrollView。
+                if pageList.count > 1 {
+                    TwoPagePan(area: .detailCard(count: pageList.count),
+                               position: { CGFloat(safeIndex) }, move: { _ in }) { target in
+                        if let target { select(target) }
                     }
-            )
+                }
+            }
 
             if pageList.count > 1 {
                 Text(g.kind == "tv"

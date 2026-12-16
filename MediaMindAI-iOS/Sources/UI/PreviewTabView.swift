@@ -307,7 +307,12 @@ private struct PreviewCards<Content: View>: View {
 }
 
 private struct MultiVersionIcon: View {
-    @ScaledMetric(relativeTo: .subheadline) private var size: CGFloat = 17
+    @ScaledMetric private var size: CGFloat
+
+    init(inList: Bool = false) {
+        // 图案占画布 78/96，列表用 27.1 pt 画布匹配标题默认的 22 pt。
+        _size = ScaledMetric(wrappedValue: inList ? 27.1 : 17, relativeTo: inList ? .title2 : .subheadline)
+    }
 
     var body: some View {
         Image("MultiVersion")
@@ -328,15 +333,17 @@ private struct PreviewWorkCard: View {
     let status: String
     var kind = ""
     var info: PreviewWorkspaceScope.CardInfo?
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var loaded: (key: PreviewWorkspaceScope.CardLookup, value: PreviewWorkspaceScope.CardMetadata)?
 
     var body: some View {
         let lookup = info?.lookup
         let heading = PreviewWorkspaceScope.CardHeading(title: title, year: year, poster: poster, kind: kind,
-            grid: grid, info: info, metadata: loaded?.key == lookup ? loaded?.value : nil)
-        let count = info?.count ?? 0
+            info: info, metadata: loaded?.key == lookup ? loaded?.value : nil)
         let versions = info?.multipleVersions == true
         let files = info?.scannedFiles?.summary
+        let accessible = dynamicTypeSize.isAccessibilitySize
         Group {
             if grid {
                 VStack(alignment: .leading, spacing: 6) {
@@ -344,40 +351,47 @@ private struct PreviewWorkCard: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(heading.title)
                             .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
                             .truncationMode(.tail)
-                        HStack(spacing: 4) {
-                            Text(heading.note.isEmpty ? (kind == "unmatched" ? "待确认" : "—") : heading.note)
+                        let noteLayout = accessible
+                            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                            : AnyLayout(HStackLayout(spacing: 4))
+                        noteLayout {
+                            headingNote(heading)
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
-                            Spacer(minLength: 0)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if !accessible { Spacer(minLength: 0) }
                             if versions { MultiVersionIcon().fixedSize() }
                         }
                     }
-                    .lineLimit(1)
                 }
             } else {
                 HStack(spacing: 12) {
-                    // 原 72 + 12 × 2，现 84 + 6 × 2。文字区仍按原来的行距自然增高。
-                    cover(heading.poster).frame(width: 56).padding(.vertical, 6)
+                    cover(heading.poster).frame(width: 56)
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        // 辅助字号下，年份和多版本图标可能挤掉整个片名，改为纵排。
+                        let headingLayout = accessible
+                            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 5))
+                        headingLayout {
                             Text(heading.title)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
+                                .font(.title2.weight(.semibold))
+                                .lineLimit(accessible ? nil : 1)
                                 .truncationMode(.tail)
                             if !heading.note.isEmpty {
-                                Text(heading.note)
-                                    .font(.footnote)
+                                headingNote(heading)
+                                    .font(.subheadline)
                                     .foregroundStyle(.secondary)
-                                    .fixedSize()
+                                    .lineLimit(accessible ? nil : 1)
+                                    .fixedSize(horizontal: !accessible, vertical: true)
                             }
                             if versions {
-                                MultiVersionIcon()
+                                MultiVersionIcon(inList: true)
                                     .fixedSize()
                                     .alignmentGuide(.firstTextBaseline) { $0.height * 0.82 }
                             }
                         }
-                        .padding(.trailing, count > 1 ? 30 : 0)
                         Group {
                             if !path.isEmpty {
                                 HStack(spacing: 4) {
@@ -392,29 +406,38 @@ private struct PreviewWorkCard: View {
                             }
                             Text(status)
                         }
-                        .font(.caption)
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 12)
                 }
+                .padding(.vertical, 6)
                 .padding(.horizontal, 12)
                 .background(Color(.secondarySystemGroupedBackground))
-                .overlay(alignment: .topTrailing) {
-                    if count > 1 { PreviewCountCorner(count: count) }
-                }
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
         }
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel([heading.title, heading.note,
-            !grid && count > 1 ? "\(count) " + (kind == "tv" ? "季" : "部") : "",
             versions ? "多版本" : "", path, files ?? "", status].filter { !$0.isEmpty }.joined(separator: "，"))
         .task(id: lookup) {
             guard let lookup, loaded?.key != lookup, let value = await lookup.load(), !Task.isCancelled else { return }
             loaded = (lookup, value)
         }
+    }
+
+    private func headingNote(_ heading: PreviewWorkspaceScope.CardHeading) -> Text {
+        guard let quantity = heading.quantity else {
+            return Text(heading.note.isEmpty ? (kind == "unmatched" ? "待确认" : "—") : heading.note)
+        }
+        var text = AttributedString(heading.notePrefix)
+        var highlight = AttributedString(quantity)
+        // 小字号用深一点的橙色，保留浅色背景下的字形对比。
+        highlight.swiftUI.foregroundColor = colorScheme == .dark
+            ? MMTheme.accent : Color(red: 0x9E / 255.0, green: 0x47 / 255.0, blue: 0)
+        text.append(highlight)
+        return Text(text)
     }
 
     private func cover(_ path: String?) -> some View {
@@ -425,36 +448,6 @@ private struct PreviewWorkCard: View {
                               placeholderSystemName: kind == "tv" ? "tv" : "film", allowRetry: false)
             }
             .clipShape(RoundedRectangle(cornerRadius: grid ? 13 : 8, style: .continuous))
-    }
-}
-
-/// 与卡片共用外侧圆角，数字沿三角形内心居中。
-private struct PreviewCountCorner: View {
-    let count: Int
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        let side: CGFloat = count < 10 ? 42 : (count < 100 ? 48 : 54)
-        Path { path in
-            path.move(to: .zero)
-            path.addLine(to: CGPoint(x: side, y: 0))
-            path.addLine(to: CGPoint(x: side, y: side))
-            path.closeSubpath()
-        }
-        .fill(MMTheme.accent)
-        .brightness(scheme == .dark ? -0.04 : 0)
-        .overlay {
-            Text(String(count))
-                .font(.system(size: count < 10 ? 17 : 15, weight: .heavy, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(Color(white: 0.10))
-                .lineLimit(1)
-                .minimumScaleFactor(0.5)
-                .frame(width: side * 0.48)
-                .position(x: side * 0.69, y: side * 0.31)
-        }
-        .frame(width: side, height: side)
-        .allowsHitTesting(false)
     }
 }
 
@@ -612,6 +605,7 @@ struct PreviewTabView: View {
                         .overlayPreferenceValue(PreviewPageBounds.self) { anchors in
                             GeometryReader { geometry in
                                 let layout = capsuleLayout(anchors, in: geometry)
+                                fixedPreviewTitle(layout)
                                 bar.background(alignment: .top) {
                                     backdrop.opacity(Double(layout?.progress ?? 0))
                                 }
@@ -653,11 +647,13 @@ struct PreviewTabView: View {
                     }
             }
         }
-        .background {
-            ZStack(alignment: .top) {
-                Color(.systemGroupedBackground).ignoresSafeArea()
-                TopAmbientGlow()
-            }
+        .background { previewBackground }
+    }
+
+    private var previewBackground: some View {
+        ZStack(alignment: .top) {
+            Color(.systemGroupedBackground).ignoresSafeArea()
+            TopAmbientGlow()
         }
     }
 
@@ -729,33 +725,47 @@ struct PreviewTabView: View {
             }
     }
 
+    private var previewTitle: some View {
+        Text("识别结果")
+            .font(.largeTitle.bold())
+            .accessibilityAddTraits(.isHeader)
+            .padding(.horizontal, 20)
+            .padding(.top, topBarHeight + 6)
+    }
+
     private var previewHeader: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("识别结果")
-                .font(.largeTitle.bold())
-                .accessibilityAddTraits(.isHeader)
-            Color.clear
-                .frame(height: expandedCapsuleHeight)
-                .accessibilityHidden(true)
-        }
-        .padding(.horizontal, 20)
-        .padding(.top, topBarHeight + 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        // 每个列表只保留标题占位，滚动锚点和动态字号的高度不变。
+        previewTitle.hidden()
+            .padding(.bottom, expandedCapsuleHeight + PreviewCapsuleLayout.titleGap)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityHidden(true)
+    }
+
+    private func fixedPreviewTitle(_ layout: PreviewCapsuleLayout?) -> some View {
+        previewTitle
+            .offset(y: layout?.titleOffsetY ?? 0)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(alignment: .top) {
+                if let layout, layout.titleNeedsBackdrop {
+                    previewBackground.frame(height: layout.titleBottomY, alignment: .top)
+                        .clipped()
+                        .accessibilityHidden(true)
+                }
+            }
+            .clipped()
+            .opacity(layout?.titleVisible == false ? 0 : 1)
+            .allowsHitTesting(false)
+            .accessibilityHidden(layout?.titleVisible == false)
+            .transaction { $0.animation = nil }
     }
 
     private func capsuleLayout(_ anchors: PreviewPageBounds.Value, in geometry: GeometryProxy) -> PreviewCapsuleLayout? {
         // Resolve both axes together so the capsule never uses the previous scroll sample.
-        let ready = anchors[false].map { geometry[$0] }
-        let manual = anchors[true].map { geometry[$0] }
-        guard let page = ready ?? manual, page.width > 0 else { return nil }
-        let pageIndex = PreviewCapsuleLayout.pageIndex(pageMidX: page.midX, width: page.width,
-                                                      viewportMidX: geometry.size.width / 2,
-                                                      isManual: anchors[false] == nil,
-                                                      rtl: layoutDirection == .rightToLeft)
-        return PreviewCapsuleLayout(pageIndex: pageIndex,
-                                    ready: ready ?? page, manual: manual ?? page,
-                                    expandedHeight: expandedCapsuleHeight, viewportWidth: geometry.size.width,
-                                    topBarHeight: topBarHeight, compactHeight: compactCapsuleHeight)
+        PreviewCapsuleLayout(ready: anchors[false].map { geometry[$0] },
+                             manual: anchors[true].map { geometry[$0] },
+                             expandedHeight: expandedCapsuleHeight, viewportWidth: geometry.size.width,
+                             topBarHeight: topBarHeight, compactHeight: compactCapsuleHeight,
+                             rtl: layoutDirection == .rightToLeft)
     }
 
     private var previewBackButton: some View {
@@ -1839,27 +1849,44 @@ private struct PreviewPageBounds: PreferenceKey {
     }
 }
 
-private struct PreviewCapsuleLayout {
+struct PreviewCapsuleLayout {
+    static let titleGap: CGFloat = 8
     let centerY: CGFloat
     let width: CGFloat
     let height: CGFloat
     let progress: CGFloat
     let pageIndex: CGFloat
+    let titleOffsetY: CGFloat
+    let titleBottomY: CGFloat
+    let titleNeedsBackdrop: Bool
+    var titleVisible: Bool { titleBottomY > 0 }
 
-    static func pageIndex(pageMidX: CGFloat, width: CGFloat, viewportMidX: CGFloat, isManual: Bool, rtl: Bool) -> CGFloat {
-        let displacement = (viewportMidX - pageMidX) / width
-        return min(1, max(0, (isManual ? 1 : 0) + (rtl ? -displacement : displacement)))
-    }
-
-    init(pageIndex: CGFloat, ready: CGRect, manual: CGRect,
-         expandedHeight: CGFloat, viewportWidth: CGFloat, topBarHeight: CGFloat, compactHeight: CGFloat) {
+    init?(ready: CGRect?, manual: CGRect?,
+          expandedHeight: CGFloat, viewportWidth: CGFloat, topBarHeight: CGFloat, compactHeight: CGFloat,
+          rtl: Bool) {
+        guard let page = ready ?? manual, page.width > 0 else { return nil }
+        let displacement = (viewportWidth / 2 - page.midX) / page.width
+        let pageIndex = min(1, max(0, (ready == nil ? 1 : 0) + (rtl ? -displacement : displacement)))
         self.pageIndex = pageIndex
+        let ready = ready ?? page
+        let manual = manual ?? page
+        func betweenPages(_ start: CGFloat, _ end: CGFloat) -> CGFloat {
+            start + (end - start) * pageIndex
+        }
+
+        // 深滚的列表最多算完全折叠；切换时共用标题不叠在另一页的作品上。
+        let titleInset = expandedHeight + Self.titleGap
+        let titleBottom = betweenPages(max(0, ready.maxY - titleInset), max(0, manual.maxY - titleInset))
+        titleBottomY = titleBottom
+        titleOffsetY = titleBottom - (betweenPages(ready.height, manual.height) - titleInset)
+        titleNeedsBackdrop = titleBottom > 0 && pageIndex > 0 && pageIndex < 1
+            && titleBottom > min(ready.maxY, manual.maxY)
         let dockY = topBarHeight / 2
         let half = expandedHeight / 2
         let restingCenterY = ready.height - half + (manual.height - ready.height) * pageIndex
         let start = max(dockY, ready.maxY - half)
         let end = max(dockY, manual.maxY - half)
-        let capsuleCenterY = start + (end - start) * pageIndex
+        let capsuleCenterY = betweenPages(start, end)
         let expandedWidth = min(520, max(0, viewportWidth - 40))
         let distanceToDock = max(1, restingCenterY - dockY)
         let amount = min(1, max(0, (restingCenterY - capsuleCenterY) / distanceToDock))

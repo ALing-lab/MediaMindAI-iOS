@@ -501,9 +501,8 @@ public struct ManualMatchSheet: View {
 
                 Spacer(minLength: 4)
 
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                SelectionCircleMark(selected: isSelected)
                     .font(.title3)
-                    .foregroundStyle(isSelected ? MMTheme.accent : .secondary)
                     .padding(.top, 4)
             }
             .padding(10)
@@ -725,8 +724,7 @@ public struct EpisodeStrategySheet: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Image(systemName: picked == option ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(picked == option ? MMTheme.accent : .secondary)
+                                SelectionCircleMark(selected: picked == option)
                             }
                             .padding(.vertical, 4)
                         }
@@ -745,9 +743,7 @@ public struct EpisodeStrategySheet: View {
                             HStack {
                                 Text("默认播出顺序").foregroundStyle(.primary)
                                 Spacer()
-                                if selectedEpisodeGroupId == nil {
-                                    Image(systemName: "checkmark.circle.fill").foregroundStyle(MMTheme.accent)
-                                }
+                                SelectionCircleMark(selected: selectedEpisodeGroupId == nil, showsOutline: false)
                             }
                         }
                         .disabled(applying)
@@ -767,9 +763,7 @@ public struct EpisodeStrategySheet: View {
                                         }
                                     }
                                     Spacer()
-                                    if selectedEpisodeGroupId == grp.id {
-                                        Image(systemName: "checkmark.circle.fill").foregroundStyle(MMTheme.accent)
-                                    }
+                                    SelectionCircleMark(selected: selectedEpisodeGroupId == grp.id, showsOutline: false)
                                 }
                             }
                             .disabled(applying)
