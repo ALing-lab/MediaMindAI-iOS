@@ -378,8 +378,16 @@ private struct PreviewWorkCard: View {
                                 }
                                 .frame(height: accessible ? nil : 17 * listScale)
                             }
-                            if let files { listDetail(files) }
-                            listDetail(status)
+                            if let files {
+                                Text(files)
+                                    .lineLimit(1)
+                                    .allowsTightening(true)
+                                    .minimumScaleFactor(0.5)
+                                    .frame(height: 17 * listScale)
+                            }
+                            Text(status)
+                                .lineLimit(accessible ? nil : 1)
+                                .frame(height: accessible ? nil : 17 * listScale)
                         }
                         .font(.system(size: 14 * listScale))
                         .foregroundStyle(.secondary)
@@ -399,14 +407,6 @@ private struct PreviewWorkCard: View {
         .task(id: lookup) {
             guard let lookup, loaded?.key != lookup, let value = await lookup.load(), !Task.isCancelled else { return }
             loaded = (lookup, value)
-        }
-    }
-
-    private func listDetail(_ value: String) -> some View {
-        // 常规四行与海报等高，窄屏或大字号时允许完整显示统计与状态。
-        ViewThatFits(in: .horizontal) {
-            Text(value).fixedSize().frame(height: 17 * listScale)
-            Text(value).fixedSize(horizontal: false, vertical: true)
         }
     }
 
