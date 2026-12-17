@@ -76,7 +76,7 @@ public enum ScannerMovieLooseAndArtwork {
         ))
 
         let base = StandardNaming.movieFileBase(
-            title: info.title, year: info.year, tmdbId: info.id, fileStem: v.stem
+            title: info.fileTitle, year: info.year, tmdbId: info.id, fileStem: v.stem
         )
         let target = base + v.ext
         if target != v.entry.fileName {
@@ -122,7 +122,9 @@ public enum ScannerMovieLooseAndArtwork {
             title: info.title, year: info.year, posterPath: info.posterPath,
             folderId: nil, folderName: folderName, folderNewName: nil,
             rating: info.rating, confidence: "中", note: "剧场版（来自《\(show.title)》）",
-            warn: nil, actionIds: actions[start..<actions.count].map { $0.id }, genreIds: info.genreIds ?? []
+            warn: nil, actionIds: actions[start..<actions.count].map { $0.id }, genreIds: info.genreIds ?? [],
+            originalTitle: info.originalTitle, originalLanguage: info.originalLanguage,
+            titleTranslations: info.titleTranslations
         ))
     }
 
@@ -152,7 +154,7 @@ public enum ScannerMovieLooseAndArtwork {
         var taken = Set(tree.flatMap { n in n.items.map { $0.fileName.lowercased() } })
         var unmatched = 0
         var mv: [ScannerMovieVideo] = []
-        var publishedMatches = Set<Int>()
+        var publishedMatches = [Int: MatchInfo]()
 
         for n in tree {
             for f in n.items where ScannerTreeEngine.isVideo(f) {
@@ -164,18 +166,18 @@ public enum ScannerMovieLooseAndArtwork {
                 let v = ScannerMovieVideo(entry: normalizedEntry, node: n, stem: stem, ext: ext)
                 let parsedFolder = MediaParser.parse(folder.fileName)
                 let folderFirst = single && parsedFolder.year != nil && hasCjk(parsedFolder.cleanTitle)
-                let info: MatchInfo?
+                let candidate: MatchInfo?
                 if let forced {
-                    info = forced
+                    candidate = forced
                 } else if let remembered {
-                    info = remembered
+                    candidate = remembered
                 } else if folderFirst {
-                    info = await tmdb.movie(stem: folder.fileName, fallbackNames: [stem], fallbackId: fbId)
+                    candidate = await tmdb.movie(stem: folder.fileName, fallbackNames: [stem], fallbackId: fbId)
                 } else {
-                    info = await tmdb.movie(stem: stem, fallbackNames: fbNames, fallbackId: fbId)
+                    candidate = await tmdb.movie(stem: stem, fallbackNames: fbNames, fallbackId: fbId)
                 }
 
-                guard let info else {
+                guard let candidate else {
                     unmatched += 1
                     let ugid = "unmatched-\(folder.fileId)"
                     if !groups.contains(where: { $0.id == ugid }) {
@@ -196,10 +198,17 @@ public enum ScannerMovieLooseAndArtwork {
                     continue
                 }
 
-                if publishedMatches.insert(info.id).inserted { await Scanner.didRecognize(info, folder: folder, file: f) }
+                let info: MatchInfo
+                if let known = publishedMatches[candidate.id] {
+                    info = known
+                } else {
+                    info = await tmdb.preparedForNaming(candidate)
+                    publishedMatches[info.id] = info
+                    await Scanner.didRecognize(info, folder: folder, file: f)
+                }
                 v.info = info
                 let base = StandardNaming.movieFileBase(
-                    title: info.title, year: info.year, tmdbId: info.id, fileStem: stem, releaseDirName: folder.fileName
+                    title: info.fileTitle, year: info.year, tmdbId: info.id, fileStem: stem, releaseDirName: folder.fileName
                 )
                 mv.append(v)
                 guard let target = ScannerTvAndBdmv.claimName(base + ext, currentName: f.fileName, taken: &taken) else {
@@ -303,7 +312,7 @@ public enum ScannerMovieLooseAndArtwork {
         var perMovie = false
 
         if distinctIds.count == 1 && unmatched == 0, let info = matched.first?.info {
-            folderTarget = StandardNaming.folderName(title: info.title, year: info.year, tmdbId: info.id)
+            folderTarget = StandardNaming.folderName(title: info.folderTitle, year: info.year, tmdbId: info.id)
             groupTitle = info.title
             groupYear = info.year
             groupTmdb = info.id
@@ -368,7 +377,7 @@ public enum ScannerMovieLooseAndArtwork {
             for mid in distinctIds {
                 let group = matched.filter { $0.info?.id == mid }
                 guard let info = group.first?.info else { continue }
-                let name = StandardNaming.folderName(title: info.title, year: info.year, tmdbId: info.id, isTv: info.kind == "tv")
+                let name = StandardNaming.folderName(title: info.folderTitle, year: info.year, tmdbId: info.id, isTv: info.kind == "tv")
                 let existing = tree.first(where: { $0.parent === root && $0.entry.fileName.caseInsensitiveCompare(name) == .orderedSame })
                 let mk: String? = existing == nil ? aid() : nil
                 if let mk {
@@ -511,7 +520,8 @@ public enum ScannerMovieLooseAndArtwork {
             note: perMovie ? "\(distinctIds.count) 部电影，各自单独建文件夹" : nil,
             warn: warn, actionIds: ids,
             genreIds: matchedInfo?.genreIds ?? [],
-            originalTitle: matchedInfo?.originalTitle
+            originalTitle: matchedInfo?.originalTitle, originalLanguage: matchedInfo?.originalLanguage,
+            titleTranslations: matchedInfo?.titleTranslations
         ))
         return allVideos.count
     }
@@ -539,11 +549,12 @@ public enum ScannerMovieLooseAndArtwork {
         }
         names.append(contentsOf: videos.prefix(2).map { MediaParser.splitNameExt($0.fileName).0 })
         guard await ScanPauseGate.canContinue() else { return 0 }
-        let (show, _) = await tmdb.show(names: names, fixedId: parentHint?.id)
-        guard let show else {
+        let (candidate, _) = await tmdb.show(names: names, fixedId: parentHint?.id)
+        guard let candidate else {
             flags.append("季文件夹「\(folder.fileName)」无法匹配剧集")
             return videos.count
         }
+        let show = await tmdb.preparedForNaming(candidate)
         await Scanner.didRecognize(show, folder: folder)
         guard await ScanPauseGate.canContinue() else { return 0 }
         let gid = "tv-\(show.id)-\(folder.fileId)"
@@ -555,7 +566,9 @@ public enum ScannerMovieLooseAndArtwork {
         groups.append(PlanGroup(
             id: gid, kind: "tv", tmdbId: show.id, title: show.title, year: show.year, posterPath: show.posterPath,
             folderId: folder.fileId, folderName: folder.fileName, folderNewName: nil,
-            rating: show.rating, confidence: "中", note: "独立季目录", warn: nil, actionIds: ids, genreIds: show.genreIds ?? []
+            rating: show.rating, confidence: "中", note: "独立季目录", warn: nil, actionIds: ids, genreIds: show.genreIds ?? [],
+            originalTitle: show.originalTitle, originalLanguage: show.originalLanguage,
+            titleTranslations: show.titleTranslations
         ))
         return videos.count
     }
@@ -605,7 +618,7 @@ public enum ScannerMovieLooseAndArtwork {
             }
             let season = decision?.season ?? parsed.season ?? defaultSeason ?? 1
             let base = StandardNaming.episodeFileBase(
-                title: show.title, season: season, episode: epNum, episodeEnd: parsed.episodeEnd, tmdbId: show.id, fileStem: stem, year: show.year
+                title: show.fileTitle, season: season, episode: epNum, episodeEnd: parsed.episodeEnd, tmdbId: show.id, fileStem: stem, year: show.year
             )
             guard let target = ScannerTvAndBdmv.claimName(base + ext, currentName: item.fileName, taken: &taken) else {
                 let pending = ScannerTvAndBdmv.conflictingEpisode(
@@ -742,7 +755,8 @@ public enum ScannerMovieLooseAndArtwork {
                 info = await tmdb.show(names: tvCandidateNames, fixedId: effectiveHint?.id).0
             } else if effectiveHint?.kind == "movie" {
                 info = await tmdb.movie(stem: stemHasTitle ? stem : dir.fileName, fallbackNames: movieFallbacks, fallbackId: effectiveHint?.id)
-            } else if epPair != nil || VarietyTag.parse(stem) != nil {
+            } else if epPair != nil || VarietyTag.suggestsTV(stem)
+                        || (PreviewFilter.isVariety(name: dir.fileName) && VarietyTag.date(stem) != nil) {
                 info = await tmdb.show(names: tvCandidateNames, fixedId: effectiveHint?.id).0
             } else if let sh = effectiveHint {
                 if let m = await tmdb.movie(stem: stemHasTitle ? stem : dir.fileName, fallbackNames: movieFallbacks, fallbackId: sh.id) {
@@ -790,6 +804,7 @@ public enum ScannerMovieLooseAndArtwork {
             }
         }
 
+        var named = [String: MatchInfo]()
         var byShow: [Int: [CloudEntry]] = [:]
         for item in looseVideos {
             guard let info = preResolved[item.fileId]?.info, info.kind == "tv", episodeOverride?.fileId != item.fileId else { continue }
@@ -809,10 +824,8 @@ public enum ScannerMovieLooseAndArtwork {
             let parsedRange = MediaParser.parse(stem)
             let resolved = preResolved[item.fileId]
             let epPair = resolved?.epPair
-            let info = resolved?.info
-
             let parent = item.parentFileId ?? dir.fileId
-            guard let info else {
+            guard let candidate = resolved?.info else {
                 // 同文件夹下的未识别散文件合并为同一张待确认文件夹卡片，手动识别一次即可整组纠正
                 let gid = "unmatched-dir-\(parent)"
                 let aidVal = aid()
@@ -835,7 +848,15 @@ public enum ScannerMovieLooseAndArtwork {
                 continue
             }
 
-            let gid = "\(info.kind)-\(info.id)-loose-\(item.fileId)"
+            let key = "\(candidate.kind)-\(candidate.id)"
+            let info: MatchInfo
+            if let known = named[key] {
+                info = known
+            } else {
+                info = await tmdb.preparedForNaming(candidate)
+                named[key] = info
+            }
+            let gid = "\(key)-loose-\(item.fileId)"
             let start = actions.count
             if info.kind == "tv" {
                 let decision = variety[item.fileId]
@@ -845,7 +866,9 @@ public enum ScannerMovieLooseAndArtwork {
                     groups.append(PlanGroup(id: gid, kind: info.kind, tmdbId: info.id, title: info.title, year: info.year,
                         posterPath: info.posterPath, folderId: nil, folderName: dir.fileName, folderNewName: nil,
                         rating: info.rating, confidence: "中", note: "综艺季集待确认", warn: nil,
-                        actionIds: [pending.id], genreIds: info.genreIds ?? []))
+                        actionIds: [pending.id], genreIds: info.genreIds ?? [],
+                        originalTitle: info.originalTitle, originalLanguage: info.originalLanguage,
+                        titleTranslations: info.titleTranslations))
                     continue
                 }
                 guard let ep = decision?.episode.map({ (decision?.season, $0) }) ?? epPair else {
@@ -860,13 +883,15 @@ public enum ScannerMovieLooseAndArtwork {
                         id: gid, kind: "tv", tmdbId: info.id, title: info.title, year: info.year, posterPath: info.posterPath,
                         folderId: parent, folderName: dir.fileName, folderNewName: nil,
                         rating: info.rating, confidence: "中", note: "无集数，未操作", warn: nil,
-                        actionIds: actions[start..<actions.count].map { $0.id }, genreIds: info.genreIds ?? []
+                        actionIds: actions[start..<actions.count].map { $0.id }, genreIds: info.genreIds ?? [],
+                        originalTitle: info.originalTitle, originalLanguage: info.originalLanguage,
+                        titleTranslations: info.titleTranslations
                     ))
                     continue
                 }
                 let season = ep.0 ?? 1
                 let base = StandardNaming.episodeFileBase(
-                    title: info.title, season: season, episode: ep.1, episodeEnd: parsedRange.episodeEnd.map { ep.1 + $0 - (parsedRange.episode ?? ep.1) }, tmdbId: info.id, fileStem: stem, year: info.year
+                    title: info.fileTitle, season: season, episode: ep.1, episodeEnd: parsedRange.episodeEnd.map { ep.1 + $0 - (parsedRange.episode ?? ep.1) }, tmdbId: info.id, fileStem: stem, year: info.year
                 )
                 if let target = ScannerTvAndBdmv.claimName(base + ext, currentName: item.fileName, taken: &taken) {
                     actions.append(PlanAction(
@@ -875,7 +900,7 @@ public enum ScannerMovieLooseAndArtwork {
                         destParentId: nil, destRef: nil, destLabel: nil,
                         kind: "file", mediaKind: info.kind, tmdbId: info.id, season: season, episode: ep.1, artworkUrl: nil,
                         selected: true, enabled: true, blocked: nil, done: false, error: nil,
-                        note: episodeOverride?.fileId == item.fileId && VarietyTag.parse(stem) != nil
+                        note: episodeOverride?.fileId == item.fileId && VarietyTag.needsEpisodeReview(stem)
                             ? VarietyEpisodes.manualNote : decision?.note
                     ))
                 } else {
@@ -888,13 +913,15 @@ public enum ScannerMovieLooseAndArtwork {
                     id: gid, kind: info.kind, tmdbId: info.id, title: info.title, year: info.year, posterPath: info.posterPath,
                     folderId: nil, folderName: dir.fileName, folderNewName: nil,
                     rating: info.rating, confidence: "中", note: "散文件（剧集单集，只改名）", warn: nil,
-                    actionIds: actions[start..<actions.count].map { $0.id }, genreIds: info.genreIds ?? []
+                    actionIds: actions[start..<actions.count].map { $0.id }, genreIds: info.genreIds ?? [],
+                    originalTitle: info.originalTitle, originalLanguage: info.originalLanguage,
+                    titleTranslations: info.titleTranslations
                 ))
                 continue
             }
 
-            let base = StandardNaming.movieFileBase(title: info.title, year: info.year, tmdbId: info.id, fileStem: stem)
-            let name = StandardNaming.folderName(title: info.title, year: info.year, tmdbId: info.id, isTv: info.kind == "tv")
+            let base = StandardNaming.movieFileBase(title: info.fileTitle, year: info.year, tmdbId: info.id, fileStem: stem)
+            let name = StandardNaming.folderName(title: info.folderTitle, year: info.year, tmdbId: info.id, isTv: info.kind == "tv")
             let existingDir = items.first(where: { $0.isDir && $0.fileName.caseInsensitiveCompare(name) == .orderedSame })
             let destPair: (dirId: String?, mkdirId: String?)
             if let existing = folderMade[info.id] {
@@ -967,7 +994,9 @@ public enum ScannerMovieLooseAndArtwork {
                 title: info.title, year: info.year, posterPath: info.posterPath,
                 folderId: nil, folderName: name, folderNewName: nil,
                 rating: info.rating, confidence: "中", note: "散落的电影：单独建文件夹并移入",
-                warn: nil, actionIds: actions[start..<actions.count].map { $0.id }, genreIds: info.genreIds ?? []
+                warn: nil, actionIds: actions[start..<actions.count].map { $0.id }, genreIds: info.genreIds ?? [],
+                originalTitle: info.originalTitle, originalLanguage: info.originalLanguage,
+                titleTranslations: info.titleTranslations
             ))
         }
         return seen

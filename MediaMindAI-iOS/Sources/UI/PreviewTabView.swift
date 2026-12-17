@@ -553,6 +553,7 @@ private struct PreviewWorkCard: View {
 struct PreviewTabView: View {
     private typealias Work = PreviewWorkspaceScope.Work
     private typealias Results = PreviewWorkspaceScope.Results
+    private static let resultsTitle = "识别结果"
     let accountKey: String
     let initialWorkID: PreviewWorkspaceScope.Work.ID?
     let onReturn: () -> Void
@@ -761,11 +762,7 @@ struct PreviewTabView: View {
             .overlay { if parking { ProgressView("正在移入保留区…").padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)) } }
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(item: $detailGroup) { work in
-                if work.id == initialWorkID {
-                    mergedDetail(for: work)
-                } else {
-                    previewDetail(for: work)
-                }
+                detailDestination(for: work)
             }
             .onAppear {
                 guard !didOpenInitialWork, let initialWorkID else { return }
@@ -824,7 +821,7 @@ struct PreviewTabView: View {
     }
 
     private var previewTitle: some View {
-        Text("识别结果")
+        Text(Self.resultsTitle)
             .font(.largeTitle.bold())
             .accessibilityAddTraits(.isHeader)
             .padding(.horizontal, 20)
@@ -1066,6 +1063,33 @@ struct PreviewTabView: View {
         detailGroup = group
     }
 
+    private func detailDestination(for work: Work) -> some View {
+        // 两个入口都在当前账号的识别结果上方。直返预览时一次退出整条路径。
+        func goBack(_ index: Int?) {
+            guard detailGroup?.id == work.id else { return }
+            if index == 0 { onReturn() } else { detailGroup = nil }
+        }
+        return Group {
+            if work.id == initialWorkID {
+                mergedDetail(for: work)
+            } else {
+                previewDetail(for: work)
+            }
+        }
+        .tint(Color(uiColor: .label))
+        .toolbar(.visible, for: .navigationBar)
+        .navigationBarBackButtonHidden()
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                HierarchyBackButton(tapTitle: Self.resultsTitle, parents: [MainTab.preview.homeTitle, Self.resultsTitle],
+                                    hint: "长按并滑动选择返回层级", go: goBack)
+                    .frame(width: 44, height: 44)
+            }
+        }
+        .accessibilityAction(.escape) { goBack(nil) }
+        .background { DetailBackSwipe().allowsHitTesting(false).accessibilityHidden(true) }
+    }
+
     @ViewBuilder
     private func mergedDetail(for work: Work) -> some View {
         let cards = PreviewWorkspaceScope.cards(in: drafts)
@@ -1104,7 +1128,6 @@ struct PreviewTabView: View {
                 }
         } else {
             ContentUnavailableView("该来源已更新", systemImage: "folder", description: Text("请返回预览重新查看。"))
-                .toolbar(.visible, for: .navigationBar)
         }
     }
 
@@ -1134,8 +1157,6 @@ struct PreviewTabView: View {
                 }
             } : nil
         )
-        .tint(Color(uiColor: .label))
-        .toolbar(.visible, for: .navigationBar)
     }
 
     private func setVisibleSelection(_ selected: Bool, groupIds: Set<Work.ID>) {
@@ -1503,7 +1524,6 @@ struct PreviewTabView: View {
             let drive = try AccountStore.shared.buildDrive(for: acct)
             if ExecutionEngine.shared.submitSelection(from: drafts, drive: drive) {
                 onStartExecution()
-                onReturn()
             } else {
                 errorMsg = ExecutionEngine.shared.lastStartError
             }
@@ -1715,7 +1735,7 @@ struct PreviewTabView: View {
                             }
                         }
                     } else {
-                        cur = applyManualMatchLocalFallback(original, groups: works.map(\.group), match: match)
+                        cur = await applyManualMatchLocalFallback(original, groups: works.map(\.group), match: match)
                     }
                     if let failure = cur.flags.first(where: { !original.flags.contains($0) && $0.contains("批量识别未完成") }) {
                         throw DriveError.invalidInput(failure)
@@ -1755,7 +1775,9 @@ struct PreviewTabView: View {
             backdropPath: nil,
             originalTitle: group.originalTitle,
             overview: "",
-            rating: group.rating
+            rating: group.rating,
+            genreIds: group.genreIds, originalLanguage: group.originalLanguage,
+            titleTranslations: group.titleTranslations
         )
         strategyApplying = true
         strategyError = nil
@@ -1789,7 +1811,7 @@ struct PreviewTabView: View {
         }
     }
 
-    private func applyManualMatchLocalFallback(_ activePlan: ScrapePlan, groups: [PlanGroup], match: MatchInfo) -> ScrapePlan {
+    private func applyManualMatchLocalFallback(_ activePlan: ScrapePlan, groups: [PlanGroup], match: MatchInfo) async -> ScrapePlan {
         let snapshot = activePlan.policySnapshot ?? .capture(accountId: activePlan.accountId)
         var plan = activePlan.withPolicySnapshot(snapshot)
         let global = snapshot.defaults
@@ -1800,13 +1822,18 @@ struct PreviewTabView: View {
             let eff = PolicyResolver.resolve(isTv: isTv, global: global, task: plan.taskPolicy, film: plan.groups[i].policyOverride)
             let fileOpts = eff.naming.fileOptions()
             let rawFolder = plan.groups[i].folderName
-            let targetFolder = StandardNaming.folderName(title: match.title, year: match.year, tmdbId: match.id, prefs: eff.naming)
+            let named = await RealScannerTmdbProvider().preparedForNaming(match, prefs: eff.naming)
+            let titles = eff.naming.titles(for: named)
+            let targetFolder = StandardNaming.folderName(title: titles.folder, year: match.year, tmdbId: match.id, prefs: eff.naming)
 
             let previous = plan.groups[i]
             plan.groups[i].genreIds = match.genreIds ?? (previous.kind == match.kind && previous.tmdbId == match.id ? previous.genreIds : [])
             plan.groups[i].kind = match.kind
             plan.groups[i].tmdbId = match.id
             plan.groups[i].title = match.title
+            plan.groups[i].originalTitle = named.originalTitle
+            plan.groups[i].originalLanguage = named.originalLanguage
+            plan.groups[i].titleTranslations = named.titleTranslations
             plan.groups[i].year = match.year
             plan.groups[i].posterPath = match.posterPath
             plan.groups[i].folderNewName = targetFolder == rawFolder ? nil : targetFolder
@@ -1821,11 +1848,21 @@ struct PreviewTabView: View {
             for aIdx in plan.actions.indices where plan.actions[aIdx].groupId == gid && plan.actions[aIdx].op == "unmatched" {
                 let old = plan.actions[aIdx].oldName
                 let (oldStem, ext) = MediaParser.splitNameExt(old)
-                let pm = MediaParser.parse(old, folderHint: rawFolder)
+                let requiresReview = isTv && VarietyTag.needsEpisodeReview(oldStem)
+                let stem = requiresReview ? VarietyTag.removingDate(from: oldStem) : oldStem
+                let pm = MediaParser.parse(stem, folderHint: rawFolder)
+                if requiresReview && (pm.episode == nil || pm.season == nil || VarietyTag.explicit.firstMatch(
+                    in: stem, range: NSRange(stem.startIndex..., in: stem)) == nil) {
+                    // 无法访问原目录时，手动匹配作品身份不能替代季集核对。
+                    plan.actions[aIdx].selected = false
+                    plan.actions[aIdx].enabled = false
+                    plan.actions[aIdx].blocked = "请核对季集后再整理。"
+                    continue
+                }
                 let newName: String
                 if isTv {
                     newName = StandardNaming.episodeFileBase(
-                        title: match.title,
+                        title: titles.file,
                         season: pm.season ?? 1,
                         episode: pm.episode ?? 1,
                         episodeEnd: pm.episodeEnd,
@@ -1838,7 +1875,7 @@ struct PreviewTabView: View {
                     ) + ext
                 } else {
                     newName = StandardNaming.movieFileBase(
-                        title: match.title,
+                        title: titles.file,
                         year: match.year,
                         tmdbId: match.id,
                         fileStem: oldStem,
@@ -2070,6 +2107,70 @@ private struct PreviewStatusCapsule: View {
         .buttonStyle(.plain)
         .accessibilityLabel("\(title) (\(count))")
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// 隐藏系统返回键后，详情页仍使用导航栈自己的交互式返回和回拖取消。
+private struct DetailBackSwipe: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+    func updateUIViewController(_ controller: Controller, context: Context) {}
+    static func dismantleUIViewController(_ controller: Controller, coordinator: ()) { controller.restore() }
+
+    final class Controller: UIViewController, UIGestureRecognizerDelegate {
+        private struct SavedGesture {
+            weak var recognizer: UIGestureRecognizer?
+            weak var delegate: UIGestureRecognizerDelegate?
+            let enabled: Bool
+        }
+        private var saved: [SavedGesture] = []
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            guard saved.isEmpty, let nav = navigationController, nav.viewControllers.count > 1 else { return }
+            var gestures = [nav.interactivePopGestureRecognizer]
+            if #available(iOS 26.0, *) { gestures.append(nav.interactiveContentPopGestureRecognizer) }
+            for case let gesture? in gestures {
+                saved.append(SavedGesture(recognizer: gesture, delegate: gesture.delegate, enabled: gesture.isEnabled))
+                gesture.delegate = self
+                gesture.isEnabled = true
+            }
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            restore()
+        }
+
+        func restore() {
+            for item in saved {
+                guard let gesture = item.recognizer, gesture.delegate === self else { continue }
+                gesture.delegate = item.delegate
+                gesture.isEnabled = item.enabled
+            }
+            saved.removeAll()
+        }
+
+        func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let content = navigationController?.topViewController?.viewIfLoaded else { return false }
+            return touch.view?.isDescendant(of: content) == true && !touch.startsInControl
+        }
+
+        func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+            guard let nav = navigationController, nav.transitionCoordinator == nil, nav.viewControllers.count > 1,
+                  let top = nav.topViewController, view.isDescendant(of: top.view) else { return false }
+            guard gesture !== nav.interactivePopGestureRecognizer, let pan = gesture as? UIPanGestureRecognizer else { return true }
+            let velocity = pan.velocity(in: view)
+            let forward = view.effectiveUserInterfaceLayoutDirection == .rightToLeft ? -velocity.x : velocity.x
+            return forward > abs(velocity.y)
+        }
+
+        func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldRequireFailureOf other: UIGestureRecognizer) -> Bool {
+            // 正文优先切季、切部和浏览横向素材。屏幕边缘交给系统返回。
+            guard gesture !== navigationController?.interactivePopGestureRecognizer else { return false }
+            if other is TwoPagePan.Pan { return true }
+            guard let scroll = other.view as? UIScrollView, other === scroll.panGestureRecognizer else { return false }
+            return scroll.contentSize.width > scroll.bounds.width + 1
+        }
     }
 }
 
@@ -2729,7 +2830,7 @@ private struct MediaGroupCardRow: View {
                         .foregroundStyle(.secondary)
                 }
                 ManualMatchSourceView(source: reviewSource(), candidate: group.reviewCandidate)
-                ForEach(episodeFileActions.filter { $0.op == "unmatched" && $0.blocked != nil && VarietyTag.parse($0.oldName) != nil }) { action in
+                ForEach(episodeFileActions.filter { $0.op == "unmatched" && $0.blocked != nil && VarietyTag.needsEpisodeReview($0.oldName) }) { action in
                     Button { onReviewEpisode(action) } label: {
                         Label("核对季集 · \(action.oldName)", systemImage: "number")
                             .font(.caption.weight(.medium))

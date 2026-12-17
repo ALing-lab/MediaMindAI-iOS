@@ -7,6 +7,18 @@ import SwiftUI
 
 final class TabPageTransitionTests: XCTestCase {
     @MainActor
+    func testShortCompletedPageReservesViewportForRunningTaskDuringSwipe() {
+        let view = InlineSegmentedPager(pages: [0, 1], selection: .constant(1), initialHeight: 166,
+                                        motion: PageMotion(usesOuterPan: true), shortPageViewport: 520) { page in
+            Color.clear.frame(height: page == 1 ? 166 : 900)
+        }
+        let host = UIHostingController(rootView: view)
+        host.safeAreaRegions = []
+        let size = host.sizeThatFits(in: CGSize(width: 390, height: 1000))
+        XCTAssertEqual(size.height, 520, accuracy: 1)
+    }
+
+    @MainActor
     func testPreviewFilterCommitsBeforeQuietPopoverDisappears() {
         var showing = true
         var deferred: (() -> Void)?
@@ -180,7 +192,7 @@ final class TabPageTransitionTests: XCTestCase {
 
     @MainActor
     func testCloudBackMenuSwitchesTriggerWithoutTakingOverTap() {
-        let button = CloudHomeButton.BackButton(type: .system)
+        let button = HierarchyBackButton.BackButton(type: .system)
         button.useNativeMenu(false)
         XCTAssertNil(button.menu)
         XCTAssertTrue(button.panelPress.isEnabled)
@@ -198,11 +210,11 @@ final class TabPageTransitionTests: XCTestCase {
     func testCloudBackMenuSelectsByDepthAndCancelsOutside() {
         let frame = CGRect(x: 14, y: 100, width: 220, height: 132)
         func target(_ x: CGFloat, _ y: CGFloat, count: Int = 3) -> Int? {
-            CloudBackMenu.target(at: CGPoint(x: x, y: y), in: frame, count: count)
+            HierarchyBackMenu.target(at: CGPoint(x: x, y: y), in: frame, count: count)
         }
         XCTAssertNil(target(100, 122, count: 0))
         XCTAssertNil(target(15, 101), "圆角外松手应取消")
-        XCTAssertNil(CloudBackMenu.target(at: .zero, in: .zero, count: 2))
+        XCTAssertNil(HierarchyBackMenu.target(at: .zero, in: .zero, count: 2))
         for depth in [2, 7, 8, 32, 100] {
             for row in 0..<depth {
                 let y = frame.minY + frame.height * (CGFloat(row) + 0.5) / CGFloat(depth)
@@ -227,7 +239,7 @@ final class TabPageTransitionTests: XCTestCase {
         let frame = CGRect(x: 16, y: 108, width: 260, height: 88)
         for reduced in [false, true] {
             for opaque in [false, true] {
-                let menu = CloudBackMenu.Panel(parents: ["根目录", "上级"], frame: frame, anchor: anchor,
+                let menu = HierarchyBackMenu.Panel(parents: ["根目录", "上级"], frame: frame, anchor: anchor,
                                                style: .dark, reduceMotion: reduced, reduceTransparency: opaque)
                 XCTAssertEqual(menu.surface.frame, reduced ? frame : anchor)
                 UIView.performWithoutAnimation { menu.show(in: window) }
@@ -271,8 +283,8 @@ final class TabPageTransitionTests: XCTestCase {
         let frame = CGRect(x: 8, y: 100, width: 260, height: 308)
         let anchor = CGRect(x: 8, y: 50, width: 44, height: 44)
         let parents = (0..<32).map { "目录\($0)" }
-        func panel() -> CloudBackMenu.Panel {
-            CloudBackMenu.Panel(parents: parents, frame: frame, anchor: anchor,
+        func panel() -> HierarchyBackMenu.Panel {
+            HierarchyBackMenu.Panel(parents: parents, frame: frame, anchor: anchor,
                                 style: .light, reduceMotion: false, reduceTransparency: false)
         }
         let old = panel()

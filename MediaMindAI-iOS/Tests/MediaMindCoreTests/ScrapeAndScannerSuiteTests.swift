@@ -2033,6 +2033,122 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         EpisodeMeta(seasonNumber: season, episodeNumber: number, name: name, airDate: date, overview: "", stillPath: nil)
     }
 
+    func testStandaloneVarietyEditionsDoNotForceMovieIntoTV() {
+        for (source, label) in [("加長版", "加长版"), ("完整版", "完整版"), ("先導片", "先导片")] {
+            let name = "作品.\(source).2160p"
+            XCTAssertEqual(VarietyTag.parse(name)?.label, label)
+            XCTAssertFalse(VarietyTag.suggestsTV(name))
+            let target = StandardNaming.episodeFileBase(title: "作品", season: 1, episode: 8, tmdbId: nil, fileStem: name)
+            XCTAssertTrue(target.contains(label))
+        }
+        XCTAssertNil(VarietyTag.parse("故事.完整版的秘密"))
+        XCTAssertNil(VarietyTag.parse("先导片场的故事"))
+        XCTAssertTrue(VarietyTag.suggestsTV("节目.第3期完整版"))
+        XCTAssertNil(VarietyTag.date("20230229"))
+        XCTAssertEqual(VarietyTag.date("2024年02月29日"), "2024-02-29")
+    }
+
+    func testDateOnlyRequiresUniqueAiringAndNeverInventsASeason() async throws {
+        let f = VarietyFixture()
+        var provider = f.provider
+        provider.airings = [air(17, "第9期", date: "2022-06-02"),
+                             air(18, "第10期上", date: "2022-06-03"), air(19, "第10期下", date: "2022-06-03"),
+                             air(20, "普通标题", date: "2022-06-04")]
+        let files = [f.file("one", "节目.第20220602期.mp4"), f.file("two", "节目.2022-06-03.mp4"),
+                     f.file("plain", "节目.20220604.mp4"), f.file("cut", "节目.20220602.加长版.mp4"),
+                     f.file("explicit", "节目.S03E25.第20220602期.mp4"),
+                     f.file("bonus", "节目.20220602.先导片.mp4"), f.file("miss", "节目.2022.06.05.mp4")]
+        let results = await VarietyEpisodes.resolve(files, hints: [:], show: f.show.id, tmdb: provider)
+        XCTAssertEqual(results["one"]?.season, 3)
+        XCTAssertEqual(results["one"]?.episode, 17)
+        XCTAssertEqual(results["plain"]?.episode, 20)
+        XCTAssertEqual(results["explicit"]?.episode, 25)
+        XCTAssertEqual(results["cut"]?.episode, 17)
+        for id in ["two", "miss", "bonus"] {
+            XCTAssertEqual(results[id]?.pending, true)
+        }
+        let multiple = MockScannerTmdb(movies: [:], shows: [:], seasonCounts: [f.show.id: [2: 40, 3: 60]], airings: provider.airings)
+        let unresolved = await VarietyEpisodes.resolve(files, hints: [:], show: f.show.id, tmdb: multiple)
+        XCTAssertEqual(unresolved["one"]?.pending, true)
+    }
+
+    @MainActor
+    func testVarietyVerifiedDateResistsGlobalMergeAndKeepsStandaloneEditions() async throws {
+        let f = VarietyFixture()
+        var policies = DefaultPolicies()
+        policies.episodeStrategy = EpisodeStrategy.merge.rawValue
+        var provider = MockScannerTmdb(movies: [:], shows: [f.show.title: f.show], seasonCounts: [f.show.id: [1: 12, 2: 24, 3: 60]])
+        provider.airings = [air(17, "第9期", date: "2022-06-02")]
+        let files = [f.file("one", "喜欢你我也是.20220602.完整版.mp4"),
+                     f.file("two", "喜欢你我也是.S03E18.先导片.mp4"),
+                     f.file("three", "喜欢你我也是.20220604.mp4")]
+        let plan = try await Scanner.scan(roots: [f.root], drive: f.drive(files), tmdbProvider: provider,
+                                          globalPolicies: policies, planAdaptiveArchive: false, persistResult: false)
+        let actions = plan.actions.filter { $0.kind == "file" && $0.op == "rename" }
+        XCTAssertTrue(actions.contains { $0.newName.contains("S03E17") && $0.newName.contains("完整版") })
+        XCTAssertTrue(actions.contains { $0.newName.contains("S03E18") && $0.newName.contains("先导片") })
+        XCTAssertTrue(plan.actions.contains { $0.fileId == "three" && $0.op == "unmatched" && !$0.selected && !$0.enabled })
+        XCTAssertEqual(plan.groups.first { $0.tmdbId == f.show.id }?.episodeStrategy, EpisodeStrategy.original.rawValue)
+    }
+
+    @MainActor
+    func testTVNamingLanguagesPersistThroughPlanReloadAndRecalculation() async throws {
+        let f = VarietyFixture()
+        var policies = DefaultPolicies()
+        policies.tvNaming.folderMatchFileName = false
+        policies.tvNaming.fileLanguage = "bilingual"
+        policies.tvNaming.folderLanguage = "english"
+        var provider = f.provider
+        provider.translations = ["en": "Yes I Do"]
+        let files = [f.file("one", "喜欢你我也是.S03E08.mp4")]
+        let plan = try await Scanner.scan(roots: [f.root], drive: f.drive(files), tmdbProvider: provider,
+                                          globalPolicies: policies, planAdaptiveArchive: false, persistResult: false)
+        let group = try XCTUnwrap(plan.groups.first { $0.tmdbId == f.show.id })
+        XCTAssertEqual(group.title, f.show.title)
+        XCTAssertEqual(group.folderNewName?.hasPrefix("Yes I Do"), true)
+        XCTAssertTrue(plan.actions.contains { $0.fileId == "one" && $0.newName.hasPrefix("喜欢你我也是 Yes I Do") })
+        let saved = try JSONDecoder().decode(ScrapePlan.self, from: JSONEncoder().encode(plan))
+        let updated = PolicyResolver.applyOverrides(to: saved, global: policies)
+        XCTAssertTrue(updated.actions.contains { $0.fileId == "one" && $0.newName.hasPrefix("喜欢你我也是 Yes I Do") })
+        XCTAssertEqual(updated.groups.first { $0.id == group.id }?.folderNewName, group.folderNewName)
+    }
+
+    @MainActor
+    func testAnimatedMovieUsesMovieLanguageEvenWithStandaloneCutMarker() async throws {
+        let f = VarietyFixture()
+        let movie = MatchInfo(kind: "movie", id: 112, title: "测试动画", year: "2020",
+                              originalTitle: "原題", genreIds: [16], originalLanguage: "ja")
+        let provider = MockScannerTmdb(movies: [movie.title: movie], shows: [:], seasonCounts: [:], translations: ["en": "Test Film"])
+        var policies = DefaultPolicies()
+        policies.movieNaming.fileLanguage = "english"
+        policies.movieNaming.folderMatchFileName = false
+        policies.movieNaming.folderLanguage = "none"
+        let file = f.file("film", "测试动画.2020.加长版.mkv", parent: "0")
+        let plan = try await Scanner.scan(roots: [PlanRoot(folderId: "0", name: "根目录")],
+            drive: MockScrapeDrive(tree: ["0": [file]]), tmdbProvider: provider, globalPolicies: policies,
+            planAdaptiveArchive: false, persistResult: false)
+        let group = try XCTUnwrap(plan.groups.first { $0.tmdbId == movie.id })
+        XCTAssertEqual(group.kind, "movie")
+        XCTAssertEqual(group.title, movie.title)
+        XCTAssertTrue(plan.actions.contains { $0.fileId == "film" && $0.newName.hasPrefix("Test Film") })
+        XCTAssertEqual(policies.movieNaming.titles(for: group).folder, "原題")
+        XCTAssertTrue(plan.actions.contains { $0.op == "mkdir" && $0.newName.hasPrefix("原題") })
+        policies.movieNaming.folderMatchFileName = true
+        XCTAssertEqual(policies.movieNaming.titles(for: group).folder, "Test Film")
+    }
+
+    func testUnavailableTranslationFallsBackWithoutDuplicatingTitles() async {
+        let movie = MatchInfo(kind: "movie", id: 7, title: "示例", originalTitle: "原題", originalLanguage: "ja")
+        var naming = MediaNamingPrefs.movieDefault()
+        naming.fileLanguage = "bilingual"
+        let named = await VarietyFixture().provider.preparedForNaming(movie, prefs: naming)
+        XCTAssertEqual(naming.titles(for: named).file, "示例")
+        let english = MatchInfo(kind: "movie", id: 8, title: "Example", originalTitle: "EXAMPLE", originalLanguage: "en")
+        XCTAssertEqual(naming.titles(for: english).file, "Example")
+        naming.fileLanguage = "none"
+        XCTAssertEqual(naming.titles(for: named).file, "原題")
+    }
+
     func testVarietyIssueAndReleaseParserIgnoresStoryText() {
         XCTAssertEqual(VarietyTag.parse("节目.第十二期（上）")?.label, "第12期上")
         XCTAssertEqual(VarietyTag.parse("第１２期 【中】 纯享版")?.label, "第12期纯享版中")
@@ -3233,6 +3349,9 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let seasonCounts: [Int: [Int: Int]]
 
         var airings: [EpisodeMeta] = []
+        var translations: [String: String] = [:]
+        func titleTranslations(kind: String, id: Int) async -> [String: String] { translations }
+
         func varietyEpisodes(showId: Int, season: Int) async -> [EpisodeMeta] {
             airings.filter { $0.seasonNumber == season }
         }

@@ -1,7 +1,6 @@
 import Foundation
 
-/// 1:1 逐行复刻自 Android `EpisodeStrategy.kt`（76 行）：
-/// 4 种剧集季集编号策略（默认原样 / 单季顺序拆多季 / 单季跳序拆多季 / 多季合并一季）与 TMDB 剧集组映射。
+/// 季集编号策略与 TMDB 剧集组映射。设置和作品详情共用编号示例。
 public enum EpisodeStrategy: String, CaseIterable, Codable, Identifiable, Sendable {
     case original = "original"
     case splitSequential = "split_sequential"
@@ -12,19 +11,19 @@ public enum EpisodeStrategy: String, CaseIterable, Codable, Identifiable, Sendab
 
     public var label: String {
         switch self {
-        case .original: return "默认策略：识别到的季集"
-        case .splitSequential: return "拆分策略：单季顺序拆多季"
-        case .splitAbsolute: return "拆分策略：单季跳序拆多季"
-        case .merge: return "合并策略：多季合并一季"
+        case .original: return "保留识别到的季集"
+        case .splitSequential: return "拆季并从第 1 集编号"
+        case .splitAbsolute: return "拆季并保留总集号"
+        case .merge: return "多季合并为一季"
         }
     }
 
     public var detailDescription: String {
         switch self {
-        case .original: return "按照文件名和文件夹名正常识别季集信息。"
-        case .splitSequential: return "按 TMDB 每季集数拆分连续集号，每季从第 1 集开始编号。"
-        case .splitAbsolute: return "按 TMDB 每季集数拆分，只改季信息，保留原连续集号。"
-        case .merge: return "合并为第 1 季，按 TMDB 各季集数累计编号；特别篇保持不变。"
+        case .original: return "沿用识别到的季集号，例如 S01E27 仍为 S01E27。"
+        case .splitSequential: return "按 TMDB 每季集数拆分。首季 26 集时，S01E27 → S02E01。"
+        case .splitAbsolute: return "只改季号。首季 26 集时，S01E27 → S02E27。"
+        case .merge: return "首季 26 集时，S02E01 → S01E27。特别篇保持不变。"
         }
     }
 

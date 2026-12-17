@@ -153,6 +153,7 @@ public struct DefaultPolicyScreen: View {
         } header: {
             Text("整理开关")
         } footer: {
+            Text("动画电影使用电影命名规则，综艺和动画剧集使用剧集命名规则。")
             Text("关闭季目录时，依赖该目录的移动和素材操作也会关闭。")
         }
 
@@ -361,6 +362,7 @@ public struct DefaultPolicyScreen: View {
             } header: {
                 Text("素材设置")
             } footer: {
+                Text("动画电影使用电影素材设置，综艺和动画剧集使用剧、季、集素材设置。")
                 artworkPolicyNote
             }
         }
@@ -477,7 +479,7 @@ public struct DefaultPolicyScreen: View {
 
     @ViewBuilder
     private var episodeSections: some View {
-        Section("季集处理（默认策略）") {
+        Section {
             ForEach(EpisodeStrategy.allCases, id: \.self) { option in
                 let isSelected = currentPolicies.episodeStrategy == option.rawValue
                 Button {
@@ -501,6 +503,10 @@ public struct DefaultPolicyScreen: View {
                 }
                 .buttonStyle(.plain)
             }
+        } header: {
+            Text("季集处理（默认策略）")
+        } footer: {
+            Text("适用于剧集和动画剧集。综艺默认保留核对后的季集号，可在作品详情中单独切换策略。")
         }
 
         Section {

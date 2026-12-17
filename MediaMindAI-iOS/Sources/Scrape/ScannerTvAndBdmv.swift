@@ -207,14 +207,14 @@ public enum ScannerTvAndBdmv {
         forced: MatchInfo?
     ) async -> Int {
         let doneId = MediaParser.tmdbHint(folder.fileName)?.id
-        let info: MatchInfo?
+        let candidate: MatchInfo?
         if let forced {
-            info = forced
+            candidate = forced
         } else {
-            info = await tmdb.movie(stem: folder.fileName, fallbackNames: [], fallbackId: doneId)
+            candidate = await tmdb.movie(stem: folder.fileName, fallbackNames: [], fallbackId: doneId)
         }
-        let gid = info.map { "\($0.kind)-\($0.id)-\(folder.fileId)" } ?? "unmatched-\(folder.fileId)"
-        guard let info else {
+        let gid = candidate.map { "\($0.kind)-\($0.id)-\(folder.fileId)" } ?? "unmatched-\(folder.fileId)"
+        guard let candidate else {
             groups.append(PlanGroup(
                 id: gid, kind: "unmatched", tmdbId: nil, title: folder.fileName, year: "",
                 posterPath: nil, folderId: folder.fileId, folderName: folder.fileName,
@@ -225,8 +225,9 @@ public enum ScannerTvAndBdmv {
             return 0
         }
 
+        let info = await tmdb.preparedForNaming(candidate)
         await Scanner.didRecognize(info, folder: folder)
-        let target = StandardNaming.folderName(title: info.title, year: info.year, tmdbId: info.id, isTv: info.kind == "tv")
+        let target = StandardNaming.folderName(title: info.folderTitle, year: info.year, tmdbId: info.id, isTv: info.kind == "tv")
         var ids: [String] = []
         if target != folder.fileName {
             if rootTaken.contains(target.lowercased()) && target.lowercased() != folder.fileName.lowercased() {
@@ -253,7 +254,9 @@ public enum ScannerTvAndBdmv {
             folderId: folder.fileId, folderName: folder.fileName,
             folderNewName: (target != folder.fileName && !ids.isEmpty) ? target : nil,
             rating: info.rating, confidence: forced != nil ? "手动" : "高",
-            note: "BDMV 原盘（仅改外层目录，内部结构保持原样）", warn: nil, actionIds: ids, genreIds: info.genreIds ?? []
+            note: "BDMV 原盘（仅改外层目录，内部结构保持原样）", warn: nil, actionIds: ids, genreIds: info.genreIds ?? [],
+            originalTitle: info.originalTitle, originalLanguage: info.originalLanguage,
+            titleTranslations: info.titleTranslations
         ))
         return 1
     }
@@ -321,11 +324,13 @@ public enum ScannerTvAndBdmv {
         // “加更上 / 加更下”也会命中电影分段标记，不能盖过各自的 SxxEyy。
         let isMultiPartMovie = allVideos.count >= 2 && allVideos.allSatisfy {
             let stem = MediaParser.splitNameExt($0.fileName).0
-            return EditionParser.parseStackPart(stem) != nil && !matches(explicitEpisodeRx, stem) && VarietyTag.parse(stem) == nil
+            return EditionParser.parseStackPart(stem) != nil && !matches(explicitEpisodeRx, stem) && !VarietyTag.suggestsTV(stem)
         }
         let hasSeasonSubdir = tree.count > 1 && tree.dropFirst().contains(where: { ScannerTreeEngine.seasonOfDir($0.entry.fileName) != nil })
+        let varietyFolder = PreviewFilter.isVariety(name: dirPathMap[folder.fileId] ?? folder.fileName)
         let hasEpisodeVideo = allVideos.contains(where: {
-            MediaParser.parse(MediaParser.splitNameExt($0.fileName).0).episode != nil || VarietyTag.parse($0.fileName) != nil
+            MediaParser.parse(MediaParser.splitNameExt($0.fileName).0).episode != nil || VarietyTag.suggestsTV($0.fileName)
+                || (varietyFolder && VarietyTag.date($0.fileName) != nil)
         })
 
         var resolvedIsTv: Bool
@@ -404,20 +409,20 @@ public enum ScannerTvAndBdmv {
         let parentHint = seasonRoot == nil ? nil : parentName.flatMap { MediaParser.tmdbHint($0)?.id }
         let hintId = doneId ?? parentHint ?? (fileIds.count == 1 ? fileIds[0] : nil)
 
-        let show: MatchInfo?
+        let candidate: MatchInfo?
         if let forced {
-            show = forced
+            candidate = forced
         } else if let remembered {
-            show = remembered
+            candidate = remembered
         } else {
             try await ScanPauseGate.checkpoint()
             let (m, idx) = await tmdb.show(names: names, fixedId: hintId)
             matchedBy = idx
-            show = m
+            candidate = m
         }
 
         try await ScanPauseGate.checkpoint()
-        guard let show else {
+        guard let candidate else {
             let gid = "unmatched-\(folder.fileId)"
             groups.append(PlanGroup(
                 id: gid, kind: "unmatched", tmdbId: nil, title: folder.fileName, year: "",
@@ -438,6 +443,7 @@ public enum ScannerTvAndBdmv {
             return allVideos.count
         }
 
+        let show = await tmdb.preparedForNaming(candidate)
         await Scanner.didRecognize(show, folder: folder)
         try await ScanPauseGate.checkpoint()
         let gid = "tv-\(show.id)-\(folder.fileId)"
@@ -463,6 +469,10 @@ public enum ScannerTvAndBdmv {
             }
         }
         let variety = await VarietyEpisodes.resolve(allVideos, hints: hints, show: show.id, tmdb: tmdb)
+        // 综艺已按期号或播出表核对，不再自动套用全局拆并季。作品手动选择仍优先。
+        let isVariety = !variety.isEmpty || PreviewFilter.isVariety(genreIds: show.genreIds ?? [],
+            name: "\(show.title) \(folder.fileName) \(parentName ?? "")")
+        let strategy: EpisodeStrategy = forced == nil && isVariety ? .original : strategy
         for n in tree {
             let hint = n.chain().compactMap { ScannerTreeEngine.seasonOfDir($0.entry.fileName) }.first
             for f in n.items where ScannerTreeEngine.isVideo(f) {
@@ -534,8 +544,11 @@ public enum ScannerTvAndBdmv {
             let parent = folder.parentFileId
             let qClean = MediaParser.parse(v.stem).cleanTitle
             let q = qClean.isEmpty ? show.title : qClean
-            let info = parent != nil ? await tmdb.movie(stem: q, fallbackNames: [v.stem], fallbackId: nil) : nil
-            let folderName = info.map { StandardNaming.folderName(title: $0.title, year: $0.year, tmdbId: $0.id, isTv: $0.kind == "tv") }
+            var info: MatchInfo?
+            if parent != nil, let movie = await tmdb.movie(stem: q, fallbackNames: [v.stem], fallbackId: nil) {
+                info = await tmdb.preparedForNaming(movie)
+            }
+            let folderName = info.map { StandardNaming.folderName(title: $0.folderTitle, year: $0.year, tmdbId: $0.id, isTv: $0.kind == "tv") }
             if let info, let parent, let folderName, !rootTaken.contains(folderName.lowercased()) {
                 await Scanner.didRecognize(info, folder: folder, file: v.entry, distinctFile: true)
                 try await hooks.planExtraMovie(v, info, folderName, parent, show, &actions, &groups, &flags)
@@ -691,7 +704,7 @@ public enum ScannerTvAndBdmv {
             guard let t = v.target else { continue }
             ensureTaken(for: t)
             let base = StandardNaming.episodeFileBase(
-                title: show.title,
+                title: show.fileTitle,
                 season: v.season,
                 episode: v.episode,
                 episodeEnd: v.episodeEnd,
@@ -860,7 +873,7 @@ public enum ScannerTvAndBdmv {
         )
 
         // ⑨ 剧集文件夹改名
-        var folderTarget = seasonRoot != nil ? folder.fileName : StandardNaming.folderName(title: show.title, year: show.year, tmdbId: show.id, isTv: true)
+        var folderTarget = seasonRoot != nil ? folder.fileName : StandardNaming.folderName(title: show.folderTitle, year: show.year, tmdbId: show.id, isTv: true)
         if folderTarget != folder.fileName {
             if rootTaken.contains(folderTarget.lowercased()) && folderTarget.lowercased() != folder.fileName.lowercased() {
                 flags.append("文件夹目标名「\(folderTarget)」已被占用，「\(folder.fileName)」保持不变")
@@ -925,7 +938,8 @@ public enum ScannerTvAndBdmv {
             episodeGroupId: episodeGroupId,
             episodeGroupName: episodeGroupName,
             genreIds: show.genreIds ?? [],
-            originalTitle: show.originalTitle
+            originalTitle: show.originalTitle, originalLanguage: show.originalLanguage,
+            titleTranslations: show.titleTranslations
         ))
         return allVideos.count
     }

@@ -158,7 +158,7 @@ public struct MediaNamingPrefs: Codable, Hashable, Sendable {
     public func resolveTitle(lang: String, zh: String, en: String, orig: String) -> String {
         switch lang {
         case "english": return en.isEmpty ? zh : en
-        case "bilingual": return (en.isEmpty || en == zh) ? zh : "\(zh) \(en)"
+        case "bilingual": return (en.isEmpty || en.caseInsensitiveCompare(zh) == .orderedSame) ? zh : "\(zh) \(en)"
         case "none": return orig.isEmpty ? zh : orig
         default: return zh
         }
@@ -643,6 +643,7 @@ public enum PolicyResolver {
             let isCollection = group.kind == "collection"
             let eff = resolve(isTv: isTv, global: global, task: out.taskPolicy, film: group.policyOverride)
             let fileOpts = eff.naming.fileOptions()
+            let titles = eff.naming.titles(for: group)
             let wasSelected = groupIds == nil || (!group.confirmRequired && plan.actions.contains {
                 $0.groupId == group.id && $0.selected && $0.op != "delete" && $0.kind != "cleanup"
                     && PlanSelection.executable($0) && !reserved.contains($0.id)
@@ -664,7 +665,7 @@ public enum PolicyResolver {
                         ? MediaParser.buildCollectionName(name: group.title, collectionId: cid, appendTag: eff.naming.folderTmdbEnabled)
                         : group.title
                 }
-                return StandardNaming.folderName(title: group.title, year: group.year, tmdbId: group.tmdbId, prefs: eff.naming)
+                return StandardNaming.folderName(title: titles.folder, year: group.year, tmdbId: group.tmdbId, prefs: eff.naming)
             }()
             if replanOrganization {
                 out.groups[gIdx].folderNewName = (eff.organizeEnabled && eff.renameFolders && targetFolder != group.folderName) ? targetFolder : nil
@@ -726,7 +727,7 @@ public enum PolicyResolver {
                         if isTv {
                             let pm = MediaParser.parse(act.oldName, folderHint: group.folderName)
                             recomputed = StandardNaming.episodeFileBase(
-                                title: group.title,
+                                title: titles.file,
                                 season: act.season ?? pm.season ?? 1,
                                 episode: act.episode ?? pm.episode ?? 1,
                                 episodeEnd: pm.episodeEnd,
@@ -739,7 +740,7 @@ public enum PolicyResolver {
                             ) + ext
                         } else {
                             recomputed = StandardNaming.movieFileBase(
-                                title: group.title,
+                                title: titles.file,
                                 year: group.year,
                                 tmdbId: group.tmdbId,
                                 fileStem: oldStem,
@@ -801,5 +802,35 @@ public enum NfoFields {
             }
         }
         return out
+    }
+}
+
+// 命名翻译随计划保存，改策略或离线重算时不改变识别页标题。
+protocol NamingTitleSource {
+    var title: String { get }
+    var originalTitle: String? { get }
+    var originalLanguage: String? { get }
+    var titleTranslations: [String: String]? { get }
+}
+
+extension PlanGroup: NamingTitleSource {}
+
+extension MatchInfo: NamingTitleSource {
+    var namingPrefs: MediaNamingPrefs? {
+        kind == "tv" ? StandardNaming.scopedTvPrefs : StandardNaming.scopedMoviePrefs
+    }
+
+    var fileTitle: String { namingPrefs?.titles(for: self).file ?? title }
+    var folderTitle: String { namingPrefs?.titles(for: self).folder ?? title }
+}
+
+extension MediaNamingPrefs {
+    func titles(for source: some NamingTitleSource) -> (file: String, folder: String) {
+        let original = source.originalTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let zh = source.titleTranslations?["zh"] ?? source.title
+        let en = source.titleTranslations?["en"] ?? (source.originalLanguage == "en" ? original : "")
+        let file = resolveTitle(lang: fileLanguage, zh: zh, en: en, orig: original)
+        let folder = folderMatchFileName ? file : resolveTitle(lang: folderLanguage, zh: zh, en: en, orig: original)
+        return (file, folder)
     }
 }

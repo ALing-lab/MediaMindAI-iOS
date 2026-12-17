@@ -402,7 +402,7 @@ extension CloudFolderRoute {
                             }
                             .accessibilityLabel("返回" + (trail.dropLast().last?.name ?? home))
                         } else {
-                            CloudHomeButton(parents: parents) { index in
+                            HierarchyBackButton(tapTitle: home, parents: parents, hint: "长按并滑动选择上级目录") { index in
                                 returnTo(index, using: navigate)
                             }
                             .frame(width: 44, height: 44)
@@ -414,7 +414,7 @@ extension CloudFolderRoute {
     }
 }
 
-enum CloudBackMenu {
+enum HierarchyBackMenu {
     static let cornerRadius: CGFloat = 14
 
     // 最近一级在最上面。长路径按手指在卡片中的位置滚动，最下方始终可达根目录。
@@ -455,9 +455,9 @@ enum CloudBackMenu {
             surface.accessibilityElementsHidden = true
             surface.frame = reduceMotion ? frame : anchor
             if #available(iOS 26.0, *) {
-                surface.cornerConfiguration = .uniformCorners(radius: .fixed(Double(CloudBackMenu.cornerRadius)))
+                surface.cornerConfiguration = .uniformCorners(radius: .fixed(Double(HierarchyBackMenu.cornerRadius)))
             } else {
-                surface.layer.cornerRadius = CloudBackMenu.cornerRadius
+                surface.layer.cornerRadius = HierarchyBackMenu.cornerRadius
                 surface.layer.cornerCurve = .continuous
             }
             surface.clipsToBounds = true
@@ -521,7 +521,7 @@ enum CloudBackMenu {
 
         // 动画中的表层位置不参与命中。松手时重新按最终菜单范围计算，不能使用滞后的高亮。
         func target(at point: CGPoint) -> Int? {
-            CloudBackMenu.target(at: point, in: frame, count: count)
+            HierarchyBackMenu.target(at: point, in: frame, count: count)
         }
 
         func track(_ point: CGPoint) {
@@ -553,9 +553,12 @@ enum CloudBackMenu {
     }
 }
 
-struct CloudHomeButton: UIViewRepresentable {
+struct HierarchyBackButton: UIViewRepresentable {
     @ReduceDecorativeMotion private var reduceMotion
+    let tapTitle: String
+    // 根页在前，显示时最近的上级排在首行。轻点以 nil 表示，由当前页面决定落点。
     let parents: [String]
+    let hint: String
     let go: (Int?) -> Void
 
     func makeUIView(context: Context) -> BackButton {
@@ -563,7 +566,6 @@ struct CloudHomeButton: UIViewRepresentable {
         button.setImage(UIImage(systemName: "chevron.backward",
                                 withConfiguration: UIImage.SymbolConfiguration(weight: .semibold)), for: .normal)
         button.tintColor = .label
-        button.accessibilityLabel = "返回" + MainTab.cloud.homeTitle
         button.isExclusiveTouch = true
         button.addAction(UIAction { [weak button] _ in button?.go?(nil) }, for: .primaryActionTriggered)
         button.addGestureRecognizer(button.panelPress)
@@ -572,6 +574,8 @@ struct CloudHomeButton: UIViewRepresentable {
 
     func updateUIView(_ button: BackButton, context: Context) {
         button.isEnabled = context.environment.isEnabled
+        button.accessibilityLabel = "返回" + tapTitle
+        button.accessibilityHint = hint
         button.go = go
         let reduceTransparency = context.environment.accessibilityReduceTransparency
         if !button.isEnabled || button.reduceMotion != reduceMotion || button.reduceTransparency != reduceTransparency {
@@ -583,7 +587,6 @@ struct CloudHomeButton: UIViewRepresentable {
         guard button.parents != parents else { return }
         button.dismiss()
         button.parents = parents
-        button.accessibilityHint = "长按并滑动选择上级目录"
         button.accessibilityCustomActions = parents.indices.reversed().map { index in
             UIAccessibilityCustomAction(name: "返回上 \(parents.count - index) 级，\(parents[index])") { [weak button] _ in
                 button?.go?(index)
@@ -598,7 +601,7 @@ struct CloudHomeButton: UIViewRepresentable {
         var reduceMotion = false
         var reduceTransparency = false
         lazy var panelPress = UILongPressGestureRecognizer(target: self, action: #selector(hold(_:)))
-        private var card: CloudBackMenu.Panel?
+        private var card: HierarchyBackMenu.Panel?
 
         func useNativeMenu(_ enabled: Bool) {
             panelPress.isEnabled = !enabled
@@ -645,7 +648,7 @@ struct CloudHomeButton: UIViewRepresentable {
                 guard width > 0, height > 0 else { return }
                 let frame = CGRect(x: min(max(safe.minX, anchor.minX), safe.maxX - width), y: y,
                                    width: width, height: height)
-                let panel = CloudBackMenu.Panel(parents: parents, frame: frame, anchor: anchor,
+                let panel = HierarchyBackMenu.Panel(parents: parents, frame: frame, anchor: anchor,
                                                 style: traitCollection.userInterfaceStyle,
                                                 reduceMotion: reduceMotion, reduceTransparency: reduceTransparency)
                 card = panel

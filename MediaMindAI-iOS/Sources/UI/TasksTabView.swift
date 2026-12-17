@@ -476,10 +476,10 @@ struct TasksTabView: View {
                     .background(Color(.systemGroupedBackground))
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pickerHeight = $0 }
 
-                // Match the selected page's content height. Blank space belongs to the outer viewport.
+                // 横滑落位前仍按原页计算纵向范围，短页也要给相邻页留出完整可见高度。
                 InlineSegmentedPager(pages: TaskFilterTab.allCases, selection: $selectedTab,
                                      initialHeight: 1, motion: taskMotion,
-                                     shortPageViewport: 0) { tab in
+                                     shortPageViewport: pageHeight) { tab in
                     taskPageRows(for: tab, sections: sections, pendingChecks: pendingChecks, emptyHeight: pageHeight)
                         .frame(maxWidth: .infinity, alignment: .top)
                         .transaction(value: selectedTab) {
@@ -1404,12 +1404,16 @@ private struct RunningStage: View {
                         for: group, actions: plan.actions.filter { $0.groupId == group.id }, plan: plan
                     ) != nil else { return [] }
                     let source = PreviewSectionGrouping.source(plan: plan, group: group)?.name ?? ""
-                    let variety = PreviewFilter.isVariety(group, sourceName: source)
-                    categories.insert(variety ? "综艺库" : (group.kind == "tv" ? "剧集库" : "电影库"))
+                    switch PreviewFilter.mediaKind(group, sourceName: source) {
+                    case .animation: categories.insert("动漫库")
+                    case .variety: categories.insert("综艺库")
+                    case .tv: categories.insert("剧集库")
+                    default: categories.insert("电影库")
+                    }
                 }
             }
         }
-        return wroteArchive ? ["电影库", "剧集库", "综艺库"].filter(categories.contains) : []
+        return wroteArchive ? ["电影库", "剧集库", "综艺库", "动漫库"].filter(categories.contains) : []
     }
 
     private func activate() {
@@ -1579,7 +1583,8 @@ private struct RunningStage: View {
         }
         guard !Task.isCancelled else { return }
         hold = nil
-        withAnimation(revision.animate ? .easeInOut(duration: 0.26) : nil) {
+        // 首次呈现直接显示当前作品，后续切换作品时再做进出过渡。
+        withAnimation(revision.animate && displayedLane != nil ? .easeInOut(duration: 0.26) : nil) {
             displayedLane = lane?.id
             displayed = next
         }
@@ -1609,7 +1614,7 @@ private struct RunningStage: View {
                         Image(systemName: work.hasError ? "exclamationmark.circle" : "minus.circle")
                             .font(.title2).foregroundStyle(.orange)
                     } else {
-                        Image(systemName: session.paused ? "pause.circle" : "arrow.triangle.2.circlepath")
+                        Image(systemName: "arrow.triangle.2.circlepath")
                             .font(.title2.bold()).foregroundStyle(.orange)
                             .modifier(ActivityRotation(rotating: spinning && animate))
                             .transition(.scale.combined(with: .opacity))

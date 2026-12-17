@@ -27,16 +27,38 @@ struct VarietyTag: Hashable, Sendable {
     private static let dateRx = try! NSRegularExpression(pattern: #"(?<!\d)((?:19|20)\d\d)[年._-]?(0[1-9]|1[0-2])[月._-]?(0[1-9]|[12]\d|3[01])(?!\d)"#)
 
     static func date(_ raw: String) -> String? {
-        guard let m = dateRx.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)) else { return nil }
-        return (1...3).map { (raw as NSString).substring(with: m.range(at: $0)) }.joined(separator: "-")
+        guard raw.contains("20") || raw.contains("19") else { return nil }
+        let matches = dateRx.matches(in: raw, range: NSRange(raw.startIndex..., in: raw))
+        guard matches.count == 1, let m = matches.first else { return nil }
+        let parts = (1...3).map { (raw as NSString).substring(with: m.range(at: $0)) }
+        guard let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2]),
+              EpisodeRangeParser.isValidCalendarDate(year: year, month: month, day: day) else { return nil }
+        return parts.joined(separator: "-")
+    }
+
+    static func removingDate(from raw: String) -> String {
+        dateRx.stringByReplacingMatches(in: raw, range: NSRange(raw.startIndex..., in: raw), withTemplate: " ")
+    }
+
+    // 电影也可能有加长版、完整版或先导片，单凭这些标记不能改变媒体类型。
+    static func suggestsTV(_ raw: String) -> Bool {
+        guard let tag = parse(raw) else { return false }
+        return tag.issue != nil || !["加长版", "完整版", "先导片"].contains(tag.edition)
+    }
+
+    static func needsEpisodeReview(_ raw: String) -> Bool {
+        parse(raw) != nil || date(raw) != nil
     }
 
     static func parse(_ raw: String) -> Self? {
         guard raw.contains("期") || raw.contains("加更") || raw.contains("纯享") || raw.contains("純享")
-                || raw.contains("未播") || raw.contains("广告") || raw.contains("廣告") else { return nil }
+                || raw.contains("未播") || raw.contains("广告") || raw.contains("廣告")
+                || raw.contains("加长版") || raw.contains("加長版") || raw.contains("完整版")
+                || raw.contains("先导片") || raw.contains("先導片") else { return nil }
         let text = raw.folding(options: .widthInsensitive, locale: nil)
             .replacingOccurrences(of: "純", with: "纯").replacingOccurrences(of: "廣", with: "广")
             .replacingOccurrences(of: "無", with: "无").replacingOccurrences(of: "長", with: "长")
+            .replacingOccurrences(of: "導", with: "导")
         let full = NSRange(text.startIndex..., in: text)
         let match = issueRx.firstMatch(in: text, range: full)
         var issue: Int?
@@ -48,7 +70,7 @@ struct VarietyTag: Hashable, Sendable {
             tail = (text as NSString).substring(from: NSMaxRange(match.range))
         } else {
             // 无期号时只接受独立的综艺标记，不把片名中偶然出现的字样当作版本。
-            guard let marker = text.range(of: #"(?:^|[ ._\-（(【\[])(?:加更|纯享|未播|无广告|去广告)"#, options: .regularExpression) else { return nil }
+            guard let marker = text.range(of: #"(?:^|[ ._\-（(【\[])(?:加更|纯享|未播|无广告|去广告|(?:加长版|完整版|先导片)(?=[上中下]?(?:$|[\s._:：,，、·\-()（）【】\[\]])))"#, options: .regularExpression) else { return nil }
             tail = String(text[marker.lowerBound...])
         }
         var part = "", edition = ""
@@ -97,6 +119,7 @@ enum VarietyEpisodes {
         let date: String?
         let season: Int?
         let explicit: Int?
+        var label: String { tag.label.isEmpty ? (date ?? "") : tag.label }
     }
     private struct Airing {
         let meta: EpisodeMeta
@@ -117,18 +140,25 @@ enum VarietyEpisodes {
         var inputs = [Source]()
         var used = Set<Slot>()
         var parts = [SeriesPart: [Source]]()
-        guard files.contains(where: { VarietyTag.parse($0.fileName) != nil }) else { return [:] }
+        guard files.contains(where: { VarietyTag.needsEpisodeReview($0.fileName) }) else { return [:] }
         for file in files {
             let stem = MediaParser.splitNameExt(file.fileName).0
             let match = VarietyTag.explicit.firstMatch(in: stem, range: NSRange(stem.startIndex..., in: stem))
             let s = match.flatMap { Int((stem as NSString).substring(with: $0.range(at: 1))) }
             let e = match.flatMap { Int((stem as NSString).substring(with: $0.range(at: 2))) }
             if let s, let e { used.insert(Slot(season: s, episode: e)) }
-            guard let tag = VarietyTag.parse(stem) else { continue }
-            let parsed = MediaParser.parse(stem)
+            let marker = VarietyTag.parse(stem)
+            if marker == nil && e != nil && !stem.contains("期") { continue }
+            let date = VarietyTag.date(stem)
+            guard marker != nil || date != nil else { continue }
+            // 去掉日期再取季集，避免「第20220602期」落为第 2022 季第 602 集。
+            let numbered = date == nil ? stem : VarietyTag.removingDate(from: stem)
+            let parsed = MediaParser.parse(numbered)
             guard parsed.episodeEnd == nil else { continue }
-            let input = Source(id: file.fileId, tag: tag, date: VarietyTag.date(stem),
-                season: s ?? parsed.season ?? MediaParser.seasonFromName(stem) ?? hints[file.fileId],
+            if marker == nil, !stem.contains("期"), parsed.season != nil, parsed.episode != nil { continue }
+            let tag = marker ?? VarietyTag(issue: nil, edition: "", part: "")
+            let input = Source(id: file.fileId, tag: tag, date: date,
+                season: s ?? parsed.season ?? MediaParser.seasonFromName(numbered) ?? hints[file.fileId],
                 explicit: e ?? (parsed.season == nil ? nil : parsed.episode))
             inputs.append(input)
             if let s, let e, let issue = tag.issue, !tag.part.isEmpty {
@@ -156,7 +186,7 @@ enum VarietyEpisodes {
                 continue
             }
             if let number = file.explicit {
-                result[file.id] = Decision(season: season, episode: number, note: "综艺 · \(file.tag.label) · 文件名编号")
+                result[file.id] = Decision(season: season, episode: number, note: "综艺 · \(file.label) · 文件名编号")
                 continue
             }
             if file.tag.issue == nil && file.date == nil {
@@ -173,10 +203,10 @@ enum VarietyEpisodes {
                 choices = candidates(for: file, in: specials)
             }
             if choices.count == 1, let hit = choices.first {
-                result[file.id] = Decision(season: hit.seasonNumber, episode: hit.episodeNumber, note: "综艺 · \(file.tag.label) · TMDB 播出表")
+                result[file.id] = Decision(season: hit.seasonNumber, episode: hit.episodeNumber, note: "综艺 · \(file.label) · TMDB 播出表")
             } else {
                 let why = choices.isEmpty ? "播出表未能核实" : "播出表有多个候选"
-                result[file.id] = Decision(season: season, episode: nil, note: "\(why)「\(file.tag.label)」，请指定季集。")
+                result[file.id] = Decision(season: season, episode: nil, note: "\(why)「\(file.label)」，请指定季集。")
             }
         }
 
@@ -189,7 +219,7 @@ enum VarietyEpisodes {
             if numbers.count == group.count, Set(numbers).count == group.count, numbers.contains(e),
                numbers.allSatisfy({ $0 == e || !used.contains(Slot(season: s, episode: $0)) }) {
                 for (file, number) in zip(group, numbers) where number != e {
-                    let note = String(format: "综艺 · %@ · TMDB 核对 S%02dE%02d → S%02dE%02d", file.tag.label, s, e, s, number)
+                    let note = String(format: "综艺 · %@ · TMDB 核对 S%02dE%02d → S%02dE%02d", file.label, s, e, s, number)
                     result[file.id] = Decision(season: s, episode: number, note: note)
                 }
                 continue
@@ -213,6 +243,16 @@ enum VarietyEpisodes {
     }
 
     private static func candidates(for file: Source, in rows: [Airing]) -> [EpisodeMeta] {
+        if file.tag.issue == nil, let date = file.date {
+            let aired = rows.filter { $0.meta.airDate == date }
+            // 仅凭日期不能在同日多集里猜上、下集。版本标记明确时优先取同版。
+            if file.tag.label.isEmpty { return aired.map(\.meta) }
+            let exact = aired.filter { $0.tag?.edition == file.tag.edition && $0.tag?.part == file.tag.part }
+            if !exact.isEmpty || !file.tag.isCut { return exact.map(\.meta) }
+            return aired.filter {
+                ($0.tag?.edition ?? "").isEmpty && ($0.tag?.part ?? "") == file.tag.part
+            }.map(\.meta)
+        }
         let same = rows.filter { $0.tag?.issue == file.tag.issue && $0.tag != nil }
         let exact = same.filter { $0.tag == file.tag }
         var pool = exact

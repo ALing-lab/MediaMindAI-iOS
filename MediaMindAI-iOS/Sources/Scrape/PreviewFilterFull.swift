@@ -808,7 +808,11 @@ public enum PreviewFilter {
     public static func isVariety(_ group: PlanGroup, sourceName: String = "") -> Bool {
         guard group.kind == "tv" else { return false }
         let name = "\(group.title) \(group.folderName) \(sourceName)"
-        return group.genreIds.contains(10764) || group.genreIds.contains(10767)
+        return isVariety(genreIds: group.genreIds, name: name)
+    }
+
+    static func isVariety(genreIds: [Int] = [], name: String) -> Bool {
+        genreIds.contains(10764) || genreIds.contains(10767)
             || name.contains("综艺") || name.localizedCaseInsensitiveContains("variety")
     }
 

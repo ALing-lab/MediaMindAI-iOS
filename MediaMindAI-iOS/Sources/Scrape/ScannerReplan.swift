@@ -328,7 +328,7 @@ public enum ScannerReplan {
         let gid = g?.id ?? gidHint
         if g == nil {
             var ids: [String] = []
-            let target = StandardNaming.folderName(title: info.title, year: info.year, tmdbId: info.id, isTv: info.kind == "tv")
+            let target = StandardNaming.folderName(title: info.folderTitle, year: info.year, tmdbId: info.id, isTv: info.kind == "tv")
             if target != folder.fileName {
                 let id = aid()
                 actions.append(PlanAction(
@@ -376,7 +376,9 @@ public enum ScannerReplan {
                 actionIds: ids,
                 policyOverride: policyOverride ?? old.policyOverride,
                 sourceRootId: old.sourceRootId,
-                genreIds: info.genreIds ?? []
+                genreIds: info.genreIds ?? [],
+                originalTitle: info.originalTitle, originalLanguage: info.originalLanguage,
+                titleTranslations: info.titleTranslations
             )
         }
 
@@ -746,13 +748,13 @@ public enum ScannerReplan {
                 }
                 let parsed = MediaParser.parse(stem)
                 let allowEpisode = target.actionIds.count == 1 && fileInfo.kind == "tv"
-                    && (totalFiles == 1 || VarietyTag.parse(stem) != nil)
+                    && (totalFiles == 1 || VarietyTag.needsEpisodeReview(stem))
                 let epOverride: (Int, Int)?
                 if fileInfo.kind != "tv" {
                     epOverride = nil
                 } else if allowEpisode, let ep = target.episode {
                     epOverride = (target.season ?? parsed.season ?? 1, ep)
-                } else if let s = target.season, let epNum = parsed.episode, VarietyTag.parse(stem) == nil {
+                } else if let s = target.season, let epNum = parsed.episode, !VarietyTag.needsEpisodeReview(stem) {
                     epOverride = (s, epNum)
                 } else {
                     epOverride = nil
@@ -805,7 +807,8 @@ public enum ScannerReplan {
                 posterPath: base.posterPath, backdropPath: base.backdropPath,
                 originalTitle: base.originalTitle, overview: base.overview, rating: base.rating,
                 collectionId: base.collectionId, collectionName: base.collectionName,
-                collectionPosterPath: base.collectionPosterPath
+                collectionPosterPath: base.collectionPosterPath, genreIds: base.genreIds,
+                originalLanguage: base.originalLanguage, titleTranslations: base.titleTranslations
             )
         }
         return base

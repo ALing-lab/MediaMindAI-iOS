@@ -77,17 +77,22 @@ struct ReduceDecorativeMotion: DynamicProperty {
     var wrappedValue: Bool { system || AppSettings.shared.reduceMotionEnabled }
 }
 
-/// 兼容 iOS 17，动画生命周期随图标出现/消失，不创建计时器。
+/// 相位只由单调时钟决定。截图、切换前后台或视图重建都不会叠加循环动画。
 struct ActivityRotation: ViewModifier {
     let rotating: Bool
     @ReduceDecorativeMotion private var reduceMotion
-    @State private var spinning = false
+    @Environment(\.scenePhase) private var phase
+
     func body(content: Content) -> some View {
-        content
-            .rotationEffect(.degrees(spinning ? 360 : 0))
-            .animation(spinning ? .linear(duration: 1.2).repeatForever(autoreverses: false) : nil, value: spinning)
-            .onChange(of: rotating && !reduceMotion, initial: true) { _, value in spinning = value }
-            .onDisappear { spinning = false }
+        if rotating && !reduceMotion && phase == .active {
+            TimelineView(.animation(minimumInterval: 1.0 / 60)) { _ in
+                let turns = CACurrentMediaTime() / 1.2
+                content.rotationEffect(.degrees(turns.truncatingRemainder(dividingBy: 1) * 360))
+                    .transaction { $0.animation = nil }
+            }
+        } else {
+            content
+        }
     }
 }
 
@@ -1265,10 +1270,7 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
     private var pagerHeight: CGFloat {
         if let fixedHeight { return fixedHeight }
         let current = heights[settledPage ?? selection] ?? initialHeight
-        guard let shortPageViewport else { return current }
-        // Short pages share a viewport so sliding to an empty page cannot move its message vertically.
-        let tallestShortPage = pages.compactMap { heights[$0] }.filter { $0 <= shortPageViewport }.max() ?? 0
-        return max(current, tallestShortPage)
+        return max(current, shortPageViewport ?? 0)
     }
 
     var body: some View {

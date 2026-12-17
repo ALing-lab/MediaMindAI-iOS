@@ -5,7 +5,9 @@ public struct MatchInfo: Codable, Hashable, Sendable {
     public let kind: String // "movie" | "tv"
     public let id: Int
     public let title: String
-    public let originalTitle: String?
+    public var originalTitle: String?
+    public var originalLanguage: String?
+    public var titleTranslations: [String: String]?
     public let year: String
     public let posterPath: String?
     public let backdropPath: String?
@@ -29,12 +31,16 @@ public struct MatchInfo: Codable, Hashable, Sendable {
         collectionId: Int? = nil,
         collectionName: String? = nil,
         collectionPosterPath: String? = nil,
-        genreIds: [Int]? = nil
+        genreIds: [Int]? = nil,
+        originalLanguage: String? = nil,
+        titleTranslations: [String: String]? = nil
     ) {
         self.kind = kind
         self.id = id
         self.title = title
         self.originalTitle = originalTitle
+        self.originalLanguage = originalLanguage
+        self.titleTranslations = titleTranslations
         self.year = year
         self.posterPath = posterPath
         self.backdropPath = backdropPath
@@ -726,7 +732,8 @@ public actor TmdbClient {
                     originalTitle: first.originalTitle, overview: first.overview,
                     rating: first.rating, collectionId: first.collectionId,
                     collectionName: first.collectionName, collectionPosterPath: first.collectionPosterPath,
-                    genreIds: first.genreIds
+                    genreIds: first.genreIds,
+                    originalLanguage: first.originalLanguage
                 )
             }
         }
@@ -805,7 +812,8 @@ public actor TmdbClient {
                     originalTitle: first.originalTitle, overview: first.overview,
                     rating: first.rating, collectionId: first.collectionId,
                     collectionName: first.collectionName, collectionPosterPath: first.collectionPosterPath,
-                    genreIds: first.genreIds
+                    genreIds: first.genreIds,
+                    originalLanguage: first.originalLanguage
                 )
             }
         }
@@ -821,23 +829,27 @@ public actor TmdbClient {
         if Self.cjkRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: (trimmed as NSString).length)) != nil {
             return trimmed
         }
+        let titles = await titleTranslations(kind: kind, id: id)
+        return titles["zh"] ?? trimmed
+    }
+
+    func titleTranslations(kind: String, id: Int) async -> [String: String] {
         let seg = kind == "tv" ? "tv" : "movie"
         guard let data = await get(path: "/\(seg)/\(id)/translations", query: [:]),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let list = obj["translations"] as? [[String: Any]] else {
-            return trimmed
+              let list = obj["translations"] as? [[String: Any]] else { return [:] }
+        var names = [String: String]()
+        for item in list {
+            guard let lang = item["iso_639_1"] as? String, lang == "zh" || lang == "en",
+                  let region = item["iso_3166_1"] as? String, let fields = item["data"] as? [String: Any],
+                  let name = (fields[kind == "tv" ? "name" : "title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty else { continue }
+            names[lang + region] = name
+            if names[lang] == nil { names[lang] = name }
         }
-        var byRegion: [String: String] = [:]
-        for item in list where (item["iso_639_1"] as? String) == "zh" {
-            let region = (item["iso_3166_1"] as? String) ?? ""
-            let d = item["data"] as? [String: Any]
-            let t = ((d?["title"] as? String) ?? (d?["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !t.isEmpty { byRegion[region] = t }
-        }
-        for region in ["CN", "SG", "TW", "HK"] {
-            if let hit = byRegion[region], !hit.isEmpty { return hit }
-        }
-        return trimmed
+        let zh = names["zhCN"] ?? names["zhSG"] ?? names["zhTW"] ?? names["zhHK"] ?? names["zh"]
+        let en = names["enUS"] ?? names["enGB"] ?? names["en"]
+        return ["zh": zh, "en": en].compactMapValues { $0 }
     }
 
     // MARK: - 5. 详情、季集批量拉取、剧集组、合集与外部 ID 反查
@@ -862,7 +874,8 @@ public actor TmdbClient {
             collectionId: col?["id"] as? Int,
             collectionName: col?["name"] as? String,
             collectionPosterPath: col?["poster_path"] as? String,
-            genreIds: (obj["genres"] as? [[String: Any]])?.compactMap { $0["id"] as? Int }
+            genreIds: (obj["genres"] as? [[String: Any]])?.compactMap { $0["id"] as? Int },
+            originalLanguage: obj["original_language"] as? String
         )
     }
 
@@ -882,7 +895,8 @@ public actor TmdbClient {
             originalTitle: obj["original_name"] as? String,
             overview: obj["overview"] as? String ?? "",
             rating: obj["vote_average"] as? Double,
-            genreIds: (obj["genres"] as? [[String: Any]])?.compactMap { $0["id"] as? Int }
+            genreIds: (obj["genres"] as? [[String: Any]])?.compactMap { $0["id"] as? Int },
+            originalLanguage: obj["original_language"] as? String
         )
     }
 
@@ -1016,7 +1030,8 @@ public actor TmdbClient {
                 collectionId: collectionId,
                 collectionName: colName,
                 collectionPosterPath: colPoster,
-                genreIds: item["genre_ids"] as? [Int]
+                genreIds: item["genre_ids"] as? [Int],
+                originalLanguage: item["original_language"] as? String
             )
         }
     }
@@ -1095,7 +1110,8 @@ public actor TmdbClient {
             originalTitle: orig,
             overview: o["overview"] as? String ?? "",
             rating: o["vote_average"] as? Double,
-            genreIds: o["genre_ids"] as? [Int]
+            genreIds: o["genre_ids"] as? [Int],
+            originalLanguage: o["original_language"] as? String
         )
     }
 }

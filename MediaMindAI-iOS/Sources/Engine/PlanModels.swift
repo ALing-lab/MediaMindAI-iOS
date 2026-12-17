@@ -83,6 +83,7 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
     public var genreIds: [Int]
     public var originalTitle: String?
     public var originalLanguage: String?
+    public var titleTranslations: [String: String]?
     var archiveScanStatus: ArchiveScanStatus? = nil
 
     /// 仅完整季名代表独立季目录。「剧名 第三季」仍是作品目录。
@@ -118,7 +119,8 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
         folderPath: String? = nil,
         genreIds: [Int] = [],
         originalTitle: String? = nil,
-        originalLanguage: String? = nil
+        originalLanguage: String? = nil,
+        titleTranslations: [String: String]? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -147,12 +149,13 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
         self.genreIds = genreIds
         self.originalTitle = originalTitle
         self.originalLanguage = originalLanguage
+        self.titleTranslations = titleTranslations
     }
     private enum CodingKeys: String, CodingKey {
         case id, kind, tmdbId, collectionId, collectionName, title, year, posterPath
         case folderId, folderName, folderNewName, rating, confidence, note, warn, actionIds
         case policyOverride, sourceRootId, confirmRequired, confirmReasons
-        case episodeStrategy, episodeGroupId, episodeGroupName, folderPath, genreIds, originalTitle, originalLanguage
+        case episodeStrategy, episodeGroupId, episodeGroupName, folderPath, genreIds, originalTitle, originalLanguage, titleTranslations
         case archiveScanStatus
     }
 
@@ -185,6 +188,7 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
         self.genreIds = try c.decodeIfPresent([Int].self, forKey: .genreIds) ?? []
         self.originalTitle = try c.decodeIfPresent(String.self, forKey: .originalTitle)
         self.originalLanguage = try c.decodeIfPresent(String.self, forKey: .originalLanguage)
+        self.titleTranslations = try c.decodeIfPresent([String: String].self, forKey: .titleTranslations)
         self.archiveScanStatus = try c.decodeIfPresent(ArchiveScanStatus.self, forKey: .archiveScanStatus)
     }
 

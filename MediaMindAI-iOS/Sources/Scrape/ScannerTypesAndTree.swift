@@ -15,6 +15,7 @@ public protocol ScannerTmdbProvider: Sendable {
     func show(names: [String], fixedId: Int?) async -> (MatchInfo?, Int)
     func movie(stem: String, fallbackNames: [String], fallbackId: Int?) async -> MatchInfo?
     func movieInfo(id: Int) async -> MatchInfo?
+    func titleTranslations(kind: String, id: Int) async -> [String: String]
     func collectionOf(movieId: Int) async -> (Int, String)?
     func collectionPosterOf(movieId: Int, collectionId: Int) async -> String?
     func seasonCounts(showId: Int) async -> [Int: Int]
@@ -23,10 +24,46 @@ public protocol ScannerTmdbProvider: Sendable {
 }
 
 public extension ScannerTmdbProvider {
+    func titleTranslations(kind: String, id: Int) async -> [String: String] { [:] }
     func collectionPosterOf(movieId: Int, collectionId: Int) async -> String? { nil }
     func seasonCounts(showId: Int) async -> [Int: Int] { [:] }
     func varietyEpisodes(showId: Int, season: Int) async -> [EpisodeMeta] { [] }
     func episodeGroupMap(groupId: String) async -> [EpisodeMapping.Episode: EpisodeMapping.Episode] { [:] }
+}
+
+extension ScannerTmdbProvider {
+    func preparedForNaming(_ match: MatchInfo, prefs: MediaNamingPrefs? = nil) async -> MatchInfo {
+        guard let naming = prefs ?? match.namingPrefs else { return match }
+        let languages = [naming.fileLanguage, naming.effectiveFolderLanguage()]
+        var info = match
+        // 旧目录记忆可能只有匹配标题。原语言模式按已确认 ID 补原名，不重新搜索。
+        if languages.contains("none"), info.originalTitle?.isEmpty != false {
+            let details: MatchInfo?
+            if info.kind == "tv" {
+                details = await show(names: [], fixedId: info.id).0
+            } else {
+                details = await movieInfo(id: info.id)
+            }
+            if let details, details.id == info.id, details.kind == info.kind {
+                info.originalTitle = details.originalTitle
+                info.originalLanguage = details.originalLanguage
+            }
+        }
+        let needsEnglish = languages.contains("english") || languages.contains("bilingual")
+        let needsChinese = languages.contains("chinese") || languages.contains("bilingual")
+        let locale = AppSettings.shared.tmdbLanguage.lowercased()
+        let hasEnglish = info.originalLanguage == "en" && info.originalTitle?.isEmpty == false
+        let fetchEn = needsEnglish && !hasEnglish && info.titleTranslations?["en"] == nil
+        let fetchZh = needsChinese && !locale.isEmpty && !locale.hasPrefix("zh") && info.titleTranslations?["zh"] == nil
+        if fetchEn || fetchZh {
+            let titles = await titleTranslations(kind: info.kind, id: info.id)
+            var saved = info.titleTranslations ?? [:]
+            if fetchEn { saved["en"] = titles["en"] }
+            if fetchZh { saved["zh"] = titles["zh"] }
+            if !saved.isEmpty { info.titleTranslations = saved }
+        }
+        return info
+    }
 }
 
 /// 片子文件夹内部的目录树节点（最多往下 3 层，跳过忽略目录）。

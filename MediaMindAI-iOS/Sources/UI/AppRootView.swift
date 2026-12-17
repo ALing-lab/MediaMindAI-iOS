@@ -288,7 +288,10 @@ public struct AppRootView: View {
             CompletedTaskDetailScreen(run: detail.run)
         case .preview(let accountKey, let workID):
             PreviewTabView(accountKey: accountKey, initialWorkID: workID, onReturn: returnHome) {
+                guard path.last == route else { return }
                 taskFilter = .active
+                path.removeAll()
+                selectMainTab(.tasks)
             }
         }
     }

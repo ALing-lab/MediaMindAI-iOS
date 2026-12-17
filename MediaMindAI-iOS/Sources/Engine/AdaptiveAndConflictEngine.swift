@@ -443,7 +443,7 @@ public enum AdaptiveDirectoryPlanner {
             var existingShow: CloudEntry?
             if g.kind == "tv", let showId = g.tmdbId {
                 let effective = PolicyResolver.resolve(isTv: true, global: policies, task: plan.taskPolicy, film: g.policyOverride)
-                let title = StandardNaming.folderName(title: g.title, year: g.year, tmdbId: showId, prefs: effective.naming)
+                let title = StandardNaming.folderName(title: effective.naming.titles(for: g).folder, year: g.year, tmdbId: showId, prefs: effective.naming)
                 let candidates = showsByCategory[catKey]?.candidates(id: showId, title: title,
                     folder: g.standaloneSeason == nil ? folderFinalName : nil) ?? []
                 if let show = candidates.first {
@@ -488,7 +488,7 @@ public enum AdaptiveDirectoryPlanner {
             // 单独扫描的是季目录。分类 → 作品 → 季，禁止把源作品目录或其他季一起移走。
             if let season = g.standaloneSeason {
                 let effective = PolicyResolver.resolve(isTv: true, global: policies, task: plan.taskPolicy, film: g.policyOverride)
-                let title = StandardNaming.folderName(title: g.title, year: g.year, tmdbId: g.tmdbId, prefs: effective.naming)
+                let title = StandardNaming.folderName(title: effective.naming.titles(for: g).folder, year: g.year, tmdbId: g.tmdbId, prefs: effective.naming)
                 func skip(_ reason: String) {
                     stripped.groups[groupIndex].archiveScanStatus = .skipped(reason)
                     newFlags.append("自适应目录：「\(title) / \(g.folderName)」\(reason)，已留在原地")

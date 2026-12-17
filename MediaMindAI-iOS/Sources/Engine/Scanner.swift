@@ -157,6 +157,11 @@ public struct RealScannerTmdbProvider: ScannerTmdbProvider {
         return await tmdb.collectionPoster(collectionId: collectionId)
     }
 
+    public func titleTranslations(kind: String, id: Int) async -> [String: String] {
+        guard await ScanPauseGate.canContinue() else { return [:] }
+        return await tmdb.titleTranslations(kind: kind, id: id)
+    }
+
     public func seasonCounts(showId: Int) async -> [Int: Int] {
         guard await ScanPauseGate.canContinue() else { return [:] }
         return await tmdb.tvSeasonCounts(id: showId)
@@ -680,7 +685,7 @@ public enum Scanner {
         return try await StandardNaming.withPlanNaming(movie: effMovie, tv: effTv,
             fullFileSeparator: plan.policySnapshot?.fullFileSeparator == true) {
             let updated = try await ScannerReplan.replanGroup(
-                plan: plan, groupId: groupId, info: info, cloud: drive,
+                plan: plan, groupId: groupId, info: await provider.preparedForNaming(info), cloud: drive,
                 strategy: strategy, episodeGroupId: episodeGroupId, episodeGroupName: episodeGroupName,
                 policyOverride: policyOverride, hooks: hooks
             )
@@ -1212,7 +1217,8 @@ public enum ScanPlanUpdater {
                 if let id = oldGroup.tmdbId, ["movie", "tv"].contains(oldGroup.kind),
                    manual || oldGroup.policyOverride != nil || oldGroup.episodeStrategy != "original" || oldGroup.episodeGroupId != nil {
                     let info = MatchInfo(kind: oldGroup.kind, id: id, title: oldGroup.title, year: oldGroup.year,
-                        posterPath: oldGroup.posterPath, originalTitle: oldGroup.originalTitle, rating: oldGroup.rating, genreIds: oldGroup.genreIds)
+                        posterPath: oldGroup.posterPath, originalTitle: oldGroup.originalTitle, rating: oldGroup.rating, genreIds: oldGroup.genreIds,
+                        originalLanguage: oldGroup.originalLanguage, titleTranslations: oldGroup.titleTranslations)
                     plan = try await Scanner.replanGroup(plan: plan, groupId: freshGroup.id, info: info, drive: snapshot,
                         strategy: EpisodeStrategy.fromId(oldGroup.episodeStrategy), episodeGroupId: oldGroup.episodeGroupId,
                         episodeGroupName: oldGroup.episodeGroupName, policyOverride: oldGroup.policyOverride, tmdbProvider: tmdbProvider, planAdaptiveArchive: false)
@@ -1233,7 +1239,7 @@ public enum ScanPlanUpdater {
                     // 未确认的建议永远不能在重扫时生效。旧版自动采用的期号也不能盖过新播出表。
                     if old.note != VarietyEpisodes.manualNote {
                         if action.op == "unmatched" { return nil }
-                        if VarietyTag.parse(action.oldName) != nil && (!manual || old.note?.hasPrefix("综艺 ·") == true) { return nil }
+                        if VarietyTag.needsEpisodeReview(action.oldName) && (!manual || old.note?.hasPrefix("综艺 ·") == true) { return nil }
                     }
                     // 旧扫描器给“纯享 / 加更”自动分配的 S00 编号不能当作用户手动改号继承。
                     if season == 0, old.note?.hasPrefix("特别篇 → S00E") == true,
@@ -1244,7 +1250,9 @@ public enum ScanPlanUpdater {
                     return GroupMatchOverride(key: file, actionIds: [action.id], season: season, episode: episode, year: oldGroup.year)
                 }
                 if !numbering.isEmpty, let id = oldGroup.tmdbId, oldGroup.kind == "tv" {
-                    let info = MatchInfo(kind: "tv", id: id, title: oldGroup.title, year: oldGroup.year, posterPath: oldGroup.posterPath, genreIds: oldGroup.genreIds)
+                    let info = MatchInfo(kind: "tv", id: id, title: oldGroup.title, year: oldGroup.year, posterPath: oldGroup.posterPath,
+                        originalTitle: oldGroup.originalTitle, genreIds: oldGroup.genreIds,
+                        originalLanguage: oldGroup.originalLanguage, titleTranslations: oldGroup.titleTranslations)
                     plan = try await Scanner.replanTargetGroups(plan: plan, targets: numbering, info: info, drive: snapshot,
                         tmdbProvider: tmdbProvider, planAdaptiveArchive: false)
                     if plan.flags.contains(where: { $0.contains("批量识别未完成") }) { throw DriveError.invalidInput("原手动编号无法完整继承，旧任务未覆盖，请在原预览中核实") }
