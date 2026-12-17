@@ -63,6 +63,9 @@ public struct AppRootView: View {
         let request = scanManager.policyRequest(in: windowToken)
         let failure = scanManager.failure(in: windowToken)
         mainContent
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { ExecutionEngine.shared.checkpointProgress() }
+        }
         .onChange(of: splashFinished && scenePhase == .active, initial: true) { _, ready in
             if ready, Self.helpWindow == nil, FirstLaunchHelp.isPending(in: .standard) {
                 Self.helpWindow = windowToken

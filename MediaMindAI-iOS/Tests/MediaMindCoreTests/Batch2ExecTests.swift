@@ -57,6 +57,115 @@ final class Batch2ExecTests: XCTestCase {
         return run
     }
 
+    private func interruptedRun(_ count: Int = 81) -> TaskRun {
+        var run = historyRun("paused-rename", date: 5, status: "running")
+        run.executionSessionId = "session"
+        run.total = count
+        run.completed = 0
+        run.failed = 0
+        run.succeeded = 0
+        let actions = (1...count).map { changeAction("item-\($0)", "rename", old: "raw-\($0)", target: "episode-\($0)") }
+        let group = PlanGroup(id: "work", kind: "tv", tmdbId: 252774, title: "白色橄榄树", year: "2025",
+                              posterPath: "/poster.jpg", folderId: "folder", folderName: "source", folderNewName: nil,
+                              rating: nil, confidence: nil, note: nil, warn: nil, actionIds: actions.map(\.id))
+        run.executionSnapshot = ScrapePlan(id: run.planId, accountId: run.accountId, provider: run.provider,
+            createdAt: run.startedAt, roots: [], groups: [group], actions: actions, flags: [])
+        return run
+    }
+
+    @MainActor
+    func testManualPauseAndRestartKeepsCheckpointWithoutResumingOrExpandingScope() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PlanAndTaskStore(storageURL: dir)
+        let initial = interruptedRun()
+        store.saveTask(initial)
+        var live = initial
+        live.status = "paused"
+        live.completed = 2
+        live.succeeded = 2
+        live.executionSnapshot?.actions[0].done = true
+        live.executionSnapshot?.actions[1].done = true
+        try store.checkpointExecutions([live])
+        try store.checkpointExecutions([initial])
+        var other = live
+        other.executionSessionId = "other"
+        other.completed = 3
+        try store.checkpointExecutions([other])
+        XCTAssertEqual(store.tasks.first?.status, "running")
+        let restored = PlanAndTaskStore(storageURL: dir)
+        let run = try XCTUnwrap(restored.tasks.first)
+        XCTAssertEqual(run.status, "paused")
+        XCTAssertEqual(run.completed, 2)
+        XCTAssertEqual(run.succeeded, 2)
+        XCTAssertEqual(run.total, 81)
+        XCTAssertEqual(run.executionSnapshot?.actions.filter { !$0.done }.count, 79)
+        XCTAssertEqual(run.executionSnapshot?.groups.first?.title, "白色橄榄树")
+        XCTAssertEqual(run.executionSnapshot?.groups.first?.posterPath, "/poster.jpg")
+        XCTAssertEqual(TaskRunHistory.interruptedWork(session: "session", paused: [run], live: [])?.id, initial.id)
+        XCTAssertNil(TaskRunHistory.interruptedWork(session: "session", paused: [run], live: [initial]))
+        XCTAssertNil(TaskRunHistory.interruptedWork(session: "other", paused: [run], live: []))
+        XCTAssertNil(TaskRunHistory.interruptedWork(session: nil, paused: [run], live: []))
+    }
+
+    @MainActor
+    func testColdStartRecoversPartialSuccessAndConfirmedFailureFromOriginalJournal() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PlanAndTaskStore(storageURL: dir)
+        let run = interruptedRun()
+        store.saveTask(run)
+        let journal = OperationJournal(storageURL: dir.appendingPathComponent("journal.json"))
+        let wal = ReversibleWalStore(storageURL: dir.appendingPathComponent("wal.json"))
+        let actions = try XCTUnwrap(run.executionSnapshot?.actions)
+        for action in actions.prefix(10) {
+            let row = journal.prepare(runId: run.id, actionId: action.id, op: action.op, kind: action.kind, fileId: action.fileId,
+                                      parentId: action.parentId, destParentId: nil, oldName: action.oldName, newName: action.newName)
+            if action.id == "item-6" {
+                journal.markSkipped(rowId: row.id, error: "核实确认远端未写入")
+            } else if action.id != "item-10" {
+                journal.markApplied(rowId: row.id, createdId: action.fileId)
+            }
+        }
+        let restarted = PlanAndTaskStore(storageURL: dir)
+        restarted.restoreInterruptedProgress(journal: journal, wal: wal)
+        restarted.restoreInterruptedProgress(journal: journal, wal: wal)
+        let recovered = try XCTUnwrap(restarted.tasks.first)
+        let snapshot = try XCTUnwrap(recovered.executionSnapshot)
+        XCTAssertEqual(recovered.status, "paused")
+        XCTAssertEqual(recovered.completed, 9)
+        XCTAssertEqual(recovered.succeeded, 8)
+        XCTAssertEqual(recovered.failed, 1)
+        XCTAssertEqual(snapshot.actions.filter(\.done).count, 8)
+        XCTAssertEqual(snapshot.actions.filter { $0.error != nil }.map(\.id), ["item-6"])
+        XCTAssertFalse(snapshot.actions[9].done)
+        XCTAssertNil(snapshot.actions[9].error)
+        XCTAssertEqual(snapshot.actions.filter { !$0.done }.count, 73)
+        XCTAssertEqual(PlanAndTaskStore(storageURL: dir).tasks.first, recovered)
+    }
+
+    func testRecoveryIsScopedToAttemptAndFinalDestinationAndHonorsUncertainReceipts() throws {
+        var run = interruptedRun(6)
+        run.status = "paused"
+        func receipt(_ index: Int, account: String? = nil, attempt: String? = nil, state: String = "applied",
+                     target: String? = nil, sequence: Int = 1) -> ReversibleWalRecord {
+            ReversibleWalRecord(taskId: attempt ?? run.id, accountId: account ?? run.accountId,
+                actionId: "item-\(index)", operation: "rename", sequence: sequence, state: state,
+                after: RemoteSnapshot(id: "item-\(index)", parent: "source", name: target ?? "episode-\(index)", directory: false))
+        }
+        let rows = [receipt(1), receipt(2, account: "other"), receipt(3, attempt: "other"), receipt(4, target: "wrong"),
+                    receipt(5), receipt(5, state: "uncertain", sequence: 2), receipt(6, state: "not_applied")]
+        let journal = JournalRow(runId: run.id, actionId: "item-5", op: "rename", fileId: "item-5", parentId: "source",
+                                 destParentId: nil, oldName: "raw-5", newName: "episode-5", status: .applied)
+        let recovered = ExecutionEngine.restoredProgress(run, journal: [journal], wal: rows)
+        XCTAssertEqual(recovered.succeeded, 1)
+        XCTAssertEqual(recovered.failed, 1)
+        XCTAssertEqual(recovered.completed, 2)
+        XCTAssertEqual(recovered.executionSnapshot?.actions.filter(\.done).map(\.id), ["item-1"])
+        XCTAssertEqual(recovered.executionSnapshot?.actions.filter { $0.error != nil }.map(\.id), ["item-6"])
+        XCTAssertEqual(ExecutionEngine.restoredProgress(recovered, journal: [journal], wal: rows), recovered)
+    }
+
     func testRetryLineageUsesLatestRepresentativeWithoutMergingUnrelatedRuns() {
         let first = historyRun("first", date: 1)
         let retry = historyRun("retry", date: 2, parent: first.id, root: first.id, status: "running")

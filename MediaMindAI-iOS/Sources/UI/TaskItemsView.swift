@@ -33,20 +33,30 @@ public struct TaskItemsView: View {
         return store.tasks.first(where: { scope.matches($0) })
     }
 
+    private func pendingReceipts(for attempt: TaskRun?) -> Set<String> {
+        guard let attempt, attempt.status == "paused", ExecutionEngine.shared.liveRun(id: attempt.id) == nil else { return [] }
+        var ids = Set(OperationJournal.shared.uncertainRows().lazy.filter { $0.runId == attempt.id }.map(\.actionId))
+        for row in ReversibleWalStore.shared.uncertainRecords() where row.taskId == attempt.id && row.accountId == attempt.accountId {
+            ids.insert(row.actionId)
+        }
+        return ids
+    }
+
     public var body: some View {
         let current = currentAttempt
         let linkedPlan = current?.executionSnapshot ?? run.executionSnapshot
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let allActions = linkedPlan?.actions.filter { $0.op != "unmatched" } ?? []
-        let failedActions = allActions.filter { !$0.done && $0.error != nil }
+        let pending = pendingReceipts(for: current)
+        let failedActions = allActions.filter { !$0.done && $0.error != nil && !pending.contains($0.id) }
         let failedSet = Set(failedActions.map(\.id))
         let filtered = allActions.filter { act in
             let statusOk: Bool
             switch filter {
             case .all: statusOk = true
-            case .failed: statusOk = !act.done && act.error != nil
-            case .done: statusOk = act.done
-            case .pending: statusOk = !act.done && act.error == nil
+            case .failed: statusOk = failedSet.contains(act.id)
+            case .done: statusOk = act.done && !pending.contains(act.id)
+            case .pending: statusOk = !act.done && act.error == nil && !pending.contains(act.id)
             }
             guard statusOk else { return false }
             guard !q.isEmpty else { return true }
@@ -97,7 +107,7 @@ public struct TaskItemsView: View {
                     description: Text(linkedPlan == nil ? "请返回任务详情查看原始执行日志；当前预览计划不会作为历史执行明细。" : "切换筛选条件或关键词查看其他记录。"))
             } else {
                 List(filtered) { act in
-                    let isFailed = !act.done && act.error != nil
+                    let isFailed = failedSet.contains(act.id)
                     let isChecked = activeSelection.contains(act.id)
                     HStack(alignment: .top, spacing: 10) {
                         if isFailed, let plan = linkedPlan {
@@ -118,7 +128,9 @@ public struct TaskItemsView: View {
                                     .font(.caption.monospaced())
                                     .lineLimit(2)
                                 Spacer()
-                                if act.done {
+                                if pending.contains(act.id) {
+                                    Label("待核实", systemImage: "clock").font(.caption).foregroundStyle(.orange)
+                                } else if act.done {
                                     Image(systemName: "checkmark.circle.fill").foregroundStyle(MMTheme.greenOk)
                                 } else if act.error != nil {
                                     Image(systemName: "xmark.circle.fill").foregroundStyle(MMTheme.redErr)
@@ -177,6 +189,10 @@ public struct TaskItemsView: View {
               let current = scope.confirmed(request.attempt, selected: run, in: store.tasks),
               let plan = current.executionSnapshot, plan.id == current.planId, plan.accountId == current.accountId else {
             retryHint = "原尝试已变化或删除，未重试"
+            return
+        }
+        guard pendingReceipts(for: current).isEmpty else {
+            retryHint = "请先在任务中心核实云盘回执"
             return
         }
         let selectedIds = request.ids.intersection(plan.actions.filter { !$0.done && $0.error != nil }.map(\.id))

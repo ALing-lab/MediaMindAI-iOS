@@ -275,6 +275,16 @@ public final class ExecutionEngine {
     public func pause() {
         pauseRequested = true
         for lane in lanes { lane.paused = true }
+        checkpointProgress()
+    }
+
+    func checkpointProgress() {
+        guard !lanes.isEmpty else { return }
+        do {
+            try PlanAndTaskStore.shared.checkpointExecutions(currentRuns)
+        } catch {
+            blockingQueueMessage = "进度保存失败，请在退出前核实任务。\(error.localizedDescription)"
+        }
     }
 
     public func resume() {
@@ -355,6 +365,67 @@ public final class ExecutionEngine {
             $0.actionId == row.actionId + ":finalize" && $0.state == "applied" &&
             $0.before?.id == directory.id && $0.after?.directory == true && $0.after?.id.isEmpty == false
         }?.after
+    }
+
+    /// 旧版任务可能只保存了启动时的快照。恢复与明细使用同一份结果，绝不扩大提交范围。
+    nonisolated static func restoredProgress(_ run: TaskRun, journal: [JournalRow], wal: [ReversibleWalRecord]) -> TaskRun {
+        guard run.status == "paused", var plan = run.executionSnapshot,
+              plan.id == run.planId, plan.accountId == run.accountId, plan.provider == run.provider,
+              plan.actions.count == run.total else { return run }
+        let records = wal.filter { $0.taskId == run.id }
+        let transactions = Dictionary(records.map { ($0.actionId, $0) }, uniquingKeysWith: {
+            $0.sequence > $1.sequence ? $0 : $1
+        })
+        let entries = Dictionary(journal.filter { $0.runId == run.id }.map { ($0.actionId, $0) },
+                                 uniquingKeysWith: { _, newest in newest })
+        var updated = run
+        for i in plan.actions.indices where !plan.actions[i].done {
+            let action = plan.actions[i]
+            let entry = entries[action.id]
+            let row = transactions[action.id]
+            guard entry != nil || row != nil, action.kind != DuplicateRetentionPlanner.kindRetentionDuplicate else { continue }
+            if let row {
+                let operation = action.op == "artwork" ? "upload" : action.op
+                guard row.accountId == run.accountId, row.operation == operation else { continue }
+            } else if let entry {
+                // 兼容只有操作日志的原尝试，核对完整动作，绝不凭文件名跨任务推断。
+                guard entry.op == action.op, entry.kind == action.kind, entry.oldName == action.oldName,
+                      entry.newName == action.newName, entry.fileId == action.fileId else { continue }
+            }
+            let status = TaskLogStatus(journalState: entry?.status.rawValue, journalError: entry?.error,
+                                       walState: row?.state, walError: row?.error)
+            if status.state == "not_applied" || (status.state == "skipped" && status.tone == .failure) {
+                guard action.error == nil else { continue }
+                let error = status.error ?? status.note ?? "核实确认远端未写入"
+                plan.actions[i].error = error
+                updated.errors.append(error)
+                updated.failed += 1
+                updated.completed = min(updated.total, updated.completed + 1)
+                continue
+            }
+            let skipped = status.state == "skipped" && row?.operation == "upload"
+            guard status.state == "applied" || skipped || (row?.operation == "mkdir" && status.state == "skipped") else { continue }
+            if let row {
+                if action.op == "mkdir" {
+                    guard reusableDirectory(row, in: records)?.name == action.newName else { continue }
+                } else {
+                    guard let after = row.after, after.name == action.newName,
+                          !after.id.isEmpty || action.op == "artwork" else { continue }
+                }
+            }
+            if let error = action.error {
+                if let index = updated.errors.firstIndex(of: error) { updated.errors.remove(at: index) }
+                updated.failed = max(0, updated.failed - 1)
+            } else {
+                updated.completed = min(updated.total, updated.completed + 1)
+            }
+            updated.succeeded += 1
+            plan.actions[i].done = true
+            plan.actions[i].error = nil
+            if skipped { plan.actions[i].note = "已存在，未覆盖" }
+        }
+        updated.executionSnapshot = plan
+        return updated
     }
 
     /// 仅补齐所选动作的 mkdir 前置步骤；未生效的历史目录可重建，历史影片操作不扩大。
@@ -1477,6 +1548,8 @@ public final class ExecutionEngine {
             }
 
             @MainActor func waitIfPaused() async -> Bool {
+                // 暂停请求发出后，仍可能有一批在途回执到达。进入等待时再保存一次，不在轮询中写盘。
+                if lane.paused { self.checkpointProgress() }
                 while lane.paused && !lane.stopRequested && !Task.isCancelled {
                     if run.status != "paused" {
                         run.status = "paused"

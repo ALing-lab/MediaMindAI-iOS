@@ -788,6 +788,16 @@ public struct TaskRun: Identifiable, Codable, Equatable, Sendable {
 }
 
 public enum TaskRunHistory {
+    /// 只把当前轮次中有完整快照的暂停尝试放回主卡。其他轮次及旧任务保留各自的恢复入口。
+    static func interruptedWork(session: String?, paused: [TaskRun], live: [TaskRun]) -> TaskRun? {
+        guard let session, !live.contains(where: { $0.executionSessionId == session }) else { return nil }
+        return paused.first { run in
+            guard run.executionSessionId == session, run.status == "paused", let plan = run.executionSnapshot else { return false }
+            return plan.id == run.planId && plan.accountId == run.accountId && plan.provider == run.provider
+                && plan.actions.count == run.total && !plan.groups.isEmpty
+        }
+    }
+
     public static func sessionRuns(for run: TaskRun, in runs: [TaskRun]) -> [TaskRun] {
         guard let id = run.executionSessionId else { return attempts(for: run, in: runs) }
         return runs.filter { $0.executionSessionId == id }
@@ -852,7 +862,13 @@ func verifyArchive<Item: Decodable & Equatable>(_ items: [Item], at url: URL,
 @MainActor
 @Observable
 public final class PlanAndTaskStore {
-    public static let shared = PlanAndTaskStore()
+    public static let shared: PlanAndTaskStore = {
+        let store = PlanAndTaskStore()
+        if store.tasks.contains(where: { $0.status == "paused" }) {
+            store.restoreInterruptedProgress(journal: OperationJournal.shared, wal: .shared)
+        }
+        return store
+    }()
 
     public private(set) var plans: [ScrapePlan] = []
     public private(set) var tasks: [TaskRun] = []
@@ -867,6 +883,21 @@ public final class PlanAndTaskStore {
         try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
         load()
         Self.pauseInterrupted(&tasks)
+    }
+
+    func restoreInterruptedProgress(journal: OperationJournal, wal: ReversibleWalStore) {
+        let paused = tasks.indices.filter { tasks[$0].status == "paused" }
+        guard !paused.isEmpty else { return }
+        var next = tasks
+        for index in paused {
+            let run = tasks[index]
+            next[index] = ExecutionEngine.restoredProgress(run, journal: journal.rows(forRunId: run.id),
+                                                           wal: wal.rows(taskId: run.id))
+        }
+        guard next != tasks else { return }
+        // 即使磁盘暂不可写，也保留本次从回执核对的内存结果。下次启动可从原日志重新恢复。
+        if let data = try? JSONEncoder().encode(next) { try? data.write(to: tasksFile, options: .atomic) }
+        tasks = next
     }
 
     private static func pauseInterrupted(_ tasks: inout [TaskRun]) {
@@ -1180,6 +1211,33 @@ public final class PlanAndTaskStore {
         for index in indices { next[index].reviewDisposition = "cancelled" }
         try JSONEncoder().encode(next).write(to: plansFile, options: .atomic)
         plans = next
+    }
+
+    /// 只保存同一执行尝试中新收到的进度。存活的 worker 仍按 running 管理，重启时统一转为暂停。
+    func checkpointExecutions(_ runs: [TaskRun]) throws {
+        var next = tasks
+        var changed = false
+        for run in runs {
+            guard let index = next.firstIndex(where: { $0.id == run.id }) else { continue }
+            let saved = next[index]
+            guard saved.status == "running", run.status == "running" || run.status == "paused",
+                  saved.executionSessionId == run.executionSessionId, saved.startedAt == run.startedAt,
+                  saved.planId == run.planId, saved.accountId == run.accountId, saved.provider == run.provider,
+                  saved.executionDriveBinding == run.executionDriveBinding, saved.queuedItemId == run.queuedItemId,
+                  run.total == saved.total, run.completed > saved.completed, run.completed <= run.total,
+                  let snapshot = run.executionSnapshot, snapshot.id == run.planId, snapshot.accountId == run.accountId,
+                  snapshot.actions.count == run.total,
+                  saved.executionSnapshot?.actions.map(\.id) == snapshot.actions.map(\.id) else { continue }
+            next[index].completed = run.completed
+            next[index].succeeded = run.succeeded
+            next[index].failed = run.failed
+            next[index].errors = run.errors
+            next[index].executionSnapshot = snapshot
+            changed = true
+        }
+        guard changed else { return }
+        try JSONEncoder().encode(next).write(to: tasksFile, options: .atomic)
+        tasks = next
     }
 
     public func saveTask(_ run: TaskRun) {

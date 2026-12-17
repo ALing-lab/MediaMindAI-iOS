@@ -15,36 +15,19 @@ enum TaskUploadRecovery {
     }
 
     static func settle(_ run: TaskRun) -> TaskRun {
-        guard var snapshot = run.executionSnapshot else { return run }
-        let verified = Dictionary(ReversibleWalStore.shared.rows(taskId: run.id).filter {
-            $0.accountId == run.accountId && $0.operation == "upload" && $0.after != nil
-                && ($0.state == "applied" || $0.state == "skipped")
-        }.map { ($0.actionId, $0) }, uniquingKeysWith: { newest, _ in newest })
-        var updated = run
-        for index in snapshot.actions.indices where !snapshot.actions[index].done {
-            guard snapshot.actions[index].op == "artwork",
-                  let result = verified[snapshot.actions[index].id], result.after?.name == snapshot.actions[index].newName else { continue }
-            if let previousError = snapshot.actions[index].error {
-                if let errorIndex = updated.errors.firstIndex(of: previousError) {
-                    updated.errors.remove(at: errorIndex)
-                }
-                updated.failed = max(0, updated.failed - 1)
-            } else {
-                updated.completed = min(updated.completed + 1, updated.total)
-            }
-            updated.succeeded += 1
-            snapshot.actions[index].done = true
-            snapshot.actions[index].error = nil
-            snapshot.actions[index].note = result.state == "skipped" ? "已存在，未覆盖" : nil
-        }
-        guard updated.succeeded != run.succeeded else { return run }
-        updated.executionSnapshot = snapshot
-        if updated.completed == updated.total && updated.failed == 0 && !needsReconciliation(run.id) {
+        guard run.status == "paused", ExecutionEngine.shared.liveRun(id: run.id) == nil,
+              let current = PlanAndTaskStore.shared.tasks.first(where: { $0.id == run.id }), current == run else { return run }
+        var updated = ExecutionEngine.restoredProgress(run, journal: OperationJournal.shared.rows(forRunId: run.id),
+                                                        wal: ReversibleWalStore.shared.rows(taskId: run.id))
+        if updated.total > 0, updated.completed == updated.total, updated.failed == 0,
+           updated.executionSnapshot?.actions.allSatisfy(\.done) == true, !needsReconciliation(run.id) {
             updated.status = "done"
             updated.finishedAt = Date()
-            updated.message = "已完成，上传核实已结束"
+            updated.message = "全部操作已核实"
         }
+        guard updated != run else { return run }
         PlanAndTaskStore.shared.saveTask(updated)
+        if updated.status == "done" { ExecutionEngine.shared.finishSessionIfDrained(run.executionSessionId) }
         return updated
     }
 

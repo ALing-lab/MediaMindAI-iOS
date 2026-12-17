@@ -282,7 +282,9 @@ struct RunningWork: Identifiable, Equatable {
         let retained = oldID.flatMap { id in
             open.first { $0.groupId == id && (firstActive == nil || now.contains($0.id)) }
         }
-        let nextID = (retained ?? firstActive ?? open.first)?.groupId
+        let pendingWork = open.first { !$0.groupId.isEmpty }
+        let interrupted = run.status == "paused" ? plan.actions.first { !$0.groupId.isEmpty && $0.error != nil } : nil
+        let nextID = (retained ?? firstActive ?? pendingWork ?? interrupted)?.groupId
         guard let groupID = (hold ? oldID : nil) ?? nextID,
               let group = plan.groups.first(where: { $0.id == groupID }) else { return nil }
         let id = ID(run: run.id, group: groupID)
@@ -293,7 +295,8 @@ struct RunningWork: Identifiable, Equatable {
         let waiting = actions.filter { !$0.done && $0.error == nil }
         let running = waiting.filter { now.contains($0.id) }
         let upcoming = waiting.lazy.filter { !now.contains($0.id) }
-        let window = Array((closing + running + Array(upcoming.prefix(limit))).prefix(limit))
+        let failed = run.status == "paused" && !hold ? Array(actions.lazy.filter { $0.error != nil }.prefix(1)) : []
+        let window = Array((closing + failed + running + Array(upcoming.prefix(limit))).prefix(limit))
         let rows = window.map {
             Row(id: .init(work: id, action: $0.id), action: $0, active: now.contains($0.id))
         }
@@ -445,6 +448,7 @@ struct TasksTabView: View {
     // 两页和标题共享本轮计算结果。手指拖动只更新分页进度。
     private struct TaskSections {
         let session: RunningSession?
+        let restored: TaskRun?
         let paused: [TaskRun]
         let completed: [TaskRun]
         let activeCount: Int
@@ -660,21 +664,24 @@ struct TasksTabView: View {
             live: liveIDs, automatic: automatic)
         let activeID = engine.activeSessionId
         let id = display.visibleID(active: activeID, result: engine.resultSessionId)
+        let restored = TaskRunHistory.interruptedWork(session: activeID, paused: paused, live: live)
         let session = id.map { id in
-            RunningSession(id: id, terminal: activeID == nil, paused: engine.isPaused,
+            RunningSession(id: id, terminal: activeID == nil, paused: restored != nil || engine.isPaused,
                            cancelling: engine.isCancellingSession, runs: store.tasks, live: live,
                            queue: queue.items, plans: store.plans, uncertain: Set(pending.map(\.id)).union(automatic),
                            automatic: automatic)
         }.flatMap { $0.lanes.isEmpty ? nil : $0 }
-        let sections = TaskSections(session: session, paused: paused, completed: history(visible, active: activeID),
-                                    activeCount: activeCount(activeID, paused: paused))
-        return taskPageContent(sections, pendingChecks: pending)
+        let sections = TaskSections(session: session, restored: restored, paused: paused.filter { $0.id != restored?.id },
+                                    completed: history(visible, active: activeID), activeCount: activeCount(activeID, paused: paused))
+        // 核实和继续并入原作品卡。其他尝试的恢复入口与核实提示仍独立显示。
+        return taskPageContent(sections, pendingChecks: pending.filter { $0.id != restored?.id })
             .softTopScrollEdge()
             .toolbar {
                 if selectedTab == .active, let session {
                     ToolbarItem(placement: .topBarLeading) {
                         Button("取消任务") { confirmation = .cancel(session.id) }
-                            .disabled(session.terminal || session.cancelling || engine.isRollingBack || commandBusy)
+                            .disabled(session.terminal || session.cancelling || engine.isRollingBack || commandBusy
+                                || restored.map { reconcilingTaskIds.contains($0.id) } == true)
                             .accessibilityHint("取消本轮所有账号的剩余操作，保留已完成的操作")
                     }
                     ToolbarItem(placement: .topBarTrailing) {
@@ -828,10 +835,18 @@ struct TasksTabView: View {
     @ViewBuilder
     private func activeTabContent(_ sections: TaskSections) -> some View {
         if let session = sections.session {
+            let recovery = sections.restored.map(recoveryControl)
             RunningStage(session: session, selected: selectedTab == .active, busy: commandBusy,
-                         openTask: openTask, display: display)
+                         openTask: openTask, display: display, recovery: recovery)
                 .id(session.id)
                 .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.96)))
+            if let recovery, recovery.needsCheck && !recovery.checking {
+                if let reason = pendingReconcileReasons[recovery.run.id] {
+                    Text(reason).font(.footnote).foregroundStyle(.secondary)
+                }
+                reconciliationButton(taskId: recovery.run.id, title: "仅核实，不继续", busyTitle: "核实中…")
+                    .disabled(commandBusy || session.cancelling)
+            }
             if let reason = engine.blockingQueueMessage {
                 Text(reason).font(.footnote).foregroundStyle(.secondary)
             }
@@ -906,22 +921,58 @@ struct TasksTabView: View {
         }
     }
 
-    private func pausedRecovery(_ run: TaskRun) -> some View {
-        let linkedPlan = store.plans.first { $0.id == run.planId && $0.accountId == run.accountId }
-        let needsReconcile = TaskUploadRecovery.needsReconciliation(run.id)
+    private func recoveryControl(_ run: TaskRun) -> RunningStage.Recovery {
+        let checking = reconcilingTaskIds.contains(run.id)
+        let pending = TaskUploadRecovery.needsReconciliation(run.id)
         let upload = TaskUploadRecovery.candidate(run)
+        let title = upload != nil ? "保留并继续" : (pending ? "核实后继续" : "继续任务")
+        return .init(run: run, checking: checking, needsCheck: pending, title: title,
+                     disabled: checking || engine.isRollingBack || (upload != nil && engine.isRunning)) {
+            guard !commandBusy, !engine.isCancellingSession, !engine.isRollingBack,
+                  !reconcilingTaskIds.contains(run.id), engine.liveRun(id: run.id) == nil,
+                  store.tasks.first(where: { $0.id == run.id }) == run else { return }
+            if let upload {
+                keepUploadChoice = upload
+                return
+            }
+            Task {
+                if pending { await runReconcile(taskId: run.id) }
+                guard !Task.isCancelled, !engine.isCancellingSession, !engine.isRollingBack,
+                      !reconcilingTaskIds.contains(run.id), !TaskUploadRecovery.needsReconciliation(run.id),
+                      engine.liveRun(id: run.id) == nil,
+                      let current = store.tasks.first(where: { $0.id == run.id && $0.status == "paused" }),
+                      RunningSession.Verification(run).matches(current),
+                      !queue.items.contains(where: { $0.isRetry(of: current, in: store.tasks) }) else { return }
+                guard let plan = store.plans.first(where: { $0.id == current.planId && $0.accountId == current.accountId }) else {
+                    reconcileHint = "找不到原计划，无法继续任务"
+                    return
+                }
+                do {
+                    continuePaused(current, plan: plan, drive: try TaskUploadRecovery.drive(for: current))
+                } catch {
+                    reconcileHint = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func pausedRecovery(_ run: TaskRun) -> some View {
+        let recovery = recoveryControl(run)
+        let groups = run.executionSnapshot?.groups ?? []
+        let name = groups.first?.title ?? run.sourceLabel
+        let summary = groups.count > 1 ? "\(name) 等 \(groups.count) 部作品" : name
         return VStack(alignment: .leading, spacing: 10) {
             Button { openTask(run) } label: {
                 HStack {
-                    Label("\(providerDisplay(run.provider)) · \(run.sourceLabel) · 已暂停 \(run.completed)/\(run.total)",
+                    Label("\(providerDisplay(run.provider)) · \(summary) · 已暂停 \(run.completed)/\(run.total)",
                           systemImage: "pause.circle")
-                        .font(.footnote).multilineTextAlignment(.leading)
+                        .font(.footnote).multilineTextAlignment(.leading).lineLimit(2)
                     Spacer()
                     Text("查看详情").font(.caption)
                 }
                 .frame(minHeight: 44).contentShape(Rectangle())
             }
-            if needsReconcile, let reason = pendingReconcileReasons[run.id] ?? run.errors.last {
+            if recovery.needsCheck, let reason = pendingReconcileReasons[run.id] ?? run.errors.last {
                 Text(reason).font(.footnote).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -944,28 +995,8 @@ struct TasksTabView: View {
 
                 Spacer()
 
-                Button {
-                    if let upload {
-                        keepUploadChoice = upload
-                        return
-                    }
-                    guard let pausedPlan = linkedPlan,
-                          let drive = try? TaskUploadRecovery.drive(for: run) else {
-                        reconcileHint = "找不到原计划或云盘账号，无法继续任务"
-                        return
-                    }
-                    if needsReconcile {
-                        Task {
-                            await runReconcile(taskId: run.id)
-                            guard !TaskUploadRecovery.needsReconciliation(run.id),
-                                  let current = store.tasks.first(where: { $0.id == run.id && $0.status == "paused" }) else { return }
-                            continuePaused(current, plan: pausedPlan, drive: drive)
-                        }
-                    } else {
-                        continuePaused(run, plan: pausedPlan, drive: drive)
-                    }
-                } label: {
-                    Text(upload != nil ? "保留并继续" : (needsReconcile ? "核实后继续" : "继续任务"))
+                Button(action: recovery.resume) {
+                    Text(recovery.title)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 18)
@@ -973,7 +1004,7 @@ struct TasksTabView: View {
                         .background(MMTheme.accent, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(reconcilingTaskIds.contains(run.id) || (upload != nil && (engine.isRunning || engine.isRollingBack)))
+                .disabled(recovery.disabled)
             }
 
         }
@@ -1310,15 +1341,16 @@ struct TasksTabView: View {
             }
             let approval = run.flatMap { TaskUploadRecovery.matchingArtwork($0, drive: drive) }
             let report = await JournalReconciler.reconcileTask(taskId: taskId, drive: drive, matchingArtwork: approval)
+            if let current = store.tasks.first(where: { $0.id == taskId && $0.status == "paused" }) {
+                // 同一批可能部分成功、部分待核实，逐项更新后再呈现剩余问题。
+                _ = TaskUploadRecovery.settle(current)
+            }
             if let pending = report.entries.first(where: { $0.outcome == "uncertain" }) {
                 let name = transactions.first(where: { $0.actionId == pending.actionId })?.after?.name
                     ?? display.first(where: { $0.actionId == pending.actionId })?.newName
                 pendingReconcileReasons[taskId] = [name, pending.detail].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
             } else {
                 pendingReconcileReasons.removeValue(forKey: taskId)
-                if let current = store.tasks.first(where: { $0.id == taskId && $0.status == "paused" }) {
-                    _ = TaskUploadRecovery.settle(current)
-                }
             }
             let retained = report.confirmedRetained > 0 ? " / 保留现有 \(report.confirmedRetained)" : ""
             reconciliationNotice = ("\(title) · 已生效 \(report.confirmedApplied) / 未生效 \(report.confirmedNotApplied) / 已回滚 \(report.confirmedReverted)\(retained) / 待定 \(report.stillUncertain)", report.stillUncertain == 0 ? "checkmark.circle" : "clock")
@@ -1332,11 +1364,21 @@ struct TasksTabView: View {
 
 /// 仅保存短暂的可见行以做进出过渡；任务进度、暂停、取消和回滚始终由执行引擎决定。
 private struct RunningStage: View {
+    struct Recovery {
+        let run: TaskRun
+        let checking: Bool
+        let needsCheck: Bool
+        let title: String
+        let disabled: Bool
+        let resume: () -> Void
+    }
+
     let session: RunningSession
     let selected: Bool
     let busy: Bool
     let openTask: (TaskRun) -> Void
     let display: RunningDisplayState
+    let recovery: Recovery?
 
     @Environment(\.scenePhase) private var phase
     @ReduceDecorativeMotion private var reduceMotion
@@ -1350,6 +1392,8 @@ private struct RunningStage: View {
         let account: String?
         let run: String?
         let completed: Int
+        let failed: Int
+        let checking: Bool
         let actions: [String]
         let status: String?
         let terminal: Bool
@@ -1384,7 +1428,7 @@ private struct RunningStage: View {
     }
 
     private var checkingOnly: Bool {
-        session.lanes.contains(where: \.checking) && !session.lanes.contains(where: \.executing)
+        recovery?.checking == true || (session.lanes.contains(where: \.checking) && !session.lanes.contains(where: \.executing))
     }
 
     private var archived: [String] {
@@ -1420,6 +1464,9 @@ private struct RunningStage: View {
         if session.terminal {
             guard engine.activeSessionId == nil, engine.resultSessionId == session.id else { return }
             withAnimation(animate ? .easeOut(duration: 0.24) : nil) { display.leftTasksTab() }
+        } else if let recovery {
+            guard engine.activeSessionId == session.id, !recovery.disabled else { return }
+            recovery.resume()
         } else if session.paused || !spinning {
             engine.resumeSession(id: session.id)
         } else {
@@ -1457,10 +1504,10 @@ private struct RunningStage: View {
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(action)
+        .accessibilityLabel(checkingOnly ? action : (recovery?.title ?? action))
         .accessibilityValue("\(title)，\(session.accountSummary)")
         .accessibilityIdentifier("executionSessionControl")
-        .disabled(session.cancelling || busy || engine.isRollingBack || checkingOnly)
+        .disabled(session.cancelling || busy || engine.isRollingBack || checkingOnly || recovery?.disabled == true)
     }
 
     private func accountLabel(_ lane: RunningSession.Lane) -> String {
@@ -1509,10 +1556,12 @@ private struct RunningStage: View {
     }
 
     var body: some View {
-        let lane = session.focus(chosen)
+        let lane = session.lanes.first { $0.id == recovery?.run.accountId } ?? session.focus(chosen)
         let live = lane?.live
-        let revision = Revision(account: lane?.id, run: live?.id, completed: live?.completed ?? 0,
-            actions: live.map { engine.activeActionIds(runId: $0.id) } ?? [], status: live?.status,
+        let attempt = recovery?.run ?? live
+        let revision = Revision(account: lane?.id, run: attempt?.id, completed: attempt?.completed ?? 0,
+            failed: attempt?.failed ?? 0, checking: checkingOnly,
+            actions: live.map { engine.activeActionIds(runId: $0.id) } ?? [], status: attempt?.status,
             terminal: session.terminal, animate: animate)
         let libraries = archived
         let work = displayedLane == lane?.id && lane?.checking != true ? displayed : nil
@@ -1524,6 +1573,9 @@ private struct RunningStage: View {
                     Text("已按标准媒体库归档").font(.subheadline).foregroundStyle(.secondary)
                 }
                 Text(session.accountSummary).font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                if let recovery, recovery.needsCheck && !recovery.checking {
+                    Text("轻点上方按钮\(recovery.title)").font(.footnote).foregroundStyle(.secondary)
+                }
             }
             if session.showSwitcher { switcher(lane?.id) }
             if let work {
@@ -1540,7 +1592,7 @@ private struct RunningStage: View {
             } else if session.terminal && !session.complete {
                 Text("请在「已完成」查看各批次的实际结果。")
                     .font(.subheadline).foregroundStyle(.secondary)
-            } else if let lane, lane.live == nil, !session.terminal {
+            } else if let lane, lane.live == nil, recovery == nil, !session.terminal {
                 Label(lane.status, systemImage: lane.waiting.isEmpty ? "info.circle" : "clock")
                     .font(.footnote).foregroundStyle(.secondary)
             }
@@ -1548,7 +1600,7 @@ private struct RunningStage: View {
                 Label("正在核实网盘回执…", systemImage: "checkmark.shield")
                     .font(.footnote).foregroundStyle(.secondary)
             }
-            if !session.terminal, let run = live ?? lane?.runs.last {
+            if !session.terminal, let run = attempt ?? lane?.runs.last {
                 Button("查看执行详情") { openTask(run) }
                     .font(.footnote.weight(.medium)).frame(minHeight: 44)
             }
@@ -1565,10 +1617,11 @@ private struct RunningStage: View {
     private func advance(_ lane: RunningSession.Lane?, revision: Revision) async {
         guard !Task.isCancelled else { return }
         let previous = displayedLane == lane?.id ? displayed : nil
-        let live = lane?.checking == true ? nil : lane?.live
-        let next = RunningWork.next(in: live, active: revision.actions, previous: previous, hold: false,
-                                    unverified: live.map { session.uncertain.contains($0.id) } ?? false)
-        if revision.animate, let previous, let last = lane?.runs.first(where: { $0.id == previous.id.run }),
+        let attempt = lane?.checking == true ? nil : (recovery?.run ?? lane?.live)
+        let progress = lane?.progress.first { $0.id == attempt?.id && $0.executionSnapshot != nil } ?? attempt
+        let next = RunningWork.next(in: progress, active: revision.actions, previous: previous, hold: false,
+                                    unverified: attempt.map { session.uncertain.contains($0.id) } ?? false)
+        if recovery == nil, revision.animate, let previous, let last = lane?.runs.first(where: { $0.id == previous.id.run }),
            let closing = RunningWork.next(in: last, active: revision.actions, previous: previous, hold: true,
                                           unverified: session.uncertain.contains(last.id)),
            closing.finished || closing.rows.contains(where: { $0.action.done || $0.action.error != nil }) {
