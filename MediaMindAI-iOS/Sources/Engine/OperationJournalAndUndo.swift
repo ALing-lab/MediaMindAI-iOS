@@ -96,6 +96,17 @@ enum TaskLogNames: Equatable, Sendable {
     case single(String)
     case changed(original: String, new: String)
 
+    var primary: String {
+        switch self {
+        case .single(let name), .changed(_, let name): return name
+        }
+    }
+
+    var original: String? {
+        if case .changed(let old, _) = self { return old }
+        return nil
+    }
+
     init(oldName: String?, newName: String?, fallback: String = "") {
         let old = oldName ?? ""
         let new = newName ?? ""

@@ -643,7 +643,11 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
     func testTaskLogKeepsBothNamesIntactAndOmitsRedundantRows() {
         let original = "白色橄榄树 → 原始版." + String(repeating: "2160p.HEVC.", count: 12) + "mkv"
         let updated = "白色橄榄树 - S01E04 {tmdb-252774} - 2160p.mkv"
-        XCTAssertEqual(TaskLogNames(oldName: original, newName: updated), .changed(original: original, new: updated))
+        let pair = TaskLogNames(oldName: original, newName: updated)
+        XCTAssertEqual(pair.primary, updated)
+        XCTAssertEqual(pair.original, original)
+        XCTAssertNil(TaskLogNames(oldName: updated, newName: updated).original)
+        XCTAssertEqual(TaskLogNames(oldName: original, newName: nil).primary, original)
         XCTAssertEqual(TaskLogNames(oldName: "Season 1", newName: "Season 01"), .changed(original: "Season 1", new: "Season 01"))
         XCTAssertEqual(TaskLogNames(oldName: "", newName: updated), .single(updated))
         XCTAssertEqual(TaskLogNames(oldName: updated, newName: updated), .single(updated))

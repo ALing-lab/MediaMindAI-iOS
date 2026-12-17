@@ -16,7 +16,7 @@ final class TabPageTransitionTests: XCTestCase {
         let long = String(repeating: "作品.S01E01.2160p.HEVC.", count: 5)
         let single = height(.single("Season 01"))
         let pair = height(.changed(original: "Season 1", new: "Season 01"))
-        XCTAssertGreaterThanOrEqual(pair, single * 2 - 1)
+        XCTAssertGreaterThan(pair, single)
         let first = height(.changed(original: long, new: "Season 01"))
         XCTAssertGreaterThan(first, pair)
         XCTAssertGreaterThan(height(.changed(original: long, new: long + ".mp4")), first)

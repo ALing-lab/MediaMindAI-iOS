@@ -826,34 +826,32 @@ private enum TaskLogTab: String, CaseIterable {
     case scrape = "刮削日志"
 }
 
-/// 日志中原名在上，新名在下。长名称的续行与文件名首字对齐。
+/// 整理日志与操作明细共用名称层级。状态、时间、重试等控件由所在页面提供。
 struct TaskNameDetails: View {
     let names: TaskLogNames
+    var operation: String? = nil
     var note: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            switch names {
-            case .changed(let original, let new):
-                nameRow("原名", original)
-                nameRow("新名", new)
-            case .single(let name):
-                if !name.isEmpty { Text(verbatim: name) }
+            if !names.primary.isEmpty || operation != nil {
+                let prefix = operation.map { "[\($0)] " } ?? ""
+                Text(verbatim: prefix + names.primary)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.primary)
             }
-            if let note, !note.isEmpty { Text(verbatim: note) }
+            if let original = names.original {
+                Text(verbatim: "原：\(original)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            if let note, !note.isEmpty {
+                Text(verbatim: note).font(.caption).foregroundStyle(.secondary)
+            }
         }
-        .font(.caption)
-        .foregroundStyle(.secondary)
         .multilineTextAlignment(.leading)
         .lineLimit(nil)
         .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func nameRow(_ label: String, _ name: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(label).fontWeight(.medium).fixedSize()
-            Text(verbatim: name).frame(maxWidth: .infinity, alignment: .leading)
-        }
         .accessibilityElement(children: .combine)
     }
 }
