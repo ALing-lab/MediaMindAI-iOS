@@ -915,13 +915,13 @@ private struct NamingPreferenceCard<Content: View>: View {
                     withAnimation(.smooth(duration: 0.28)) { isExpanded.toggle() }
                 }
             } label: {
-                HStack {
+                HStack(spacing: 8) {
                     Text(title).foregroundStyle(.primary)
-                    Spacer()
                     Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)
+                    Spacer(minLength: 0)
                 }
                 .contentShape(Rectangle())
             }
