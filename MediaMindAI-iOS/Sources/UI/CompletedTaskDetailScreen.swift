@@ -832,7 +832,8 @@ private struct TaskLogEntry: Identifiable {
     let title: String
     let statusLabel: String
     let statusColor: Color
-    let detail: String
+    let names: TaskLogNames
+    let note: String?
     let error: String?
     let timestamp: Date?
 }
@@ -871,19 +872,14 @@ private struct TaskExecutionLogSheet: View {
             let wal = final ?? walByAction[row.actionId]
             let status = TaskLogStatus(journalState: row.status.rawValue, journalError: row.error, walState: wal?.state, walError: wal?.error)
             let (stLabel, stColor) = statusPresentation(status)
-            let detail: String = {
-                if !row.oldName.isEmpty && !row.newName.isEmpty && row.oldName != row.newName {
-                    return "\(row.oldName) → \(row.newName)"
-                }
-                return row.newName.isEmpty ? row.oldName : row.newName
-            }()
             result.append(TaskLogEntry(
                 id: "j-\(row.id)",
                 isScrape: isScrape,
                 title: title,
                 statusLabel: stLabel,
                 statusColor: stColor,
-                detail: status.note.map { detail + "\n" + $0 } ?? detail,
+                names: TaskLogNames(oldName: row.oldName, newName: row.newName),
+                note: status.note,
                 error: status.error,
                 timestamp: final?.updatedAt ?? row.timestamp
             ))
@@ -899,19 +895,15 @@ private struct TaskExecutionLogSheet: View {
             let title = humanTitle(op: isFinalize ? "mkdir" : row.operation, kind: displayed.after?.directory == true ? "folder" : "", newName: primaryName)
             let status = TaskLogStatus(walState: displayed.state, walError: displayed.error)
             let (stLabel, stColor) = statusPresentation(status)
-            let detail: String = {
-                if row.operation != "mkdir", !isFinalize, let b = row.before?.name, let a = row.after?.name, !b.isEmpty, !a.isEmpty, b != a {
-                    return "\(b) → \(a)"
-                }
-                return primaryName
-            }()
+            let oldName = row.operation == "mkdir" || isFinalize ? nil : row.before?.name
             result.append(TaskLogEntry(
                 id: "w-\(row.id)",
                 isScrape: isScrape,
                 title: title,
                 statusLabel: stLabel,
                 statusColor: stColor,
-                detail: status.note.map { detail + "\n" + $0 } ?? detail,
+                names: TaskLogNames(oldName: oldName, newName: displayed.after?.name, fallback: primaryName),
+                note: status.note,
                 error: status.error,
                 timestamp: displayed.updatedAt
             ))
@@ -991,12 +983,7 @@ private struct TaskExecutionLogSheet: View {
                                         }
                                     }
 
-                                    if !entry.detail.isEmpty {
-                                        Text(entry.detail)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
+                                    nameDetails(entry)
 
                                     if let err = entry.error, !err.isEmpty {
                                         Text(err)
@@ -1017,6 +1004,32 @@ private struct TaskExecutionLogSheet: View {
                 }
             }
         }
+    }
+
+    private func nameDetails(_ entry: TaskLogEntry) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            switch entry.names {
+            case .changed(let original, let new):
+                nameRow("原名", original)
+                nameRow("新名", new)
+            case .single(let name):
+                if !name.isEmpty { Text(verbatim: name) }
+            }
+            if let note = entry.note, !note.isEmpty { Text(verbatim: note) }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .multilineTextAlignment(.leading)
+        .lineLimit(nil)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func nameRow(_ label: String, _ name: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label).fontWeight(.medium).fixedSize()
+            Text(verbatim: name).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private func humanTitle(op: String, kind: String, newName: String) -> String {

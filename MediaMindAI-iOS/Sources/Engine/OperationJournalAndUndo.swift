@@ -91,6 +91,22 @@ public struct TaskLogStatus: Sendable {
     }
 }
 
+/// 日志保留独立的原名和新名，文件名本身也可能含箭头或换行。
+enum TaskLogNames: Equatable, Sendable {
+    case single(String)
+    case changed(original: String, new: String)
+
+    init(oldName: String?, newName: String?, fallback: String = "") {
+        let old = oldName ?? ""
+        let new = newName ?? ""
+        if !old.isEmpty, !new.isEmpty, old != new {
+            self = .changed(original: old, new: new)
+        } else {
+            self = .single(!new.isEmpty ? new : (old.isEmpty ? fallback : old))
+        }
+    }
+}
+
 public struct JournalRow: Identifiable, Codable, Hashable, Sendable {
     public let id: String
     public let runId: String

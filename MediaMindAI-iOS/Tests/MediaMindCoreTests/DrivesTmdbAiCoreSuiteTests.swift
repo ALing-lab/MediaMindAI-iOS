@@ -640,6 +640,17 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
         }
     }
 
+    func testTaskLogKeepsBothNamesIntactAndOmitsRedundantRows() {
+        let original = "白色橄榄树 → 原始版." + String(repeating: "2160p.HEVC.", count: 12) + "mkv"
+        let updated = "白色橄榄树 - S01E04 {tmdb-252774} - 2160p.mkv"
+        XCTAssertEqual(TaskLogNames(oldName: original, newName: updated), .changed(original: original, new: updated))
+        XCTAssertEqual(TaskLogNames(oldName: "Season 1", newName: "Season 01"), .changed(original: "Season 1", new: "Season 01"))
+        XCTAssertEqual(TaskLogNames(oldName: "", newName: updated), .single(updated))
+        XCTAssertEqual(TaskLogNames(oldName: updated, newName: updated), .single(updated))
+        XCTAssertEqual(TaskLogNames(oldName: original, newName: nil), .single(original))
+        XCTAssertEqual(TaskLogNames(oldName: nil, newName: nil, fallback: "operation"), .single("operation"))
+    }
+
     func testTaskLogNormalSkipKeepsExplanationWithoutFailure() {
         for reason in ["已存在", "已存在，未覆盖", "TMDB 暂无该集剧照，已跳过", "没有可用的图片 URL：poster.jpg", "批量移动回退逐条执行"] {
             let status = TaskLogStatus(journalState: "skipped", journalError: reason)
