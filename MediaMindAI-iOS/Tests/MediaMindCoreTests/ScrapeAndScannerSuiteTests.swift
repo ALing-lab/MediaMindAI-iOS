@@ -3746,6 +3746,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let files = PreviewWorkspaceScope.ScannedFiles(count: 36, bytes: 183_200_000_000)
         XCTAssertTrue(files.summary.hasPrefix("已扫描 36 个文件 · 183.2"))
         XCTAssertTrue(files.summary.hasSuffix("GB"))
+        XCTAssertEqual(files.summary, "已扫描 " + files.fileSummary)
         XCTAssertEqual(PreviewWorkspaceScope.ScannedFiles(count: 1, bytes: nil).summary, "已扫描 1 个文件")
     }
 
@@ -4055,7 +4056,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let cards = await PreviewWorkspaceScope.CardSource(plan: plan, grouped: true).details()
         let info = try XCTUnwrap(cards["g1"])
         XCTAssertEqual(info.lookup, .season(show: 124265, number: 3))
-        let payload = Data(#"{"number_of_seasons":6,"seasons":[{"season_number":1,"air_date":"2019-01-01"},{"season_number":3,"name":"第3季","air_date":"2022-04-01","poster_path":"/s3.jpg"}]}"#.utf8)
+        let payload = Data(#"{"number_of_seasons":6,"poster_path":"/show.jpg","seasons":[{"season_number":1,"air_date":"2019-01-01","poster_path":""},{"season_number":3,"name":"第3季","air_date":"2022-04-01","poster_path":"/s3.jpg"}]}"#.utf8)
         let metadata = try XCTUnwrap(PreviewWorkspaceScope.CardMetadata.season(3, from: payload))
         XCTAssertNil(PreviewWorkspaceScope.CardMetadata.season(2, from: payload))
         let label = PreviewWorkspaceScope.CardHeading(title: "喜欢你我也是", year: "2019", poster: "/show.jpg",
@@ -4067,6 +4068,11 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             kind: "tv", info: info, metadata: nil)
         XCTAssertTrue(fallback.note.isEmpty)
         XCTAssertEqual(fallback.poster, "/show.jpg")
+        let missingSeason = try XCTUnwrap(PreviewWorkspaceScope.CardMetadata.season(1, from: payload))
+        let firstSeason = PreviewWorkspaceScope.CardInfo(status: "已识别", count: 1, lookup: .season(show: 124265, number: 1))
+        let showFallback = PreviewWorkspaceScope.CardHeading(title: "喜欢你我也是", year: "2019", poster: nil,
+            kind: "tv", info: firstSeason, metadata: missingSeason)
+        XCTAssertEqual(showFallback.poster, "/show.jpg")
     }
 
     func testPreviewMultipleSeasonsUseSourceNumbersEvenWhenDestinationIsMerged() async throws {
@@ -4082,6 +4088,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             kind: "tv", info: info, metadata: nil)
         XCTAssertEqual(label.note, "2 季")
         XCTAssertEqual(label.title, "节目")
+        XCTAssertEqual(label.poster, "/show.jpg")
     }
 
     @MainActor
@@ -4268,9 +4275,25 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
     }
 
     func testPreviewSingleTitleKeepsOfficialTitleAndNoExtraSeasonLabel() throws {
-        let payload = Data(#"{"number_of_seasons":1,"seasons":[{"season_number":1,"name":"第1季","air_date":"2025-04-01"}]}"#.utf8)
+        let payload = Data(#"{"number_of_seasons":1,"poster_path":"/show.jpg","seasons":[{"season_number":0},{"season_number":1,"name":"第1季","air_date":"2025-04-01","poster_path":"/s1.jpg"}]}"#.utf8)
         let metadata = try XCTUnwrap(PreviewWorkspaceScope.CardMetadata.season(1, from: payload))
         XCTAssertTrue(metadata.name.isEmpty)
+        let info = PreviewWorkspaceScope.CardInfo(status: "已识别", count: 1, lookup: .season(show: 289116, number: 1))
+        let show = PreviewWorkspaceScope.CardHeading(title: "天才，女友", year: "2025", poster: "/saved-show.jpg",
+            kind: "tv", info: info, metadata: metadata)
+        XCTAssertEqual(show.title, "天才，女友")
+        XCTAssertEqual(show.note, "2025")
+        XCTAssertEqual(show.poster, "/show.jpg")
+
+        let withoutShow = Data(#"{"number_of_seasons":1,"seasons":[{"season_number":1,"poster_path":"/s1.jpg"}]}"#.utf8)
+        let missingShow = try XCTUnwrap(PreviewWorkspaceScope.CardMetadata.season(1, from: withoutShow))
+        let saved = PreviewWorkspaceScope.CardHeading(title: "天才，女友", year: "2025", poster: "/saved-show.jpg",
+            kind: "tv", info: info, metadata: missingShow)
+        let seasonFallback = PreviewWorkspaceScope.CardHeading(title: "天才，女友", year: "2025", poster: "",
+            kind: "tv", info: info, metadata: missingShow)
+        XCTAssertEqual(saved.poster, "/saved-show.jpg")
+        XCTAssertEqual(seasonFallback.poster, "/s1.jpg")
+
         let movie = PreviewWorkspaceScope.CardHeading(title: "哈利波特与魔法石", year: "2001", poster: nil,
             kind: "movie", info: nil, metadata: nil)
         XCTAssertEqual(movie.title, "哈利波特与魔法石")

@@ -203,12 +203,7 @@ public struct AppRootView: View {
                         Button {
                             scanManager.showProgress(in: windowToken)
                         } label: {
-                            Image(systemName: "viewfinder")
-                                .font(.system(size: 22, weight: .medium))
-                                .overlay {
-                                    Image(systemName: scanManager.isScanning ? "folder.fill" : "folder")
-                                        .font(.system(size: 11, weight: .semibold))
-                                }
+                            ScanProgressIcon(size: 22, isScanning: scanManager.isScanning)
                         }
                         .foregroundStyle(MMTheme.accent)
                         .accessibilityLabel("扫描进度")

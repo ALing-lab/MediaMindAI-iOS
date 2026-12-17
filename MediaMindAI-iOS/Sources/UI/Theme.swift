@@ -30,6 +30,20 @@ public enum MMTheme {
     }
 }
 
+struct ScanProgressIcon: View {
+    let size: CGFloat
+    var isScanning = false
+
+    var body: some View {
+        Image(systemName: "viewfinder")
+            .font(.system(size: size, weight: .medium))
+            .overlay {
+                Image(systemName: isScanning ? "folder.fill" : "folder")
+                    .font(.system(size: size / 2, weight: .semibold))
+            }
+    }
+}
+
 @MainActor
 enum AppHaptics {
     private static let selection = UISelectionFeedbackGenerator()

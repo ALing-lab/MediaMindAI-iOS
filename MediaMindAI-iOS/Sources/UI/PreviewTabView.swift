@@ -422,7 +422,7 @@ private struct PreviewWorkCard: View {
         let heading = PreviewWorkspaceScope.CardHeading(title: title, year: year, poster: poster, kind: kind,
             info: info, metadata: loaded?.key == lookup ? loaded?.value : nil)
         let versions = info?.multipleVersions == true
-        let files = info?.scannedFiles?.summary
+        let files = info?.scannedFiles
         let accessible = dynamicTypeSize.isAccessibilitySize
         Group {
             if grid {
@@ -466,10 +466,13 @@ private struct PreviewWorkCard: View {
                                 .frame(height: accessible ? nil : 17 * listScale)
                             }
                             if let files {
-                                Text(files)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                    .frame(height: 17 * listScale)
+                                HStack(spacing: 4) {
+                                    ScanProgressIcon(size: 13 * listScale)
+                                    Text(files.fileSummary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
+                                .frame(height: 17 * listScale)
                             }
                             statusLabel
                                 .lineLimit(accessible ? nil : 1)
@@ -489,7 +492,7 @@ private struct PreviewWorkCard: View {
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel([heading.title, heading.note,
-            versions ? "多版本" : "", path, files ?? "", status].filter { !$0.isEmpty }.joined(separator: "，"))
+            versions ? "多版本" : "", path, files?.summary ?? "", status].filter { !$0.isEmpty }.joined(separator: "，"))
         .task(id: lookup) {
             guard let lookup, loaded?.key != lookup, let value = await lookup.load(), !Task.isCancelled else { return }
             loaded = (lookup, value)

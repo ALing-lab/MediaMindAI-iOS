@@ -174,9 +174,11 @@ enum PreviewWorkspaceScope {
             bytes.map { $0.formatted(.byteCount(style: .decimal).locale(Locale(identifier: "en_US_POSIX"))) }
         }
 
-        var summary: String {
-            "已扫描 \(count) 个文件" + (sizeLabel.map { " · " + $0.replacingOccurrences(of: " ", with: "\u{00a0}") } ?? "")
+        var fileSummary: String {
+            "\(count) 个文件" + (sizeLabel.map { " · " + $0.replacingOccurrences(of: " ", with: "\u{00a0}") } ?? "")
         }
+
+        var summary: String { "已扫描 " + fileSummary }
 
         mutating func record(_ size: Int64?) {
             if size != nil { count += 1 }
@@ -242,6 +244,7 @@ enum PreviewWorkspaceScope {
         let name: String
         let year: String
         let poster: String?
+        var fallbackPoster: String? = nil
 
         static func season(_ number: Int, from data: Data) -> Self? {
             guard let show = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -252,8 +255,11 @@ enum PreviewWorkspaceScope {
             let label = (row["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let name = label.isEmpty || label == "Season \(number)" ? "第\(number)季" : label
             let year = String((row["air_date"] as? String ?? "").prefix(4))
+            let showPoster = (show["poster_path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let seasonPoster = (row["poster_path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             return Self(name: multiple ? name : "", year: year.count == 4 && Int(year) != nil ? year : "",
-                        poster: row["poster_path"] as? String)
+                        poster: multiple ? seasonPoster : showPoster,
+                        fallbackPoster: multiple ? showPoster : seasonPoster)
         }
     }
 
@@ -300,7 +306,9 @@ enum PreviewWorkspaceScope {
             self.title = name
             self.detail = detail
             self.amount = amount
-            self.poster = metadata?.poster.flatMap { $0.isEmpty ? nil : $0 } ?? poster
+            self.poster = metadata?.poster.flatMap { $0.isEmpty ? nil : $0 }
+                ?? poster.flatMap { $0.isEmpty ? nil : $0 }
+                ?? metadata?.fallbackPoster
         }
 
         private static func collectionTitle(_ title: String) -> String {
@@ -409,7 +417,7 @@ enum PreviewWorkspaceScope {
             switch group.kind {
             case "tv":
                 let seasons = PreviewVersions.seasonBuckets(items, folder: group.folderName, grouped: grouped)
-                // 整理策略可能把多季合在一个目标季，封面仍以实际识别的季为准。
+                // 整理策略可能把多季合在一个目标季，统计仍以实际识别的季为准。
                 var numbers = Set<Int>()
                 for bucket in seasons where bucket.uniqueEpisodes > 0 {
                     for file in bucket.items where file.op != "unmatched" {
