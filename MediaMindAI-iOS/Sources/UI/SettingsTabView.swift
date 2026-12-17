@@ -88,7 +88,6 @@ struct SettingsTabView: View {
     @State private var settings = AppSettings.shared
     @State private var retention = RetentionZoneStore.shared
     @State private var engineRetainedCount = 0
-    @State private var revision = 0
 
     init(open: @escaping (SettingsRoute) -> Void) {
         self.open = open
@@ -174,7 +173,6 @@ struct SettingsTabView: View {
                 settingsRow(.library, "影视库总览")
                 settingsRow(.logs, "诊断日志（已脱敏）")
                 settingsRow(.crashes, "崩溃日志")
-                PlanCleanupButton(includingCaches: true) { revision += 1 }
             }
 
             Section {
@@ -182,7 +180,7 @@ struct SettingsTabView: View {
             }
         }
         .scrollContentBackground(.hidden)
-        .measureStorage(revision: revision)
+        .measureStorage()
         .onAppear { engineRetainedCount = RetentionZoneEngine.shared.retainedRecords().count }
     }
 }

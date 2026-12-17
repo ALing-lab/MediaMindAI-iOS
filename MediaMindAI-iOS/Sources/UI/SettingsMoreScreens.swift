@@ -286,60 +286,6 @@ public struct DiagnosticLogView: View {
     }
 }
 
-/// 两个设置入口共用清理范围，保留任务历史、重试依赖与目录记忆。
-struct PlanCleanupButton: View {
-    let includingCaches: Bool
-    var didFinish: () -> Void = {}
-    @State private var busy = false
-    @State private var result: String?
-
-    var body: some View {
-        let extra = includingCaches ? "同时清除 TMDB、图片和 AI 缓存。" : ""
-        ConfirmedButton(includingCaches ? "清除本地计划与缓存" : "清除本地扫描计划与排队",
-                        message: "移除所有账号的待执行计划和排队项。\(extra)保留任务历史、暂停任务、恢复资料和目录记忆。不会修改云端文件。") {
-            guard !busy else { return }
-            let scan = BackgroundScanManager.shared
-            guard !scan.isScanning, scan.policyOptions.isEmpty, !ScanPlanUpdater.hasExclusiveActivity,
-                  !ExecutionEngine.shared.isRunning, !ExecutionEngine.shared.isRollingBack else {
-                result = "请等待扫描、执行或撤销结束后重试。"
-                return
-            }
-            do {
-                try PlanAndTaskStore.shared.clearPendingWork(queue: .shared)
-                PlanStore.shared.reset()
-            } catch {
-                result = "清理未完成，请检查本地存档和存储空间。\(error.localizedDescription)"
-                return
-            }
-            busy = true
-            Task {
-                var message = "待执行计划与排队项已清除。任务历史和暂停任务已保留。"
-                if includingCaches {
-                    let media = await Self.clearMediaCache()
-                    let ai = await AiRecognizerClient.shared.clearCache()
-                    message += media && ai ? "指定缓存已清除。" : "部分缓存未能清除。"
-                }
-                didFinish()
-                busy = false
-                result = message
-            }
-        }
-        .disabled(busy)
-        if busy {
-            ProgressView("正在清理本机数据…")
-        } else if let result {
-            Text(result).font(.footnote).foregroundStyle(.secondary)
-        }
-    }
-
-    static func clearMediaCache() async -> Bool {
-        let metadata = await TmdbClient.shared.clearCache()
-        await ArtworkFetcher.shared.clearMemoryCache()
-        let images = await TmdbImageLoader.shared.clearCache(includingArtwork: true)
-        return metadata && images
-    }
-}
-
 /// 设置主页在二级页下方保持挂载，两个页面只共享统计结果，不缓存密钥。
 @MainActor @Observable
 final class SettingsSummary {
@@ -349,7 +295,7 @@ final class SettingsSummary {
 }
 
 extension View {
-    func measureStorage(revision: Int) -> some View {
+    func measureStorage(revision: Int = 0) -> some View {
         task(id: revision, priority: .utility) { @MainActor in
             let measured = await AppDirs.measuredUsage()
             if !Task.isCancelled { SettingsSummary.shared.usage = measured }
@@ -360,8 +306,16 @@ extension View {
 public struct StorageCacheView: View {
     @State private var revision = 0
     @State private var statusHint: String?
+    @State private var isCleaning = false
 
     public init() {}
+
+    private var canClearPlans: Bool {
+        let scan = BackgroundScanManager.shared
+        let execution = ExecutionEngine.shared
+        return !scan.isScanning && scan.policyOptions.isEmpty
+            && !execution.isRunning && !execution.isRollingBack
+    }
 
     public var body: some View {
         List {
@@ -384,32 +338,67 @@ public struct StorageCacheView: View {
                 }
             }
 
-            Section("分项清理") {
-                ConfirmedButton("清除 TMDB 与图片缓存", message: "仅删除本机元数据和图片缓存。下次查看时可能需要重新下载。") {
-                    Task {
-                        let ok = await PlanCleanupButton.clearMediaCache()
-                        revision += 1
-                        statusHint = ok ? "已清理 TMDB 与图片缓存" : "部分缓存未能清除。"
+            Section {
+                ConfirmedButton("清除缓存", message: "删除本机的 TMDB 元数据、海报与图片、AI 识别缓存。下次使用时会按需重新获取。") {
+                    clean {
+                        let metadata = await TmdbClient.shared.clearCache()
+                        await ArtworkFetcher.shared.clearMemoryCache()
+                        let images = await TmdbImageLoader.shared.clearCache(includingArtwork: true)
+                        let ai = await AiRecognizerClient.shared.clearCache()
+                        return metadata && images && ai ? "已清除缓存。" : "部分缓存未能清除。"
                     }
                 }
-                PlanCleanupButton(includingCaches: false) {
-                    revision += 1
-                    statusHint = nil
+                ConfirmedButton("清除待执行计划与排队",
+                                message: "清除所有账号在「预览」和「识别结果」中尚未执行的计划，并移除排队项。已暂停的整理任务可以继续，任务历史、目录记忆和云盘文件会保留。") {
+                    clearPlans()
                 }
-                ConfirmedButton("清空全部诊断日志", message: "删除本机诊断日志与崩溃报告，无法撤销。") {
-                    Task {
+                .disabled(!canClearPlans)
+                ConfirmedButton("清除诊断日志", message: "删除本机诊断日志与崩溃报告，无法撤销。") {
+                    clean {
                         let logs = await NetLog.shared.clear()
                         let crash = CrashReporter.clear()
-                        revision += 1
-                        statusHint = logs && crash ? "已清空诊断日志与崩溃报告" : "部分日志或报告未能清除。"
+                        return logs && crash ? "已清除诊断日志与崩溃报告。" : "部分日志或报告未能清除。"
                     }
                 }
+            } header: {
+                Text("分项清理")
+            } footer: {
+                if !canClearPlans {
+                    Text("等扫描（含暂停的扫描）、整理执行或撤销结束后，可以清除待执行计划与排队。")
+                }
             }
+            .disabled(isCleaning)
         }
         .measureStorage(revision: revision)
         .softTopScrollEdge()
         .navigationTitle("存储与缓存")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func clearPlans() {
+        guard !isCleaning, canClearPlans, !ScanPlanUpdater.hasExclusiveActivity else {
+            statusHint = "请等待扫描、整理执行、撤销或保留区操作结束后重试。"
+            return
+        }
+        do {
+            try PlanAndTaskStore.shared.clearPendingWork(queue: .shared)
+            PlanStore.shared.reset()
+            revision += 1
+            statusHint = "待执行计划与排队项已清除。任务历史和暂停的整理任务已保留。"
+        } catch {
+            statusHint = "清理未完成，请检查本地存档和存储空间。\(error.localizedDescription)"
+        }
+    }
+
+    private func clean(_ action: @escaping @MainActor () async -> String) {
+        guard !isCleaning else { return }
+        isCleaning = true
+        statusHint = "正在清理本机数据…"
+        Task { @MainActor in
+            statusHint = await action()
+            isCleaning = false
+            revision += 1
+        }
     }
 }
 
@@ -737,7 +726,7 @@ private struct AboutPrivacyView: View {
                 Text("隐私政策").font(.title2.bold())
                 Text("账号配置、扫描计划、任务记录与缓存保存在设备中。使用云盘、TMDB 或 AI 识别时，应用会向你配置的相应服务发送完成该功能所需的请求；文件名、搜索词及相关元数据可能包含在请求中。")
                 Text("云盘服务、TMDB、AI 服务及 GitHub 分别按各自的隐私政策处理请求。请勿在文件名或识别输入中包含不必要的个人敏感信息。")
-                Text("你可以在设置中清除本地计划与缓存，并管理或移除账号配置。清除缓存不会撤销已在云盘执行的操作。")
+                Text("你可以在「设置 → 存储与缓存」分项清理本机缓存、待执行计划与排队或诊断日志。账号配置可在云盘页管理。已执行的云盘操作保留。")
                 Text("如有隐私相关问题，请联系 65646589@qq.com。")
             }.font(.body).padding(24)
         }
