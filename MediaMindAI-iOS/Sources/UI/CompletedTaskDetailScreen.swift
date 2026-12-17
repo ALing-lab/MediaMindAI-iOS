@@ -826,6 +826,19 @@ private enum TaskLogTab: String, CaseIterable {
     case scrape = "刮削日志"
 }
 
+/// 半屏和展开时使用同一组不透明灰色，避免系统次级文字在日志抽屉中再次变暗。
+enum TaskTextColors {
+    static let filename = adaptiveGray(0.78)
+    static let supporting = adaptiveGray(0.64)
+
+    private static func adaptiveGray(_ strength: CGFloat) -> Color {
+        Color(uiColor: UIColor { traits in
+            let level = strength + (traits.accessibilityContrast == .high ? 0.08 : 0)
+            return UIColor(white: traits.userInterfaceStyle == .dark ? level : 1 - level, alpha: 1)
+        })
+    }
+}
+
 /// 整理日志与操作明细共用名称层级。状态、时间、重试等控件由所在页面提供。
 struct TaskNameDetails: View {
     let names: TaskLogNames
@@ -836,17 +849,17 @@ struct TaskNameDetails: View {
         VStack(alignment: .leading, spacing: 3) {
             if !names.primary.isEmpty || operation != nil {
                 let prefix = Text(verbatim: operation.map { "[\($0)] " } ?? "").foregroundStyle(Color.primary)
-                let name = Text(verbatim: names.primary).foregroundStyle(Color.primary.opacity(0.78))
+                let name = Text(verbatim: names.primary).foregroundStyle(TaskTextColors.filename)
                 Text("\(prefix)\(name)")
                     .font(.caption.monospaced())
             }
             if let original = names.original {
                 Text(verbatim: "原：\(original)")
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(TaskTextColors.supporting)
             }
             if let note, !note.isEmpty {
-                Text(verbatim: note).font(.caption).foregroundStyle(.secondary)
+                Text(verbatim: note).font(.caption).foregroundStyle(TaskTextColors.supporting)
             }
         }
         .multilineTextAlignment(.leading)
@@ -969,13 +982,13 @@ private struct TaskExecutionLogSheet: View {
                             Text(tab.rawValue)
                                 .modifier(DiscreteSegmentTitle(selected: isOn))
                                 .font(isOn ? .headline.bold() : .subheadline)
-                                .foregroundStyle(isOn ? .primary : .secondary)
+                                .foregroundStyle(isOn ? Color.primary : TaskTextColors.supporting)
                         }
                     }
                     Spacer()
                     Text("任务 ID：\(run.id)")
                         .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(TaskTextColors.supporting)
                         .lineLimit(1)
                 }
                 .padding(.horizontal, 18)
@@ -983,7 +996,7 @@ private struct TaskExecutionLogSheet: View {
                 .padding(.bottom, 12)
 
                 Text("作品：\(scopeTitle)")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(TaskTextColors.supporting)
                     .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 18).padding(.bottom, 8)
 
@@ -1009,7 +1022,7 @@ private struct TaskExecutionLogSheet: View {
                                         if let timestamp = entry.timestamp {
                                             Text(Self.logTimeFormatter.string(from: timestamp))
                                                 .font(.caption2.monospacedDigit())
-                                                .foregroundStyle(.secondary)
+                                                .foregroundStyle(TaskTextColors.supporting)
                                         }
                                     }
 
@@ -1069,7 +1082,7 @@ private struct TaskExecutionLogSheet: View {
     private func statusPresentation(_ status: TaskLogStatus) -> (String, Color) {
         switch status.tone {
         case .success: return (status.label, MMTheme.accent)
-        case .neutral: return (status.label, .secondary)
+        case .neutral: return (status.label, TaskTextColors.supporting)
         case .warning: return (status.label, .orange)
         case .failure: return (status.label, MMTheme.redErr)
         }

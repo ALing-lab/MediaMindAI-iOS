@@ -7,6 +7,32 @@ import SwiftUI
 
 final class TabPageTransitionTests: XCTestCase {
     @MainActor
+    func testTaskLogGraysAreOpaqueAndIndependentOfPresentationLevel() {
+        for style in [UIUserInterfaceStyle.dark, .light] {
+            for contrast in [UIAccessibilityContrast.normal, .high] {
+                func shade(_ color: Color, _ level: UIUserInterfaceLevel) -> CGFloat {
+                    let traits = UITraitCollection {
+                        $0.userInterfaceStyle = style
+                        $0.accessibilityContrast = contrast
+                        $0.userInterfaceLevel = level
+                    }
+                    var red: CGFloat = 0
+                    var alpha: CGFloat = 0
+                    let resolved = UIColor(color).resolvedColor(with: traits)
+                    XCTAssertTrue(resolved.getRed(&red, green: nil, blue: nil, alpha: &alpha))
+                    XCTAssertEqual(alpha, 1, accuracy: 0.001)
+                    return red
+                }
+                let name = shade(TaskTextColors.filename, .base)
+                let original = shade(TaskTextColors.supporting, .base)
+                XCTAssertEqual(name, shade(TaskTextColors.filename, .elevated), accuracy: 0.001)
+                XCTAssertEqual(original, shade(TaskTextColors.supporting, .elevated), accuracy: 0.001)
+                XCTAssertTrue(style == .dark ? name > original : name < original)
+            }
+        }
+    }
+
+    @MainActor
     func testTaskNameRowsWrapIndependentlyAtNarrowWidths() {
         func height(_ names: TaskLogNames) -> CGFloat {
             let host = UIHostingController(rootView: TaskNameDetails(names: names).dynamicTypeSize(.xxxLarge))
