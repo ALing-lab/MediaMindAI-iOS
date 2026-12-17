@@ -70,18 +70,23 @@ public enum LibraryDestination {
         } else {
             // Older plans can prove placement from scanned directory IDs or actual WebDAV paths.
             guard group.archiveScanStatus == nil, !defaults.adaptiveTargetDirPath.isEmpty else { return nil }
-            let category = AdaptiveDirectoryPlanner.categoryDir(for: group)
+            let sourceName = PreviewSectionGrouping.source(plan: plan, group: group)?.name ?? ""
+            let preferred = AdaptiveDirectoryPlanner.categoryDir(for: group, sourceName: sourceName)
+            let categories = group.kind == "tv" && preferred != "剧集" ? [preferred, "剧集"] : [preferred]
             let rootId = defaults.adaptiveTargetDirId
+            let category: String?
             if ProviderKind(rawValue: plan.provider)?.idsArePaths == true {
-                guard DrivePaths.parentOf(folderId) == DrivePaths.join(parent: rootId, name: category) else { return nil }
+                category = categories.first { DrivePaths.parentOf(folderId) == DrivePaths.join(parent: rootId, name: $0) }
             } else {
-                let matches = plan.scanListings?[rootId]?.filter {
-                    $0.fileName.caseInsensitiveCompare(category) == .orderedSame
-                } ?? []
                 let parentId = plan.scanParents?[folderId]
                     ?? actions.first { $0.fileId == folderId && ($0.parentId?.isEmpty == false) }?.parentId
-                guard matches.count == 1, matches[0].isDir, matches[0].fileId == parentId else { return nil }
+                let entries = plan.scanListings?[rootId] ?? []
+                category = categories.first { name in
+                    let matches = entries.filter { $0.fileName.caseInsensitiveCompare(name) == .orderedSame }
+                    return matches.count == 1 && matches[0].isDir && matches[0].fileId == parentId
+                }
             }
+            guard let category else { return nil }
             parentPath = DrivePaths.join(parent: defaults.adaptiveTargetDirPath, name: category)
         }
         let rename = selectedFolderRename(for: group, actions: actions)

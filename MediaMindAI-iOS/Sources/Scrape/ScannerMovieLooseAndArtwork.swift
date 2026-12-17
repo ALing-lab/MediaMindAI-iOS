@@ -122,7 +122,7 @@ public enum ScannerMovieLooseAndArtwork {
             title: info.title, year: info.year, posterPath: info.posterPath,
             folderId: nil, folderName: folderName, folderNewName: nil,
             rating: info.rating, confidence: "中", note: "剧场版（来自《\(show.title)》）",
-            warn: nil, actionIds: actions[start..<actions.count].map { $0.id }
+            warn: nil, actionIds: actions[start..<actions.count].map { $0.id }, genreIds: info.genreIds ?? []
         ))
     }
 
@@ -510,6 +510,7 @@ public enum ScannerMovieLooseAndArtwork {
             rating: matchedInfo?.rating, confidence: conf,
             note: perMovie ? "\(distinctIds.count) 部电影，各自单独建文件夹" : nil,
             warn: warn, actionIds: ids,
+            genreIds: matchedInfo?.genreIds ?? [],
             originalTitle: matchedInfo?.originalTitle
         ))
         return allVideos.count
@@ -843,7 +844,8 @@ public enum ScannerMovieLooseAndArtwork {
                     actions.append(pending)
                     groups.append(PlanGroup(id: gid, kind: info.kind, tmdbId: info.id, title: info.title, year: info.year,
                         posterPath: info.posterPath, folderId: nil, folderName: dir.fileName, folderNewName: nil,
-                        rating: info.rating, confidence: "中", note: "综艺季集待确认", warn: nil, actionIds: [pending.id]))
+                        rating: info.rating, confidence: "中", note: "综艺季集待确认", warn: nil,
+                        actionIds: [pending.id], genreIds: info.genreIds ?? []))
                     continue
                 }
                 guard let ep = decision?.episode.map({ (decision?.season, $0) }) ?? epPair else {
@@ -858,7 +860,7 @@ public enum ScannerMovieLooseAndArtwork {
                         id: gid, kind: "tv", tmdbId: info.id, title: info.title, year: info.year, posterPath: info.posterPath,
                         folderId: parent, folderName: dir.fileName, folderNewName: nil,
                         rating: info.rating, confidence: "中", note: "无集数，未操作", warn: nil,
-                        actionIds: actions[start..<actions.count].map { $0.id }
+                        actionIds: actions[start..<actions.count].map { $0.id }, genreIds: info.genreIds ?? []
                     ))
                     continue
                 }
@@ -965,7 +967,7 @@ public enum ScannerMovieLooseAndArtwork {
                 title: info.title, year: info.year, posterPath: info.posterPath,
                 folderId: nil, folderName: name, folderNewName: nil,
                 rating: info.rating, confidence: "中", note: "散落的电影：单独建文件夹并移入",
-                warn: nil, actionIds: actions[start..<actions.count].map { $0.id }
+                warn: nil, actionIds: actions[start..<actions.count].map { $0.id }, genreIds: info.genreIds ?? []
             ))
         }
         return seen

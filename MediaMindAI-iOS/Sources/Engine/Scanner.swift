@@ -361,7 +361,8 @@ public enum Scanner {
                                 backdropPath: nil,
                                 originalTitle: nil,
                                 overview: "",
-                                rating: nil
+                                rating: nil,
+                                genreIds: hg.genreIds
                             )
                             flags.append("「\(d0.fileName)」已复用历史匹配身份（TMDB \(hg.tmdbId)），仅核验缺失操作")
                         } else if organizedKeys.contains("\(drive.accountId)|\(d0.fileId)") {

@@ -5,16 +5,11 @@ import UIKit
 
 /// 影视库总览：只读展示已整理/刮削成功的作品记录卡片（不可点击跳转）。
 public struct FilmLibraryView: View {
-    private enum LibraryKindFilter: String, CaseIterable {
-        case all = "全部"
-        case movie = "电影"
-        case tv = "剧集"
-        case collection = "合集"
-    }
-
     private struct CompletedWorkRecord: Identifiable {
         let id: PreviewWorkspaceScope.Work.ID
         let group: PlanGroup
+        let category: PreviewFilterKind?
+        let isAnimatedMovie: Bool
         let provider: String
         let posterUrl: URL?
         let fileCount: Int
@@ -26,7 +21,7 @@ public struct FilmLibraryView: View {
 
     @State private var store = PlanAndTaskStore.shared
     @State private var search = ""
-    @State private var kindFilter: LibraryKindFilter = .all
+    @State private var kindFilter: PreviewFilterKind = .all
     @State private var versionBadges: Set<PreviewWorkspaceScope.Work.ID> = []
 
     public init() {}
@@ -62,9 +57,12 @@ public struct FilmLibraryView: View {
                     }
                     return nil
                 }()
+                let sourceName = PreviewSectionGrouping.source(plan: plan, group: grp)?.name ?? ""
                 records.append(CompletedWorkRecord(
                     id: .init(plan: plan.id, group: grp.id),
                     group: grp,
+                    category: PreviewFilter.mediaKind(grp, sourceName: sourceName),
+                    isAnimatedMovie: grp.kind == "movie" && PreviewFilter.isAnimation(grp, sourceName: sourceName),
                     provider: plan.provider,
                     posterUrl: posterUrl,
                     fileCount: Set(fileActions.map { $0.fileId ?? $0.id }).count,
@@ -81,17 +79,8 @@ public struct FilmLibraryView: View {
     private func filter(_ completedRecords: [CompletedWorkRecord]) -> [CompletedWorkRecord] {
         let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return completedRecords.filter { rec in
-            switch kindFilter {
-            case .all: break
-            case .movie: if rec.group.kind != "movie" { return false }
-            case .tv: if rec.group.kind != "tv" { return false }
-            case .collection: if rec.group.kind != "collection" { return false }
-            }
-            guard !q.isEmpty else { return true }
-            return rec.group.title.lowercased().contains(q)
-                || rec.group.folderName.lowercased().contains(q)
-                || rec.group.year.contains(q)
-                || (rec.group.tmdbId.map { String($0).contains(q) } ?? false)
+            (kindFilter == .all || rec.category == kindFilter || (kindFilter == .animation && rec.isAnimatedMovie))
+                && PreviewFilter.matches(rec.group, query: q)
         }
     }
 
@@ -102,7 +91,7 @@ public struct FilmLibraryView: View {
         let versionSources = store.plans.map { PreviewWorkspaceScope.CardSource(plan: $0, grouped: grouped) }
         VStack(spacing: 0) {
             if !completedRecords.isEmpty {
-                SettingSegments("分类筛选", selection: $kindFilter, values: LibraryKindFilter.allCases) { $0.rawValue }
+                SettingSegments("分类筛选", selection: $kindFilter, values: PreviewFilterKind.visibleCases) { $0.rawValue }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
             }
@@ -111,7 +100,7 @@ public struct FilmLibraryView: View {
                 ContentUnavailableView(
                     "暂无已整理作品",
                     systemImage: "film.stack",
-                    description: Text("完成整理与刮削任务后，成功的电影、剧集与合集作品记录会展示在这里。")
+                    description: Text("成功整理或刮削的作品记录会展示在这里。")
                 )
             } else if filteredRecords.isEmpty {
                 ContentUnavailableView(
@@ -150,12 +139,7 @@ public struct FilmLibraryView: View {
     private func workRecordCard(_ rec: CompletedWorkRecord) -> some View {
         let g = rec.group
         let posterURL = rec.posterUrl
-        let badgeText: String = switch g.kind {
-        case "tv": "剧集"
-        case "movie": "电影"
-        case "collection": "合集"
-        default: "影视"
-        }
+        let badgeText = rec.category?.rawValue ?? "影视"
 
         return HStack(alignment: .top, spacing: 12) {
             ZStack(alignment: .topLeading) {

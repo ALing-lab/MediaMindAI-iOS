@@ -253,7 +253,7 @@ public enum ScannerTvAndBdmv {
             folderId: folder.fileId, folderName: folder.fileName,
             folderNewName: (target != folder.fileName && !ids.isEmpty) ? target : nil,
             rating: info.rating, confidence: forced != nil ? "手动" : "高",
-            note: "BDMV 原盘（仅改外层目录，内部结构保持原样）", warn: nil, actionIds: ids
+            note: "BDMV 原盘（仅改外层目录，内部结构保持原样）", warn: nil, actionIds: ids, genreIds: info.genreIds ?? []
         ))
         return 1
     }

@@ -105,18 +105,25 @@ enum PreviewWorkspaceScope {
         let manual: [Work]
         let selected: Set<Work.ID>
         private let categories: [Work.ID: String]
+        private let animatedMovies: Set<Work.ID>
 
         init(_ drafts: [ScrapePlan]) {
             sources = Dictionary(uniqueKeysWithValues: drafts.map { ($0.id, $0) })
             var selection = Set<Work.ID>()
             var labels: [Work.ID: String] = [:]
+            var animation = Set<Work.ID>()
             for draft in drafts {
                 let ids = Set(ExecutionEngine.executableActionIds(plan: draft))
                 for action in draft.actions where ids.contains(action.id) {
                     selection.insert(.init(plan: draft.id, group: action.groupId))
                 }
                 for group in draft.groups {
-                    labels[.init(plan: draft.id, group: group.id)] = PreviewSectionGrouping.category(plan: draft, group: group)
+                    let id = Work.ID(plan: draft.id, group: group.id)
+                    labels[id] = PreviewSectionGrouping.category(plan: draft, group: group)
+                    if group.kind == "movie",
+                       PreviewFilter.isAnimation(group, sourceName: PreviewSectionGrouping.source(plan: draft, group: group)?.name ?? "") {
+                        animation.insert(id)
+                    }
                 }
             }
             let all = works(in: drafts).sorted {
@@ -124,22 +131,28 @@ enum PreviewWorkspaceScope {
                 return PreviewSectionGrouping.ordered($0.group, $1.group)
             }
             categories = labels
+            animatedMovies = animation
             manual = all.filter { $0.group.needsManualMatchReview }
             ready = all.filter { !$0.group.needsManualMatchReview }
             selected = selection.intersection(ready.map(\.id))
         }
 
         var filters: [String] {
-            let labels = Set(ready.compactMap { categories[$0.id] })
+            var labels = Set(ready.compactMap { categories[$0.id] })
+            if ready.contains(where: { animatedMovies.contains($0.id) }) { labels.insert(PreviewFilterKind.animation.rawValue) }
             return PreviewSectionGrouping.order.filter(labels.contains)
         }
 
         func sections(manual isManual: Bool, category: String?, query: String) -> [ResultSection] {
             let query = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let animation = !isManual && category == PreviewFilterKind.animation.rawValue
             let matches = (isManual ? manual : ready).filter {
-                (isManual || category == nil || categories[$0.id] == category) && PreviewFilter.matches($0.group, query: query)
+                (isManual || category == nil || categories[$0.id] == category || (animation && animatedMovies.contains($0.id)))
+                    && PreviewFilter.matches($0.group, query: query)
             }
-            let buckets = Dictionary(grouping: matches) { categories[$0.id] ?? "待手动确认" }
+            let buckets = Dictionary(grouping: matches) {
+                animation ? PreviewFilterKind.animation.rawValue : (categories[$0.id] ?? "待手动确认")
+            }
             return PreviewSectionGrouping.order.compactMap { title in
                 buckets[title].map { ResultSection(title: title, works: $0) }
             }
@@ -706,20 +719,23 @@ public enum PreviewSectionGrouping {
     }
 
     public static func category(plan: ScrapePlan, group: PlanGroup) -> String {
-        if group.kind == "collection" { return "合集" }
         let sourceName = source(plan: plan, group: group)?.name ?? ""
-        if PreviewFilter.isVariety(group, sourceName: sourceName) { return "综艺" }
-        if !["movie", "tv", "collection"].contains(group.kind) || group.confirmRequired {
+        let kind = PreviewFilter.mediaKind(group, sourceName: sourceName)
+        if let kind, kind == .collection || kind == .variety { return kind.rawValue }
+        guard let kind, !group.confirmRequired else {
             return "待手动确认"
+        }
+        if kind == .animation || (kind == .movie && PreviewFilter.isAnimation(group, sourceName: sourceName)) {
+            return kind.rawValue
         }
         let combined = "\(group.title) \(sourceName)"
         if combined.contains("纪录片") || combined.localizedCaseInsensitiveContains("documentary") { return "纪录片" }
         if combined.contains("演唱会") || combined.localizedCaseInsensitiveContains("concert") { return "演唱会" }
         if combined.contains("综艺") || combined.localizedCaseInsensitiveContains("variety") { return "综艺" }
-        return group.kind == "tv" ? "剧集" : "电影"
+        return kind.rawValue
     }
 
-    static let order = ["电影", "剧集", "综艺", "合集", "纪录片", "演唱会", "待手动确认"]
+    static let order = ["电影", "剧集", "综艺", "动漫", "合集", "纪录片", "演唱会", "待手动确认"]
     private static let zhLocale = Locale(identifier: "zh_Hans_CN")
 
     static func ordered(_ a: PlanGroup, _ b: PlanGroup) -> Bool {
@@ -758,15 +774,37 @@ public enum PreviewFilterKind: String, CaseIterable, Identifiable, Sendable {
     case movie = "电影"
     case tv = "剧集"
     case variety = "综艺"
+    case animation = "动漫"
     case collection = "合集"
     case warning = "需确认"
     case customPolicy = "自定义策略"
 
     public var id: String { rawValue }
-    public static let visibleCases: [PreviewFilterKind] = [.all, .movie, .tv, .variety, .collection]
+    public static let visibleCases: [PreviewFilterKind] = [.all, .movie, .tv, .variety, .animation, .collection]
 }
 
 public enum PreviewFilter {
+    private static let animationFolders: Set<String> = ["动漫", "动画", "番剧", "动画剧集", "动画电影", "anime", "animation"]
+
+    static func isAnimation(_ group: PlanGroup, sourceName: String = "") -> Bool {
+        guard group.kind == "tv" || group.kind == "movie" else { return false }
+        guard group.genreIds.isEmpty else { return group.genreIds.contains(16) }
+        let folders = [group.folderName, sourceName] + (group.folderPath?.split(separator: "/").map(String.init) ?? [])
+        return folders.contains { animationFolders.contains($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+    }
+
+    static func mediaKind(_ group: PlanGroup, sourceName: String = "") -> PreviewFilterKind? {
+        switch group.kind {
+        case "movie": return .movie
+        case "collection": return .collection
+        case "tv":
+            if isAnimation(group, sourceName: sourceName) { return .animation }
+            if isVariety(group, sourceName: sourceName) { return .variety }
+            return .tv
+        default: return nil
+        }
+    }
+
     public static func isVariety(_ group: PlanGroup, sourceName: String = "") -> Bool {
         guard group.kind == "tv" else { return false }
         let name = "\(group.title) \(group.folderName) \(sourceName)"
@@ -783,14 +821,12 @@ public enum PreviewFilter {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return groups.filter { g in
             let sourceName = plan.flatMap { PreviewSectionGrouping.source(plan: $0, group: g)?.name } ?? ""
-            let variety = isVariety(g, sourceName: sourceName)
             let kindOk: Bool
             switch kind {
             case .all: kindOk = true
-            case .movie: kindOk = g.kind == "movie"
-            case .tv: kindOk = g.kind == "tv" && !variety
-            case .variety: kindOk = variety
-            case .collection: kindOk = g.kind == "collection"
+            case .movie, .tv, .variety, .collection:
+                kindOk = mediaKind(g, sourceName: sourceName) == kind
+            case .animation: kindOk = isAnimation(g, sourceName: sourceName)
             case .warning: kindOk = (g.warn != nil && !(g.warn ?? "").isEmpty) || g.kind == "unmatched"
             case .customPolicy: kindOk = FilmOverride(g.policyOverride).policy != nil
             }
@@ -806,16 +842,11 @@ public enum PreviewFilter {
 
 public enum PreviewGrouping {
     public static func category(for group: PlanGroup) -> String {
-        switch group.kind {
-        case "movie": return "电影"
-        case "tv": return "剧集"
-        case "collection": return "合集"
-        default: return "待确认"
-        }
+        PreviewFilter.mediaKind(group)?.rawValue ?? "待确认"
     }
 
     public static func groupedByCategory(_ groups: [PlanGroup]) -> [(category: String, items: [PlanGroup])] {
-        let order = ["电影", "剧集", "合集", "待确认"]
+        let order = PreviewFilterKind.visibleCases.dropFirst().map(\.rawValue) + ["待确认"]
         let dict = Dictionary(grouping: groups, by: category(for:))
         return order.compactMap { cat in
             guard let list = dict[cat], !list.isEmpty else { return nil }

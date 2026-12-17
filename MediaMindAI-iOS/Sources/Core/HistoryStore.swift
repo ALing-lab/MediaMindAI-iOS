@@ -30,6 +30,7 @@ public struct HistoryGroup: Codable, Hashable, Sendable {
     public let year: String
     public let files: [String]
     public let posterPath: String?
+    public let genreIds: [Int]?
 
     public init(
         folderId: String,
@@ -39,7 +40,8 @@ public struct HistoryGroup: Codable, Hashable, Sendable {
         title: String,
         year: String = "",
         files: [String] = [],
-        posterPath: String? = nil
+        posterPath: String? = nil,
+        genreIds: [Int]? = nil
     ) {
         self.folderId = folderId
         self.folderName = folderName
@@ -49,6 +51,7 @@ public struct HistoryGroup: Codable, Hashable, Sendable {
         self.year = year
         self.files = files
         self.posterPath = posterPath
+        self.genreIds = genreIds
     }
 }
 
@@ -202,6 +205,7 @@ public final class HistoryStore {
             var seen = Set<String>()
             var mergedFiles: [String] = []
             var poster: String? = g.posterPath
+            var genres = g.genreIds
             for rr in runs where rr.accountId == accountId {
                 for gg in rr.groups where gg.folderId == folderId && gg.folderName == folderName && gg.tmdbId == g.tmdbId {
                     for f in gg.files where seen.insert(f).inserted {
@@ -209,6 +213,9 @@ public final class HistoryStore {
                     }
                     if poster == nil, let p = gg.posterPath, !p.isEmpty {
                         poster = p
+                    }
+                    if genres?.isEmpty != false, let saved = gg.genreIds, !saved.isEmpty {
+                        genres = saved
                     }
                 }
             }
@@ -220,7 +227,8 @@ public final class HistoryStore {
                 title: g.title,
                 year: g.year,
                 files: mergedFiles,
-                posterPath: poster
+                posterPath: poster,
+                genreIds: genres
             )
         }
         return nil
@@ -276,7 +284,8 @@ public final class HistoryStore {
                 title: g.title,
                 year: g.year,
                 files: videos,
-                posterPath: g.posterPath
+                posterPath: g.posterPath,
+                genreIds: g.genreIds.isEmpty ? nil : g.genreIds
             ))
         }
 

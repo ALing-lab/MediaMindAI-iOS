@@ -1802,6 +1802,8 @@ struct PreviewTabView: View {
             let rawFolder = plan.groups[i].folderName
             let targetFolder = StandardNaming.folderName(title: match.title, year: match.year, tmdbId: match.id, prefs: eff.naming)
 
+            let previous = plan.groups[i]
+            plan.groups[i].genreIds = match.genreIds ?? (previous.kind == match.kind && previous.tmdbId == match.id ? previous.genreIds : [])
             plan.groups[i].kind = match.kind
             plan.groups[i].tmdbId = match.id
             plan.groups[i].title = match.title

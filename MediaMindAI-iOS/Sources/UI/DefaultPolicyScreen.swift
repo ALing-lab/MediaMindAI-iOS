@@ -229,7 +229,7 @@ public struct DefaultPolicyScreen: View {
             } header: {
                 Text("目标媒体库归档（按账号）")
             } footer: {
-                Text("每个账号使用自己的归档目录。可在云盘页勾选文件夹，再点顶部的「归档目录」设置。")
+                Text("每个账号使用自己的归档目录。新作品按电影、剧集、综艺或动漫归档，动画电影归入电影目录。可在云盘页勾选文件夹，再点顶部的「归档目录」设置。")
                 if currentPolicies.adaptiveDirectory && !currentPolicies.adaptiveTargetDirId.isEmpty
                     && accountStore.accounts.contains(where: { settings.archiveTargets[$0.id] == nil }) {
                     Text("旧版保存的全局归档目录需要按账号重新选择。")

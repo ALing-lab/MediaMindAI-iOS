@@ -725,7 +725,8 @@ public actor TmdbClient {
                     posterPath: first.posterPath, backdropPath: first.backdropPath,
                     originalTitle: first.originalTitle, overview: first.overview,
                     rating: first.rating, collectionId: first.collectionId,
-                    collectionName: first.collectionName, collectionPosterPath: first.collectionPosterPath
+                    collectionName: first.collectionName, collectionPosterPath: first.collectionPosterPath,
+                    genreIds: first.genreIds
                 )
             }
         }
@@ -803,7 +804,8 @@ public actor TmdbClient {
                     posterPath: first.posterPath, backdropPath: first.backdropPath,
                     originalTitle: first.originalTitle, overview: first.overview,
                     rating: first.rating, collectionId: first.collectionId,
-                    collectionName: first.collectionName, collectionPosterPath: first.collectionPosterPath
+                    collectionName: first.collectionName, collectionPosterPath: first.collectionPosterPath,
+                    genreIds: first.genreIds
                 )
             }
         }
@@ -859,7 +861,8 @@ public actor TmdbClient {
             rating: obj["vote_average"] as? Double,
             collectionId: col?["id"] as? Int,
             collectionName: col?["name"] as? String,
-            collectionPosterPath: col?["poster_path"] as? String
+            collectionPosterPath: col?["poster_path"] as? String,
+            genreIds: (obj["genres"] as? [[String: Any]])?.compactMap { $0["id"] as? Int }
         )
     }
 
@@ -1012,7 +1015,8 @@ public actor TmdbClient {
                 rating: item["vote_average"] as? Double,
                 collectionId: collectionId,
                 collectionName: colName,
-                collectionPosterPath: colPoster
+                collectionPosterPath: colPoster,
+                genreIds: item["genre_ids"] as? [Int]
             )
         }
     }

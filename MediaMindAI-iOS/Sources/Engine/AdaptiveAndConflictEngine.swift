@@ -159,7 +159,7 @@ public enum LooseSeriesGrouping {
     }
 }
 
-/// 开启归档后按电影、剧集分类。独立季只移动所选目录，已有作品需核实身份并排除同季冲突。
+/// 开启归档后按作品分类。独立季只移动所选目录，已有作品需核实身份并排除同季冲突。
 public enum AdaptiveDirectoryPlanner {
     public static let kindCategoryMkdir = "adaptive_category_mkdir"
     public static let kindAdaptiveMove = "adaptive_library_move"
@@ -174,8 +174,13 @@ public enum AdaptiveDirectoryPlanner {
             || (action.op == "mkdir" && action.kind == "folder" && action.note?.hasPrefix("自适应目录：") == true)
     }
 
-    public static func categoryDir(for group: PlanGroup) -> String {
-        group.kind == "movie" ? "电影" : "剧集"
+    public static func categoryDir(for group: PlanGroup, sourceName: String = "") -> String {
+        switch PreviewFilter.mediaKind(group, sourceName: sourceName) {
+        case .movie: return "电影"
+        case .variety: return "综艺"
+        case .animation: return "动漫"
+        default: return "剧集"
+        }
     }
 
     public static func apply(plan: ScrapePlan, policies: DefaultPolicies, drive: any CloudDrive,
@@ -226,7 +231,7 @@ public enum AdaptiveDirectoryPlanner {
         }
         let rootDirectoryIds = Set(rootEntries.filter(\.isDir).map(\.fileId))
         var catChildrenCache: [String: Set<String>] = [:]
-        var shows = TVArchiveMerger.ShowIndex([])
+        var showsByCategory: [String: TVArchiveMerger.ShowIndex] = [:]
         var catDirectoryIds: [String: Set<String>] = [:]
 
         var incrementalGroups = Set<String>()
@@ -285,7 +290,7 @@ public enum AdaptiveDirectoryPlanner {
             do {
                 let children = try await drive.list(folderId: category.fileId)
                 catChildrenCache[key] = Set(children.map { $0.fileName.lowercased() }).union(reservedNames(name))
-                if name == "剧集" { shows = TVArchiveMerger.ShowIndex(children) }
+                if name != "电影" { showsByCategory[key] = TVArchiveMerger.ShowIndex(children) }
                 catDirectoryIds[key] = Set(children.filter(\.isDir).map(\.fileId))
                 return true
             } catch {
@@ -374,10 +379,8 @@ public enum AdaptiveDirectoryPlanner {
                 stripped.groups[groupIndex].archiveScanStatus = .skipped("缺少独立作品目录")
                 continue
             }
-            let catName = categoryDir(for: g)
-            let catKey = catName.lowercased()
-            let catPath = categoryPath(catName)
-            let existingCat = existingCatDirs[catKey]
+            let sourceName = PreviewSectionGrouping.source(plan: plan, group: g)?.name ?? ""
+            var catName = categoryDir(for: g, sourceName: sourceName)
             var sourceParent = actions.first {
                 $0.fileId == folderId && $0.kind == "folder" && !($0.parentId ?? "").isEmpty
             }?.parentId ?? stripped.scanParents?[folderId]
@@ -390,6 +393,24 @@ public enum AdaptiveDirectoryPlanner {
             if sourceParent == nil {
                 sourceParent = (try? await drive.parentIdOf(fileId: folderId)) ?? previousSourceParent
             }
+            // 优先使用新分类。旧「剧集」目录里身份已核实的作品仍可原位续归档。
+            if g.kind == "tv", catName != "剧集", let showId = g.tmdbId,
+               let legacy = existingCatDirs["剧集"], await canArchive(in: "剧集") {
+                let legacyShows = showsByCategory["剧集"]?.candidates(id: showId, title: "", folder: nil) ?? []
+                let inLegacy = g.standaloneSeason == nil
+                    ? (sourceParent == legacy.fileId || catDirectoryIds["剧集"]?.contains(folderId) == true)
+                    : legacyShows.contains { $0.fileId == sourceParent && TVArchiveMerger.showID($0) == showId }
+                if inLegacy {
+                    catName = "剧集"
+                } else if legacyShows.count == 1, TVArchiveMerger.showID(legacyShows[0]) == showId,
+                          await canArchive(in: catName),
+                          (showsByCategory[catName]?.candidates(id: showId, title: "", folder: nil) ?? []).isEmpty {
+                    catName = "剧集"
+                }
+            }
+            let catKey = catName.lowercased()
+            let catPath = categoryPath(catName)
+            let existingCat = existingCatDirs[catKey]
             if sourceParent == nil, let existingCat, await canArchive(in: catName),
                catDirectoryIds[catKey]?.contains(folderId) == true {
                 sourceParent = existingCat.fileId
@@ -423,7 +444,8 @@ public enum AdaptiveDirectoryPlanner {
             if g.kind == "tv", let showId = g.tmdbId {
                 let effective = PolicyResolver.resolve(isTv: true, global: policies, task: plan.taskPolicy, film: g.policyOverride)
                 let title = StandardNaming.folderName(title: g.title, year: g.year, tmdbId: showId, prefs: effective.naming)
-                let candidates = shows.candidates(id: showId, title: title, folder: g.standaloneSeason == nil ? folderFinalName : nil)
+                let candidates = showsByCategory[catKey]?.candidates(id: showId, title: title,
+                    folder: g.standaloneSeason == nil ? folderFinalName : nil) ?? []
                 if let show = candidates.first {
                     guard candidates.count == 1, show.isDir, show.fileId != folderId,
                           (g.standaloneSeason != nil && parent == show.fileId) || TVArchiveMerger.showID(show) == showId else {

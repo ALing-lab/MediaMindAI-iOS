@@ -373,7 +373,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertEqual(AppDirs.directorySize(dir), 478)
     }
 
-    func testMovieVarietyAndCollectionFiltersAreExclusive() {
+    func testMediaFiltersKeepAnimatedMoviesAsFilmsAndExposeThemInAnimation() {
         let movie = makeSamplePlan().groups[0]
         var variety = movie
         variety.kind = "tv"
@@ -382,13 +382,29 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         tv.kind = "tv"
         var collection = movie
         collection.kind = "collection"
-        let groups = [movie, variety, tv, collection]
-        XCTAssertEqual(PreviewFilter.apply(groups: groups, kind: .movie, query: "").count, 1)
+        var animatedMovie = movie
+        animatedMovie.genreIds = [16]
+        var animatedShow = tv
+        animatedShow.genreIds = [16]
+        let groups = [movie, variety, tv, collection, animatedMovie, animatedShow]
+        XCTAssertEqual(PreviewFilter.apply(groups: groups, kind: .movie, query: ""), [movie, animatedMovie])
         XCTAssertEqual(PreviewFilter.apply(groups: groups, kind: .tv, query: "").count, 1)
         XCTAssertEqual(PreviewFilter.apply(groups: groups, kind: .variety, query: "").count, 1)
+        XCTAssertEqual(PreviewFilter.apply(groups: groups, kind: .animation, query: ""), [animatedMovie, animatedShow])
         XCTAssertEqual(PreviewFilter.apply(groups: groups, kind: .collection, query: "").count, 1)
         XCTAssertEqual(PreviewSectionGrouping.category(plan: makeSamplePlan(), group: collection), "合集")
-        XCTAssertEqual(PreviewFilterKind.visibleCases.map(\.rawValue), ["全部", "电影", "剧集", "综艺", "合集"])
+        XCTAssertEqual(PreviewFilterKind.visibleCases.map(\.rawValue), ["全部", "电影", "剧集", "综艺", "动漫", "合集"])
+        XCTAssertEqual(PreviewFilter.mediaKind(tv, sourceName: "番剧"), .animation)
+        XCTAssertEqual(AdaptiveDirectoryPlanner.categoryDir(for: animatedMovie), "电影")
+
+        var plan = makeSamplePlan()
+        plan.groups = [animatedMovie]
+        let result = PreviewWorkspaceScope.Results([plan])
+        XCTAssertEqual(result.filters, ["电影", "动漫"])
+        XCTAssertEqual(result.sections(manual: false, category: nil, query: "").map(\.title), ["电影"])
+        for filter in ["电影", "动漫"] {
+            XCTAssertEqual(result.sections(manual: false, category: filter, query: "").flatMap(\.works).map(\.group), [animatedMovie])
+        }
     }
 
     func testMediaCountDeduplicatesVersionsAndCollectionMembership() {
@@ -2310,6 +2326,26 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let there = await AdaptiveDirectoryPlanner.apply(plan: raw, policies: seasonLibrary, drive: MockScrapeDrive(tree: tree))
         XCTAssertFalse(there.actions.contains { $0.op == "move" || $0.op == "mkdir" })
         XCTAssertEqual(there.groups.first?.archiveScanStatus, .alreadyInLibrary(parentPath: "A1/剧集/\(varietyDirectory)"))
+    }
+
+    @MainActor
+    func testStandaloneSeasonArchivesByGenreAndReusesLegacyShowByIdentity() async throws {
+        var raw = try await singleSeasonPlan()
+        for (genre, category) in [(10764, "综艺"), (16, "动漫")] {
+            raw.groups[0].genreIds = [genre]
+            let fresh = await AdaptiveDirectoryPlanner.apply(plan: raw, policies: seasonLibrary,
+                                                               drive: MockScrapeDrive(tree: ["library": []]))
+            let move = try XCTUnwrap(fresh.actions.first { $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove })
+            XCTAssertEqual(move.destLabel, "A1/\(category)/\(varietyDirectory)")
+            XCTAssertTrue(fresh.actions.contains { $0.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir && $0.newName == category })
+
+            let target = archiveDir("target", varietyDirectory, "tv")
+            let legacyTree = ["library": [archiveDir("tv", "剧集", "library")], "tv": [target], "target": []]
+            let legacy = await AdaptiveDirectoryPlanner.apply(plan: raw, policies: seasonLibrary, drive: MockScrapeDrive(tree: legacyTree))
+            let legacyMove = try XCTUnwrap(legacy.actions.first { $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove })
+            XCTAssertEqual(legacyMove.destParentId, target.fileId)
+            XCTAssertEqual(legacyMove.destLabel, "A1/剧集/\(varietyDirectory)")
+        }
     }
 
     @MainActor

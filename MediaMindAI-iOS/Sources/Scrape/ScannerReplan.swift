@@ -375,7 +375,8 @@ public enum ScannerReplan {
                 warn: nil,
                 actionIds: ids,
                 policyOverride: policyOverride ?? old.policyOverride,
-                sourceRootId: old.sourceRootId
+                sourceRootId: old.sourceRootId,
+                genreIds: info.genreIds ?? []
             )
         }
 
