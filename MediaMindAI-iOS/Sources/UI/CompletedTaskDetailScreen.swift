@@ -836,7 +836,7 @@ struct TaskNameDetails: View {
         VStack(alignment: .leading, spacing: 3) {
             if !names.primary.isEmpty || operation != nil {
                 let prefix = Text(verbatim: operation.map { "[\($0)] " } ?? "").foregroundStyle(Color.primary)
-                let name = Text(verbatim: names.primary).foregroundStyle(Color.blue)
+                let name = Text(verbatim: names.primary).foregroundStyle(Color.primary.opacity(0.78))
                 Text("\(prefix)\(name)")
                     .font(.caption.monospaced())
             }
