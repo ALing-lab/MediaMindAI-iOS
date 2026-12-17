@@ -2759,7 +2759,7 @@ private struct ScanProgressCircle: View {
         let complete = state == .complete
         let tone = state == .paused ? Color.gray : MMTheme.accent
         let animate = scenePhase == .active && !reduceMotion
-        let fadeDuration = 0.36
+        let fadeDuration = ProgressCompletionMotion.fadeDuration
         ZStack {
             ScanProgressOutline(state: state, completionArcDegrees: completionArcDegrees,
                                 animate: animate, progress: complete ? 1 : 0)
@@ -2770,24 +2770,12 @@ private struct ScanProgressCircle: View {
                 .foregroundStyle(tone)
                 .opacity(complete ? 0 : 1)
                 .animation(animate ? .easeOut(duration: fadeDuration) : nil, value: complete)
-            Image(systemName: "checkmark")
-                .font(.system(size: diameter * 0.34, weight: .bold, design: .rounded))
-                .foregroundStyle(MMTheme.scanCompletionGreen)
-                .scaleEffect(complete ? 1 : 0.48)
-                .animation(animate ? .spring(response: 0.32, dampingFraction: 0.55).delay(fadeDuration) : nil,
-                           value: complete)
-                .opacity(complete ? 1 : 0)
-                .animation(animate ? .easeOut(duration: 0.14).delay(fadeDuration) : nil, value: complete)
+            ProgressCompletionCheckmark(diameter: diameter, complete: complete, animate: animate)
         }
         .frame(width: diameter, height: diameter)
         .overlay {
             if animate {
-                ScanCompletionRays(radius: diameter / 2, progress: complete ? 1 : 0)
-                    .stroke(MMTheme.scanCompletionGreen, lineWidth: max(1, diameter * 0.01))
-                    .padding(-20)
-                    .animation(.easeOut(duration: 0.32).delay(fadeDuration), value: complete)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
+                ProgressCompletionBurst(diameter: diameter, complete: complete)
             }
         }
         // 仅重建装饰层；离开前台或开启减弱动态效果时，不再播放上次的完成动画。
@@ -2832,11 +2820,8 @@ private struct ScanProgressOutline: View, Animatable {
     var body: some View {
         let complete = state == .complete
         let closing = complete && animate && completionArcDegrees != nil
-        let phase = closing ? min(1, max(0, progress)) : (complete ? 1 : 0)
-        let closeUntil = 0.55
-        let closingFraction = min(1, phase / closeUntil)
-        let arcLength = 0.25 + 0.75 * CGFloat(closingFraction * closingFraction * (3 - 2 * closingFraction))
-        let greenOpacity = max(0, (phase - closeUntil) / (1 - closeUntil))
+        let (fill, greenOpacity) = ProgressCompletionMotion.outline(at: closing ? progress : (complete ? 1 : 0))
+        let arcLength = 0.25 + 0.75 * fill
         let tone = state == .paused ? Color.gray : MMTheme.accent
         ZStack {
             if greenOpacity < 1 {
@@ -2849,36 +2834,9 @@ private struct ScanProgressOutline: View, Animatable {
                 }
             }
             if complete {
-                Circle().stroke(MMTheme.scanCompletionGreen, lineWidth: 4).opacity(greenOpacity)
+                ProgressCompletionRing(opacity: greenOpacity)
             }
         }
         .transaction { $0.animation = nil }
-    }
-}
-
-/// 单次系统插值，只在完成过渡中绘制；不启动计时器。
-private struct ScanCompletionRays: Shape {
-    let radius: CGFloat
-    var progress: CGFloat
-    var animatableData: CGFloat {
-        get { progress }
-        set { progress = newValue }
-    }
-
-    private static let directions: [CGVector] = (0..<12).map { index in
-        let angle = CGFloat(index) * .pi / 6
-        return CGVector(dx: cos(angle), dy: sin(angle))
-    }
-
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        guard progress > 0, progress < 1 else { return path }
-        let inner = radius + 2 + radius * 0.13 * progress
-        let outer = inner + radius * 0.085 * (1 - progress)
-        for ray in Self.directions {
-            path.move(to: CGPoint(x: rect.midX + ray.dx * inner, y: rect.midY + ray.dy * inner))
-            path.addLine(to: CGPoint(x: rect.midX + ray.dx * outer, y: rect.midY + ray.dy * outer))
-        }
-        return path
     }
 }

@@ -217,6 +217,18 @@ struct RunningSession {
         }
     }
 
+    // 引擎落盘后仍会写入性能日志，最后一条已核实的执行暂时还挂在本轮。
+    // 此状态只衔接圆圈，绿勾仍等 complete，不替代队列或回执判定。
+    var finishingVisual: Bool {
+        guard !terminal, !paused, !cancelling, lanes.contains(where: { $0.live != nil }) else { return false }
+        return lanes.allSatisfy { lane in
+            !lane.checking && lane.waiting.isEmpty && !lane.progress.isEmpty
+                && !lane.runs.contains { uncertain.contains($0.id) }
+                && (lane.live.map(Self.verified) ?? true)
+                && lane.progress.allSatisfy(Self.verified)
+        }
+    }
+
     var showSwitcher: Bool {
         !terminal && !paused && !cancelling && lanes.lazy.filter(\.executing).prefix(2).count == 2
     }
@@ -363,11 +375,14 @@ struct RunningWork: Identifiable, Equatable {
 struct TasksTabView: View {
     private let display: RunningDisplayState
     @Binding private var selectedTab: TaskFilterTab
+    private let completionVisible: Bool
     private let open: (MainRoute) -> Void
 
-    init(selectedTab: Binding<TaskFilterTab>, display: RunningDisplayState, open: @escaping (MainRoute) -> Void) {
+    init(selectedTab: Binding<TaskFilterTab>, display: RunningDisplayState,
+         completionVisible: Bool, open: @escaping (MainRoute) -> Void) {
         _selectedTab = selectedTab
         self.display = display
+        self.completionVisible = completionVisible
         self.open = open
     }
 
@@ -402,6 +417,10 @@ struct TasksTabView: View {
     @State private var applyingBackupChoice = false
     @State private var assetChoice: TaskControl?
     @State private var applyingAssetChoice = false
+
+    private var taskOverlayPresented: Bool {
+        confirmation != nil || backupChoice != nil || assetChoice != nil || keepUploadChoice != nil || pendingDeleteRun != nil
+    }
 
     private var unverifiedAssetControls: [TaskControl] {
         cancellation.controls.values.filter { $0.state == "needs_asset_choice" }
@@ -908,6 +927,7 @@ struct TasksTabView: View {
         if let session = sections.session {
             let recovery = sections.restored.map(recoveryControl)
             RunningStage(session: session, selected: selectedTab == .active, busy: commandBusy,
+                         completionVisible: completionVisible && !taskOverlayPresented,
                          openTask: openTask, display: display, recovery: recovery)
                 .id(session.id)
                 .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.96)))
@@ -1433,6 +1453,165 @@ struct TasksTabView: View {
 
 }
 
+/// 本次挂载的完成反馈只消费真正的「未完成 → 已完成」事件，不随忙状态或重新可见而重播。
+private struct ExecutionHeroMotion {
+    struct Input: Equatable {
+        let complete: Bool
+        let busy: Bool
+        let spinning: Bool
+        let symbol: String
+        let animate: Bool
+        let finishing: Bool
+        var visible: Bool
+
+        var success: Bool { complete && !busy }
+        var allowsCompletionMotion: Bool { animate && visible && !busy }
+
+        func whileMounted(_ mounted: Bool) -> Self {
+            var input = self
+            input.visible = visible && mounted
+            return input
+        }
+    }
+
+    struct Arrival {
+        let arcDegrees: Double?
+        let previousSymbol: String
+    }
+
+    private(set) var previous: Input
+    private(set) var arrival: Arrival?
+    private(set) var finishingArc = false
+    private var sawCompletion: Bool
+
+    init(_ input: Input) {
+        previous = input
+        sawCompletion = input.complete
+    }
+
+    func beginsCompletion(_ next: Input) -> Bool {
+        !sawCompletion && next.complete && previous.allowsCompletionMotion && next.allowsCompletionMotion
+    }
+
+    func retainsRunningArc(_ next: Input) -> Bool {
+        next.finishing && previous.spinning && previous.allowsCompletionMotion && next.allowsCompletionMotion
+    }
+
+    mutating func update(_ next: Input, rotationDegrees: @autoclosure () -> Double) {
+        if beginsCompletion(next) {
+            arrival = Arrival(arcDegrees: previous.spinning ? rotationDegrees() : nil, previousSymbol: previous.symbol)
+        } else if !next.complete || !next.allowsCompletionMotion {
+            arrival = nil
+        }
+        sawCompletion = sawCompletion || next.complete
+        finishingArc = retainsRunningArc(next)
+        if !finishingArc { previous = next }
+    }
+}
+
+private struct ExecutionHeroArtwork: View {
+    let input: ExecutionHeroMotion.Input
+    @State private var mounted = false
+    @State private var motion: ExecutionHeroMotion
+    private let diameter: CGFloat = 108
+
+    init(input: ExecutionHeroMotion.Input) {
+        self.input = input
+        _motion = State(initialValue: ExecutionHeroMotion(input.whileMounted(false)))
+    }
+
+    var body: some View {
+        let visible = input.whileMounted(mounted)
+        // 只清除装饰动画，不替换外层暂停／收起按钮或其旁白焦点。
+        ZStack {
+            artwork(visible)
+                .id(visible.allowsCompletionMotion)
+                .transition(.identity)
+        }
+        .onAppear { mounted = true }
+        .onDisappear {
+            mounted = false
+            motion.update(input.whileMounted(false), rotationDegrees: 0)
+        }
+        .onChange(of: visible) { _, next in
+            motion.update(next, rotationDegrees: ActivityRotation.degrees(at: CACurrentMediaTime()))
+        }
+    }
+
+    private func artwork(_ input: ExecutionHeroMotion.Input) -> some View {
+        let allowed = input.allowsCompletionMotion
+        let finishing = motion.retainsRunningArc(input)
+        // 成功边沿先锁住角度；写性能日志的收尾帧不闪现播放图标。
+        let willComplete = motion.beginsCompletion(input)
+        let face = finishing || willComplete ? motion.previous : input
+        let arrival = allowed && face.success ? motion.arrival : nil
+        let playsCompletion = arrival != nil
+        let hideOldSymbol = finishing || (willComplete && motion.finishingArc) || face.success
+        return ZStack {
+            ExecutionHeroOutline(complete: face.success, spinning: face.spinning,
+                                 rotating: face.animate && face.visible, closingAngle: arrival?.arcDegrees,
+                                 animateCompletion: playsCompletion, progress: face.success ? 1 : 0)
+                .animation(playsCompletion ? .linear(duration: ProgressCompletionMotion.fadeDuration) : nil,
+                           value: face.success)
+            Image(systemName: arrival?.previousSymbol ?? face.symbol)
+                .font(.system(size: 32, weight: .bold, design: .rounded))
+                .foregroundStyle(MMTheme.accent)
+                .contentTransition(face.animate && !hideOldSymbol ? .symbolEffect(.replace) : .identity)
+                .opacity(hideOldSymbol ? 0 : 1)
+                .animation(playsCompletion || finishing ? .easeOut(duration: ProgressCompletionMotion.fadeDuration) : nil,
+                           value: hideOldSymbol)
+            ProgressCompletionCheckmark(diameter: diameter, complete: face.success, animate: playsCompletion)
+        }
+        .frame(width: diameter, height: diameter)
+        .overlay {
+            if allowed {
+                ProgressCompletionBurst(diameter: diameter, complete: playsCompletion)
+            }
+        }
+    }
+}
+
+private struct ExecutionHeroOutline: View, Animatable {
+    let complete: Bool
+    let spinning: Bool
+    let rotating: Bool
+    let closingAngle: Double?
+    let animateCompletion: Bool
+    var progress: Double
+
+    var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    var body: some View {
+        let (filled, greenOpacity) = ProgressCompletionMotion.outline(at: animateCompletion ? progress : (complete ? 1 : 0))
+        ZStack {
+            if greenOpacity < 1 {
+                Circle().fill(MMTheme.accent.opacity(0.10)).padding(-10).opacity(1 - greenOpacity)
+                Circle().stroke(MMTheme.accent.opacity(0.16), lineWidth: 4)
+                if spinning || closingAngle != nil {
+                    ZStack {
+                        ForEach([0.0, 180.0], id: \.self) { degrees in
+                            Circle().trim(from: 0, to: 0.32 + 0.18 * filled)
+                                .stroke(MMTheme.accent, style: StrokeStyle(lineWidth: 5 - filled, lineCap: .round))
+                                .rotationEffect(.degrees(degrees))
+                        }
+                    }
+                    .rotationEffect(.degrees(closingAngle ?? 0))
+                    .modifier(ActivityRotation(rotating: spinning && rotating))
+                } else {
+                    Circle().stroke(MMTheme.accent, lineWidth: 4)
+                }
+            }
+            if complete {
+                ProgressCompletionRing(opacity: greenOpacity)
+            }
+        }
+        .transaction { $0.animation = nil }
+    }
+}
+
 /// 仅保存短暂的可见行以做进出过渡；任务进度、暂停、取消和回滚始终由执行引擎决定。
 private struct RunningStage: View {
     struct Recovery {
@@ -1447,6 +1626,7 @@ private struct RunningStage: View {
     let session: RunningSession
     let selected: Bool
     let busy: Bool
+    let completionVisible: Bool
     let openTask: (TaskRun) -> Void
     let display: RunningDisplayState
     let recovery: Recovery?
@@ -1534,33 +1714,16 @@ private struct RunningStage: View {
     }
 
     private var hero: some View {
-        let success = session.complete && !busy && !engine.isRollingBack
-        let tone: Color = success ? MMTheme.greenOk : MMTheme.accent
-        let symbol = checkingOnly ? "clock" : (success ? "checkmark" : (session.terminal ? "exclamationmark" : (spinning ? "pause.fill" : "play.fill")))
+        let symbol = checkingOnly ? "clock" : (session.terminal ? "exclamationmark" : (spinning ? "pause.fill" : "play.fill"))
         let action = checkingOnly ? "正在核实网盘回执" : (session.terminal ? "收起本轮结果" : (spinning ? "暂停全部整理" : "继续全部整理"))
+        let input = ExecutionHeroMotion.Input(
+            complete: session.complete, busy: busy || engine.isRollingBack, spinning: spinning, symbol: symbol,
+            animate: animate, finishing: !spinning && !checkingOnly && session.finishingVisual,
+            visible: completionVisible && !session.cancelling
+        )
         return Button(action: activate) {
-            ZStack {
-                Circle().fill(tone.opacity(0.10)).padding(-10)
-                Circle().stroke(tone.opacity(0.16), lineWidth: 4)
-                if spinning {
-                    ZStack {
-                        ForEach([0.0, 180.0], id: \.self) { degrees in
-                            Circle().trim(from: 0, to: 0.32)
-                                .stroke(tone, style: StrokeStyle(lineWidth: 5, lineCap: .round))
-                                .rotationEffect(.degrees(degrees))
-                        }
-                    }
-                    .modifier(ActivityRotation(rotating: animate))
-                } else {
-                    Circle().stroke(tone, lineWidth: 4)
-                }
-                Image(systemName: symbol)
-                    .font(.system(size: success ? 47 : 32, weight: .bold, design: .rounded))
-                    .foregroundStyle(tone)
-                    .contentTransition(animate ? .symbolEffect(.replace) : .identity)
-            }
-            .frame(width: 108, height: 108)
-            .contentShape(Circle())
+            ExecutionHeroArtwork(input: input)
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(checkingOnly ? action : (recovery?.title ?? action))

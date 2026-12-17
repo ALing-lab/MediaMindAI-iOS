@@ -1885,15 +1885,7 @@ public final class ExecutionEngine {
                         workLabel: "\(String(title.prefix(48)))\(yrPart) [\(kind)-tmdb-\(tid ?? 0)]",
                         locationLabel: dest == root ? "根目录" : (act.destLabel ?? (act.season.map { String(format: "Season %02d", $0) } ?? "子目录-\(String(dest.suffix(8)))"))
                     )
-                    let created = try await tx.upload(
-                        action: act.id,
-                        parent: dest,
-                        name: act.newName,
-                        replaceExisting: act.replaceExisting,
-                        backupScope: scope
-                    ) {
-                        try await ArtworkFetcher.shared.contentFor(action: act, config: act.artworkRenderConfig)
-                    }
+                    let created = try await Self.executeArtworkUpload(act, dest: dest, scope: scope, using: tx)
                     return (nil, created ? nil : "已存在")
 
                 case "delete", "trash":
@@ -2620,6 +2612,17 @@ public final class ExecutionEngine {
         return true
     }
 
+    nonisolated private static func executeArtworkUpload(
+        _ action: PlanAction, dest: String, scope: AssetBackupScope, using tx: ReversibleTransaction
+    ) async throws -> Bool {
+        try await ExecutionMetrics.$artworkKind.withValue(.init(action: action)) {
+            try await tx.upload(action: action.id, parent: dest, name: action.newName,
+                                replaceExisting: action.replaceExisting, backupScope: scope) {
+                try await ArtworkFetcher.shared.contentFor(action: action, config: action.artworkRenderConfig)
+            }
+        }
+    }
+
     /// 纯云端并发 IO 辅助（nonisolated，全程经由 ReversibleTransaction 落盘 WAL 与覆盖前备份）。
     nonisolated private static func executeWaveIo(
         act: PlanAction,
@@ -2694,15 +2697,7 @@ public final class ExecutionEngine {
                 workLabel: "\(String(title.prefix(48)))\(yrPart) [\(kind)-tmdb-\(tid ?? 0)]",
                 locationLabel: dest == root ? "根目录" : (act.destLabel ?? (act.season.map { String(format: "Season %02d", $0) } ?? "子目录-\(String(dest.suffix(8)))"))
             )
-            let created = try await tx.upload(
-                action: act.id,
-                parent: dest,
-                name: act.newName,
-                replaceExisting: act.replaceExisting,
-                backupScope: scope
-            ) {
-                try await ArtworkFetcher.shared.contentFor(action: act, config: act.artworkRenderConfig)
-            }
+            let created = try await Self.executeArtworkUpload(act, dest: dest, scope: scope, using: tx)
             return (nil, created ? nil : "已存在")
         default:
             return (nil, "跳过")

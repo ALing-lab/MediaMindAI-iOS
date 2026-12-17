@@ -944,10 +944,43 @@ public final class ReversibleTransaction: @unchecked Sendable {
         backupScope: AssetBackupScope? = nil,
         bytes: () async throws -> Data
     ) async throws -> Bool {
+        let timing = ExecutionMetrics.startArtwork()
+        var result: ExecutionMetrics.ArtworkResult = .failed
+        defer { timing?.finish(result) }
+        do {
+            let completion = try await uploadOnce(action: action, parent: parent, name: name,
+                replaceExisting: replaceExisting, backupScope: backupScope, bytes: bytes)
+            switch completion {
+            case .created: result = .written
+            case .skipped: result = .occupied
+            case .replayed: result = .replayed
+            }
+            return completion != .skipped
+        } catch {
+            if error is CancellationError || Task.isCancelled {
+                result = .cancelled
+            } else if error is ArtworkUnavailableError {
+                result = .noAsset
+            }
+            throw error
+        }
+    }
+
+    private enum UploadCompletion { case created, skipped, replayed }
+
+    private func uploadOnce(
+        action: String, parent: String, name: String, replaceExisting: Bool,
+        backupScope: AssetBackupScope?, bytes: () async throws -> Data
+    ) async throws -> UploadCompletion {
+        func targetEntry() async throws -> CloudEntry? {
+            try await ExecutionMetrics.measureArtwork(.prewrite) {
+                try await drive.uniqueEntry(parentId: parent, name: name)
+            }
+        }
         if let existing = try known(action: action) {
-            if existing.state == "skipped" { return false }
+            if existing.state == "skipped" { return .skipped }
             _ = try await replay(existing)
-            return true
+            return .replayed
         }
         let backupAction = "\(action):backup"
         let priorBackup = try known(action: backupAction) ?? priorBackups[backupAction]
@@ -959,20 +992,20 @@ public final class ReversibleTransaction: @unchecked Sendable {
             _ = try await replay(priorBackup)
         }
 
-        let found = try await drive.uniqueEntry(parentId: parent, name: name)
+        let found = try await targetEntry()
         guard found?.isDir != true else { throw DriveError.invalidInput("素材目标被目录占用，未覆盖") }
         if let found, !replaceExisting {
             let s = RemoteSnapshot.from(found, parent: parent)
             let row = try wal.prepare(taskId: taskId, accountId: drive.accountId, actionId: action, operation: "upload", before: s, after: s)
             try wal.change(row, state: "skipped", after: s)
-            return false
+            return .skipped
         }
         if priorBackup != nil, found != nil {
             throw DriveError.invalidInput("原素材备份已保留，上传目标被其他文件占用")
         }
         let approved = found.map { RemoteSnapshot.from($0, parent: parent) }
-        let content = try await bytes()
-        let current = try await drive.uniqueEntry(parentId: parent, name: name)
+        let content = try await ExecutionMetrics.measureArtwork(.preparation, bytes)
+        let current = try await targetEntry()
         if let approved {
             guard let current, current.fileId == approved.id,
                   matchesSnapshotContents(approved, RemoteSnapshot.from(current, parent: parent)) else {
@@ -998,7 +1031,7 @@ public final class ReversibleTransaction: @unchecked Sendable {
             }
             _ = try await move(action: backupAction, id: found.fileId, parent: parent, dest: backup,
                                operation: "backup", workLabel: scope.workLabel, expectedSource: approved)
-            guard try await drive.uniqueEntry(parentId: parent, name: name) == nil else {
+            guard try await targetEntry() == nil else {
                 throw DriveError.invalidInput("上传位置已被占用，未覆盖")
             }
         }
@@ -1008,43 +1041,47 @@ public final class ReversibleTransaction: @unchecked Sendable {
                 contentMD5: Insecure.MD5.hash(data: content).map { String(format: "%02x", $0) }.joined())
         )
         let created = try await writeVerified(row, skipIfOccupied: !replaceExisting, operation: {
-            try await self.drive.upload(parentId: parent, name: name, data: content)
+            try await ExecutionMetrics.measureArtwork(.upload) {
+                try await self.drive.upload(parentId: parent, name: name, data: content)
+            }
         }, stableFileId: { receipt in
             guard case let .created(id, _) = receipt else { return nil }
             return id
         }, readBack: { receipt in
             guard case let .created(fileId, _) = receipt else { return nil }
-            var observed: CloudEntry?
-            if let fileId, drive.capabilities.supportsUploadedEntryLookup {
-                observed = try await drive.uploadedEntry(fileId: fileId, parentId: parent, name: name)
-            }
-            if observed == nil {
-                observed = try await drive.uniqueEntry(parentId: parent, name: name)
-            }
-            guard let entry = observed else {
-                throw DriveError.invalidInput("上传已返回，但目标目录暂未找到该文件，保留待核实")
-            }
-            guard entry.fileName == name, !entry.isDir else {
-                throw DriveError.invalidInput("上传后的文件名称或类型与计划不符，保留待核实")
-            }
-            if drive.kind == .p123, fileId?.isEmpty != false || entry.fileId != fileId {
-                if !replaceExisting, priorBackup == nil, row.after?.matchesArtworkContent(entry) == true {
-                    return nil
+            return try await ExecutionMetrics.measureArtwork(.postwrite) {
+                var observed: CloudEntry?
+                if let fileId, drive.capabilities.supportsUploadedEntryLookup {
+                    observed = try await drive.uploadedEntry(fileId: fileId, parentId: parent, name: name)
                 }
-                if fileId?.isEmpty != false {
-                    throw DriveError.invalidInput("123 尚未返回可核对的文件 ID，保留待核实")
+                if observed == nil {
+                    observed = try await drive.uniqueEntry(parentId: parent, name: name)
                 }
+                guard let entry = observed else {
+                    throw DriveError.invalidInput("上传已返回，但目标目录暂未找到该文件，保留待核实")
+                }
+                guard entry.fileName == name, !entry.isDir else {
+                    throw DriveError.invalidInput("上传后的文件名称或类型与计划不符，保留待核实")
+                }
+                if drive.kind == .p123, fileId?.isEmpty != false || entry.fileId != fileId {
+                    if !replaceExisting, priorBackup == nil, row.after?.matchesArtworkContent(entry) == true {
+                        return nil
+                    }
+                    if fileId?.isEmpty != false {
+                        throw DriveError.invalidInput("123 尚未返回可核对的文件 ID，保留待核实")
+                    }
+                }
+                guard fileId == nil || entry.fileId == fileId else {
+                    throw DriveError.invalidInput("目标目录的同名文件 ID 与上传回执不同，保留待核实")
+                }
+                return RemoteSnapshot.from(entry, parent: parent)
             }
-            guard fileId == nil || entry.fileId == fileId else {
-                throw DriveError.invalidInput("目标目录的同名文件 ID 与上传回执不同，保留待核实")
-            }
-            return RemoteSnapshot.from(entry, parent: parent)
         })
         if created == nil {
             guard !replaceExisting else { throw DriveError.invalidInput("上传位置已被占用，未覆盖") }
-            return false
+            return .skipped
         }
-        return true
+        return .created
     }
 
     public func quarantine(action: String, id: String, parent: String) async throws -> String {

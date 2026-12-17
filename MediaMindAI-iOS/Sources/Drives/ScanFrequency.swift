@@ -232,17 +232,83 @@ public actor AsyncSemaphore {
 /// Per-execution timings inherited by task-group workers.
 final class ExecutionMetrics: @unchecked Sendable {
     @TaskLocal static var current: ExecutionMetrics?
-    enum Activity { case directory, uploadedEntry, upload, readWait, writeBackoff, organize, artwork }
+    @TaskLocal static var artworkKind: ArtworkKind?
+
+    enum ArtworkKind: String, CaseIterable {
+        case episodeNfo = "单集 NFO"
+        case episodeThumbnail = "单集缩略图"
+        case other = "其他素材"
+
+        init(action: PlanAction) {
+            if action.kind == "episode_nfo" {
+                self = .episodeNfo
+            } else {
+                self = EpisodeAssets.isSidecar(action) ? .episodeThumbnail : .other
+            }
+        }
+    }
+
+    enum ArtworkStage: String, CaseIterable {
+        case prewrite = "写前查目录"
+        case preparation = "素材准备"
+        case upload = "上传调用"
+        case postwrite = "写后回读核验"
+    }
+
+    enum ArtworkResult: String, CaseIterable {
+        case written = "确认新写"
+        case occupied = "已存在"
+        case replayed = "沿用回执"
+        case noAsset = "无素材"
+        case failed = "异常或待核实"
+        case cancelled = "已取消"
+    }
+
+    enum Activity: Hashable {
+        case directory, uploadedEntry, upload, readWait, writeBackoff, organize, artwork
+        case artworkStage(ArtworkKind, ArtworkStage)
+        case artworkResult(ArtworkKind, ArtworkResult)
+    }
+
+    struct ArtworkSpan {
+        fileprivate let metrics: ExecutionMetrics
+        fileprivate let kind: ArtworkKind
+        fileprivate let started: UInt64
+
+        func finish(_ stage: ArtworkStage) { metrics.record(.artworkStage(kind, stage), since: started) }
+        func finish(_ result: ArtworkResult) { metrics.record(.artworkResult(kind, result), since: started) }
+    }
+
     private struct Measurement {
         var count = 0
         var nanoseconds: UInt64 = 0
     }
-    private let started = DispatchTime.now().uptimeNanoseconds
+
+    private let now: @Sendable () -> UInt64
+    private let started: UInt64
     private let lock = NSLock()
     private var measurements: [Activity: Measurement] = [:]
 
+    init(now: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }) {
+        self.now = now
+        started = now()
+    }
+
+    static func startArtwork() -> ArtworkSpan? {
+        guard let metrics = current, let kind = artworkKind else { return nil }
+        return ArtworkSpan(metrics: metrics, kind: kind, started: metrics.now())
+    }
+
+    static func measureArtwork<T>(
+        _ stage: ArtworkStage, isolation: isolated (any Actor)? = #isolation, _ operation: () async throws -> T
+    ) async rethrows -> T {
+        let span = startArtwork()
+        defer { span?.finish(stage) }
+        return try await operation()
+    }
+
     func record(_ activity: Activity, since start: UInt64) {
-        let elapsed = DispatchTime.now().uptimeNanoseconds - start
+        let elapsed = now() - start
         lock.withLock {
             measurements[activity, default: Measurement()].count += 1
             measurements[activity, default: Measurement()].nanoseconds += elapsed
@@ -252,12 +318,28 @@ final class ExecutionMetrics: @unchecked Sendable {
     func summary() -> String {
         let snapshot = lock.withLock { measurements }
         func count(_ activity: Activity) -> Int { snapshot[activity]?.count ?? 0 }
-        func ms(_ activity: Activity) -> UInt64 { (snapshot[activity]?.nanoseconds ?? 0) / 1_000_000 }
-        let total = (DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
-        return "目录查询 \(count(.directory)) 次/\(ms(.directory))ms · 单文件核验 \(count(.uploadedEntry)) 次/\(ms(.uploadedEntry))ms · "
+        func ns(_ activity: Activity) -> UInt64 { snapshot[activity]?.nanoseconds ?? 0 }
+        func ms(_ activity: Activity) -> UInt64 { ns(activity) / 1_000_000 }
+        let total = (now() - started) / 1_000_000
+        let task = "目录查询 \(count(.directory)) 次/\(ms(.directory))ms · 单文件核验 \(count(.uploadedEntry)) 次/\(ms(.uploadedEntry))ms · "
             + "上传 \(count(.upload)) 次/\(ms(.upload))ms · "
             + "读排队与节流 \(ms(.readWait))ms · 写退避 \(ms(.writeBackoff))ms · "
             + "整理 \(ms(.organize))ms · 刮削 \(ms(.artwork))ms · 总耗时 \(total)ms"
+
+        let details = ArtworkKind.allCases.compactMap { kind -> String? in
+            let results = ArtworkResult.allCases
+            let attempts = results.reduce(0) { $0 + count(.artworkResult(kind, $1)) }
+            guard attempts > 0 else { return nil }
+            let elapsed = results.reduce(UInt64(0)) { $0 + ns(.artworkResult(kind, $1)) } / 1_000_000
+            let outcome = results.map { "\($0.rawValue) \(count(.artworkResult(kind, $0)))" }.joined(separator: "、")
+            let stages = ArtworkStage.allCases.map { stage in
+                let key = Activity.artworkStage(kind, stage)
+                return "\(stage.rawValue) \(count(key)) 次/\(ms(key))ms"
+            }.joined(separator: "，")
+            return "\(kind.rawValue)〔事务 \(attempts) 次/\(elapsed)ms（\(outcome)）；\(stages)〕"
+        }
+        guard !details.isEmpty else { return task }
+        return task + " · 刮削分段（各次累计可重叠，非实际经过；结果按本次事务返回）：" + details.joined(separator: "；")
     }
 }
 

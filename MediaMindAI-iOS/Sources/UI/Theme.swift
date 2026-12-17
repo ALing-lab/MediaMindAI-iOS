@@ -33,6 +33,86 @@ public enum MMTheme {
     }
 }
 
+/// 扫描和整理共享成功反馈，圆的尺寸、进行中样式与交互由入口决定。
+enum ProgressCompletionMotion {
+    static let fadeDuration = 0.36
+
+    /// 先补齐外圈，再由橙转绿。
+    static func outline(at progress: Double) -> (fill: CGFloat, greenOpacity: Double) {
+        let phase = min(1, max(0, progress))
+        let closeUntil = 0.55
+        let fraction = min(1, phase / closeUntil)
+        return (CGFloat(fraction * fraction * (3 - 2 * fraction)), max(0, (phase - closeUntil) / (1 - closeUntil)))
+    }
+}
+
+struct ProgressCompletionRing: View {
+    let opacity: Double
+
+    var body: some View {
+        Circle().stroke(MMTheme.scanCompletionGreen, lineWidth: 4).opacity(opacity)
+    }
+}
+
+struct ProgressCompletionCheckmark: View {
+    let diameter: CGFloat
+    let complete: Bool
+    let animate: Bool
+
+    var body: some View {
+        Image(systemName: "checkmark")
+            .font(.system(size: diameter * 0.34, weight: .bold, design: .rounded))
+            .foregroundStyle(MMTheme.scanCompletionGreen)
+            .scaleEffect(complete ? 1 : 0.48)
+            .animation(animate ? .spring(response: 0.32, dampingFraction: 0.55).delay(ProgressCompletionMotion.fadeDuration) : nil,
+                       value: complete)
+            .opacity(complete ? 1 : 0)
+            .animation(animate ? .easeOut(duration: 0.14).delay(ProgressCompletionMotion.fadeDuration) : nil, value: complete)
+    }
+}
+
+struct ProgressCompletionBurst: View {
+    let diameter: CGFloat
+    let complete: Bool
+
+    var body: some View {
+        ProgressCompletionRays(radius: diameter / 2, progress: complete ? 1 : 0)
+            .stroke(MMTheme.scanCompletionGreen, lineWidth: max(1, diameter * 0.01))
+            .padding(-20)
+            .animation(.easeOut(duration: 0.32).delay(ProgressCompletionMotion.fadeDuration), value: complete)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
+/// 单次系统插值，只在完成过渡中绘制；不启动计时器。
+private struct ProgressCompletionRays: Shape {
+    let radius: CGFloat
+    var progress: CGFloat
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    private static let directions: [CGVector] = (0..<12).map { index in
+        let angle = CGFloat(index) * .pi / 6
+        return CGVector(dx: cos(angle), dy: sin(angle))
+    }
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        guard progress > 0, progress < 1 else { return path }
+        let inner = radius + 2 + radius * 0.13 * progress
+        let outer = inner + radius * 0.085 * (1 - progress)
+        for ray in Self.directions {
+            path.move(to: CGPoint(x: rect.midX + ray.dx * inner, y: rect.midY + ray.dy * inner))
+            path.addLine(to: CGPoint(x: rect.midX + ray.dx * outer, y: rect.midY + ray.dy * outer))
+        }
+        return path
+    }
+}
+
+
 struct ScanProgressIcon: View {
     let size: CGFloat
     var isScanning = false

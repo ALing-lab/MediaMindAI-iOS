@@ -257,12 +257,20 @@ public struct AppRootView: View {
         )
     }
 
+    private var taskCompletionVisible: Bool {
+        selectedTab == .tasks && path.isEmpty && directories.isEmpty && !showCloudHelp
+            && !scanManager.showsProgress(in: windowToken)
+            && scanManager.policyRequest(in: windowToken) == nil && scanManager.failure(in: windowToken) == nil
+    }
+
     @ViewBuilder
     private func tabContent(_ tab: MainTab) -> some View {
         switch tab {
         case .cloud: CloudTabView(openDirectory: openDirectory)
         case .preview: PreviewWorkspaceView(open: openFromHome, accountFilter: $previewFilter)
-        case .tasks: TasksTabView(selectedTab: $taskFilter, display: runningDisplay, open: openFromHome)
+        case .tasks:
+            TasksTabView(selectedTab: $taskFilter, display: runningDisplay,
+                         completionVisible: taskCompletionVisible, open: openFromHome)
         case .settings: SettingsTabView { openFromHome(.settings($0)) }
         }
     }

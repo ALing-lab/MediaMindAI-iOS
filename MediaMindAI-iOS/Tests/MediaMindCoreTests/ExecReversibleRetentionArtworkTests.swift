@@ -666,6 +666,209 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
         XCTAssertEqual(drive.renameCallsForTest, 0)
     }
 
+    private final class ArtworkTestClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var ticks: UInt64 = 0
+
+        func now() -> UInt64 { lock.withLock { ticks } }
+
+        func advance(ms: UInt64) { lock.withLock { ticks += ms * 1_000_000 } }
+    }
+
+    private actor TimedArtworkDrive: CloudDrive {
+        enum Scenario: Sendable { case alreadyThere, directoryFallback, truncated, refused, uploadFailed }
+
+        nonisolated let kind: ProviderKind = .guangya
+        nonisolated let accountId = "test-private-account"
+        nonisolated let capabilities = DriveCapabilities(supportsUploadedEntryLookup: true)
+        private let clock: ArtworkTestClock
+        private let scenarios: [String: Scenario]
+        private var entries: [String: CloudEntry] = [:]
+        private(set) var calls: [String] = []
+
+        init(clock: ArtworkTestClock, scenarios: [String: Scenario]) {
+            self.clock = clock
+            self.scenarios = scenarios
+        }
+
+        func list(folderId: String) async throws -> [CloudEntry] {
+            calls.append("list")
+            clock.advance(ms: 13)
+            return entries.values.filter { $0.parentFileId == folderId }
+        }
+
+        func uniqueEntry(parentId: String, name: String) async throws -> CloudEntry? {
+            calls.append("target")
+            clock.advance(ms: 3)
+            if scenarios[name] == .alreadyThere {
+                return CloudEntry(fileId: "test-existing", fileName: name, isDir: false, size: 3, parentFileId: parentId)
+            }
+            return entries[name]
+        }
+
+        func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt {
+            calls.append("upload")
+            clock.advance(ms: 7)
+            if scenarios[name] == .refused { return .alreadyExists }
+            if scenarios[name] == .uploadFailed { throw DriveError.network("test upload interrupted") }
+            let size = Int64(data.count) - (scenarios[name] == .truncated ? 1 : 0)
+            let id = "test-file-\(entries.count)"
+            let entry = CloudEntry(fileId: id, fileName: name, isDir: false, size: size, parentFileId: parentId)
+            entries[name] = entry
+            return .created(fileId: id)
+        }
+
+        func uploadedEntry(fileId: String, parentId: String, name: String) async throws -> CloudEntry? {
+            calls.append("receipt")
+            clock.advance(ms: 11)
+            return scenarios[name] == .directoryFallback ? nil : entries[name]
+        }
+
+        func rename(fileId: String, newName: String) async throws -> String { throw DriveError.unsupported("unexpected rename") }
+        func mkdir(parentId: String, name: String) async throws -> String { throw DriveError.unsupported("unexpected mkdir") }
+        func move(fileId: String, destParentId: String) async throws -> String { throw DriveError.unsupported("unexpected move") }
+    }
+
+    private func timedArtworkUpload(_ action: PlanAction, tx: ReversibleTransaction, bytes: () async throws -> Data) async throws -> Bool {
+        try await ExecutionMetrics.$artworkKind.withValue(.init(action: action)) {
+            try await tx.upload(action: action.id, parent: "test-private-folder", name: action.newName, bytes: bytes)
+        }
+    }
+
+    func testScrapeMetricsSeparateNfoAndThumbnailTimingsAndDoNotCountReplayAsNewWrite() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let clock = ArtworkTestClock()
+        let metrics = ExecutionMetrics(now: { clock.now() })
+        let nfo = makeAction(id: "nfo", op: "artwork", newName: "test-private-title.nfo", kind: "episode_nfo", episode: 1)
+        let thumb = makeAction(id: "thumb", op: "artwork", newName: "test-private-title-thumb.jpg", kind: "image", episode: 1)
+        let metadata = makeAction(id: "meta", op: "artwork", newName: "poster.jpg", kind: "image", episode: 1)
+        XCTAssertEqual(ExecutionMetrics.ArtworkKind(action: metadata), .other)
+        let drive = TimedArtworkDrive(clock: clock, scenarios: [thumb.newName: .directoryFallback])
+        let wal = ReversibleWalStore(storageURL: url)
+        let tx = ReversibleTransaction(taskId: "test-attempt", drive: drive, wal: wal)
+        try await ExecutionMetrics.$current.withValue(metrics) {
+            for action in [nfo, thumb] {
+                let created = try await timedArtworkUpload(action, tx: tx) {
+                    clock.advance(ms: 5)
+                    return Data("abc".utf8)
+                }
+                XCTAssertTrue(created)
+            }
+            let replay = try await timedArtworkUpload(nfo, tx: tx) {
+                XCTFail("已核实的 WAL 回放不重新准备或上传")
+                return Data()
+            }
+            XCTAssertTrue(replay)
+        }
+        metrics.record(.artwork, since: 0)
+        let message = metrics.summary()
+        XCTAssertTrue(message.contains("刮削 74ms · 总耗时 74ms"), message)
+        XCTAssertTrue(message.contains("单集 NFO〔事务 2 次/42ms（确认新写 1、已存在 0、沿用回执 1"), message)
+        XCTAssertTrue(message.contains("写前查目录 2 次/6ms，素材准备 1 次/5ms，上传调用 1 次/7ms，写后回读核验 1 次/11ms"), message)
+        XCTAssertTrue(message.contains("单集缩略图〔事务 1 次/32ms（确认新写 1"), message)
+        XCTAssertTrue(message.contains("写后回读核验 1 次/14ms"), message)
+        XCTAssertFalse(message.contains("test-private"), message)
+        let calls = await drive.calls
+        XCTAssertEqual(calls, ["target", "target", "upload", "receipt", "target", "target", "upload", "receipt", "target", "list"])
+        XCTAssertEqual(wal.rows(taskId: tx.taskId).map(\.state), ["applied", "applied"])
+    }
+
+    func testScrapeMetricsCountSkippedCancelledAndUnverifiedWithoutInflatingUploads() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let clock = ArtworkTestClock()
+        let metrics = ExecutionMetrics(now: { clock.now() })
+        let wal = ReversibleWalStore(storageURL: url)
+        let drive = TimedArtworkDrive(clock: clock, scenarios: [
+            "existing.nfo": .alreadyThere, "short-thumb.jpg": .truncated,
+            "race-thumb.jpg": .refused, "lost-thumb.jpg": .uploadFailed
+        ])
+        let tx = ReversibleTransaction(taskId: "test-outcomes", drive: drive, wal: wal)
+        try await ExecutionMetrics.$current.withValue(metrics) {
+            let existing = makeAction(id: "existing", op: "artwork", newName: "existing.nfo", kind: "episode_nfo", episode: 1)
+            let skipped = try await timedArtworkUpload(existing, tx: tx) {
+                XCTFail("已有文件不准备素材"); return Data()
+            }
+            XCTAssertFalse(skipped)
+
+            for (file, error) in [("missing", ArtworkUnavailableError("test missing") as Error), ("cancel", CancellationError() as Error)] {
+                let action = makeAction(id: file, op: "artwork", newName: file + ".nfo", kind: "episode_nfo", episode: 1)
+                do {
+                    _ = try await timedArtworkUpload(action, tx: tx) {
+                        clock.advance(ms: 5)
+                        throw error
+                    }
+                    XCTFail("应保留原异常")
+                } catch {
+                    XCTAssertEqual(error is CancellationError, file == "cancel")
+                    XCTAssertEqual(error is ArtworkUnavailableError, file == "missing")
+                }
+                XCTAssertNil(wal.find(taskId: tx.taskId, actionId: file))
+            }
+
+            for file in ["short", "race", "lost"] {
+                let action = makeAction(id: file, op: "artwork", newName: file + "-thumb.jpg", kind: "image", episode: 1)
+                do {
+                    let created = try await timedArtworkUpload(action, tx: tx) {
+                        clock.advance(ms: 5)
+                        return Data("abc".utf8)
+                    }
+                    XCTAssertEqual(file, "race")
+                    XCTAssertFalse(created)
+                } catch { XCTAssertNotEqual(file, "race") }
+                XCTAssertEqual(wal.find(taskId: tx.taskId, actionId: file)?.state, file == "race" ? "skipped" : "uncertain")
+            }
+        }
+        let message = metrics.summary()
+        XCTAssertTrue(message.contains("单集 NFO〔事务 3 次/19ms（确认新写 0、已存在 1、沿用回执 0、无素材 1、异常或待核实 0、已取消 1）"), message)
+        XCTAssertTrue(message.contains("写前查目录 3 次/9ms，素材准备 2 次/10ms，上传调用 0 次/0ms，写后回读核验 0 次/0ms"), message)
+        XCTAssertTrue(message.contains("单集缩略图〔事务 3 次/65ms（确认新写 0、已存在 1、沿用回执 0、无素材 0、异常或待核实 2、已取消 0）"), message)
+        XCTAssertTrue(message.contains("写前查目录 6 次/18ms，素材准备 3 次/15ms，上传调用 3 次/21ms，写后回读核验 1 次/11ms"), message)
+    }
+
+    func testScrapeMetricsKeepOverlapDistinctFromWallTimeAndIsolateAttempts() async {
+        let clock = ArtworkTestClock()
+        let first = ExecutionMetrics(now: { clock.now() })
+        let second = ExecutionMetrics(now: { clock.now() })
+        let idle = ExecutionMetrics(now: { clock.now() })
+        await ExecutionMetrics.$current.withValue(first) {
+            await ExecutionMetrics.$artworkKind.withValue(.episodeNfo) {
+                let overlapping = ExecutionMetrics.startArtwork()
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask {
+                        XCTAssertTrue(ExecutionMetrics.current === first)
+                        let child = ExecutionMetrics.startArtwork()
+                        ExecutionMetrics.$current.withValue(second) {
+                            ExecutionMetrics.$artworkKind.withValue(.episodeThumbnail) {
+                                let separate = ExecutionMetrics.startArtwork()
+                                clock.advance(ms: 6)
+                                separate?.finish(.preparation)
+                                separate?.finish(.noAsset)
+                            }
+                        }
+                        clock.advance(ms: 4)
+                        child?.finish(.preparation)
+                        child?.finish(.written)
+                    }
+                }
+                overlapping?.finish(.preparation)
+                overlapping?.finish(.written)
+            }
+        }
+        first.record(.artwork, since: 0)
+        let a = first.summary(), b = second.summary()
+        XCTAssertTrue(a.contains("刮削 10ms · 总耗时 10ms"), a)
+        XCTAssertTrue(a.contains("各次累计可重叠"), a)
+        XCTAssertTrue(a.contains("单集 NFO〔事务 2 次/20ms"), a)
+        XCTAssertTrue(a.contains("素材准备 2 次/20ms"), a)
+        XCTAssertFalse(a.contains("单集缩略图"), a)
+        XCTAssertTrue(b.contains("单集缩略图〔事务 1 次/6ms"), b)
+        XCTAssertFalse(b.contains("单集 NFO"), b)
+        XCTAssertNil(ExecutionMetrics.startArtwork())
+        XCTAssertFalse(idle.summary().contains("刮削分段"))
+    }
+
     func testSameNamedCloudArtworkIsCheckedBeforeAnyWrite() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
