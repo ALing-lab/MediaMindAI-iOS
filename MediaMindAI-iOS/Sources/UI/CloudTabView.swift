@@ -553,7 +553,7 @@ enum CloudBackMenu {
     }
 }
 
-private struct CloudHomeButton: UIViewRepresentable {
+struct CloudHomeButton: UIViewRepresentable {
     @ReduceDecorativeMotion private var reduceMotion
     let parents: [String]
     let go: (Int?) -> Void
@@ -566,7 +566,7 @@ private struct CloudHomeButton: UIViewRepresentable {
         button.accessibilityLabel = "返回" + MainTab.cloud.homeTitle
         button.isExclusiveTouch = true
         button.addAction(UIAction { [weak button] _ in button?.go?(nil) }, for: .primaryActionTriggered)
-        button.addGestureRecognizer(UILongPressGestureRecognizer(target: button, action: #selector(BackButton.hold(_:))))
+        button.addGestureRecognizer(button.panelPress)
         return button
     }
 
@@ -579,6 +579,7 @@ private struct CloudHomeButton: UIViewRepresentable {
         }
         button.reduceMotion = reduceMotion
         button.reduceTransparency = reduceTransparency
+        button.useNativeMenu(AppSettings.shared.hapticsEnabled)
         guard button.parents != parents else { return }
         button.dismiss()
         button.parents = parents
@@ -591,12 +592,33 @@ private struct CloudHomeButton: UIViewRepresentable {
         }
     }
 
-    final class BackButton: UIButton {
+    final class BackButton: FeedbackMenuButton {
         var parents: [String] = []
         var go: ((Int?) -> Void)?
         var reduceMotion = false
         var reduceTransparency = false
+        lazy var panelPress = UILongPressGestureRecognizer(target: self, action: #selector(hold(_:)))
         private var card: CloudBackMenu.Panel?
+
+        func useNativeMenu(_ enabled: Bool) {
+            panelPress.isEnabled = !enabled
+            if enabled, menu == nil {
+                dismiss()
+                // 轻点仍走主操作，长按交给与设置行相同的 UIKit 菜单。
+                setDeferredMenu { [weak self] in
+                    guard let self, isEnabled else { return [] }
+                    let trail = parents
+                    return trail.indices.reversed().map { index in
+                        UIAction(title: trail[index]) { [weak self] _ in
+                            guard let self, window != nil, isEnabled, menu != nil, parents == trail else { return }
+                            go?(index)
+                        }
+                    }
+                }
+            } else if !enabled {
+                menu = nil
+            }
+        }
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
@@ -608,7 +630,7 @@ private struct CloudHomeButton: UIViewRepresentable {
             card = nil
         }
 
-        // 系统菜单可能在松手后继续展示。这里由同一次长按负责展开、滑选和取消。
+        // 减弱动态效果开启时，由同一次长按负责展开、滑选和取消。
         @objc func hold(_ gesture: UILongPressGestureRecognizer) {
             guard let window, isEnabled else { dismiss(); return }
             switch gesture.state {

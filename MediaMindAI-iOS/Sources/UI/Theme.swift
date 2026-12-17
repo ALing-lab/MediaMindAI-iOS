@@ -2138,6 +2138,12 @@ extension View {
 
 /// 原生菜单实际展开时才反馈，避免额外的轻点识别器和取消时误反馈。
 class FeedbackMenuButton: UIButton {
+    func setDeferredMenu(title: String = "", items: @escaping () -> [UIAction]) {
+        let options = UIDeferredMenuElement.uncached { complete in complete(items()) }
+        preferredMenuElementOrder = .fixed
+        menu = UIMenu(title: title, children: [options])
+    }
+
     override func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
                                          willDisplayMenuFor configuration: UIContextMenuConfiguration,
                                          animator: UIContextMenuInteractionAnimating?) {
@@ -2174,7 +2180,6 @@ private struct NativeOptionMenu: UIViewRepresentable {
         button.configuration = face
         button.contentHorizontalAlignment = .trailing
         button.showsMenuAsPrimaryAction = true
-        button.preferredMenuElementOrder = .fixed
         return button
     }
 
@@ -2193,11 +2198,7 @@ private struct NativeOptionMenu: UIViewRepresentable {
             }
         }
         if button.menu?.title != title {
-            let options = UIDeferredMenuElement.uncached { [weak button] complete in
-                guard let button else { complete([]); return }
-                complete(button.menuItems?() ?? [])
-            }
-            button.menu = UIMenu(title: title, children: [options])
+            button.setDeferredMenu(title: title) { [weak button] in button?.menuItems?() ?? [] }
         }
         button.isEnabled = context.environment.isEnabled
         button.accessibilityLabel = title

@@ -178,6 +178,23 @@ final class TabPageTransitionTests: XCTestCase {
         XCTAssertFalse(DirectoryListMotion.shouldGoUp(distance: 200, speed: 0, width: 0))
     }
 
+    @MainActor
+    func testCloudBackMenuSwitchesTriggerWithoutTakingOverTap() {
+        let button = CloudHomeButton.BackButton(type: .system)
+        button.useNativeMenu(false)
+        XCTAssertNil(button.menu)
+        XCTAssertTrue(button.panelPress.isEnabled)
+
+        button.useNativeMenu(true)
+        XCTAssertNotNil(button.menu)
+        XCTAssertFalse(button.panelPress.isEnabled)
+        XCTAssertFalse(button.showsMenuAsPrimaryAction)
+
+        button.useNativeMenu(false)
+        XCTAssertNil(button.menu)
+        XCTAssertTrue(button.panelPress.isEnabled)
+    }
+
     func testCloudBackMenuSelectsByDepthAndCancelsOutside() {
         let frame = CGRect(x: 14, y: 100, width: 220, height: 132)
         func target(_ x: CGFloat, _ y: CGFloat, count: Int = 3) -> Int? {

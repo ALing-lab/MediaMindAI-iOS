@@ -198,7 +198,7 @@ private struct PreviewFilteredWorkspace: View {
                     }
                 } else {
                     Label(source.name, systemImage: "viewfinder")
-                        .font(.subheadline.weight(.semibold))
+                        .font(.body.weight(.semibold))
                         .foregroundStyle(Color.primary.opacity(0.66))
                         .accessibilityAddTraits(.isHeader)
                 }
@@ -216,7 +216,7 @@ private struct PreviewFilteredWorkspace: View {
         return HStack(spacing: 0) {
             Button(action: showResults) {
                 Text(source.name)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.body.weight(.semibold))
                     .foregroundStyle(Color.primary.opacity(0.66))
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -373,14 +373,15 @@ private struct WorkBadge: View {
             case let .quantity(count, unit):
                 HStack(spacing: 2 * scale) {
                     Text(String(count))
-                        .font(.system(size: 11.5 * scale, weight: .semibold, design: .rounded))
+                        .font(.system(size: 12 * scale, weight: .semibold, design: .rounded))
                     Text(unit)
+                        .font(.system(size: 11 * scale, weight: .medium))
                 }
             case .multipleVersions:
                 Text("多版本")
+                    .font(.system(size: 10.5 * scale, weight: .medium))
             }
         }
-        .font(.system(size: 10.5 * scale, weight: .medium))
         .foregroundStyle(.white)
         .lineLimit(1)
         .minimumScaleFactor(0.8)
