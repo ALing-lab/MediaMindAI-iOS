@@ -835,10 +835,10 @@ struct TaskNameDetails: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             if !names.primary.isEmpty || operation != nil {
-                let prefix = operation.map { "[\($0)] " } ?? ""
-                Text(verbatim: prefix + names.primary)
+                let prefix = Text(verbatim: operation.map { "[\($0)] " } ?? "").foregroundStyle(Color.primary)
+                let name = Text(verbatim: names.primary).foregroundStyle(Color.blue)
+                Text("\(prefix)\(name)")
                     .font(.caption.monospaced())
-                    .foregroundStyle(.primary)
             }
             if let original = names.original {
                 Text(verbatim: "原：\(original)")
