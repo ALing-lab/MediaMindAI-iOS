@@ -13,7 +13,7 @@ public struct FilmLibraryView: View {
     }
 
     private struct CompletedWorkRecord: Identifiable {
-        let id: String
+        let id: PreviewWorkspaceScope.Work.ID
         let group: PlanGroup
         let provider: String
         let posterUrl: URL?
@@ -27,6 +27,7 @@ public struct FilmLibraryView: View {
     @State private var store = PlanAndTaskStore.shared
     @State private var search = ""
     @State private var kindFilter: LibraryKindFilter = .all
+    @State private var versionBadges: Set<PreviewWorkspaceScope.Work.ID> = []
 
     public init() {}
 
@@ -62,7 +63,7 @@ public struct FilmLibraryView: View {
                     return nil
                 }()
                 records.append(CompletedWorkRecord(
-                    id: "\(plan.id)-\(grp.id)",
+                    id: .init(plan: plan.id, group: grp.id),
                     group: grp,
                     provider: plan.provider,
                     posterUrl: posterUrl,
@@ -97,6 +98,8 @@ public struct FilmLibraryView: View {
     public var body: some View {
         let completedRecords = self.completedRecords
         let filteredRecords = filter(completedRecords)
+        let grouped = AppSettings.shared.episodeVersionGrouping
+        let versionSources = store.plans.map { PreviewWorkspaceScope.CardSource(plan: $0, grouped: grouped) }
         VStack(spacing: 0) {
             if !completedRecords.isEmpty {
                 SettingSegments("分类筛选", selection: $kindFilter, values: LibraryKindFilter.allCases) { $0.rawValue }
@@ -138,6 +141,10 @@ public struct FilmLibraryView: View {
         .softTopScrollEdge()
         .navigationTitle("影视库总览")
         .navigationBarTitleDisplayMode(.inline)
+        .task(id: versionSources) {
+            let badges = await PreviewVersions.libraryBadges(in: versionSources)
+            if !Task.isCancelled { versionBadges = badges }
+        }
     }
 
     private func workRecordCard(_ rec: CompletedWorkRecord) -> some View {
@@ -179,10 +186,15 @@ public struct FilmLibraryView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-                Text(summaryLine(rec))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                WorkMetadataRow(spacing: 6) {
+                    Text(summaryLine(rec))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if versionBadges.contains(rec.id) {
+                        WorkBadge(kind: .multipleVersions)
+                    }
+                }
 
                 HStack(spacing: 6) {
                     if rec.organized {

@@ -1151,6 +1151,46 @@ enum PreviewVersions {
         return Dictionary(grouping: plan.actions.lazy.filter { !submitted.contains($0.id) }, by: \.groupId)
     }
 
+    /// 已完成卡片使用保留的扫描计划，也能读到已提交的文件。
+    static func libraryBadges(in sources: [PreviewWorkspaceScope.CardSource]) async -> Set<PreviewWorkspaceScope.Work.ID> {
+        var result = Set<PreviewWorkspaceScope.Work.ID>()
+        for source in sources where source.plan.actions.contains(where: \.done) {
+            guard !Task.isCancelled else { return [] }
+            let plan = source.plan
+            let videos = videoActions(plan.actions.filter {
+                $0.kind == "file" && $0.op != "unmatched" && $0.error == nil && $0.blocked == nil
+            })
+            let copies = Set(plan.actions.compactMap { $0.duplicateEvidence?.candidate.fileId })
+            let verified = DuplicateRetentionPlanner.verifiedVideos(in: plan, includingHistory: true)
+            var seen = Set<DuplicateRetentionPlanner.VideoKey>()
+            let distinct = videos.filter {
+                guard let id = $0.fileId else { return true }
+                guard !copies.contains(id) else { return false }
+                return verified[id].map { seen.insert($0.key).inserted } ?? true
+            }
+            let byGroup = Dictionary(grouping: distinct, by: \.groupId)
+            let movies = moviePreviews(plan: plan, actionsByGroup: byGroup)
+            for group in plan.groups where !group.needsManualMatchReview {
+                guard !Task.isCancelled else { return [] }
+                let actions = byGroup[group.id] ?? []
+                let hasVersions: Bool
+                switch group.kind {
+                case "tv":
+                    hasVersions = seasonBuckets(actions, folder: group.folderName, grouped: source.grouped)
+                        .contains(where: \.hasMultiVersion)
+                case "movie":
+                    hasVersions = (movies[group.id]?.versions.count ?? 0) > 1
+                case "collection":
+                    hasVersions = collectionInfo(actions, folder: group.folderName).multipleVersions
+                default:
+                    hasVersions = false
+                }
+                if hasVersions { result.insert(.init(plan: plan.id, group: group.id)) }
+            }
+        }
+        return result
+    }
+
     /// 电影合集按实际成员的 TMDB 身份计算。只在同一部内判断版本，避免把续集和分盘当成版本。
     static func collectionInfo(_ actions: [PlanAction], folder: String) -> (count: Int, multipleVersions: Bool, singleID: Int?) {
         var members = Set<Int>()

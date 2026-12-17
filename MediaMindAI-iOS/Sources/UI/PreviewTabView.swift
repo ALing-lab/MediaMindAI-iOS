@@ -351,7 +351,7 @@ private struct PreviewCards<Content: View>: View {
     }
 }
 
-private struct WorkBadge: View {
+struct WorkBadge: View {
     enum Kind {
         case quantity(Int, String)
         case multipleVersions
@@ -391,7 +391,7 @@ private struct WorkBadge: View {
     }
 }
 
-private struct WorkMetadataRow<Content: View>: View {
+struct WorkMetadataRow<Content: View>: View {
     let spacing: CGFloat
     @ViewBuilder let content: () -> Content
 

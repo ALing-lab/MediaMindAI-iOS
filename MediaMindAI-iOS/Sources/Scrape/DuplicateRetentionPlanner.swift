@@ -139,12 +139,12 @@ public enum DuplicateRetentionPlanner {
         let action: PlanAction
     }
 
-    static func verifiedVideos(in plan: ScrapePlan) -> [String: Video] {
+    static func verifiedVideos(in plan: ScrapePlan, includingHistory: Bool = false) -> [String: Video] {
         guard let listings = plan.scanListings else { return [:] }
         let groups = Dictionary(plan.groups.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let submitted = plan.submittedSourceIds
+        let submitted = includingHistory ? [] : plan.submittedSourceIds
         let actions = PreviewVersions.videoActions(plan.actions).filter {
-            !$0.done && $0.kind == "file" && $0.op != "unmatched" && $0.parentId != nil
+            (includingHistory || !$0.done) && $0.kind == "file" && $0.op != "unmatched" && $0.parentId != nil
         }
         var result: [String: Video] = [:]
         for (parent, items) in Dictionary(grouping: actions, by: \.parentId) {

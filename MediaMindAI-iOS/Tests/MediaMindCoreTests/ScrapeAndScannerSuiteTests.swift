@@ -3969,6 +3969,36 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertEqual(split["g1"]?.multipleVersions, false)
     }
 
+    func testLibraryBadgeUsesCompletedVersionsAndExcludesIdenticalCopies() async {
+        var plan = makeSamplePlan()
+        plan.groups[0].kind = "tv"
+        plan.groups[0].tmdbId = 42
+        plan.actions = [
+            previewVideo("Show.S01E01.HDR.mkv", file: "a", season: 1, episode: 1),
+            previewVideo("move", file: "a", season: 1, episode: 1, op: "move"),
+            previewVideo("Show.S01E02.HDR.mkv", file: "b", season: 1, episode: 2),
+            previewVideo("Show.S01E01.DV.mkv", file: "c", season: 1, episode: 1)
+        ]
+        for index in plan.actions.indices { plan.actions[index].done = true }
+        plan.submittedActionIds = plan.actions.map(\.id)
+        func badges(_ plan: ScrapePlan) async -> Set<PreviewWorkspaceScope.Work.ID> {
+            await PreviewVersions.libraryBadges(in: [.init(plan: plan, grouped: true)])
+        }
+
+        let versions = await badges(plan)
+        XCTAssertEqual(versions, [.init(plan: plan.id, group: "g1")])
+
+        let digest = String(repeating: "a", count: 32)
+        plan.scanListings = ["f1": [
+            CloudEntry(fileId: "a", fileName: plan.actions[0].oldName, isDir: false,
+                       size: 123, parentFileId: "f1", contentHash: digest, hashAlgorithm: "md5"),
+            CloudEntry(fileId: "c", fileName: plan.actions[3].oldName, isDir: false,
+                       size: 123, parentFileId: "f1", contentHash: digest, hashAlgorithm: "md5")
+        ]]
+        let copies = await badges(plan)
+        XCTAssertTrue(copies.isEmpty)
+    }
+
     func testPreviewCollectionCountsTitlesSeparatelyFromDiscsAndVersions() async {
         var plan = makeSamplePlan()
         plan.groups[0].kind = "collection"
