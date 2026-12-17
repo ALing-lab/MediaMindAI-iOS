@@ -32,6 +32,8 @@ public struct DefaultPolicyScreen: View {
     @State private var category: PolicyCategory
     @State private var organizeIsTv: Bool = false
     @State private var namingPreferencesAreTV = false
+    @State private var fileNamingExpanded = true
+    @State private var folderNamingExpanded = true
     @State private var scrapeIsTv: Bool = true
     @State private var seriesExtrasHeight: CGFloat = 0
     @State private var basicFieldsHeight: CGFloat = 0
@@ -248,7 +250,8 @@ public struct DefaultPolicyScreen: View {
     private func namingPreferences(isTV: Bool) -> some View {
         let activeNamingBinding = isTV ? policiesBinding.tvNaming : policiesBinding.movieNaming
         if currentPolicies.renameFiles {
-            Section(isTV ? "剧集文件名偏好" : "电影文件名偏好") {
+            NamingPreferenceCard(title: isTV ? "剧集文件名偏好" : "电影文件名偏好",
+                                 isExpanded: $fileNamingExpanded) {
                 Toggle("TMDB 标签", isOn: activeNamingBinding.fileTmdbEnabled)
                 if activeNamingBinding.wrappedValue.fileTmdbEnabled {
                     OptionSheetPickerRow("TMDB 标签样式", selection: activeNamingBinding.fileTmdbStyle, options: tmdbStyles)
@@ -273,7 +276,8 @@ public struct DefaultPolicyScreen: View {
         }
 
         if currentPolicies.renameFolders {
-            Section(isTV ? "剧集文件夹命名偏好" : "电影文件夹命名偏好") {
+            NamingPreferenceCard(title: isTV ? "剧集文件夹命名偏好" : "电影文件夹命名偏好",
+                                 isExpanded: $folderNamingExpanded) {
                 Toggle("与文件名保持一致", isOn: activeNamingBinding.folderMatchFileName)
                 Toggle("TMDB 标签", isOn: activeNamingBinding.folderTmdbEnabled)
                 if activeNamingBinding.wrappedValue.folderTmdbEnabled {
@@ -894,6 +898,40 @@ private struct NamingPreferenceSections<Sections: View>: View {
     @ViewBuilder let sections: (Bool) -> Sections
 
     var body: some View { sections(isTV) }
+}
+
+private struct NamingPreferenceCard<Content: View>: View {
+    let title: String
+    @Binding var isExpanded: Bool
+    @ViewBuilder let content: () -> Content
+    @ReduceDecorativeMotion private var reduceMotion
+
+    var body: some View {
+        Section {
+            Button {
+                if reduceMotion {
+                    withoutViewAnimation { isExpanded.toggle() }
+                } else {
+                    withAnimation(.smooth(duration: 0.28)) { isExpanded.toggle() }
+                }
+            } label: {
+                HStack {
+                    Text(title).foregroundStyle(.primary)
+                    Spacer()
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityValue(isExpanded ? "已展开" : "已收起")
+
+            if isExpanded { content() }
+        }
+    }
 }
 
 /// Shares segment tracking and gesture routing between naming previews and material cards.
