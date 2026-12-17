@@ -124,10 +124,12 @@ public struct TaskItemsView: View {
 
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
-                                Text("[\(MMTheme.opLabel(act.op))] \(act.newName.isEmpty ? act.oldName : act.newName)")
+                                // 操作明细先显示新名，原名独立排在下一行。
+                                Text(verbatim: "[\(MMTheme.opLabel(act.op))] \(act.newName.isEmpty ? act.oldName : act.newName)")
                                     .font(.caption.monospaced())
-                                    .lineLimit(2)
-                                Spacer()
+                                    .lineLimit(nil)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 6)
                                 if pending.contains(act.id) {
                                     Label("待核实", systemImage: "clock").font(.caption).foregroundStyle(.orange)
                                 } else if act.done {
@@ -138,8 +140,11 @@ public struct TaskItemsView: View {
                                     Image(systemName: "clock").foregroundStyle(.secondary)
                                 }
                             }
-                            if !act.oldName.isEmpty && act.oldName != act.newName {
-                                Text("原：\(act.oldName)").font(.caption2).foregroundStyle(.secondary)
+                            if !act.oldName.isEmpty && !act.newName.isEmpty && act.oldName != act.newName {
+                                Text(verbatim: "原：\(act.oldName)")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                                    .lineLimit(nil)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                             if let err = act.error {
                                 Text(err).font(.caption2).foregroundStyle(MMTheme.redErr)

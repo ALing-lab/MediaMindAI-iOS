@@ -7,6 +7,22 @@ import SwiftUI
 
 final class TabPageTransitionTests: XCTestCase {
     @MainActor
+    func testTaskNameRowsWrapIndependentlyAtNarrowWidths() {
+        func height(_ names: TaskLogNames) -> CGFloat {
+            let host = UIHostingController(rootView: TaskNameDetails(names: names).dynamicTypeSize(.xxxLarge))
+            host.safeAreaRegions = []
+            return host.sizeThatFits(in: CGSize(width: 245, height: 3000)).height
+        }
+        let long = String(repeating: "作品.S01E01.2160p.HEVC.", count: 5)
+        let single = height(.single("Season 01"))
+        let pair = height(.changed(original: "Season 1", new: "Season 01"))
+        XCTAssertGreaterThanOrEqual(pair, single * 2 - 1)
+        let first = height(.changed(original: long, new: "Season 01"))
+        XCTAssertGreaterThan(first, pair)
+        XCTAssertGreaterThan(height(.changed(original: long, new: long + ".mp4")), first)
+    }
+
+    @MainActor
     func testShortCompletedPageReservesViewportForRunningTaskDuringSwipe() {
         let view = InlineSegmentedPager(pages: [0, 1], selection: .constant(1), initialHeight: 166,
                                         motion: PageMotion(usesOuterPan: true), shortPageViewport: 520) { page in

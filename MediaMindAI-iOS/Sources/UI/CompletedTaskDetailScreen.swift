@@ -826,6 +826,38 @@ private enum TaskLogTab: String, CaseIterable {
     case scrape = "刮削日志"
 }
 
+/// 日志中原名在上，新名在下。长名称的续行与文件名首字对齐。
+struct TaskNameDetails: View {
+    let names: TaskLogNames
+    var note: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            switch names {
+            case .changed(let original, let new):
+                nameRow("原名", original)
+                nameRow("新名", new)
+            case .single(let name):
+                if !name.isEmpty { Text(verbatim: name) }
+            }
+            if let note, !note.isEmpty { Text(verbatim: note) }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .multilineTextAlignment(.leading)
+        .lineLimit(nil)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func nameRow(_ label: String, _ name: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label).fontWeight(.medium).fixedSize()
+            Text(verbatim: name).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
 private struct TaskLogEntry: Identifiable {
     let id: String
     let isScrape: Bool
@@ -983,7 +1015,7 @@ private struct TaskExecutionLogSheet: View {
                                         }
                                     }
 
-                                    nameDetails(entry)
+                                    TaskNameDetails(names: entry.names, note: entry.note)
 
                                     if let err = entry.error, !err.isEmpty {
                                         Text(err)
@@ -1004,32 +1036,6 @@ private struct TaskExecutionLogSheet: View {
                 }
             }
         }
-    }
-
-    private func nameDetails(_ entry: TaskLogEntry) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            switch entry.names {
-            case .changed(let original, let new):
-                nameRow("原名", original)
-                nameRow("新名", new)
-            case .single(let name):
-                if !name.isEmpty { Text(verbatim: name) }
-            }
-            if let note = entry.note, !note.isEmpty { Text(verbatim: note) }
-        }
-        .font(.caption)
-        .foregroundStyle(.secondary)
-        .multilineTextAlignment(.leading)
-        .lineLimit(nil)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func nameRow(_ label: String, _ name: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(label).fontWeight(.medium).fixedSize()
-            Text(verbatim: name).frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .accessibilityElement(children: .combine)
     }
 
     private func humanTitle(op: String, kind: String, newName: String) -> String {
