@@ -3979,12 +3979,17 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             previewVideo("Show.S01E02.HDR.mkv", file: "b", season: 1, episode: 2),
             previewVideo("Show.S01E01.DV.mkv", file: "c", season: 1, episode: 1)
         ]
-        for index in plan.actions.indices { plan.actions[index].done = true }
-        plan.submittedActionIds = plan.actions.map(\.id)
         func badges(_ plan: ScrapePlan) async -> Set<PreviewWorkspaceScope.Work.ID> {
             await PreviewVersions.libraryBadges(in: [.init(plan: plan, grouped: true)])
         }
 
+        for index in plan.actions.indices.dropLast() { plan.actions[index].done = true }
+        plan.submittedActionIds = plan.actions.dropLast().map(\.id)
+        let pending = await badges(plan)
+        XCTAssertTrue(pending.isEmpty)
+
+        plan.actions[3].done = true
+        plan.submittedActionIds = plan.actions.map(\.id)
         let versions = await badges(plan)
         XCTAssertEqual(versions, [.init(plan: plan.id, group: "g1")])
 

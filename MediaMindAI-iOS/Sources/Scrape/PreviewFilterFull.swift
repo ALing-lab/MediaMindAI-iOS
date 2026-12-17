@@ -1151,15 +1151,18 @@ enum PreviewVersions {
         return Dictionary(grouping: plan.actions.lazy.filter { !submitted.contains($0.id) }, by: \.groupId)
     }
 
-    /// 已完成卡片使用保留的扫描计划，也能读到已提交的文件。
+    /// 已完成卡片从保留的扫描计划识别版本，仅纳入已整理成功的片源。
     static func libraryBadges(in sources: [PreviewWorkspaceScope.CardSource]) async -> Set<PreviewWorkspaceScope.Work.ID> {
         var result = Set<PreviewWorkspaceScope.Work.ID>()
         for source in sources where source.plan.actions.contains(where: \.done) {
             guard !Task.isCancelled else { return [] }
             let plan = source.plan
-            let videos = videoActions(plan.actions.filter {
-                $0.kind == "file" && $0.op != "unmatched" && $0.error == nil && $0.blocked == nil
-            })
+            let organized = plan.actions.filter {
+                $0.done && $0.error == nil && ($0.op == "rename" || $0.op == "move")
+                    && ($0.kind == "file" || $0.kind == "folder")
+            }
+            guard !organized.isEmpty else { continue }
+            let videos = videoActions(organized)
             let copies = Set(plan.actions.compactMap { $0.duplicateEvidence?.candidate.fileId })
             let verified = DuplicateRetentionPlanner.verifiedVideos(in: plan, includingHistory: true)
             var seen = Set<DuplicateRetentionPlanner.VideoKey>()
@@ -1168,9 +1171,11 @@ enum PreviewVersions {
                 guard !copies.contains(id) else { return false }
                 return verified[id].map { seen.insert($0.key).inserted } ?? true
             }
-            let byGroup = Dictionary(grouping: distinct, by: \.groupId)
-            let movies = moviePreviews(plan: plan, actionsByGroup: byGroup)
-            for group in plan.groups where !group.needsManualMatchReview {
+            let byGroup = Dictionary(grouping: distinct + organized.filter { $0.kind == "folder" }, by: \.groupId)
+            var finished = plan
+            finished.groups = plan.groups.filter { byGroup[$0.id] != nil && !$0.needsManualMatchReview }
+            let movies = moviePreviews(plan: finished, actionsByGroup: byGroup)
+            for group in finished.groups {
                 guard !Task.isCancelled else { return [] }
                 let actions = byGroup[group.id] ?? []
                 let hasVersions: Bool
