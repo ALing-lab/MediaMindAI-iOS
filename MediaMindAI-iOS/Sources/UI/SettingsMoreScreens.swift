@@ -314,7 +314,7 @@ public struct StorageCacheView: View {
         let scan = BackgroundScanManager.shared
         let execution = ExecutionEngine.shared
         return !scan.isScanning && scan.policyOptions.isEmpty
-            && !execution.isRunning && !execution.isRollingBack
+            && !execution.isRunning && !execution.isRollingBack && !execution.isCancellingSession
     }
 
     public var body: some View {
@@ -324,7 +324,7 @@ public struct StorageCacheView: View {
                     LabeledContent("TMDB 元数据缓存", value: AppDirs.formatSize(usage.tmdbCache))
                     LabeledContent("海报与图片缓存", value: AppDirs.formatSize(usage.imgCache))
                     LabeledContent("AI 识别缓存", value: AppDirs.formatSize(usage.aiCache))
-                    LabeledContent("扫描计划与排队", value: AppDirs.formatSize(usage.plans))
+                    LabeledContent("扫描结果和排队任务", value: AppDirs.formatSize(usage.plans))
                     LabeledContent("诊断与崩溃日志", value: AppDirs.formatSize(usage.logs))
                     LabeledContent("任务历史与目录记忆", value: AppDirs.formatSize(usage.history))
                 }
@@ -348,8 +348,8 @@ public struct StorageCacheView: View {
                         return metadata && images && ai ? "已清除缓存。" : "部分缓存未能清除。"
                     }
                 }
-                ConfirmedButton("清除待执行计划与排队",
-                                message: "清除所有账号在「预览」和「识别结果」中尚未执行的计划，并移除排队项。已暂停的整理任务可以继续，任务历史、目录记忆和云盘文件会保留。") {
+                ConfirmedButton("清除扫描结果和排队任务",
+                                message: "将清除所有账号在「预览」和「识别结果」中尚未整理的内容，并移除排队中的整理任务。已暂停的整理任务仍可继续。任务历史、目录记忆和云盘文件会保留。") {
                     clearPlans()
                 }
                 .disabled(!canClearPlans)
@@ -364,7 +364,7 @@ public struct StorageCacheView: View {
                 Text("分项清理")
             } footer: {
                 if !canClearPlans {
-                    Text("等扫描（含暂停的扫描）、整理执行或撤销结束后，可以清除待执行计划与排队。")
+                    Text("请等扫描、整理或撤销结束后再清除扫描结果和排队任务。已暂停的扫描也需要先完成或取消。")
                 }
             }
             .disabled(isCleaning)
@@ -384,7 +384,7 @@ public struct StorageCacheView: View {
             try PlanAndTaskStore.shared.clearPendingWork(queue: .shared)
             PlanStore.shared.reset()
             revision += 1
-            statusHint = "待执行计划与排队项已清除。任务历史和暂停的整理任务已保留。"
+            statusHint = "已清除扫描结果和排队任务。任务历史和已暂停的整理任务已保留。"
         } catch {
             statusHint = "清理未完成，请检查本地存档和存储空间。\(error.localizedDescription)"
         }
@@ -726,7 +726,7 @@ private struct AboutPrivacyView: View {
                 Text("隐私政策").font(.title2.bold())
                 Text("账号配置、扫描计划、任务记录与缓存保存在设备中。使用云盘、TMDB 或 AI 识别时，应用会向你配置的相应服务发送完成该功能所需的请求；文件名、搜索词及相关元数据可能包含在请求中。")
                 Text("云盘服务、TMDB、AI 服务及 GitHub 分别按各自的隐私政策处理请求。请勿在文件名或识别输入中包含不必要的个人敏感信息。")
-                Text("你可以在「设置 → 存储与缓存」分项清理本机缓存、待执行计划与排队或诊断日志。账号配置可在云盘页管理。已执行的云盘操作保留。")
+                Text("你可以在「设置 → 存储与缓存」清理本机缓存、清除扫描结果和排队任务，或清除诊断日志。账号配置可在云盘页管理。已执行的云盘操作保留。")
                 Text("如有隐私相关问题，请联系 65646589@qq.com。")
             }.font(.body).padding(24)
         }

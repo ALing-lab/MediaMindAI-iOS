@@ -208,6 +208,7 @@ public struct ManualMatchSheet: View {
                             }
                         }
                         .buttonStyle(.borderedProminent)
+                        .tint(MMTheme.actionOrange)
                         .disabled(!canSearch)
                     }
 
@@ -313,6 +314,7 @@ public struct ManualMatchSheet: View {
                                 .padding(.vertical, 6)
                         }
                         .buttonStyle(.borderedProminent)
+                        .tint(MMTheme.actionOrange)
                         .disabled(selected == nil || applying || busy || !validInputs)
                     }
                 }

@@ -9,6 +9,7 @@ import UIKit
 public enum MMTheme {
     public static let accent = Color(red: 1.0, green: 0x92 / 255.0, blue: 0x2E / 255.0)
     public static let accentTint = accent.opacity(0.14)
+    static let actionOrange = Color(red: 1.0, green: 0x88 / 255.0, blue: 0x18 / 255.0)
     public static let purpleBadge = Color(red: 0xAF / 255.0, green: 0x52 / 255.0, blue: 0xDE / 255.0)
     public static let greenOk = Color(red: 0x34 / 255.0, green: 0xC7 / 255.0, blue: 0x59 / 255.0)
     public static let redErr = Color(red: 0xFF / 255.0, green: 0x3B / 255.0, blue: 0x30 / 255.0)
@@ -211,117 +212,136 @@ private struct QuietSwitchFace: UIViewRepresentable {
     }
 }
 
-/// Observe horizontal scrubbing on the control itself so UIKit continues tracking the thumb.
+/// Observe the original touch without a press timeout. UIKit keeps its own
+/// tracking and appearance. Moving across a segment only previews its selection.
 @MainActor
-final class NativeSegmentPan: NSObject, UIGestureRecognizerDelegate {
-    private let commitOnRelease: Bool
+final class NativeSegmentPan: UIGestureRecognizer {
     private let commit: (Int) -> Void
-    var modelIndex = UISegmentedControl.noSegment
-    private weak var control: UISegmentedControl?
-    private let pan = UIPanGestureRecognizer()
-    private var startX: CGFloat = 0
-    private var originIndex = 0
+    private var drag: SegmentDrag?
+    private var nativeSelection: Int?
+    private var finishing = false
     private var generation = 0
-    private var receivedNativeSelection = false
-    private(set) var active = false
+    private var control: UISegmentedControl? { view as? UISegmentedControl }
+    var modelIndex = UISegmentedControl.noSegment
+    var active: Bool { drag != nil }
 
-    init(control: UISegmentedControl, commitOnRelease: Bool, commit: @escaping (Int) -> Void) {
-        self.control = control
-        self.commitOnRelease = commitOnRelease
+    init(control: UISegmentedControl, commit: @escaping (Int) -> Void) {
         self.commit = commit
-        super.init()
-        pan.addTarget(self, action: #selector(moved(_:)))
-        pan.maximumNumberOfTouches = 1
-        pan.cancelsTouchesInView = false
-        pan.delaysTouchesBegan = false
-        pan.delaysTouchesEnded = false
-        pan.delegate = self
-        control.addGestureRecognizer(pan)
+        super.init(target: nil, action: nil)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+        control.addGestureRecognizer(self)
     }
 
     func selectionChanged(to index: Int) {
-        receivedNativeSelection = true
-        // A native drag may send valueChanged before the pan's end callback.
-        // Keep the Form stable until UIKit has finished tracking the thumb.
-        if commitOnRelease && active { return }
-        modelIndex = index
-        commit(index)
+        guard let control, control.isEnabled, (0..<control.numberOfSegments).contains(index) else { return }
+        if active {
+            nativeSelection = index
+        } else {
+            modelIndex = index
+            commit(index)
+        }
     }
 
     func invalidate() {
-        generation += 1
-        active = false
-        control = nil
-        pan.removeTarget(self, action: #selector(moved(_:)))
-        pan.view?.removeGestureRecognizer(pan)
+        clear()
+        delegate = nil
+        view?.removeGestureRecognizer(self)
     }
 
-    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        guard gestureRecognizer.numberOfTouches == 0 else { return false }
+    func cancelInteraction() {
+        guard active else { return }
+        control?.cancelTracking(with: nil)
+        restore()
+        if state == .possible { state = .failed }
+        else if state == .began || state == .changed { state = .cancelled }
+    }
+
+    private func clear() {
         generation += 1
-        active = false
-        // Capture the full touch, including a UIKit action sent before the pan begins.
-        receivedNativeSelection = false
-        if let control {
-            startX = touch.location(in: control).x
-            originIndex = modelIndex
+        drag = nil
+        nativeSelection = nil
+        finishing = false
+    }
+
+    private func restore() {
+        clear()
+        guard let control else { return }
+        let index = (0..<control.numberOfSegments).contains(modelIndex) ? modelIndex : UISegmentedControl.noSegment
+        if control.selectedSegmentIndex != index { control.selectedSegmentIndex = index }
+    }
+
+    override func reset() {
+        super.reset()
+        if active && !finishing { restore() }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        guard let control, control.isEnabled, let touch = touches.first else { state = .failed; return }
+        if active { restore() }
+        drag = SegmentDrag(origin: modelIndex, count: control.numberOfSegments, width: control.bounds.width,
+                           rightToLeft: control.effectiveUserInterfaceLayoutDirection == .rightToLeft,
+                           start: touch.location(in: control), time: touch.timestamp)
+        if drag == nil { state = .failed }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesMoved(touches, with: event)
+        guard let control, let touch = touches.first, !finishing else { return }
+        guard drag?.count == control.numberOfSegments, drag?.width == control.bounds.width,
+              control.isEnabled else { cancelInteraction(); return }
+        guard let index = drag?.move(to: touch.location(in: control), time: touch.timestamp) else {
+            if drag?.direction == .vertical { cancelInteraction() }
+            return
         }
-        return true
+        state = state == .possible ? .began : .changed
+        guard state == .began || state == .changed else { return }
+        // An earlier valueChanged may describe a segment the finger has already left.
+        if nativeSelection != index { nativeSelection = nil }
+        if control.selectedSegmentIndex != index { control.selectedSegmentIndex = index }
     }
 
-    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        guard let control, let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
-        let travel = pan.translation(in: control)
-        return control.isEnabled && control.numberOfSegments > 1 && abs(travel.x) > abs(travel.y)
-    }
-
-    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
-                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        guard let control, let view = other.view else { return false }
-        return view === control || view.isDescendant(of: control)
-    }
-
-    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
-                           shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
-        guard let control, let scroll = other.view as? UIScrollView else { return false }
-        return other === scroll.panGestureRecognizer && control.isDescendant(of: scroll)
-    }
-
-    @objc private func moved(_ pan: UIPanGestureRecognizer) {
-        guard let control, control.bounds.width > 0 else { return }
-        if pan.state == .began { active = true }
-        guard pan.state == .ended || pan.state == .cancelled else { return }
-        let count = control.numberOfSegments
-        guard count > 1, (0..<count).contains(originIndex) else { active = false; return }
-        let rtl = control.effectiveUserInterfaceLayoutDirection == .rightToLeft
-        let point = pan.location(in: control)
-        let position = PageTrackGeometry.dragPosition(startX: startX, x: point.x, origin: originIndex,
-                                                       width: control.bounds.width, count: count, rightToLeft: rtl)
-        let target = SwipeLanding.segment(position: position, origin: originIndex, count: count,
-                                           cell: control.bounds.width / CGFloat(count),
-                                           speed: pan.velocity(in: control).x * (rtl ? -1 : 1))
-        let releasedInside = pan.state == .ended && control.bounds.contains(point)
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        guard let control, let touch = touches.first, let drag else { state = .failed; return }
+        let point = touch.location(in: control)
+        let inside = control.bounds.contains(point)
+        guard drag.direction == .horizontal else {
+            // A tap belongs to UIKit. It can deliver valueChanged before or after this callback.
+            guard inside else { cancelInteraction(); return }
+            let pending = nativeSelection
+            clear()
+            state = .failed
+            if let pending { selectionChanged(to: pending) }
+            return
+        }
+        let target = drag.target(at: point.x, time: touch.timestamp)
+        finishing = true
         let ending = generation
-        // UIKit can send valueChanged after the pan's ended action in the same event.
+        state = .ended
+        // Wait for UIKit's last valueChanged before updating a Form or paging its content.
         DispatchQueue.main.async { [weak self, weak control] in
             guard let self, let control, self.generation == ending else { return }
-            self.active = false
-            guard control.window != nil, AppSettings.shared.hapticsEnabled,
-                  control.numberOfSegments == count else { return }
-            if self.commitOnRelease {
-                let final = SwipeLanding.mediaSelection(origin: self.originIndex, fallback: target,
-                    native: self.receivedNativeSelection ? control.selectedSegmentIndex : nil,
-                    releasedInside: releasedInside && control.isEnabled)
-                if control.selectedSegmentIndex != final { control.selectedSegmentIndex = final }
-                if final != self.modelIndex {
-                    self.modelIndex = final
-                    self.commit(final)
-                }
-            } else if releasedInside, control.isEnabled, !self.receivedNativeSelection {
-                if control.selectedSegmentIndex != target { control.selectedSegmentIndex = target }
-                if self.modelIndex != target { control.sendActions(for: .valueChanged) }
+            let final = SwipeLanding.selection(origin: drag.origin, fallback: target,
+                native: self.nativeSelection, count: drag.count, releasedInside: inside)
+            guard control.window != nil, control.isEnabled, AppSettings.shared.hapticsEnabled,
+                  control.numberOfSegments == drag.count, control.bounds.width == drag.width,
+                  self.modelIndex == drag.origin else { self.restore(); return }
+            self.clear()
+            if control.selectedSegmentIndex != final { control.selectedSegmentIndex = final }
+            if self.modelIndex != final {
+                self.modelIndex = final
+                self.commit(final)
             }
         }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesCancelled(touches, with: event)
+        restore()
+        state = state == .possible ? .failed : .cancelled
     }
 }
 
@@ -331,17 +351,32 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
     let label: String
     @Binding var selection: Value
     let values: [Value]
-    var commitOnRelease = false
     var preselectOnMount = false
     let title: (Value) -> String
 
     @MainActor
-    final class Coordinator {
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var picker: NativeSegments
         var lastModelIndex: Int?
         var pan: NativeSegmentPan?
 
         init(_ picker: NativeSegments) { self.picker = picker }
+
+        func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            gesture.numberOfTouches == 0
+        }
+
+        func gestureRecognizer(_ gesture: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            guard let control = gesture.view, let view = other.view else { return false }
+            return view === control || view.isDescendant(of: control)
+        }
+
+        func gestureRecognizer(_ gesture: UIGestureRecognizer,
+                               shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            guard let control = gesture.view, let scroll = other.view as? UIScrollView else { return false }
+            return other === scroll.panGestureRecognizer && control.isDescendant(of: scroll)
+        }
 
         func selected(_ index: Int) {
             guard picker.values.indices.contains(index) else { return }
@@ -362,9 +397,10 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
 
     func makeControl(_ coordinator: Coordinator) -> UISegmentedControl {
         let control = UISegmentedControl(items: values.map(title))
-        coordinator.pan = NativeSegmentPan(control: control, commitOnRelease: commitOnRelease) {
-            [weak coordinator] index in coordinator?.selected(index)
+        coordinator.pan = NativeSegmentPan(control: control) { [weak coordinator] index in
+            coordinator?.selected(index)
         }
+        coordinator.pan?.delegate = coordinator
         if preselectOnMount {
             // 从静音轨道切回时，原生控件挂载前就对齐当前选择，不补播切换。
             let index = modelIndex
@@ -380,9 +416,15 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
     }
 
     func updateUIView(_ control: UISegmentedControl, context: Context) {
-        context.coordinator.picker = self
+        let index = modelIndex
+        let coordinator = context.coordinator
+        if let pan = coordinator.pan, pan.active,
+           !context.environment.isEnabled || pan.modelIndex != index || coordinator.picker.values != values {
+            pan.cancelInteraction()
+        }
+        coordinator.picker = self
         control.accessibilityLabel = label
-        control.isEnabled = context.environment.isEnabled
+        if control.isEnabled != context.environment.isEnabled { control.isEnabled = context.environment.isEnabled }
         while control.numberOfSegments > values.count {
             control.removeSegment(at: control.numberOfSegments - 1, animated: false)
         }
@@ -394,14 +436,13 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
                 control.setTitle(text, forSegmentAt: index)
             }
         }
-        let index = modelIndex
         // A page can redraw on every drag sample. Let UIKit track the pressed
         // thumb until the bound selection actually changes.
-        if context.coordinator.pan?.active != true && (!control.isTracking || context.coordinator.lastModelIndex != index) {
+        if coordinator.pan?.active != true && (!control.isTracking || coordinator.lastModelIndex != index) {
             if control.selectedSegmentIndex != index { control.selectedSegmentIndex = index }
         }
-        context.coordinator.lastModelIndex = index
-        context.coordinator.pan?.modelIndex = index
+        coordinator.lastModelIndex = index
+        coordinator.pan?.modelIndex = index
     }
 
     static func dismantleUIView(_ control: UISegmentedControl, coordinator: Coordinator) {
@@ -597,76 +638,6 @@ extension UITouch {
             hit = current.superview
         }
         return false
-    }
-}
-
-/// Distances are measured in points, in the logical direction of increasing page numbers.
-enum SwipeLanding {
-    static func mediaSelection(origin: Int, fallback: Int, native: Int?, releasedInside: Bool) -> Int {
-        guard releasedInside else { return origin }
-        if let native, native == 0 || native == 1 { return native }
-        return fallback
-    }
-
-    static func segment(position: CGFloat, origin: Int, count: Int, cell: CGFloat, speed: CGFloat = 0) -> Int {
-        guard count > 1, cell > 0 else { return origin }
-        let delta = position - CGFloat(origin)
-        let distance = abs(delta) * cell
-        let threshold = min(40, cell * 0.24)
-        let flick = abs(speed) >= 350 && delta * speed > 0 && distance >= 14
-        guard distance >= threshold || flick else { return origin }
-        // Lower only the first crossing. A long drag still lands on the indicated segment.
-        let step = max(1, Int(abs(delta).rounded()))
-        return min(count - 1, max(0, origin + (delta < 0 ? -step : step)))
-    }
-
-    /// 详情只在明确横滑且有相邻页时接管；首卡没有上一页时让出返回手势。
-    static func canPageDetail(index: Int, count: Int, horizontal: CGFloat, vertical: CGFloat) -> Bool {
-        guard count > 1, index >= 0, index < count, abs(horizontal) > abs(vertical) * 1.4 else { return false }
-        return horizontal > 0 ? index < count - 1 : index > 0
-    }
-
-    static func pageStep(travel: CGFloat, width: CGFloat, speed: CGFloat) -> Int {
-        guard width > 0 else { return 0 }
-        let flick = abs(speed) >= 350 && travel * speed > 0 && abs(travel) >= 18
-        guard abs(travel) >= min(56, width * 0.16) || flick else { return 0 }
-        return travel > 0 ? 1 : -1
-    }
-
-    static func page(start: CGFloat, travel: CGFloat, width: CGFloat, speed: CGFloat) -> Int {
-        guard width > 0 else { return start >= 0.5 ? 1 : 0 }
-        let step = pageStep(travel: travel, width: width, speed: speed)
-        if step != 0 { return step > 0 ? 1 : 0 }
-        return start + travel / width >= 0.5 ? 1 : 0
-    }
-}
-
-enum PageTrackGeometry {
-    static func dragPosition(startX: CGFloat, x: CGFloat, origin: Int, width: CGFloat,
-                             count: Int, rightToLeft: Bool) -> CGFloat {
-        guard count > 1, width > 0 else { return CGFloat(origin) }
-        let cell = width / CGFloat(count)
-        let grip = center(for: CGFloat(origin), width: width, count: count, rightToLeft: rightToLeft) - startX
-        let adjusted = x + (abs(grip) <= cell / 2 ? grip : 0)
-        return index(at: adjusted, width: width, count: count, rightToLeft: rightToLeft)
-    }
-
-    static func hitsThumb(at x: CGFloat, position: CGFloat, width: CGFloat, count: Int, rightToLeft: Bool) -> Bool {
-        guard count > 1, width > 0 else { return false }
-        let middle = center(for: position, width: width, count: count, rightToLeft: rightToLeft)
-        return abs(x - middle) < width / (2 * CGFloat(count))
-    }
-
-    static func index(at x: CGFloat, width: CGFloat, count: Int, rightToLeft: Bool) -> CGFloat {
-        guard width > 0, count > 1 else { return 0 }
-        let fraction = rightToLeft ? 1 - x / width : x / width
-        return min(CGFloat(count - 1), max(0, fraction * CGFloat(count) - 0.5))
-    }
-
-    static func center(for index: CGFloat, width: CGFloat, count: Int, rightToLeft: Bool) -> CGFloat {
-        let cell = width / CGFloat(max(1, count))
-        let x = (index + 0.5) * cell
-        return rightToLeft ? width - x : x
     }
 }
 

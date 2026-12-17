@@ -80,7 +80,14 @@ public final class TaskCancellation: @unchecked Sendable {
         }
     }
 
+    func hasUndoRequest(for runId: String) -> Bool {
+        controls[runId]?.mode == "undo"
+    }
+
     public func request(taskId: String, accountId: String, undo: Bool, acceptedSubstitutions: [String] = [], acceptedUnverifiedAssetIds: [String] = []) throws -> TaskControl {
+        if undo && ExecutionEngine.shared.isCancellingSession {
+            throw DriveError.invalidInput("本轮正在停止或核实，请稍后再试")
+        }
         if let existing = controls[taskId],
            existing.state != "conflict" && existing.state != "needs_backup_choice" && existing.state != "needs_asset_choice" && existing.state != "completed" {
             throw DriveError.invalidInput("取消请求已保存，请等待处理")

@@ -1058,7 +1058,7 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
             NativeSegments(label: "媒体类型",
                            selection: Binding(get: { heldThumb.map { tv(at: $0) } ?? isTV },
                                               set: { applySelection($0) }),
-                           values: pageOrder, commitOnRelease: true) { $0 ? "剧集" : "电影" }
+                           values: pageOrder) { $0 ? "剧集" : "电影" }
         } else {
             HStack(spacing: 0) {
                 ForEach(pageOrder, id: \.self) { tv in

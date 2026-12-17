@@ -1278,10 +1278,14 @@ public final class PlanAndTaskStore {
         try? FileManager.default.removeItem(at: historyFile)
     }
 
+    func validateTaskArchive() throws {
+        try verifyArchive(tasks, at: tasksFile, restore: Self.pauseInterrupted)
+    }
+
     /// 只清待办。历史、暂停恢复和撤销依赖的计划必须保留。
     func clearPendingWork(queue: TaskQueue) throws {
         try verifyArchive(plans, at: plansFile)
-        try verifyArchive(tasks, at: tasksFile, restore: Self.pauseInterrupted)
+        try validateTaskArchive()
         let protected = Set(tasks.map(\.planId))
         let suspended = Set(tasks.lazy.filter { $0.status == "paused" || $0.status == "running" }.map(\.planId))
         let kept = plans.compactMap { plan -> ScrapePlan? in

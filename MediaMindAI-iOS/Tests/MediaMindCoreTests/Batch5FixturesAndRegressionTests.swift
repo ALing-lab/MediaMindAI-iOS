@@ -251,9 +251,10 @@ final class Batch5FixturesAndRegressionTests: XCTestCase {
     // MARK: - 5. 更新检查回归
 
     func testUpdateCheckerSemverComparison() {
-        XCTAssertTrue(UpdateChecker.isNewer("v6.0", than: "0.5.126"))
-        XCTAssertEqual(UpdateChecker.compare("6.0", "6.0.0"), 0)
-        XCTAssertTrue(UpdateChecker.isNewer("v6.0.1", than: "6.0"))
+        XCTAssertTrue(UpdateChecker.isNewer("v0.6.0", than: "0.5.126"))
+        XCTAssertEqual(UpdateChecker.compare("0.6", "0.6.0"), 0)
+        XCTAssertTrue(UpdateChecker.isNewer("v0.6.1", than: "0.6.0"))
+        XCTAssertFalse(UpdateChecker.isNewer("v0.6.0", than: "0.6.1"))
         XCTAssertTrue(UpdateChecker.isNewer("0.5.90", than: "0.5.85"))
         XCTAssertTrue(UpdateChecker.isNewer("v1.0.0", than: "0.9.99"))
         XCTAssertFalse(UpdateChecker.isNewer("0.5.85", than: "0.5.85"))

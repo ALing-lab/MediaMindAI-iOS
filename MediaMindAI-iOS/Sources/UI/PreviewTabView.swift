@@ -1257,7 +1257,7 @@ struct PreviewTabView: View {
                         .fontWeight(.semibold)
                         .padding(.horizontal, 18)
                         .padding(.vertical, 8)
-                        .background(MMTheme.accent, in: Capsule())
+                        .background(MMTheme.actionOrange, in: Capsule())
                         .foregroundStyle(.white)
                 }
             }
@@ -1295,7 +1295,7 @@ struct PreviewTabView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                HStack(spacing: 10) {
+                HStack(spacing: 12) {
                     AppActionMenu {
                         if !visibleActions.isEmpty {
                             Section("当前显示的作品") {
@@ -1313,9 +1313,7 @@ struct PreviewTabView: View {
                         }
                     } label: {
                         Label("批量调整", systemImage: "slider.horizontal.3")
-                            .font(.footnote.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(.thinMaterial, in: Capsule())
+                            .resultActionCapsule(.thinMaterial)
                     }
                     .disabled(visibleActions.isEmpty && !canBatchScrape)
 
@@ -1330,19 +1328,18 @@ struct PreviewTabView: View {
                                 .transaction(value: selectedGroups.isEmpty) { $0.animation = nil }
                                 .animation(reduceMotion ? nil : .smooth(duration: 0.26), value: selectedGroups.count)
                         }
-                        .font(.footnote.weight(.semibold))
                         .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity, minHeight: 44)
                         .foregroundStyle(selectedGroups.isEmpty ? Color(.secondaryLabel) : Color.black)
-                        .background(selectedGroups.isEmpty ? Color(.tertiarySystemFill) : MMTheme.accent, in: Capsule())
+                        .resultActionCapsule(selectedGroups.isEmpty ? Color(.tertiarySystemFill) : MMTheme.actionOrange)
                     }
                     .buttonStyle(.plain)
                     .disabled(selectedGroups.isEmpty)
                     .accessibilityHint(hiddenCount > 0 ? "也包含被筛选隐藏的已勾选作品" : "")
                 }
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 16)
+            .padding(.top, 1)
+            .padding(.bottom, 3)
             .modifier(ResultActionBar(motion: resultMotion, manual: false, hasBatch: hasBatch,
                                       settled: settledManualTab, height: $readyActionHeight))
         }
@@ -1934,6 +1931,17 @@ struct PreviewTabView: View {
 
 private enum PreviewScrollAnchor: Hashable {
     case top
+}
+
+private extension View {
+    /// Keep a full touch target around the shorter capsule and allow larger text to grow.
+    func resultActionCapsule(_ fill: some ShapeStyle) -> some View {
+        font(.footnote.weight(.semibold))
+            .frame(maxWidth: .infinity, minHeight: 34)
+            .background(fill, in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+    }
 }
 
 enum ResultActionMotion {

@@ -50,6 +50,7 @@ public struct TaskItemsView: View {
         let pending = pendingReceipts(for: current)
         let failedActions = allActions.filter { !$0.done && $0.error != nil && !pending.contains($0.id) }
         let failedSet = Set(failedActions.map(\.id))
+        let canRetry = !failedSet.isEmpty && !TaskCancellation.shared.hasUndoRequest(for: run.id)
         let filtered = allActions.filter { act in
             let statusOk: Bool
             switch filter {
@@ -68,7 +69,7 @@ public struct TaskItemsView: View {
             SettingSegments("状态筛选", selection: $filter, values: Filter.allCases) { $0.rawValue }
             .padding()
 
-            if !failedActions.isEmpty, let plan = linkedPlan {
+            if canRetry, let plan = linkedPlan {
                 HStack(spacing: 12) {
                     Button(activeSelection.count == failedSet.count ? "取消全选" : "全选失败项") {
                         let selectAll = activeSelection.count != failedSet.count
@@ -110,7 +111,7 @@ public struct TaskItemsView: View {
                     let isFailed = failedSet.contains(act.id)
                     let isChecked = activeSelection.contains(act.id)
                     HStack(alignment: .top, spacing: 10) {
-                        if isFailed, let plan = linkedPlan {
+                        if canRetry, isFailed, let plan = linkedPlan {
                             SelectionButton(selected: isChecked, name: act.newName.isEmpty ? act.oldName : act.newName, square: true) {
                                 selectedFailedIds = FailedRetry.toggle(
                                     selected: activeSelection,
@@ -166,7 +167,7 @@ public struct TaskItemsView: View {
             Text("将重试选中的 \(request.ids.count) 项失败操作，并补齐必要的目录依赖。确认后会生成新的执行记录，旧记录保留。")
         }
         .toolbar {
-            if !failedActions.isEmpty, let current, ExecutionEngine.shared.liveRun(id: current.id) == nil,
+            if canRetry, let current, ExecutionEngine.shared.liveRun(id: current.id) == nil,
                !ExecutionEngine.shared.isAutomaticallyVerifying(runId: current.id) {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("重试选中 (\(activeSelection.count))") {

@@ -10,8 +10,7 @@ private struct TaskLogRequest: Identifiable {
 @MainActor
 enum TaskUploadRecovery {
     static func needsReconciliation(_ runId: String) -> Bool {
-        ReversibleWalStore.shared.hasUncertain(taskId: runId)
-            || OperationJournal.shared.uncertainRows().contains { $0.runId == runId }
+        ExecutionEngine.needsReconciliation(runId)
     }
 
     static func settle(_ run: TaskRun) -> TaskRun {
@@ -306,7 +305,9 @@ public struct CompletedTaskDetailScreen: View {
                                     .background(Color.secondary.opacity(0.14), in: Capsule())
                             }
                             .buttonStyle(.plain)
-                            .disabled(recoveringUpload || ExecutionEngine.shared.isRollingBack
+                            .disabled(recoveringUpload || ExecutionEngine.shared.isCancellingSession
+                                || ExecutionEngine.shared.manuallyVerifyingRunIds.contains(run.id)
+                                || ExecutionEngine.shared.isRollingBack
                                 || ExecutionEngine.shared.isExecuting(accountId: run.accountId))
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -652,7 +653,8 @@ public struct CompletedTaskDetailScreen: View {
                 .buttonStyle(.plain)
             }
 
-            if !isAllSucceeded, matchingPlan != nil, pendingUploads.isEmpty, ExecutionEngine.shared.liveRun(id: run.id) == nil {
+            if !isAllSucceeded, matchingPlan != nil, pendingUploads.isEmpty, !cancellation.hasUndoRequest(for: run.id),
+               ExecutionEngine.shared.liveRun(id: run.id) == nil {
                 Divider().padding(.leading, 44)
                 Button {
                     retryTarget = run
@@ -660,7 +662,7 @@ public struct CompletedTaskDetailScreen: View {
                     actionRowLabel(icon: "arrow.clockwise.circle.fill", title: run.status == "paused" ? "继续剩余操作" : "仅重试失败 / 未完成项", tint: MMTheme.accent)
                 }
                 .buttonStyle(.plain)
-                .disabled(recoveringUpload)
+                .disabled(recoveringUpload || ExecutionEngine.shared.isCancellingSession)
             }
 
             if hasRollbackable {
@@ -686,7 +688,8 @@ public struct CompletedTaskDetailScreen: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(rollingBack || ExecutionEngine.shared.isRunning || ExecutionEngine.shared.isRollingBack)
+                .disabled(rollingBack || ExecutionEngine.shared.isRunning || ExecutionEngine.shared.isRollingBack
+                    || ExecutionEngine.shared.isCancellingSession || ExecutionEngine.shared.manuallyVerifyingRunIds.contains(run.id))
             }
         }
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -715,8 +718,12 @@ public struct CompletedTaskDetailScreen: View {
     private func reconcilePendingUploads() async {
         guard !recoveringUpload, !pendingUploads.isEmpty, let attempt = confirmedAttempt(run),
               !ExecutionEngine.shared.isExecuting(accountId: attempt.accountId) else { return }
+        guard ExecutionEngine.shared.beginManualVerification(attempt.id) else { return }
         recoveringUpload = true
-        defer { recoveringUpload = false }
+        defer {
+            recoveringUpload = false
+            ExecutionEngine.shared.endManualVerification(attempt.id)
+        }
         do {
             let drive = try TaskUploadRecovery.drive(for: attempt)
             let report = await JournalReconciler.reconcileTask(taskId: attempt.id, drive: drive,
@@ -782,7 +789,8 @@ public struct CompletedTaskDetailScreen: View {
         }
         let taskId = attempt.id
         let accountId = attempt.accountId
-        if ExecutionEngine.shared.isRunning {
+        if ExecutionEngine.shared.isRunning || ExecutionEngine.shared.isCancellingSession
+            || ExecutionEngine.shared.manuallyVerifyingRunIds.contains(taskId) {
             rollbackHint = "其他任务正在执行，请等待其停止后再撤销本次尝试"
             return
         }

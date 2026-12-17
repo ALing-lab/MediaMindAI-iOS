@@ -1,4 +1,4 @@
-# MediaMind AI for iOS / iPadOS (v6.0)
+# MediaMind AI for iOS / iPadOS (v0.6.1)
 
 MediaMind AI 的原生 SwiftUI / Swift Concurrency iOS & iPadOS 移植版（与 Android v0.5.79 的完整功能对齐仍需独立验收）。
 

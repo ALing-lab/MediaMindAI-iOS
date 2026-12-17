@@ -854,6 +854,129 @@ final class Batch2ExecTests: XCTestCase {
     }
 
     @MainActor
+    func testPausedRollbackDrainsIssuedRenameAndReturnsQueuedWorkBeforeUndo() async throws {
+        let engine = ExecutionEngine.shared, store = PlanAndTaskStore.shared
+        let gate = RecoveryGate()
+        let drive = RecoveryDrive(count: 3, heldRenameFile: "file-2", renameGate: gate)
+        let plan = executionSessionPlan(drive: drive, count: 3)
+        let previous = engine.driveResolver
+        engine.driveResolver = { $0 == drive.accountId ? drive : nil }
+        store.savePlan(plan)
+        defer {
+            Task { await gate.release() }
+            cleanRecoveryPlan(plan)
+            engine.driveResolver = previous
+        }
+        for index in 1...3 {
+            XCTAssertTrue(engine.enqueueOrStart(plan: try XCTUnwrap(store.pendingPlan(id: plan.id)),
+                                                 drive: drive, actionIds: ["work-\(index)"]))
+        }
+        let session = try XCTUnwrap(engine.activeSessionId)
+        let waiting = await waitForRecoveryState { await gate.isEntered }
+        XCTAssertTrue(waiting)
+        XCTAssertEqual(drive.node("file-1")?.name, "new-1.mkv")
+        XCTAssertNil(engine.pausedRollbackTarget(id: session), "an executing round must not be stopped by rollback")
+        engine.pauseSession(id: session)
+        let beforeResume = try XCTUnwrap(engine.pausedRollbackTarget(id: session))
+        engine.resumeSession(id: session)
+        let stale = await engine.stopAndRollbackSession(beforeResume)
+        XCTAssertGreaterThan(stale.failed, 0)
+        XCTAssertTrue(TaskQueue.shared.items.contains { $0.planId == plan.id })
+        engine.pauseSession(id: session)
+        let target = try XCTUnwrap(engine.pausedRollbackTarget(id: session))
+        let stopping = Task { await engine.stopAndRollbackSession(target) }
+        let released = await waitForRecoveryState { !TaskQueue.shared.items.contains { $0.planId == plan.id } }
+        XCTAssertTrue(released)
+        XCTAssertNil(engine.pausedRollbackTarget(id: session))
+        XCTAssertEqual(drive.renameCount("file-1"), 1, "undo must wait for the issued write")
+        await gate.release()
+        let summary = await stopping.value
+        XCTAssertEqual(summary.failed, 0, summary.errors.joined())
+        XCTAssertEqual(summary.undone, 2)
+        XCTAssertNil(engine.activeSessionId)
+        XCTAssertEqual(store.pendingPlan(id: plan.id)?.groups.map(\.id), ["group-3"])
+        XCTAssertEqual(drive.renameCount("file-3"), 0)
+        for index in 1...2 {
+            XCTAssertEqual(drive.node("file-\(index)")?.name, "old-\(index).mkv")
+            XCTAssertEqual(drive.renameCount("file-\(index)"), 2)
+        }
+        let duplicate = await engine.stopAndRollbackSession(target)
+        XCTAssertGreaterThan(duplicate.failed, 0)
+    }
+
+    @MainActor
+    func testRestoredRollbackChecksLostReceiptBeforeUndoingAnyAccount() async throws {
+        let engine = ExecutionEngine.shared, store = PlanAndTaskStore.shared
+        for ambiguous in [true, false] {
+            let session = UUID().uuidString
+            let a = RecoveryDrive(count: 1, faults: ["file-1": ambiguous ? .ambiguousDestination : .landThenTimeout])
+            let b = RecoveryDrive(count: 1)
+            let planA = executionSessionPlan(drive: a, count: 1)
+            let planB = executionSessionPlan(drive: b, count: 1)
+            let previous = engine.driveResolver
+            engine.driveResolver = { id in id == a.accountId ? a : (id == b.accountId ? b : nil) }
+            defer {
+                engine.dismissSessionResult(id: session)
+                cleanRecoveryPlan(planA)
+                cleanRecoveryPlan(planB)
+                engine.driveResolver = previous
+            }
+            // The newest attempt would be undone first. The older account still needs verification.
+            func attempt(_ plan: ScrapePlan, pending: Bool) -> TaskRun {
+                var run = TaskRun(id: UUID().uuidString, planId: plan.id, accountId: plan.accountId,
+                    provider: plan.provider, sourceLabel: "test", status: pending ? "paused" : "done",
+                    total: 1, completed: pending ? 0 : 1, succeeded: pending ? 0 : 1, failed: 0, message: "",
+                    startedAt: Date(timeIntervalSince1970: pending ? 1 : 2), finishedAt: nil, errors: [])
+                run.executionSnapshot = plan
+                run.executionSessionId = session
+                return run
+            }
+            let older = attempt(planA, pending: true), newer = attempt(planB, pending: false)
+            store.saveTask(older)
+            let first = ReversibleTransaction(taskId: older.id, drive: a)
+            do {
+                _ = try await first.rename(action: "work-1", id: "file-1", parent: "source", name: "new-1.mkv")
+                XCTFail("expected lost receipt")
+            } catch DriveError.network { }
+            XCTAssertTrue(ReversibleWalStore.shared.hasUncertain(taskId: older.id))
+            XCTAssertNil(engine.pausedRollbackTarget(id: session), "no confirmed writes")
+            store.saveTask(newer)
+            let second = ReversibleTransaction(taskId: newer.id, drive: b)
+            _ = try await second.rename(action: "work-1", id: "file-1", parent: "source", name: "new-1.mkv")
+            let target = try XCTUnwrap(engine.pausedRollbackTarget(id: session))
+            XCTAssertTrue(engine.beginManualVerification(older.id))
+            XCTAssertNil(engine.pausedRollbackTarget(id: session))
+            let blocked = await engine.stopAndRollbackSession(target)
+            engine.endManualVerification(older.id)
+            XCTAssertGreaterThan(blocked.failed, 0)
+            XCTAssertEqual(engine.activeSessionId, session, "the confirmation became stale during manual verification")
+            let confirmed = try XCTUnwrap(engine.pausedRollbackTarget(id: session))
+            let summary = await engine.stopAndRollbackSession(confirmed)
+            XCTAssertNil(engine.activeSessionId)
+            XCTAssertEqual(store.tasks.first { $0.id == older.id }?.status, "stopped")
+            XCTAssertGreaterThan(a.verificationReads, 0)
+            XCTAssertEqual(ReversibleWalStore.shared.hasUncertain(taskId: older.id), ambiguous)
+            if ambiguous {
+                XCTAssertGreaterThan(summary.failed, 0)
+                XCTAssertEqual(summary.undone, 0)
+                XCTAssertEqual(b.node("file-1")?.name, "new-1.mkv")
+                let retry = await engine.rollbackSession(id: session)
+                XCTAssertGreaterThan(retry.failed, 0)
+                XCTAssertEqual(retry.undone, 0)
+            } else {
+                XCTAssertEqual(summary.failed, 0, summary.errors.joined())
+                XCTAssertEqual(summary.undone, 2)
+                XCTAssertEqual(a.node("file-1")?.name, "old-1.mkv")
+                XCTAssertEqual(b.node("file-1")?.name, "old-1.mkv")
+                XCTAssertTrue(TaskCancellation.shared.hasUndoRequest(for: older.id))
+                XCTAssertFalse(engine.start(plan: planA, drive: a, actionIds: ["work-1"], retryOfRunId: older.id))
+            }
+            XCTAssertEqual(a.renameCount("file-1"), ambiguous ? 1 : 2)
+            XCTAssertEqual(b.renameCount("file-1"), ambiguous ? 1 : 2)
+        }
+    }
+
+    @MainActor
     func testAutomaticSerialRecoveryRetriesRefusalButDoesNotRepeatLandedRename() async throws {
         let engine = ExecutionEngine.shared
         guard !engine.isRunning && !engine.isRollingBack else { throw XCTSkip("another engine test is active") }

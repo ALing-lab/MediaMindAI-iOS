@@ -820,7 +820,13 @@ final class ResultHeaderLayoutTests: XCTestCase {
     }
 }
 
+#else
+import XCTest
+@testable import MediaMindCore
+#endif
+
 final class SwipeLandingTests: XCTestCase {
+    #if !SWIFT_PACKAGE
     @MainActor
     func testRestoredThemeSegmentsStartAtCurrentValueAndAcceptNextSelection() {
         let modes = AppThemeMode.allCases
@@ -848,6 +854,98 @@ final class SwipeLandingTests: XCTestCase {
             XCTAssertEqual(theme, modes[next])
             XCTAssertEqual(writes, index + 1)
             NativeSegments<AppThemeMode>.dismantleUIView(control, coordinator: coordinator)
+        }
+    }
+
+    @MainActor
+    func testNativeSegmentsYieldOnlyAfterCheckingTheDragInsideTheirScrollView() throws {
+        let picker = NativeSegments(label: "策略类别", selection: .constant(0), values: [0, 1, 2]) { String($0) }
+        let coordinator = picker.makeCoordinator()
+        let control = picker.makeControl(coordinator)
+        let pan = try XCTUnwrap(coordinator.pan)
+        let form = UIScrollView()
+        let page = UIScrollView()
+        page.addSubview(form)
+        form.addSubview(control)
+        for scroll in [page, form] {
+            XCTAssertTrue(coordinator.gestureRecognizer(pan, shouldBeRequiredToFailBy: scroll.panGestureRecognizer))
+            XCTAssertFalse(coordinator.gestureRecognizer(pan, shouldRecognizeSimultaneouslyWith: scroll.panGestureRecognizer))
+        }
+        let other = UIScrollView()
+        XCTAssertFalse(coordinator.gestureRecognizer(pan, shouldBeRequiredToFailBy: other.panGestureRecognizer))
+        let native = UITapGestureRecognizer()
+        control.addGestureRecognizer(native)
+        XCTAssertTrue(coordinator.gestureRecognizer(pan, shouldRecognizeSimultaneouslyWith: native))
+        XCTAssertFalse(pan.cancelsTouchesInView)
+        XCTAssertFalse(pan.delaysTouchesBegan)
+        XCTAssertFalse(pan.delaysTouchesEnded)
+        NativeSegments<Int>.dismantleUIView(control, coordinator: coordinator)
+        XCTAssertNil(pan.view)
+        XCTAssertNil(coordinator.pan)
+    }
+    #endif
+
+    func testHeldThumbPreviewsEverySegmentAndReturnsWithoutCommitting() throws {
+        for count in [2, 3, 4, 6] {
+            for rtl in [false, true] {
+                func point(_ index: Int) -> CGPoint {
+                    let x = PageTrackGeometry.center(for: CGFloat(index), width: 360, count: count, rightToLeft: rtl)
+                    return CGPoint(x: x, y: 16)
+                }
+                for origin in 0..<count {
+                    var drag = try XCTUnwrap(SegmentDrag(origin: origin, count: count, width: 360,
+                                                        rightToLeft: rtl, start: point(origin), time: 0))
+                    XCTAssertNil(drag.move(to: point(origin), time: 1.5))
+                    XCTAssertEqual(drag.direction, .undecided)
+                    for index in 0..<count where index != origin {
+                        let time = 2 + Double(index)
+                        XCTAssertEqual(drag.move(to: point(index), time: time), index)
+                        XCTAssertEqual(drag.direction, .horizontal)
+                        XCTAssertEqual(drag.origin, origin)
+                        XCTAssertEqual(drag.target(at: point(index).x, time: time + 0.5), index)
+                    }
+                    XCTAssertEqual(drag.move(to: point(origin), time: 10), origin)
+                    XCTAssertEqual(drag.target(at: point(origin).x, time: 10), origin)
+                }
+            }
+        }
+    }
+
+    func testVerticalStartYieldsToFormEvenAfterHoldingTheThumb() throws {
+        var drag = try XCTUnwrap(SegmentDrag(origin: 0, count: 2, width: 320, rightToLeft: false,
+                                             start: CGPoint(x: 80, y: 16), time: 0))
+        XCTAssertNil(drag.move(to: CGPoint(x: 83, y: 14), time: 0.6))
+        XCTAssertEqual(drag.direction, .undecided)
+        XCTAssertNil(drag.move(to: CGPoint(x: 84, y: 25), time: 1))
+        XCTAssertEqual(drag.direction, .vertical)
+        XCTAssertNil(drag.move(to: CGPoint(x: 230, y: 26), time: 1.2))
+        XCTAssertEqual(drag.target(at: 230, time: 1.2), 0)
+    }
+
+    func testFlickStopsWhenFingerPausesAndShortSwipesStillWork() throws {
+        for rtl in [false, true] {
+            let x: CGFloat = rtl ? 240 : 80
+            let sign: CGFloat = rtl ? -1 : 1
+            var drag = try XCTUnwrap(SegmentDrag(origin: 0, count: 2, width: 320, rightToLeft: rtl,
+                                                 start: CGPoint(x: x, y: 16), time: 0))
+            let near = x + sign * 16
+            XCTAssertEqual(drag.move(to: CGPoint(x: near, y: 15), time: 0.02), 0)
+            XCTAssertEqual(drag.target(at: near, time: 0.025), 1)
+            XCTAssertEqual(drag.target(at: near, time: 0.5), 0)
+            XCTAssertEqual(drag.target(at: x + sign * 44, time: 1.2), 1)
+        }
+    }
+
+    func testMultiSegmentNativeSelectionAndOutsideCancellation() {
+        for count in [2, 3, 4, 6] {
+            let last = count - 1
+            XCTAssertEqual(SwipeLanding.selection(origin: 0, fallback: 0, native: last, count: count, releasedInside: true), last)
+            XCTAssertEqual(SwipeLanding.selection(origin: 0, fallback: last, native: count, count: count, releasedInside: true), last)
+            XCTAssertEqual(SwipeLanding.selection(origin: 0, fallback: last, native: last, count: count, releasedInside: false), 0)
+        }
+        for (index, count, width) in [(-1, 2, 320), (2, 2, 320), (0, 1, 320), (0, 2, 0)] {
+            XCTAssertNil(SegmentDrag(origin: index, count: count, width: CGFloat(width),
+                                     rightToLeft: false, start: .zero, time: 0))
         }
     }
 
@@ -912,10 +1010,10 @@ final class SwipeLandingTests: XCTestCase {
     func testMediaReleaseHonorsNativeSelectionAndCancellation() {
         for origin in 0...1 {
             let next = 1 - origin
-            XCTAssertEqual(SwipeLanding.mediaSelection(origin: origin, fallback: next, native: nil, releasedInside: true), next)
-            XCTAssertEqual(SwipeLanding.mediaSelection(origin: origin, fallback: origin, native: next, releasedInside: true), next)
-            XCTAssertEqual(SwipeLanding.mediaSelection(origin: origin, fallback: next, native: origin, releasedInside: true), origin)
-            XCTAssertEqual(SwipeLanding.mediaSelection(origin: origin, fallback: next, native: next, releasedInside: false), origin)
+            XCTAssertEqual(SwipeLanding.selection(origin: origin, fallback: next, native: nil, count: 2, releasedInside: true), next)
+            XCTAssertEqual(SwipeLanding.selection(origin: origin, fallback: origin, native: next, count: 2, releasedInside: true), next)
+            XCTAssertEqual(SwipeLanding.selection(origin: origin, fallback: next, native: origin, count: 2, releasedInside: true), origin)
+            XCTAssertEqual(SwipeLanding.selection(origin: origin, fallback: next, native: next, count: 2, releasedInside: false), origin)
         }
     }
 
@@ -986,4 +1084,3 @@ final class SwipeLandingTests: XCTestCase {
         }
     }
 }
-#endif

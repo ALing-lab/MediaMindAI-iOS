@@ -35,13 +35,6 @@ final class RunningDisplayState {
     }
 }
 
-/// 同一执行即使从多个窗口发起手动核实，也只核对一次。
-@MainActor @Observable
-private final class RunningVerificationRequests {
-    static let shared = RunningVerificationRequests()
-    var ids = Set<String>()
-}
-
 /// 本轮的一个只读截面。扫描计划只用于计数已排队的动作，不会成为任务。
 struct RunningSession {
     struct Verification: Equatable {
@@ -341,11 +334,7 @@ struct TasksTabView: View {
         get { reconciliationNotice?.text }
         nonmutating set { reconciliationNotice = newValue.map { ($0, "info.circle.fill") } }
     }
-    @State private var verification = RunningVerificationRequests.shared
-    private var reconcilingTaskIds: Set<String> {
-        get { verification.ids }
-        nonmutating set { verification.ids = newValue }
-    }
+    private var reconcilingTaskIds: Set<String> { engine.manuallyVerifyingRunIds }
     @State private var pendingReconcileReasons: [String: String] = [:]
     @State private var keepUploadChoice: ReversibleWalRecord?
     @State private var confirmation: SessionCommand?
@@ -374,17 +363,29 @@ struct TasksTabView: View {
     }
 
     private enum SessionCommand {
-        case cancel(String), rollback(String)
+        case cancel(String), rollback(String), stopAndRollback(ExecutionEngine.PausedRollbackTarget)
+
         var title: String {
-            switch self { case .cancel: return "取消本轮整理？"; case .rollback: return "回滚本轮整理？" }
+            switch self {
+            case .cancel: return "取消本轮整理？"
+            case .rollback: return "回滚本轮整理？"
+            case .stopAndRollback: return "停止并回滚本轮整理？"
+            }
         }
+
         var button: String {
-            switch self { case .cancel: return "取消任务"; case .rollback: return "确认回滚" }
+            switch self {
+            case .cancel: return "取消任务"
+            case .rollback: return "确认回滚"
+            case .stopAndRollback: return "停止并回滚"
+            }
         }
+
         var message: String {
             switch self {
             case .cancel: return "本轮所有账号都会停止派发新操作。正在写入的项目将先核实结果，已完成的修改会保留。"
             case .rollback: return "将尝试撤销本轮所有账号已执行的云端修改。缺少备份或无法核实的项目需另行确认。"
+            case .stopAndRollback: return "将停止本轮所有账号的剩余任务，核实云盘写入结果后再撤销已完成的修改。如有结果无法核实，将停止任务但不回滚。原任务无法继续。"
             }
         }
     }
@@ -398,30 +399,42 @@ struct TasksTabView: View {
             case .cancel(let id):
                 guard id == engine.activeSessionId else { reconcileHint = "本轮状态已变化，请重新查看"; return }
                 if !(await engine.cancelSession(id: id)) { reconcileHint = engine.lastStartError ?? "未能取消全部任务，请检查未完成的操作" }
+            case .stopAndRollback(let target):
+                let summary = await engine.stopAndRollbackSession(target)
+                showRollbackResult(summary)
             case .rollback(let id):
                 guard engine.activeSessionId == nil, engine.resultSessionId == id else {
                     reconcileHint = "本轮状态已变化，请从已完成记录核对后再回滚"
                     return
                 }
                 let summary = await engine.rollbackSession(id: id)
-                if summary.failed > 0 || !summary.errors.isEmpty || !summary.missingBackups.isEmpty
-                    || !summary.unverifiedAssets.isEmpty || summary.undone < summary.total {
-                    reconcileHint = "回滚已处理 \(summary.undone)/\(summary.total) 项。" +
-                        (summary.errors.first ?? "请查看待核实项目或在已完成记录中按账号继续处理。")
-                } else {
-                    reconcileHint = "已回滚 \(summary.undone) 项操作"
-                }
+                showRollbackResult(summary)
             }
         }
     }
 
-    private func hasRollback(_ session: RunningSession) -> Bool {
-        session.lanes.contains { lane in
-            lane.runs.contains { run in
-                journal.hasRollbackableRows(runId: run.id) ||
-                ReversibleWalStore.shared.rows(taskId: run.id).contains { $0.state == "applied" }
-            }
+    private func showRollbackResult(_ summary: RollbackSummary) {
+        if summary.total == 0, let error = summary.errors.first {
+            reconcileHint = error
+        } else if summary.failed > 0 || !summary.errors.isEmpty || !summary.missingBackups.isEmpty
+                    || !summary.unverifiedAssets.isEmpty || summary.undone < summary.total {
+            reconcileHint = "回滚已处理 \(summary.undone)/\(summary.total) 项。" +
+                (summary.errors.first ?? "请查看待核实项目或在已完成记录中按账号继续处理。")
+        } else {
+            reconcileHint = "已回滚 \(summary.undone) 项操作"
         }
+    }
+
+    private func rollbackCommand(_ session: RunningSession) -> SessionCommand? {
+        guard !commandBusy, !session.cancelling, !engine.isRollingBack else { return nil }
+        if session.terminal {
+            let runs = session.lanes.flatMap(\.runs)
+            guard !runs.contains(where: { reconcilingTaskIds.contains($0.id) }),
+                  runs.contains(where: { ExecutionEngine.hasRollbackableOperations(runId: $0.id) }) else { return nil }
+            return .rollback(session.id)
+        }
+        guard session.paused, let target = engine.pausedRollbackTarget(id: session.id) else { return nil }
+        return .stopAndRollback(target)
     }
 
     private func activeCount(_ active: String?, paused: [TaskRun]) -> Int {
@@ -640,10 +653,10 @@ struct TasksTabView: View {
             }
             .padding(.horizontal, 14).padding(.vertical, 8)
             .foregroundStyle(.white)
-            .background(MMTheme.accent, in: Capsule())
+            .background(MMTheme.actionOrange, in: Capsule())
         }
         .buttonStyle(.plain)
-        .disabled(busy || engine.isRollingBack)
+        .disabled(busy || engine.isRollingBack || engine.isCancellingSession)
     }
 
     private var taskPage: some View {
@@ -685,9 +698,10 @@ struct TasksTabView: View {
                             .accessibilityHint("取消本轮所有账号的剩余操作，保留已完成的操作")
                     }
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button("回滚") { confirmation = .rollback(session.id) }
-                            .disabled(!session.terminal || engine.isRollingBack || commandBusy || !hasRollback(session))
-                            .accessibilityHint("本轮停止或完成后，按账号撤销可回滚的操作")
+                        let command = rollbackCommand(session)
+                        Button("回滚") { confirmation = command }
+                            .disabled(command == nil)
+                            .accessibilityHint(session.terminal ? "撤销本轮可回滚的操作" : "暂停后可确认停止本轮所有账号的剩余任务并回滚")
                     }
                 }
             }
@@ -763,7 +777,7 @@ struct TasksTabView: View {
 
     private func continueUndoWithSubstitutions(_ control: TaskControl) {
         guard !applyingBackupChoice else { return }
-        guard !engine.isRollingBack && !engine.isRunning else {
+        guard !engine.isRollingBack && !engine.isRunning && !engine.isCancellingSession else {
             reconcileHint = "其他任务正在执行或撤销，请等待其停止后重试"
             return
         }
@@ -776,7 +790,7 @@ struct TasksTabView: View {
         Task { @MainActor in
             defer { applyingBackupChoice = false; backupChoice = nil }
             do {
-                guard !engine.isRollingBack && !engine.isRunning else {
+                guard !engine.isRollingBack && !engine.isRunning && !engine.isCancellingSession else {
                     reconcileHint = "其他任务正在执行或撤销，请等待其停止后重试"
                     return
                 }
@@ -792,7 +806,7 @@ struct TasksTabView: View {
     }
 
     private func continueUndoPreservingAssets(_ control: TaskControl, resumeExisting: Bool = false) {
-        guard !applyingAssetChoice && !engine.isRollingBack else { return }
+        guard !applyingAssetChoice && !engine.isRollingBack && !engine.isCancellingSession else { return }
         guard !engine.isRunning else {
             reconcileHint = "其他任务正在执行，请等待其停止后重试"
             return
@@ -808,7 +822,7 @@ struct TasksTabView: View {
         Task { @MainActor in
             defer { applyingAssetChoice = false }
             do {
-                guard !engine.isRollingBack && !engine.isRunning else {
+                guard !engine.isRollingBack && !engine.isRunning && !engine.isCancellingSession else {
                     reconcileHint = "其他任务正在执行或撤销，请等待其停止后重试"
                     return
                 }
@@ -903,8 +917,8 @@ struct TasksTabView: View {
     }
 
     private func keepUploadAndContinue(_ row: ReversibleWalRecord) async {
-        guard reconcilingTaskIds.insert(row.taskId).inserted else { return }
-        defer { reconcilingTaskIds.remove(row.taskId) }
+        guard engine.beginManualVerification(row.taskId) else { return }
+        defer { engine.endManualVerification(row.taskId) }
         do {
             try await TaskUploadRecovery.keep(row)
             pendingReconcileReasons.removeValue(forKey: row.taskId)
@@ -1001,7 +1015,7 @@ struct TasksTabView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 18)
                         .padding(.vertical, 8)
-                        .background(MMTheme.accent, in: Capsule())
+                        .background(MMTheme.actionOrange, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(recovery.disabled)
@@ -1301,8 +1315,8 @@ struct TasksTabView: View {
 
     private func runReconcile(taskId: String) async {
         guard engine.liveRun(id: taskId) == nil, !engine.isAutomaticallyVerifying(runId: taskId) else { return }
-        guard reconcilingTaskIds.insert(taskId).inserted else { return }
-        defer { reconcilingTaskIds.remove(taskId) }
+        guard engine.beginManualVerification(taskId) else { return }
+        defer { engine.endManualVerification(taskId) }
 
         guard !Task.isCancelled else { return }
         let title = "任务 \(taskId)"
@@ -1408,8 +1422,8 @@ private struct RunningStage: View {
     }
 
     private var title: String {
-        if busy || engine.isRollingBack { return session.cancelling ? "正在取消" : "正在处理" }
-        if session.cancelling { return "正在取消" }
+        if session.cancelling { return session.terminal ? "正在核实" : "正在取消" }
+        if busy || engine.isRollingBack { return "正在处理" }
         if session.terminal {
             if session.complete { return "整理完成" }
             if session.lanes.contains(where: { lane in lane.progress.contains { $0.status == "stopped" } }) { return "已取消" }

@@ -1744,7 +1744,7 @@ private struct CloudDirectoryBrowserView: View {
                     .padding(.vertical, 6)
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .foregroundStyle(disabled ? Color(uiColor: .secondaryLabel) : Color.black)
-                    .background(disabled ? Color(uiColor: .tertiarySystemFill) : MMTheme.accent, in: Capsule())
+                    .background(disabled ? Color(uiColor: .tertiarySystemFill) : MMTheme.actionOrange, in: Capsule())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(Text(verbatim: hasSelection ? selectedCaption : idleCaption))
@@ -2594,7 +2594,7 @@ struct ScanProgressScreen: View {
                             .font(.subheadline.weight(.semibold))
                             .frame(maxWidth: 420, minHeight: 44)
                             .foregroundStyle(Color.black)
-                            .background(MMTheme.accent, in: Capsule())
+                            .background(MMTheme.actionOrange, in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("scanShowPreview")

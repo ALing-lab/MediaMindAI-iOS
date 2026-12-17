@@ -171,6 +171,17 @@ public final class ExecutionEngine {
     private var sessionUndoRunId: String?
     public private(set) var resultSessionId: String?
     public private(set) var isCancellingSession = false
+    private(set) var manuallyVerifyingRunIds: Set<String> = []
+
+    func beginManualVerification(_ id: String) -> Bool {
+        guard !isCancellingSession, !isRollingBack, undoSessionId == nil, liveRun(id: id) == nil else { return false }
+        return manuallyVerifyingRunIds.insert(id).inserted
+    }
+
+    func endManualVerification(_ id: String) {
+        manuallyVerifyingRunIds.remove(id)
+    }
+
     public private(set) var blockingQueueMessage: String?
     public private(set) var isRollingBack = false
     public private(set) var rollbackMessage: String?
@@ -624,6 +635,9 @@ public final class ExecutionEngine {
 
     private func prepareSubmission(plan: ScrapePlan, requested: [String]?, retryOfRunId: String?,
                                    approved: QueuedExecutionApproval? = nil, queuedItemId: String? = nil) throws -> Submission {
+        if let retryOfRunId, TaskCancellation.shared.hasUndoRequest(for: retryOfRunId) {
+            throw DriveError.invalidInput("该任务已请求回滚，请重新扫描后再整理")
+        }
         let history = PlanAndTaskStore.shared.tasks
         let reserved = PlanAndTaskStore.shared.reservedActionIds(planId: plan.id, excludingQueuedItemId: queuedItemId)
         let initialIds = Self.executableActionIds(plan: plan, requested: requested).filter {
@@ -928,6 +942,10 @@ public final class ExecutionEngine {
         guard activeSessionId == id, !isCancellingSession, !isRollingBack, undoSessionId == nil else { return false }
         isCancellingSession = true
         defer { isCancellingSession = false }
+        return await stopSessionWork(id: id)
+    }
+
+    private func stopSessionWork(id: String) async -> Bool {
         let hadQueuedWork = pendingQueue.contains { $0.executionSessionId == id }
         do {
             try TaskQueue.shared.removeSession(id: id)
@@ -961,6 +979,97 @@ public final class ExecutionEngine {
         return true
     }
 
+    /// 确认框只授权当时这一轮的执行尝试和排队项。在途回执可能改变进度，不改变身份。
+    struct PausedRollbackTarget: Equatable {
+        struct Attempt: Hashable {
+            let id: String
+            let accountId: String
+            let planId: String
+            let startedAt: Date
+            let binding: String?
+
+            init(_ run: TaskRun) {
+                id = run.id
+                accountId = run.accountId
+                planId = run.planId
+                startedAt = run.startedAt
+                binding = run.executionDriveBinding
+            }
+        }
+
+        let id: String
+        fileprivate let attempts: Set<Attempt>
+        fileprivate let queuedIDs: Set<String>
+    }
+
+    static func hasRollbackableOperations(runId: String) -> Bool {
+        OperationJournal.shared.hasRollbackableRows(runId: runId)
+            || ReversibleWalStore.shared.rows(taskId: runId).contains {
+                $0.state == "applied" && $0.operation != "undo_stash"
+            }
+    }
+
+    func pausedRollbackTarget(id: String) -> PausedRollbackTarget? {
+        guard !id.isEmpty, !isCancellingSession, !isRollingBack, undoSessionId == nil,
+              activeSessionId == id, lanes.allSatisfy({
+                  $0.run.executionSessionId == id && $0.paused && !$0.stopRequested && !$0.automaticallyVerifying
+              }) else { return nil }
+        let runs = PlanAndTaskStore.shared.tasks.filter { $0.executionSessionId == id }
+        guard !lanes.isEmpty || runs.contains(where: { $0.status == "paused" }),
+              !runs.contains(where: { manuallyVerifyingRunIds.contains($0.id) }),
+              runs.contains(where: { Self.hasRollbackableOperations(runId: $0.id) }) else { return nil }
+        return PausedRollbackTarget(id: id, attempts: Set(runs.map(PausedRollbackTarget.Attempt.init)),
+            queuedIDs: Set(pendingQueue.filter { $0.executionSessionId == id }.map(\.id)))
+    }
+
+    func stopAndRollbackSession(_ target: PausedRollbackTarget) async -> RollbackSummary {
+        let id = target.id
+        guard !Task.isCancelled, pausedRollbackTarget(id: id) == target else {
+            return .blocked("任务状态或本轮范围已变化，请重新确认")
+        }
+        // 停止派发并等待在途写入。只读核实期间仍锁住派发，不能提前取得会阻止核实的回滚锁。
+        do {
+            isCancellingSession = true
+            defer { isCancellingSession = false }
+            guard await stopSessionWork(id: id) else {
+                return .blocked(lastStartError ?? "未能停止本轮任务，未回滚")
+            }
+            let store = PlanAndTaskStore.shared
+            let runs = store.tasks.filter { $0.executionSessionId == id }
+            guard activeSessionId == nil, resultSessionId == id,
+                  Set(runs.map(PausedRollbackTarget.Attempt.init)) == target.attempts,
+                  !runs.contains(where: { $0.status == "running" || $0.status == "paused" }) else {
+                return .blocked("任务状态已变化，请核对本轮记录，未回滚")
+            }
+            do {
+                try store.validateTaskArchive()
+            } catch {
+                return .blocked("停止状态未能核实，未回滚。请检查本地存储和任务记录。")
+            }
+            // 所有账号先核实，再逆序撤销，避免较早的写入仍未决时先撤销其他账号。
+            for run in runs where Self.needsReconciliation(run.id) {
+                guard !Task.isCancelled, !ScanPlanUpdater.isAccountScanning(run.accountId),
+                      let drive = driveResolver?(run.accountId) else {
+                    return .blocked("本轮已停止，无法核实原网盘账号，未回滚")
+                }
+                if let error = rollbackIdentityError(runId: run.id, drive: drive) { return .blocked(error) }
+                let report = await JournalReconciler.reconcileTask(taskId: run.id, drive: drive)
+                guard report.stillUncertain == 0, !Self.needsReconciliation(run.id) else {
+                    return .blocked("本轮已停止，任务 \(run.id) 仍有操作待核实，未回滚。请核实后重试。")
+                }
+            }
+            guard !Task.isCancelled, store.tasks.filter({ $0.executionSessionId == id }) == runs else {
+                return .blocked("本轮已停止，核实中断或任务已变化，未回滚")
+            }
+        }
+        return await rollbackSession(id: id)
+    }
+
+    static func needsReconciliation(_ runId: String) -> Bool {
+        ReversibleWalStore.shared.hasUncertain(taskId: runId)
+            || OperationJournal.shared.uncertainRows().contains { $0.runId == runId }
+    }
+
     private func rollbackIdentityError(runId: String, drive: any CloudDrive) -> String? {
         let run = PlanAndTaskStore.shared.tasks.first(where: { $0.id == runId })
         let rows = ReversibleWalStore.shared.rows(taskId: runId)
@@ -988,17 +1097,17 @@ public final class ExecutionEngine {
     }
 
     public func rollbackSession(id: String) async -> RollbackSummary {
-        func blocked(_ message: String) -> RollbackSummary {
-            RollbackSummary(total: 0, undone: 0, failed: 1, errors: [message])
-        }
         guard !isRunning, !isCancellingSession, !isRollingBack, undoSessionId == nil, activeSessionId == nil else {
-            return blocked("整理还未结束，请先停止整理并核对待处理操作")
+            return .blocked("整理还未结束，请先停止整理并核对待处理操作")
         }
         let allRuns = PlanAndTaskStore.shared.tasks
         let runs = allRuns.filter { $0.executionSessionId == id }.sorted {
             $0.startedAt == $1.startedAt ? $0.id > $1.id : $0.startedAt > $1.startedAt
         }
-        guard !runs.isEmpty else { return blocked("找不到原整理记录，未撤销") }
+        guard !runs.isEmpty else { return .blocked("找不到原整理记录，未撤销") }
+        guard !runs.contains(where: { manuallyVerifyingRunIds.contains($0.id) || Self.needsReconciliation($0.id) }) else {
+            return .blocked("本轮仍有操作待核实，请核实后再回滚")
+        }
         var eligible: [(TaskRun, any CloudDrive)] = []
         for run in runs {
             let summary = Self.rollbackSummary(runId: run.id)
@@ -1006,11 +1115,11 @@ public final class ExecutionEngine {
             guard summary.total > summary.undone || journal.contains(where: { $0.status == .applied || $0.status == .undoPrepared })
                 else { continue }
             if hasNewerRollbackableWrite(than: run, in: allRuns, excludingSession: id) {
-                return blocked("原账号有更新的整理写入，请先在已完成任务中回滚更新的记录")
+                return .blocked("原账号有更新的整理写入，请先在已完成任务中回滚更新的记录")
             }
             guard !ScanPlanUpdater.isAccountScanning(run.accountId),
-                  let drive = driveResolver?(run.accountId) else { return blocked("原网盘账号正在扫描或不可用，未撤销") }
-            if let message = rollbackIdentityError(runId: run.id, drive: drive) { return blocked(message) }
+                  let drive = driveResolver?(run.accountId) else { return .blocked("原网盘账号正在扫描或不可用，未撤销") }
+            if let message = rollbackIdentityError(runId: run.id, drive: drive) { return .blocked(message) }
             eligible.append((run, drive))
         }
         undoSessionId = id
@@ -1065,7 +1174,7 @@ public final class ExecutionEngine {
         journal: OperationJournal? = nil
     ) async -> RollbackSummary {
         let journal = journal ?? .shared
-        guard !isRollingBack, lanes.allSatisfy({ $0.run.id == runId }),
+        guard !isRollingBack, !isCancellingSession, lanes.allSatisfy({ $0.run.id == runId }),
               (undoSessionId == nil || sessionUndoRunId == runId),
               !ScanPlanUpdater.isAccountScanning(drive.accountId) else {
             return RollbackSummary(total: 0, undone: 0, failed: 1, errors: ["其他任务正在执行或撤销，请等待其停止后重试"])
@@ -2527,5 +2636,11 @@ struct ExecutionChangeSummary: Identifiable {
             ($0.targetName, $0.parentId) < ($1.targetName, $1.parentId)
         }
         conflictingIds = Set(conflicts.flatMap(\.actionIds))
+    }
+}
+
+private extension RollbackSummary {
+    static func blocked(_ message: String) -> Self {
+        Self(total: 0, undone: 0, failed: 1, errors: [message])
     }
 }
