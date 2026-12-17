@@ -909,6 +909,7 @@ private struct NamingPreferenceCard<Content: View>: View {
     var body: some View {
         Section {
             Button {
+                AppHaptics.selectionChanged()
                 if reduceMotion {
                     withoutViewAnimation { isExpanded.toggle() }
                 } else {
