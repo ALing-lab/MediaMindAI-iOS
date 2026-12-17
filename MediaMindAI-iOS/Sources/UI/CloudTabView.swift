@@ -23,6 +23,7 @@ final class BackgroundScanSession: Identifiable {
     var isDismissed: Bool { state == .dismissed }
     private(set) var works: [Scanner.RecognizedWork] = []
     @ObservationIgnored private var seen = Set<Scanner.RecognizedWork.Source>()
+    @ObservationIgnored private(set) var completionArcDegrees: Double?
 
     init(account: DriveAccount, binding: String, roots: [PlanRoot], window: NSObject?) {
         self.account = account
@@ -33,8 +34,13 @@ final class BackgroundScanSession: Identifiable {
     }
 
     fileprivate func finish(_ plan: ScrapePlan) {
+        let notify = (state == .running || state == .paused) && !Task.isCancelled
+        if notify && state == .running {
+            completionArcDegrees = ScanProgressOutline.startDegrees + ActivityRotation.degrees(at: CACurrentMediaTime())
+        }
         progressText = PreviewWorkspaceScope.summary(plan.groups)
         state = .complete
+        if notify { AppHaptics.scanCompleted() }
     }
 
     fileprivate func endSession() {
@@ -55,14 +61,14 @@ final class BackgroundScanSession: Identifiable {
         let text: String
         switch value.stage {
         case .reading:
-            text = "正在查找视频和原盘…"
+            text = "正在扫描目录与文件结构"
         case .recognizing:
-            text = works.last.map { "已识别《\($0.title)》" } ?? "正在识别影视文件结构…"
+            text = works.last.map { "已识别《\($0.title)》" } ?? "正在识别影片信息"
         case .checking:
             switch value.completed {
             case 0: text = "正在核对源文件…"
             case 1: text = "正在核对匹配和原有选择…"
-            case 2: text = "正在核对归档规则和计划版本…"
+            case 2: text = "正在核对预整理计划与归档规则"
             default: text = value.isComplete ? "扫描完成" : "正在保存扫描计划…"
             }
         }
@@ -2449,13 +2455,17 @@ private struct ScanProgressLine: View {
     @Environment(\.scenePhase) private var scenePhase
     @ReduceDecorativeMotion private var reduceMotion
 
-    private var status: String {
+    private var status: String { statusText() }
+
+    private func statusText(forAccessibility: Bool = false) -> String {
         guard let progress else { return "等待中" }
         if progress.isComplete {
             return progress.completed == 0 ? "无待处理项" : "\(progress.completed) \(unit)"
         }
         guard let total = progress.total else {
-            if progress.stage == .reading { return "已读 \(progress.completed) \(unit)" }
+            if progress.stage == .reading {
+                return forAccessibility ? "已读 \(progress.completed) \(unit)" : "\(progress.completed)"
+            }
             return state == .paused ? "等待继续" : "正在检查"
         }
         return "\(progress.completed) / \(total) \(unit)"
@@ -2471,6 +2481,7 @@ private struct ScanProgressLine: View {
         let active = progress != nil && !complete && (state == .running || state == .paused)
         let animate = scenePhase == .active && !reduceMotion && (state == .running || state == .complete)
         let stage = complete ? "已完成" : (state == .paused ? "已暂停" : "进行中")
+        let spokenStatus = statusText(forAccessibility: true)
         VStack(spacing: 6) {
             HStack(spacing: 6) {
                 Text(title)
@@ -2478,30 +2489,48 @@ private struct ScanProgressLine: View {
                     .foregroundStyle(progress == nil ? Color.secondary : Color.primary)
                     .layoutPriority(1)
                 Spacer(minLength: 0)
-                if complete {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(MMTheme.accent)
-                } else if active {
-                    Image(systemName: state == .paused ? "pause.fill" : "arrow.triangle.2.circlepath")
-                        .foregroundStyle(state == .paused ? Color.gray : MMTheme.accent)
-                        .modifier(ActivityRotation(rotating: animate))
+                ZStack {
+                    if complete {
+                        Image(systemName: "circle.fill")
+                            .foregroundStyle(MMTheme.scanCompletionGreen)
+                            .overlay {
+                                Image(systemName: "checkmark").fontWeight(.bold)
+                                    .scaleEffect(0.62).foregroundStyle(.white)
+                            }
+                            .transition(.scale(scale: 0.72).combined(with: .opacity))
+                    } else if active {
+                        Image(systemName: state == .paused ? "pause.fill" : "arrow.triangle.2.circlepath")
+                            .foregroundStyle(state == .paused ? Color.gray : MMTheme.accent)
+                            .modifier(ActivityRotation(rotating: animate))
+                            .transition(.opacity)
+                    }
                 }
+                .animation(animate ? .smooth(duration: 0.18) : nil, value: complete)
+                .id(animate)
                 Text(status).foregroundStyle(.secondary).monospacedDigit().multilineTextAlignment(.trailing)
             }
             .font(.footnote)
             GeometryReader { bar in
                 Capsule().fill(Color.primary.opacity(0.08))
                     .overlay(alignment: .leading) {
-                        if active && progress?.total == nil {
-                            // 尚未遍历完目录树，虚线和活动图标不暗示百分比。
+                        if active && progress?.stage == .reading && progress?.total == nil {
+                            ScanProgressBarFill(color: MMTheme.accent.opacity(0.42), showsGlow: animate && state == .running)
+                                .transition(.identity)
+                        } else if active && progress?.total == nil {
                             Path { path in
                                 path.move(to: CGPoint(x: 0, y: bar.size.height / 2))
                                 path.addLine(to: CGPoint(x: bar.size.width, y: bar.size.height / 2))
                             }
                             .stroke(MMTheme.accent, style: StrokeStyle(lineWidth: 3, dash: [5, 5]))
                         } else {
-                            Capsule().fill(MMTheme.accent)
-                                .frame(width: bar.size.width * fraction)
-                                .animation(animate ? .smooth(duration: 0.18) : nil, value: fraction)
+                            let fill = fraction
+                            let verifiesSourcesOrPlan = progress?.stage == .recognizing || progress?.stage == .checking
+                            ScanProgressBarFill(
+                                color: MMTheme.accent,
+                                showsGlow: active && animate && verifiesSourcesOrPlan && fill > 0 && fill < 1
+                            )
+                            .frame(width: bar.size.width * fill)
+                            .animation(animate ? .smooth(duration: 0.18) : nil, value: fill)
                         }
                     }
             }
@@ -2509,7 +2538,7 @@ private struct ScanProgressLine: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(title))
-        .accessibilityValue(Text(complete || active ? "\(stage)，\(status)" : status))
+        .accessibilityValue(Text(complete || active ? "\(stage)，\(spokenStatus)" : spokenStatus))
     }
 }
 
@@ -2531,6 +2560,46 @@ private struct ScanSessionProgress: View {
             Text(status).foregroundStyle(.secondary).lineLimit(2)
         }
         .font(.footnote)
+    }
+}
+
+/// 高光仅在这段橙色填充的实际尺寸中活动；未知总量用淡橙轨道而非百分比。
+private struct ScanProgressBarFill: View {
+    let color: Color
+    let showsGlow: Bool
+    @Environment(\.layoutDirection) private var layoutDirection
+
+    private static let glow = LinearGradient(
+        colors: [MMTheme.accent.opacity(0), MMTheme.accent,
+                 Color(red: 1, green: 0xB3 / 255.0, blue: 0x60 / 255.0),
+                 MMTheme.accent, MMTheme.accent.opacity(0)],
+        startPoint: .leading, endPoint: .trailing
+    )
+
+    var body: some View {
+        Capsule().fill(color)
+            .overlay {
+                if showsGlow {
+                    GeometryReader { fill in
+                        let width = fill.size.width
+                        if width > 0 {
+                            let glowWidth = width * 0.36
+                            let direction: CGFloat = layoutDirection == .leftToRight ? 1 : -1
+                            // 单调时钟只更新高光相位；最新填充宽度由该胶囊自身提供。
+                            TimelineView(.animation(minimumInterval: 1.0 / 30)) { _ in
+                                let travel = CACurrentMediaTime() / 1.4
+                                let phase = CGFloat(travel.truncatingRemainder(dividingBy: 1))
+                                Self.glow.frame(width: glowWidth)
+                                    .offset(x: direction * (width + glowWidth) * (phase - 0.5))
+                                    .frame(width: width, height: fill.size.height)
+                                    .transaction { $0.animation = nil }
+                            }
+                        }
+                    }
+                    .clipShape(Capsule())
+                    .transition(.identity)
+                }
+            }
     }
 }
 
@@ -2641,7 +2710,8 @@ struct ScanProgressScreen: View {
                     if session.isComplete { showPreview() }
                     else { scan.togglePause(id: session.id) }
                 } label: {
-                    ScanProgressCircle(diameter: multiple ? 76 : diameter, state: session.state)
+                    ScanProgressCircle(diameter: multiple ? 76 : diameter, state: session.state,
+                                       completionArcDegrees: session.completionArcDegrees)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
@@ -2681,6 +2751,7 @@ struct ScanProgressScreen: View {
 private struct ScanProgressCircle: View {
     let diameter: CGFloat
     let state: BackgroundScanSession.State?
+    var completionArcDegrees: Double? = nil
     @Environment(\.scenePhase) private var scenePhase
     @ReduceDecorativeMotion private var reduceMotion
 
@@ -2688,28 +2759,39 @@ private struct ScanProgressCircle: View {
         let complete = state == .complete
         let tone = state == .paused ? Color.gray : MMTheme.accent
         let animate = scenePhase == .active && !reduceMotion
-        let swap: AnyTransition = animate ? .scale(scale: 0.88).combined(with: .opacity) : .identity
+        let fadeDuration = 0.36
         ZStack {
-            Circle().stroke(complete || state == .paused ? tone : tone.opacity(0.16), lineWidth: 4)
-            if state == .running {
-                Circle().trim(from: 0, to: 0.25)
-                    .stroke(tone, lineWidth: 4)
-                    .rotationEffect(.degrees(-135))
-                    .modifier(ActivityRotation(rotating: animate))
-            }
-            if complete {
-                Image(systemName: "checkmark")
-                    .font(.system(size: diameter * 0.34, weight: .bold, design: .rounded))
-                    .transition(swap)
-            } else {
-                folderTree
-                    .frame(width: diameter * 0.25, height: diameter * 0.25)
-                    .transition(swap)
+            ScanProgressOutline(state: state, completionArcDegrees: completionArcDegrees,
+                                animate: animate, progress: complete ? 1 : 0)
+                .animation(animate && completionArcDegrees != nil ? .linear(duration: fadeDuration) : nil,
+                           value: complete)
+            folderTree
+                .frame(width: diameter * 0.25, height: diameter * 0.25)
+                .foregroundStyle(tone)
+                .opacity(complete ? 0 : 1)
+                .animation(animate ? .easeOut(duration: fadeDuration) : nil, value: complete)
+            Image(systemName: "checkmark")
+                .font(.system(size: diameter * 0.34, weight: .bold, design: .rounded))
+                .foregroundStyle(MMTheme.scanCompletionGreen)
+                .scaleEffect(complete ? 1 : 0.48)
+                .animation(animate ? .spring(response: 0.32, dampingFraction: 0.55).delay(fadeDuration) : nil,
+                           value: complete)
+                .opacity(complete ? 1 : 0)
+                .animation(animate ? .easeOut(duration: 0.14).delay(fadeDuration) : nil, value: complete)
+        }
+        .frame(width: diameter, height: diameter)
+        .overlay {
+            if animate {
+                ScanCompletionRays(radius: diameter / 2, progress: complete ? 1 : 0)
+                    .stroke(MMTheme.scanCompletionGreen, lineWidth: max(1, diameter * 0.01))
+                    .padding(-20)
+                    .animation(.easeOut(duration: 0.32).delay(fadeDuration), value: complete)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
         }
-        .foregroundStyle(tone)
-        .frame(width: diameter, height: diameter)
-        .animation(animate ? .smooth(duration: 0.26) : nil, value: complete)
+        // 仅重建装饰层；离开前台或开启减弱动态效果时，不再播放上次的完成动画。
+        .id(animate)
         .accessibilityHidden(state == nil)
     }
 
@@ -2732,5 +2814,71 @@ private struct ScanProgressCircle: View {
                 .font(.system(size: side * 0.42, weight: .bold))
             }
         }
+    }
+}
+
+/// 锁住成功时的橙弧角度：先补满外圈，再换色。不参与中心图案和短线的动画。
+private struct ScanProgressOutline: View, Animatable {
+    static let startDegrees = -135.0
+    let state: BackgroundScanSession.State?
+    let completionArcDegrees: Double?
+    let animate: Bool
+    var progress: Double
+    var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    var body: some View {
+        let complete = state == .complete
+        let closing = complete && animate && completionArcDegrees != nil
+        let phase = closing ? min(1, max(0, progress)) : (complete ? 1 : 0)
+        let closeUntil = 0.55
+        let closingFraction = min(1, phase / closeUntil)
+        let arcLength = 0.25 + 0.75 * CGFloat(closingFraction * closingFraction * (3 - 2 * closingFraction))
+        let greenOpacity = max(0, (phase - closeUntil) / (1 - closeUntil))
+        let tone = state == .paused ? Color.gray : MMTheme.accent
+        ZStack {
+            if greenOpacity < 1 {
+                Circle().stroke(state == .paused ? tone : tone.opacity(0.16), lineWidth: 4)
+                if state == .running || closing {
+                    Circle().trim(from: 0, to: arcLength)
+                        .stroke(tone, lineWidth: 4)
+                        .rotationEffect(.degrees(completionArcDegrees ?? Self.startDegrees))
+                        .modifier(ActivityRotation(rotating: animate && state == .running))
+                }
+            }
+            if complete {
+                Circle().stroke(MMTheme.scanCompletionGreen, lineWidth: 4).opacity(greenOpacity)
+            }
+        }
+        .transaction { $0.animation = nil }
+    }
+}
+
+/// 单次系统插值，只在完成过渡中绘制；不启动计时器。
+private struct ScanCompletionRays: Shape {
+    let radius: CGFloat
+    var progress: CGFloat
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    private static let directions: [CGVector] = (0..<12).map { index in
+        let angle = CGFloat(index) * .pi / 6
+        return CGVector(dx: cos(angle), dy: sin(angle))
+    }
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        guard progress > 0, progress < 1 else { return path }
+        let inner = radius + 2 + radius * 0.13 * progress
+        let outer = inner + radius * 0.085 * (1 - progress)
+        for ray in Self.directions {
+            path.move(to: CGPoint(x: rect.midX + ray.dx * inner, y: rect.midY + ray.dy * inner))
+            path.addLine(to: CGPoint(x: rect.midX + ray.dx * outer, y: rect.midY + ray.dy * outer))
+        }
+        return path
     }
 }

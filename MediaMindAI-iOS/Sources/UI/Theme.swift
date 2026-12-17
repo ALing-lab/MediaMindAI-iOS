@@ -12,6 +12,8 @@ public enum MMTheme {
     static let actionOrange = Color(red: 1.0, green: 0x88 / 255.0, blue: 0x18 / 255.0)
     public static let purpleBadge = Color(red: 0xAF / 255.0, green: 0x52 / 255.0, blue: 0xDE / 255.0)
     public static let greenOk = Color(red: 0x34 / 255.0, green: 0xC7 / 255.0, blue: 0x59 / 255.0)
+    // 扫描白勾与绿底的对比度约 4.4:1，不改变其他成功状态的用色。
+    static let scanCompletionGreen = Color(red: 0x24 / 255.0, green: 0x8A / 255.0, blue: 0x3D / 255.0)
     public static let redErr = Color(red: 0xFF / 255.0, green: 0x3B / 255.0, blue: 0x30 / 255.0)
 
     public static func providerColor(_ kind: ProviderKind) -> Color {
@@ -65,6 +67,11 @@ enum AppHaptics {
     static func segmentChanged() { impact(0.70) }
     static func archiveDirectorySet() { impact(0.70) }
 
+    static func scanCompleted() {
+        guard UIApplication.shared.applicationState == .active else { return }
+        impact(0.85)
+    }
+
     static func mainTabChanged() {
         guard AppSettings.shared.hapticsEnabled else { return }
         tabImpact.impactOccurred()
@@ -84,11 +91,14 @@ struct ActivityRotation: ViewModifier {
     @ReduceDecorativeMotion private var reduceMotion
     @Environment(\.scenePhase) private var phase
 
+    static func degrees(at time: TimeInterval) -> Double {
+        (time / 1.2).truncatingRemainder(dividingBy: 1) * 360
+    }
+
     func body(content: Content) -> some View {
         if rotating && !reduceMotion && phase == .active {
             TimelineView(.animation(minimumInterval: 1.0 / 60)) { _ in
-                let turns = CACurrentMediaTime() / 1.2
-                content.rotationEffect(.degrees(turns.truncatingRemainder(dividingBy: 1) * 360))
+                content.rotationEffect(.degrees(Self.degrees(at: CACurrentMediaTime())))
                     .transaction { $0.animation = nil }
             }
         } else {

@@ -525,6 +525,23 @@ final class MediaMindCoreTests: XCTestCase {
         XCTAssertEqual(GuangyaDrive.normalizePhone("+85291234567"), "+852 91234567")
     }
 
+    func testHistoryDirectoryPreviewIsBoundedAndPreservesOriginal() throws {
+        func run(_ dir: String) -> HistoryRecord {
+            HistoryRecord(accountId: "a1", provider: "123", dir: dir)
+        }
+        XCTAssertEqual(run("").directoryPreview, "")
+        XCTAssertEqual(run("动作、冒险/季 1").directoryPreview, "动作、冒险/季 1")
+        XCTAssertEqual(run("目录 A\r\n目录 B").directoryPreview, "目录 A 目录 B")
+        let exact = String(repeating: "👩🏽‍💻", count: 48)
+        XCTAssertEqual(run(exact).directoryPreview, exact)
+        let raw = exact + "、原始目录\n结尾"
+        let saved = run(raw)
+        XCTAssertEqual(saved.directoryPreview, exact + "…")
+        let restored = try JSONDecoder().decode(HistoryRecord.self, from: JSONEncoder().encode(saved))
+        XCTAssertEqual(restored.dir, raw)
+        XCTAssertEqual(restored.id, saved.id)
+    }
+
     func testUpdateCheckerSemverAndHistoryStore() async {
         XCTAssertTrue(UpdateChecker.isNewer("v0.5.86", than: "0.5.85"))
         XCTAssertTrue(UpdateChecker.isNewer("0.6.0", than: "0.5.99"))

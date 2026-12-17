@@ -66,6 +66,13 @@ public struct HistoryRecord: Identifiable, Codable, Hashable, Sendable {
     public let items: [HistoryItem]
     public let groups: [HistoryGroup]
 
+    /// 旧记录的目录原文没有可逆分界；只截取显示前缀，不拆目录、不推算数量。
+    var directoryPreview: String {
+        let head = dir.prefix(48)
+        let line = head.split(whereSeparator: \.isNewline).joined(separator: " ")
+        return head.endIndex == dir.endIndex ? line : line + "…"
+    }
+
     public init(
         id: String = String(UUID().uuidString.prefix(8)).lowercased(),
         at: Int64 = Int64(Date().timeIntervalSince1970 * 1000),

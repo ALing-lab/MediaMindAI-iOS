@@ -135,10 +135,7 @@ struct RunningSession {
                 }
             }
             workCount += plan.groups.count
-            if !uncertain.contains(run.id) && !lanes[i].runs.contains(where: {
-                uncertain.contains($0.id) && $0.planId == run.planId &&
-                    TaskRunHistory.rootId(of: $0, in: members) == TaskRunHistory.rootId(of: run, in: members)
-            }) {
+            if !Self.hasUncertainReceipt(for: run, in: lanes[i].runs, uncertain: uncertain) {
                 finishedWorks += plan.groups.lazy.filter { !unfinished.contains($0.id) }.count
             }
         }
@@ -193,6 +190,14 @@ struct RunningSession {
         }
     }
 
+    static func hasUncertainReceipt(for run: TaskRun, in runs: [TaskRun], uncertain: Set<String>) -> Bool {
+        if uncertain.contains(run.id) { return true }
+        guard !uncertain.isEmpty else { return false }
+        let root = TaskRunHistory.rootId(of: run, in: runs)
+        return runs.contains { uncertain.contains($0.id) && $0.accountId == run.accountId && $0.planId == run.planId &&
+            TaskRunHistory.rootId(of: $0, in: runs) == root }
+    }
+
     static func isSkip(_ action: PlanAction) -> Bool {
         guard action.done, let note = action.note else { return false }
         return note == "已存在，未覆盖" || note.contains("已跳过") || note.hasPrefix("没有可用的图片 URL")
@@ -233,9 +238,22 @@ struct RunningSession {
 /// 可见行受限，换片、换账号和不同子任务的同名动作都使用独立标识。
 struct RunningWork: Identifiable, Equatable {
     struct ID: Hashable {
+        let account: String
         let run: String
         let group: String
     }
+
+    // 过渡只记住上一次看到的标识，不保留旧的状态、计数或操作内容。
+    struct Window: Equatable {
+        let id: ID
+        let actions: [String]
+    }
+    struct Transition: Equatable {
+        let next: Window?
+        let closing: ID?
+    }
+    private var window: Window { .init(id: id, actions: rows.map(\.action.id)) }
+
     struct Hold {
         let id: ID
         let deadline: ContinuousClock.Instant
@@ -264,13 +282,14 @@ struct RunningWork: Identifiable, Equatable {
 
     static let limit = 4
 
-    static func next(in run: TaskRun?, active: [String], previous: RunningWork?, hold: Bool,
-                     unverified: Bool) -> RunningWork? {
-        guard let run, let plan = run.executionSnapshot else { return nil }
+    private static func next(in run: TaskRun?, active: [String], previous: Window?, hold: Bool,
+                             unverified: Bool) -> RunningWork? {
+        guard let run, let plan = run.executionSnapshot,
+              plan.id == run.planId, plan.accountId == run.accountId, plan.provider == run.provider else { return nil }
         let open = plan.actions.filter { !$0.done && $0.error == nil }
         let now = Set(active)
         let firstActive = open.first(where: { now.contains($0.id) })
-        let oldID = previous?.id.run == run.id ? previous?.id.group : nil
+        let oldID = previous?.id.run == run.id && previous?.id.account == run.accountId ? previous?.id.group : nil
         // 并发波次内优先保持仍在执行的作品。跨阶段切换不等于上一部作品完成。
         let retained = oldID.flatMap { id in
             open.first { $0.groupId == id && (firstActive == nil || now.contains($0.id)) }
@@ -280,10 +299,10 @@ struct RunningWork: Identifiable, Equatable {
         let nextID = (retained ?? firstActive ?? pendingWork ?? interrupted)?.groupId
         guard let groupID = (hold ? oldID : nil) ?? nextID,
               let group = plan.groups.first(where: { $0.id == groupID }) else { return nil }
-        let id = ID(run: run.id, group: groupID)
+        let id = ID(account: run.accountId, run: run.id, group: groupID)
         let actions = plan.actions.filter { $0.groupId == groupID }
         guard !actions.isEmpty else { return nil }
-        let visible = hold && id == previous?.id ? Set(previous?.rows.map(\.action.id) ?? []) : []
+        let visible = hold && id == previous?.id ? Set(previous?.actions ?? []) : []
         let closing = actions.filter { visible.contains($0.id) && ($0.done || $0.error != nil) }
         let waiting = actions.filter { !$0.done && $0.error == nil }
         let running = waiting.filter { now.contains($0.id) }
@@ -299,6 +318,44 @@ struct RunningWork: Identifiable, Equatable {
                      finished: !unverified && !skipped && !hasError && waiting.isEmpty,
                      hasError: hasError, skipped: skipped,
                      progress: "\(actions.count - waiting.count)/\(actions.count) 项操作")
+    }
+
+    /// 始终从本轮、当前账号的快照取值。动画可以暂留旧行的位置，但不能暂留旧回执。
+    static func frame(lane: RunningSession.Lane?, attempt: TaskRun?, active: [String], previous: Window?,
+                      animate: Bool, uncertain: Set<String>) -> (work: Self?, transition: Transition) {
+        guard let lane, !lane.checking, attempt == nil || attempt?.accountId == lane.id else {
+            return (nil, .init(next: nil, closing: nil))
+        }
+        // 普通执行与详情页读取同一尝试；仅显式重试使用本轮已合并的去重投影。
+        let retry = attempt?.retryOfRunId != nil || attempt?.retryRootRunId != nil
+        let merged = attempt.flatMap { attempt -> TaskRun? in
+            guard retry else { return nil }
+            let projected: [TaskRun]
+            if lane.runs.first(where: { $0.id == attempt.id }) == attempt {
+                projected = lane.progress
+            } else {
+                // 引擎回执比父页面快一帧时，只重算此重试链，仍按动作 ID 去重。
+                let records = lane.runs.filter { $0.id != attempt.id } + [attempt]
+                projected = RunningSession.progressRuns(TaskRunHistory.attempts(for: attempt, in: records))
+            }
+            return projected.first { $0.id == attempt.id && $0.executionSnapshot != nil }
+        }
+        let run = merged ?? attempt
+        let incomplete = retry && merged == nil
+        let unresolved = run.map { RunningSession.hasUncertainReceipt(for: $0, in: lane.runs, uncertain: uncertain) } ?? false
+        let current = next(in: run, active: active, previous: previous, hold: false,
+                           unverified: incomplete || unresolved)
+        let target = current?.window
+        if animate, !incomplete, let previous, previous.id.account == lane.id, previous != target,
+           let last = run ?? lane.progress.last(where: { $0.id == previous.id.run }),
+           last.id == previous.id.run, !RunningSession.hasUncertainReceipt(for: last, in: lane.runs, uncertain: uncertain),
+           let closing = next(in: last, active: active, previous: previous, hold: true, unverified: false),
+           closing.id == previous.id, closing.finished || (run != nil && closing.rows.contains {
+               $0.action.done || $0.action.error != nil
+           }) {
+            return (closing, .init(next: target, closing: closing.id))
+        }
+        return (current, .init(next: target, closing: nil))
     }
 }
 
@@ -1397,22 +1454,9 @@ private struct RunningStage: View {
     @Environment(\.scenePhase) private var phase
     @ReduceDecorativeMotion private var reduceMotion
     @State private var chosen: String?
-    @State private var displayed: RunningWork?
-    @State private var displayedLane: String?
+    @State private var window: RunningWork.Window?
     @State private var hold: RunningWork.Hold?
     private let engine = ExecutionEngine.shared
-
-    private struct Revision: Equatable {
-        let account: String?
-        let run: String?
-        let completed: Int
-        let failed: Int
-        let checking: Bool
-        let actions: [String]
-        let status: String?
-        let terminal: Bool
-        let animate: Bool
-    }
 
     private var animate: Bool { selected && phase == .active && !reduceMotion }
     private var transition: AnyTransition {
@@ -1571,14 +1615,15 @@ private struct RunningStage: View {
 
     var body: some View {
         let lane = session.lanes.first { $0.id == recovery?.run.accountId } ?? session.focus(chosen)
-        let live = lane?.live
-        let attempt = recovery?.run ?? live
-        let revision = Revision(account: lane?.id, run: attempt?.id, completed: attempt?.completed ?? 0,
-            failed: attempt?.failed ?? 0, checking: checkingOnly,
-            actions: live.map { engine.activeActionIds(runId: $0.id) } ?? [], status: attempt?.status,
-            terminal: session.terminal, animate: animate)
+        let live = lane?.live.flatMap { selected in
+            let current = engine.liveRun(id: selected.id)
+            return RunningSession.Verification(selected).matches(current) ? current : nil
+        }
+        let attempt = session.terminal ? nil : (recovery?.run ?? live)
+        let active = live.map { engine.activeActionIds(runId: $0.id) } ?? []
+        let frame = RunningWork.frame(lane: lane, attempt: attempt, active: active, previous: window,
+                                      animate: animate && recovery == nil, uncertain: session.uncertain)
         let libraries = archived
-        let work = displayedLane == lane?.id && lane?.checking != true ? displayed : nil
         VStack(spacing: 18) {
             hero.padding(.top, 32)
             VStack(spacing: 7) {
@@ -1592,24 +1637,27 @@ private struct RunningStage: View {
                 }
             }
             if session.showSwitcher { switcher(lane?.id) }
-            if let work {
-                workView(work)
-                    .id(work.id)
-                    .transition(transition)
-            } else if let live, live.executionSnapshot?.actions.contains(where: {
-                $0.groupId.isEmpty && $0.op == "mkdir" && revision.actions.contains($0.id)
-            }) == true {
-                Label("正在准备共用目录", systemImage: "folder.badge.plus")
-                    .font(.subheadline).foregroundStyle(.secondary)
-            } else if !libraries.isEmpty {
-                libraryRows(libraries).transition(transition)
-            } else if session.terminal && !session.complete {
-                Text("请在「已完成」查看各批次的实际结果。")
-                    .font(.subheadline).foregroundStyle(.secondary)
-            } else if let lane, lane.live == nil, recovery == nil, !session.terminal {
-                Label(lane.status, systemImage: lane.waiting.isEmpty ? "info.circle" : "clock")
-                    .font(.footnote).foregroundStyle(.secondary)
+            Group {
+                if let work = frame.work {
+                    workView(work)
+                        .id(work.id)
+                        .transition(transition)
+                } else if let live, live.executionSnapshot?.actions.contains(where: {
+                    $0.groupId.isEmpty && $0.op == "mkdir" && active.contains($0.id)
+                }) == true {
+                    Label("正在准备共用目录", systemImage: "folder.badge.plus")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                } else if !libraries.isEmpty {
+                    libraryRows(libraries).transition(transition)
+                } else if session.terminal && !session.complete {
+                    Text("请在「已完成」查看各批次的实际结果。")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                } else if let lane, lane.live == nil, recovery == nil, !session.terminal {
+                    Label(lane.status, systemImage: lane.waiting.isEmpty ? "info.circle" : "clock")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
             }
+            .animation(animate ? .easeInOut(duration: 0.26) : nil, value: frame.work?.id)
             if let live, engine.isAutomaticallyVerifying(runId: live.id) {
                 Label("正在核实网盘回执…", systemImage: "checkmark.shield")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -1624,36 +1672,16 @@ private struct RunningStage: View {
         .onChange(of: session.lanes.filter(\.executing).map(\.id)) { _, ids in
             if let chosen, !ids.contains(chosen), !session.paused { self.chosen = nil }
         }
-        .task(id: revision) { await advance(lane, revision: revision) }
-    }
-
-    @MainActor
-    private func advance(_ lane: RunningSession.Lane?, revision: Revision) async {
-        guard !Task.isCancelled else { return }
-        let previous = displayedLane == lane?.id ? displayed : nil
-        let attempt = lane?.checking == true ? nil : (recovery?.run ?? lane?.live)
-        let progress = lane?.progress.first { $0.id == attempt?.id && $0.executionSnapshot != nil } ?? attempt
-        let next = RunningWork.next(in: progress, active: revision.actions, previous: previous, hold: false,
-                                    unverified: attempt.map { session.uncertain.contains($0.id) } ?? false)
-        if recovery == nil, revision.animate, let previous, let last = lane?.runs.first(where: { $0.id == previous.id.run }),
-           let closing = RunningWork.next(in: last, active: revision.actions, previous: previous, hold: true,
-                                          unverified: session.uncertain.contains(last.id)),
-           closing.finished || closing.rows.contains(where: { $0.action.done || $0.action.error != nil }) {
-            let clock = ContinuousClock()
-            let current = RunningWork.Hold(closing.id, prior: hold, now: clock.now)
-            hold = current
-            if clock.now < current.deadline {
-                withAnimation(.easeOut(duration: 0.14)) { displayed = closing }
+        .task(id: frame.transition) { @MainActor in
+            if let id = frame.transition.closing {
+                let clock = ContinuousClock()
+                let current = RunningWork.Hold(id, prior: hold, now: clock.now)
+                hold = current
                 do { try await clock.sleep(until: current.deadline) } catch { return }
             }
-            // 只短暂停留真实回执。换账号、换轮次、退后台、关闭动画均自动取消，不轮询。
-        }
-        guard !Task.isCancelled else { return }
-        hold = nil
-        // 首次呈现直接显示当前作品，后续切换作品时再做进出过渡。
-        withAnimation(revision.animate && displayedLane != nil ? .easeInOut(duration: 0.26) : nil) {
-            displayedLane = lane?.id
-            displayed = next
+            guard !Task.isCancelled else { return }
+            hold = nil
+            window = frame.transition.next
         }
     }
 
@@ -1680,7 +1708,7 @@ private struct RunningStage: View {
                     } else if work.hasError || work.skipped {
                         Image(systemName: work.hasError ? "exclamationmark.circle" : "minus.circle")
                             .font(.title2).foregroundStyle(.orange)
-                    } else {
+                    } else if !session.terminal {
                         Image(systemName: "arrow.triangle.2.circlepath")
                             .font(.title2.bold()).foregroundStyle(.orange)
                             .modifier(ActivityRotation(rotating: spinning && animate))
@@ -1704,6 +1732,7 @@ private struct RunningStage: View {
             }
         }
         .multilineTextAlignment(.leading)
+        .animation(animate ? .easeOut(duration: 0.14) : nil, value: work.rows)
         .accessibilityIdentifier("executionCurrentWork")
     }
 

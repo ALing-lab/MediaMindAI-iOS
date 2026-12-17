@@ -6,6 +6,145 @@ import SwiftUI
 @testable import MediaMindAI
 
 final class TabPageTransitionTests: XCTestCase {
+
+    // MARK: 任务中心实时回执
+    private func progressRun(_ count: Int, account: String = "A", attempt: String = "first") -> TaskRun {
+        let actions = (0..<114).map { i in
+            PlanAction(id: "a\(i)", op: "rename", groupId: "work", fileId: "f\(i)", parentId: "folder",
+                       oldName: "old", newName: "new", destParentId: nil, destRef: nil, kind: "file",
+                       mediaKind: "tv", tmdbId: 1, season: 1, episode: i, artworkUrl: nil, selected: true,
+                       done: i < count, error: nil, note: nil)
+        }
+        let group = PlanGroup(id: "work", kind: "tv", tmdbId: 1, title: "测试剧集", year: "", posterPath: nil,
+                              folderId: "folder", folderName: "剧集", folderNewName: nil, rating: nil,
+                              confidence: nil, note: nil, warn: nil, actionIds: actions.map(\.id))
+        let date = Date(timeIntervalSince1970: 0)
+        var run = TaskRun(id: attempt, planId: "plan", accountId: account, provider: "mock", sourceLabel: "",
+                          status: count == 114 ? "done" : "running", total: 114, completed: count,
+                          succeeded: count, failed: 0, message: "", startedAt: date, finishedAt: nil, errors: [])
+        run.executionSnapshot = ScrapePlan(id: "plan", accountId: account, provider: "mock", createdAt: date,
+                                           roots: [], groups: [group], actions: actions, flags: [])
+        run.executionSessionId = "session"
+        return run
+    }
+
+    private func lane(_ run: TaskRun, older: [TaskRun] = [], checking: Bool = false) -> RunningSession.Lane {
+        let all = older + [run]
+        return .init(id: run.accountId, provider: run.provider, runs: all, progress: RunningSession.progressRuns(all),
+                     live: run.status == "running" ? run : nil, checking: checking)
+    }
+
+    func testExecutionProgressChangesBeforeEndingOrReleasingAnimation() throws {
+        let first = progressRun(0), mid = progressRun(33)
+        let initial = RunningWork.frame(lane: lane(first), attempt: first, active: ["a0"], previous: nil,
+                                        animate: true, uncertain: [])
+        XCTAssertEqual(initial.work?.progress, "0/114 项操作")
+        let previous = try XCTUnwrap(initial.transition.next)
+        for animate in [false, true] {
+            // 刻意给上一帧的 lane 与未追上的动画位置；渲染必须读取当前尝试，与详情同步。
+            let live = RunningWork.frame(lane: lane(first), attempt: mid, active: ["a33"], previous: previous,
+                                         animate: animate, uncertain: [])
+            let work = try XCTUnwrap(live.work)
+            XCTAssertEqual(work.progress, "33/114 项操作")
+            XCTAssertFalse(work.finished)
+            XCTAssertEqual(work.rows.count, 4)
+            XCTAssertEqual(work.rows.map(\.action.id), animate ? ["a0","a1","a2","a3"] : ["a33","a34","a35","a36"])
+            XCTAssertEqual(work.rows.filter(\.action.done).count, animate ? 4 : 0)
+            // 重入、同一回执重复送达，都不能再计一次或回到零。
+            let again = RunningWork.frame(lane: lane(mid), attempt: mid, active: ["a33"], previous: nil,
+                                          animate: animate, uncertain: [])
+            XCTAssertEqual(again.work?.progress, work.progress)
+            XCTAssertEqual(again.work?.rows.first?.id.action, "a33")
+        }
+    }
+
+    func testTerminalWorkNeverKeepsOldSpinnerOrPendingRows() throws {
+        let first = progressRun(0), end = progressRun(114)
+        let previous = try XCTUnwrap(RunningWork.frame(lane: lane(first), attempt: first, active: [],
+                                                       previous: nil, animate: true, uncertain: []).transition.next)
+        let closed = RunningWork.frame(lane: lane(end), attempt: nil, active: [], previous: previous,
+                                       animate: true, uncertain: [])
+        let checked = try XCTUnwrap(closed.work)
+        XCTAssertTrue(checked.finished)
+        XCTAssertEqual(checked.progress, "114/114 项操作")
+        XCTAssertTrue(checked.rows.allSatisfy { $0.action.done && !$0.active })
+        XCTAssertNil(closed.transition.next)
+        XCTAssertNil(RunningWork.frame(lane: lane(end), attempt: nil, active: [], previous: nil,
+                                       animate: true, uncertain: []).work)
+        XCTAssertNil(RunningWork.frame(lane: lane(end), attempt: nil, active: [], previous: previous,
+                                       animate: false, uncertain: []).work)
+        for kind in ["失败", "跳过", "取消", "未核实"] {
+            var run = end
+            switch kind {
+            case "失败": run.executionSnapshot?.actions[0].error = "failed"
+            case "跳过": run.executionSnapshot?.actions[0].note = "已跳过"
+            case "取消": run.status = "stopped"; run.executionSnapshot?.actions[0].done = false
+            default: break
+            }
+            XCTAssertNil(RunningWork.frame(lane: lane(run), attempt: nil, active: [], previous: previous,
+                                           animate: true, uncertain: kind == "未核实" ? [run.id] : []).work, kind)
+        }
+    }
+
+    func testExecutionProgressDoesNotCrossAccountsAttemptsOrRetryReceipts() throws {
+        let first = progressRun(33), other = progressRun(2, account: "B"), fresh = progressRun(0, attempt: "new")
+        let prev = try XCTUnwrap(RunningWork.frame(lane: lane(first), attempt: first, active: [], previous: nil,
+                                                   animate: true, uncertain: []).transition.next)
+        XCTAssertNil(RunningWork.frame(lane: lane(other), attempt: first, active: [], previous: prev,
+                                       animate: true, uncertain: []).work)
+        XCTAssertEqual(RunningWork.frame(lane: lane(other), attempt: other, active: [], previous: prev,
+                                         animate: true, uncertain: []).work?.progress, "2/114 项操作")
+        XCTAssertEqual(RunningWork.frame(lane: lane(fresh), attempt: fresh, active: [], previous: prev,
+                                         animate: true, uncertain: []).work?.progress, "0/114 项操作")
+        XCTAssertNil(RunningWork.frame(lane: lane(first, checking: true), attempt: first, active: [], previous: prev,
+                                       animate: true, uncertain: []).work)
+        var retry = progressRun(114, attempt: "retry")
+        retry.retryOfRunId = first.id
+        retry.retryRootRunId = first.id
+        let merged = lane(retry, older: [first])
+        XCTAssertEqual(merged.progress.first?.executionSnapshot?.actions.count, 114)
+        let oldRetry = RunningWork.Window(id: .init(account: retry.accountId, run: retry.id, group: "work"),
+                                          actions: ["a0"])
+        XCTAssertEqual(RunningWork.frame(lane: merged, attempt: nil, active: [], previous: oldRetry,
+                                         animate: true, uncertain: []).work?.progress, "114/114 项操作")
+        XCTAssertNil(RunningWork.frame(lane: merged, attempt: nil, active: [], previous: oldRetry,
+                                       animate: true, uncertain: [first.id]).work)
+    }
+
+    func testRetryUsesFreshReceiptEvenBeforeLaneProjectionCatchesUp() throws {
+        var original = progressRun(33)
+        original.status = "failed"
+        original.failed = 1
+        original.completed = 34
+        original.executionSnapshot?.actions[33].error = "上次失败"
+        var retry = progressRun(0, attempt: "retry")
+        retry.retryOfRunId = original.id
+        retry.retryRootRunId = original.id
+        var plan = try XCTUnwrap(retry.executionSnapshot)
+        plan.actions.removeFirst(33)
+        retry.executionSnapshot = plan
+        retry.total = plan.actions.count
+        let stale = lane(retry, older: [original])
+        let initial = RunningWork.frame(lane: stale, attempt: retry, active: ["a33"], previous: nil,
+                                        animate: true, uncertain: [])
+        XCTAssertEqual(initial.work?.progress, "33/114 项操作")
+        XCTAssertEqual(initial.work?.hasError, false)
+        retry.executionSnapshot?.actions[0].done = true
+        retry.completed = 1
+        retry.succeeded = 1
+        // 同一重试的第一个回执已到达，父页仍是上一次投影，旧的失败不能复活。
+        for animate in [true, false] {
+            let work = try XCTUnwrap(RunningWork.frame(lane: stale, attempt: retry, active: ["a34"],
+                previous: initial.transition.next, animate: animate, uncertain: []).work)
+            XCTAssertEqual(work.progress, "34/114 项操作")
+            XCTAssertFalse(work.finished)
+            XCTAssertFalse(work.hasError)
+            XCTAssertEqual(work.rows.first?.id.action, animate ? "a33" : "a34")
+            XCTAssertEqual(work.rows.first?.action.done, animate)
+        }
+    }
+    // MARK: 分页与行布局
+
     @MainActor
     func testTaskNameRowsWrapIndependentlyAtNarrowWidths() {
         func height(_ names: TaskLogNames) -> CGFloat {

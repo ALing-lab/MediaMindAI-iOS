@@ -839,12 +839,14 @@ struct TaskNameDetails: View {
     let names: TaskLogNames
     var operation: String? = nil
     var note: String? = nil
+    var usesSecondaryName = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             if !names.primary.isEmpty || operation != nil {
                 let prefix = Text(verbatim: operation.map { "[\($0)] " } ?? "").foregroundStyle(Color.primary)
-                let name = Text(verbatim: names.primary).foregroundStyle(Color.primary.opacity(0.78))
+                let name = Text(verbatim: names.primary)
+                    .foregroundStyle(usesSecondaryName ? Color.secondary : Color.primary.opacity(0.78))
                 Text("\(prefix)\(name)")
                     .font(.caption.monospaced())
             }
@@ -871,6 +873,7 @@ private struct TaskLogEntry: Identifiable {
     let statusLabel: String
     let statusColor: Color
     let names: TaskLogNames
+    let hasTargetName: Bool
     let note: String?
     let error: String?
     let timestamp: Date?
@@ -917,6 +920,7 @@ private struct TaskExecutionLogSheet: View {
                 statusLabel: stLabel,
                 statusColor: stColor,
                 names: TaskLogNames(oldName: row.oldName, newName: row.newName),
+                hasTargetName: !row.newName.isEmpty,
                 note: status.note,
                 error: status.error,
                 timestamp: final?.updatedAt ?? row.timestamp
@@ -941,6 +945,7 @@ private struct TaskExecutionLogSheet: View {
                 statusLabel: stLabel,
                 statusColor: stColor,
                 names: TaskLogNames(oldName: oldName, newName: displayed.after?.name, fallback: primaryName),
+                hasTargetName: displayed.after?.name.isEmpty == false,
                 note: status.note,
                 error: status.error,
                 timestamp: displayed.updatedAt
@@ -955,7 +960,6 @@ private struct TaskExecutionLogSheet: View {
     }
 
     var body: some View {
-        let shownEntries = self.shownEntries
         ZStack(alignment: .top) {
             Color(.systemGroupedBackground).ignoresSafeArea()
 
@@ -995,51 +999,61 @@ private struct TaskExecutionLogSheet: View {
                     .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 18).padding(.bottom, 8)
 
-                if shownEntries.isEmpty {
-                    ContentUnavailableView(
-                        selectedTab == .organize ? "暂无整理日志" : "暂无刮削日志",
-                        systemImage: selectedTab == .organize ? "folder" : "photo.on.rectangle.angled",
-                        description: Text("这部作品在本轮任务中没有对应的执行日志记录。")
-                    )
-                } else {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(shownEntries.enumerated()), id: \.element.id) { idx, entry in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                        Text(entry.title)
-                                            .font(.subheadline.bold())
-                                            .foregroundStyle(.primary)
-                                        Text(entry.statusLabel)
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(entry.statusColor)
-                                        Spacer()
-                                        if let timestamp = entry.timestamp {
-                                            Text(Self.logTimeFormatter.string(from: timestamp))
-                                                .font(.caption2.monospacedDigit())
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
+                logPane
+                    // 切换分类时从新列表顶部开始，不让分段标题的动画带动日志行。
+                    .id(selectedTab)
+                    .transition(.identity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .animation(nil, value: selectedTab)
+            }
+        }
+    }
 
-                                    TaskNameDetails(names: entry.names, note: entry.note)
-
-                                    if let err = entry.error, !err.isEmpty {
-                                        Text(err)
-                                            .font(.caption2)
-                                            .foregroundStyle(MMTheme.redErr)
-                                    }
-                                }
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 12)
-
-                                if idx < shownEntries.count - 1 {
-                                    Divider().padding(.horizontal, 18)
+    @ViewBuilder private var logPane: some View {
+        let shownEntries = self.shownEntries
+        if shownEntries.isEmpty {
+            ContentUnavailableView(
+                selectedTab == .organize ? "暂无整理日志" : "暂无刮削日志",
+                systemImage: selectedTab == .organize ? "folder" : "photo.on.rectangle.angled",
+                description: Text("这部作品在本轮任务中没有对应的执行日志记录。")
+            )
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(shownEntries.enumerated()), id: \.element.id) { idx, entry in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(entry.title)
+                                    .font(.subheadline.bold())
+                                    .foregroundStyle(.primary)
+                                Text(entry.statusLabel)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(entry.statusColor)
+                                Spacer()
+                                if let timestamp = entry.timestamp {
+                                    Text(Self.logTimeFormatter.string(from: timestamp))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
                                 }
                             }
+
+                            TaskNameDetails(names: entry.names, note: entry.note, usesSecondaryName: entry.hasTargetName)
+
+                            if let err = entry.error, !err.isEmpty {
+                                Text(err)
+                                    .font(.caption2)
+                                    .foregroundStyle(MMTheme.redErr)
+                            }
                         }
-                        .padding(.bottom, 24)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 12)
+
+                        if idx < shownEntries.count - 1 {
+                            Divider().padding(.horizontal, 18)
+                        }
                     }
                 }
+                .padding(.bottom, 24)
             }
         }
     }

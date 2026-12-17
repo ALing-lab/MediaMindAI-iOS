@@ -428,20 +428,25 @@ public struct HistoryManageView: View {
                     ContentUnavailableView("暂无任务历史记忆", systemImage: "clock.arrow.circlepath")
                 } else {
                     ForEach(store.runs) { run in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(run.title.isEmpty ? "整理记录" : run.title).font(.headline)
-                                Spacer()
-                                Text(run.provider).font(.caption2).foregroundStyle(.secondary)
+                        Group {
+                            if run.dir.isEmpty {
+                                runSummary(run)
+                            } else {
+                                NavigationLink {
+                                    ScrollView {
+                                        Text(verbatim: run.dir)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .appCopyable(run.dir)
+                                            .padding()
+                                    }
+                                    .navigationTitle("原始目录")
+                                    .navigationBarTitleDisplayMode(.inline)
+                                } label: {
+                                    runSummary(run)
+                                }
+                                .accessibilityHint("查看完整目录原文")
                             }
-                            if !run.dir.isEmpty {
-                                Text("目录：\(run.dir)").font(.caption).foregroundStyle(.secondary)
-                            }
-                            Text("已记作品 \(run.groups.count) 部 · 动作 \(run.items.count) 项")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
                         }
-                        .padding(.vertical, 2)
                         .removalSwipe { store.deleteRun(id: run.id) }
                     }
                 }
@@ -473,6 +478,24 @@ public struct HistoryManageView: View {
                 }
             }
         }
+    }
+
+    private func runSummary(_ run: HistoryRecord) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(run.title.isEmpty ? "整理记录" : run.title).font(.headline)
+                Spacer()
+                Text(run.provider).font(.caption2).foregroundStyle(.secondary)
+            }
+            if !run.dir.isEmpty {
+                Text("目录：\(run.directoryPreview)")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.tail)
+            }
+            Text("已记作品 \(run.groups.count) 部 · 动作 \(run.items.count) 项")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
     }
 }
 
