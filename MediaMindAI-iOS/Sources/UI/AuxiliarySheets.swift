@@ -47,50 +47,50 @@ public struct MissingBackupChoiceSheet: View {
     }
 }
 
-/// 开源许可证与第三方组件合规展示页（加载随包打包的 `Resources/licenses/` 文本）。
+/// iOS 与 iPadOS 版本的项目依赖和第三方声明。
 public struct LicensesView: View {
-    @State private var files: [(name: String, content: String)] = []
-
     public init() {}
 
     public var body: some View {
         List {
-            if files.isEmpty {
-                Section("GNU GPL v3.0") {
-                    Text("MediaMind AI 基于 GNU General Public License v3.0 开源发布。完整许可证文本已随工程打包于 Resources/licenses/。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            } else {
-                ForEach(files, id: \.name) { f in
-                    NavigationLink(f.name) {
-                        ScrollView {
-                            Text(f.content)
-                                .font(.caption.monospaced())
-                                .appCopyable(f.content)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding()
-                        }
-                        .softTopScrollEdge()
-                        .navigationTitle(f.name)
-                        .navigationBarTitleDisplayMode(.inline)
+            Section("代码项目依赖") {
+                Text("应用使用 Swift、Swift Concurrency 及 Apple 系统框架，包括 SwiftUI、UIKit、Foundation、Combine、Observation、AVFoundation、CryptoKit 和 Security。")
+                Text("此版本的 iOS 应用未集成第三方运行时库或 SDK。")
+            }
+            Section("第三方数据与许可") {
+                NavigationLink("libphonenumber 9.0.18 · Apache 2.0") {
+                    ScrollView {
+                        let notice = phoneMetadataNotice
+                        Text(notice)
+                            .font(.caption.monospaced())
+                            .appCopyable(notice)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding()
                     }
-
+                    .softTopScrollEdge()
+                    .navigationTitle("libphonenumber 许可")
+                    .navigationBarTitleDisplayMode(.inline)
                 }
+                Text("光鸭云盘短信登录使用根据 libphonenumber 元数据整理的国际区号和号码长度规则。")
+                Link("查看上游号码元数据", destination: URL(string: "https://github.com/google/libphonenumber/blob/v9.0.18/resources/PhoneNumberMetadata.xml")!)
+            }
+            Section("外部服务与内容") {
+                Text("TMDB 提供影视资料与海报。云盘、TMDB、AI 和 GitHub 通过网络接口提供各自的服务，相关内容与商标适用其各自条款。")
+                Link("TMDB 官方网站", destination: URL(string: "https://www.themoviedb.org")!)
             }
         }
         .softTopScrollEdge()
         .navigationTitle("开源许可与组件声明")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { loadLicenses() }
     }
 
-    private func loadLicenses() {
-        guard files.isEmpty, let dir = Bundle.main.resourceURL?.appendingPathComponent("licenses") else { return }
-        guard let urls = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
-        files = urls.sorted { $0.lastPathComponent < $1.lastPathComponent }.compactMap { u in
-            guard let txt = try? String(contentsOf: u, encoding: .utf8) else { return nil }
-            return (u.lastPathComponent, txt)
-        }
+    private var phoneMetadataNotice: String {
+        ["third-party-notices", "apache-2.0"].map { name in
+            guard let url = Bundle.main.url(forResource: name, withExtension: "txt", subdirectory: "licenses"),
+                  let content = try? String(contentsOf: url, encoding: .utf8) else {
+                return "libphonenumber 9.0.18 · Copyright (C) 2009 The Libphonenumber Authors · Apache-2.0\nhttps://www.apache.org/licenses/LICENSE-2.0"
+            }
+            return content
+        }.joined(separator: "\n\n")
     }
 }

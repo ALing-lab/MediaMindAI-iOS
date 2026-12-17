@@ -731,6 +731,8 @@ public struct TaskRun: Identifiable, Codable, Equatable, Sendable {
     public let startedAt: Date
     public var finishedAt: Date?
     public var errors: [String]
+    /// 本次已计入失败的动作。旧存档缺失时以已有计数和逐项回执迁移。
+    var failedActionIds: Set<String>? = nil
     public var executionSnapshot: ScrapePlan? = nil
     /// 仅显式重试关联；每次尝试仍保留独立 ID、快照和可逆日志。
     public var retryOfRunId: String? = nil
@@ -892,7 +894,7 @@ public final class PlanAndTaskStore {
         for index in paused {
             let run = tasks[index]
             next[index] = ExecutionEngine.restoredProgress(run, journal: journal.rows(forRunId: run.id),
-                                                           wal: wal.rows(taskId: run.id))
+                                                           wal: wal.recoveryRows(for: run))
         }
         guard next != tasks else { return }
         // 即使磁盘暂不可写，也保留本次从回执核对的内存结果。下次启动可从原日志重新恢复。

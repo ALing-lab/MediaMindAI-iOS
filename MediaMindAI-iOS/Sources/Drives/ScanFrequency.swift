@@ -262,7 +262,7 @@ final class ExecutionMetrics: @unchecked Sendable {
 }
 
 /// 网盘读限速包装器（对标 Android PacedDrive + DrivePacer：自动模式走 AIMD，手动模式尊重用户选定的扫描档位）。
-public final class PacedDrive: CloudDrive, @unchecked Sendable {
+public final class PacedDrive: BackgroundMoveReporting, @unchecked Sendable {
     private let delegate: any CloudDrive
     public var capabilities: DriveCapabilities { delegate.capabilities }
     public let profile: DriveRateProfile
@@ -401,6 +401,15 @@ public final class PacedDrive: CloudDrive, @unchecked Sendable {
 
     public func moveBatch(fileIds: [String], destParentId: String) async throws -> [String: String] {
         try await validateBinding()
+        return try await delegate.moveBatch(fileIds: fileIds, destParentId: destParentId)
+    }
+
+    func moveBatch(fileIds: [String], destParentId: String,
+                   onAccepted: @Sendable (String, [String]) throws -> Void) async throws -> [String: String] {
+        try await validateBinding()
+        if let reporter = delegate as? any BackgroundMoveReporting {
+            return try await reporter.moveBatch(fileIds: fileIds, destParentId: destParentId, onAccepted: onAccepted)
+        }
         return try await delegate.moveBatch(fileIds: fileIds, destParentId: destParentId)
     }
 

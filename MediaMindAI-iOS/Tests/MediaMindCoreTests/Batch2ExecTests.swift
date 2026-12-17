@@ -50,15 +50,16 @@ final class Batch2ExecTests: XCTestCase {
     }
 
     private func historyRun(_ id: String, date: TimeInterval, parent: String? = nil, root: String? = nil,
-                            account: String = "history-account", plan: String = "history-plan", status: String = "failed") -> TaskRun {
-        var run = TaskRun(id: id, planId: plan, accountId: account, provider: "webdav", sourceLabel: "same source",
+                            account: String = "history-account", plan: String = "history-plan", status: String = "failed",
+                            provider: String = "webdav") -> TaskRun {
+        var run = TaskRun(id: id, planId: plan, accountId: account, provider: provider, sourceLabel: "same source",
             status: status, total: 2, completed: 2, succeeded: 1, failed: 1, message: "", startedAt: Date(timeIntervalSince1970: date), finishedAt: nil, errors: [])
         run.retryOfRunId = parent; run.retryRootRunId = root
         return run
     }
 
     private func interruptedRun(_ count: Int = 81) -> TaskRun {
-        var run = historyRun("paused-rename", date: 5, status: "running")
+        var run = historyRun("paused-rename", date: 5, status: "running", provider: "guangya")
         run.executionSessionId = "session"
         run.total = count
         run.completed = 0
@@ -145,16 +146,17 @@ final class Batch2ExecTests: XCTestCase {
     }
 
     func testRecoveryIsScopedToAttemptAndFinalDestinationAndHonorsUncertainReceipts() throws {
-        var run = interruptedRun(6)
+        var run = interruptedRun(8)
         run.status = "paused"
         func receipt(_ index: Int, account: String? = nil, attempt: String? = nil, state: String = "applied",
-                     target: String? = nil, sequence: Int = 1) -> ReversibleWalRecord {
+                     target: String? = nil, sequence: Int = 1, fileId: String? = nil, parent: String = "source") -> ReversibleWalRecord {
             ReversibleWalRecord(taskId: attempt ?? run.id, accountId: account ?? run.accountId,
                 actionId: "item-\(index)", operation: "rename", sequence: sequence, state: state,
-                after: RemoteSnapshot(id: "item-\(index)", parent: "source", name: target ?? "episode-\(index)", directory: false))
+                after: RemoteSnapshot(id: fileId ?? "item-\(index)", parent: parent, name: target ?? "episode-\(index)", directory: false))
         }
         let rows = [receipt(1), receipt(2, account: "other"), receipt(3, attempt: "other"), receipt(4, target: "wrong"),
-                    receipt(5), receipt(5, state: "uncertain", sequence: 2), receipt(6, state: "not_applied")]
+                    receipt(5), receipt(5, state: "uncertain", sequence: 2), receipt(6, state: "not_applied"),
+                    receipt(7, fileId: "foreign"), receipt(8, parent: "other"), receipt(1)]
         let journal = JournalRow(runId: run.id, actionId: "item-5", op: "rename", fileId: "item-5", parentId: "source",
                                  destParentId: nil, oldName: "raw-5", newName: "episode-5", status: .applied)
         let recovered = ExecutionEngine.restoredProgress(run, journal: [journal], wal: rows)
@@ -164,6 +166,119 @@ final class Batch2ExecTests: XCTestCase {
         XCTAssertEqual(recovered.executionSnapshot?.actions.filter(\.done).map(\.id), ["item-1"])
         XCTAssertEqual(recovered.executionSnapshot?.actions.filter { $0.error != nil }.map(\.id), ["item-6"])
         XCTAssertEqual(ExecutionEngine.restoredProgress(recovered, journal: [journal], wal: rows), recovered)
+    }
+
+    func testWebDAVRecoveryFollowsRenameBeforeMoveAndCountsOnlyThisAttempt() throws {
+        var run = historyRun("retry", date: 2, parent: "first", status: "paused")
+        run.completed = 0
+        run.succeeded = 0
+        run.failed = 0
+        let source = RemoteSnapshot(id: "/m/raw", parent: "/m", name: "raw", directory: false)
+        let renamed = source.with(id: "/m/new", name: "new")
+        let moved = renamed.with(id: "/dest/new", parent: "/dest")
+        let actions = ["rename", "move"].map { op in
+            PlanAction(id: op, op: op, groupId: "work", fileId: source.id, parentId: source.parent,
+                oldName: source.name, newName: renamed.name, destParentId: op == "move" ? moved.parent : nil,
+                destRef: nil, kind: "file", mediaKind: "movie", tmdbId: nil, season: nil, episode: nil,
+                artworkUrl: nil, selected: true, done: false, error: op == "rename" ? "旧尝试失败" : nil, note: nil)
+        }
+        run.executionSnapshot = ScrapePlan(id: run.planId, accountId: run.accountId, provider: run.provider,
+            createdAt: run.startedAt, roots: [], groups: [], actions: actions, flags: [])
+        let rename = ReversibleWalRecord(taskId: run.id, accountId: run.accountId, actionId: "rename",
+            operation: "rename", sequence: 1, state: "applied", before: source, after: renamed)
+        var move = ReversibleWalRecord(taskId: run.id, accountId: run.accountId, actionId: "move",
+            operation: "move", sequence: 2, state: "applied", before: renamed, after: moved)
+        let result = ExecutionEngine.restoredProgress(run, journal: [], wal: [move, rename])
+        XCTAssertEqual(result.succeeded, 2)
+        XCTAssertEqual(result.completed, 2)
+        XCTAssertEqual(result.failed, 0)
+        var later = run
+        later.total = 1
+        later.executionSnapshot?.actions = [actions[1]]
+        later.executionSnapshot?.executionRunIds = ["first"]
+        let previous = ReversibleWalRecord(taskId: "first", accountId: run.accountId, actionId: "rename",
+            operation: "rename", sequence: 1, state: "applied", before: source, after: renamed)
+        let resumed = ExecutionEngine.restoredProgress(later, journal: [], wal: [previous, move])
+        XCTAssertEqual(resumed.completed, 1)
+        XCTAssertEqual(resumed.executionSnapshot?.actions.filter(\.done).map(\.id), ["move"])
+        move.after = moved.with(id: "/other/new")
+        let partial = ExecutionEngine.restoredProgress(run, journal: [], wal: [move, rename])
+        XCTAssertEqual(partial.executionSnapshot?.actions.filter(\.done).map(\.id), ["rename"])
+        XCTAssertEqual(partial.completed, 1)
+    }
+
+    @MainActor
+    func testManualCheckKeepsChangedOrMisplacedWebDAVFilePendingAfterRestart() async throws {
+        let drive = MockExecDrive()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        let journal = OperationJournal(storageURL: url.appendingPathComponent("journal.json"))
+        let walURL = url.appendingPathComponent("wal.json")
+        let before = RemoteSnapshot(id: "/m/old", parent: "/m", name: "old", directory: false, size: 3, etag: "original")
+        let row = try ReversibleWalStore(storageURL: walURL).prepare(taskId: UUID().uuidString, accountId: drive.accountId,
+            actionId: "rename", operation: "rename", before: before, after: before.with(name: "new"))
+        let entry = journal.prepare(runId: row.taskId, actionId: row.actionId, op: row.operation, fileId: before.id,
+            parentId: before.parent, destParentId: nil, oldName: before.name, newName: "new")
+        let wal = ReversibleWalStore(storageURL: walURL)
+        for (path, tag) in [("/m/new", "changed"), ("/other/new", "original"), ("/m/new", "original")] {
+            drive.listings["/m"] = [CloudEntry(fileId: path, fileName: "new", isDir: false, size: 3, etag: tag)]
+            let report = await JournalReconciler.reconcileTask(taskId: row.taskId, drive: drive, journal: journal, wal: wal)
+            let confirmed = path == "/m/new" && tag == "original"
+            XCTAssertEqual(report.confirmedApplied, confirmed ? 1 : 0)
+            XCTAssertEqual(report.stillUncertain, confirmed ? 0 : 1)
+            XCTAssertEqual(wal.hasUncertain(taskId: row.taskId), !confirmed)
+            XCTAssertEqual(journal.rows.first { $0.id == entry.id }?.status, confirmed ? .applied : .prepared)
+            XCTAssertTrue(drive.renamed.isEmpty)
+        }
+    }
+
+    func testInterruptedGuangyaMoveWaitsForEvidenceBeforeAllowingRetry() async throws {
+        let drive = RecoveryDrive(count: 1)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let source = try await drive.list(folderId: "source")
+        let before = RemoteSnapshot.from(try XCTUnwrap(source.first), parent: "source")
+        let row = try ReversibleWalStore(storageURL: url).prepare(taskId: UUID().uuidString, accountId: drive.accountId,
+            actionId: "move", operation: "move", before: before, after: before.with(parent: "dest"))
+        let wal = ReversibleWalStore(storageURL: url)
+        let pending = await JournalReconciler.reconcileReversibleWal(taskId: row.taskId, drive: drive, wal: wal)
+        XCTAssertEqual(pending.confirmedNotApplied, 0)
+        XCTAssertEqual(pending.stillUncertain, 1)
+        XCTAssertTrue(wal.hasUncertain(taskId: row.taskId))
+        XCTAssertEqual(drive.moveCount(before.id), 0)
+        // 模拟先前的后台请求稍后落地。
+        _ = try await drive.move(fileId: before.id, destParentId: "dest")
+        let landed = await JournalReconciler.reconcileReversibleWal(taskId: row.taskId, drive: drive, wal: wal)
+        XCTAssertEqual(landed.confirmedApplied, 1)
+        XCTAssertEqual(drive.moveCount(before.id), 1)
+    }
+
+    @MainActor
+    func testWrongMoveDestinationBlocksRetryBeforeSkippingOrRedispatching() async throws {
+        let drive = RecoveryDrive(count: 2)
+        let plan = recoveryPlan(drive: drive, count: 2, operation: "move")
+        let engine = ExecutionEngine.shared
+        var run = TaskRun(id: UUID().uuidString, planId: plan.id, accountId: plan.accountId, provider: plan.provider,
+            sourceLabel: "test", status: "paused", total: 2, completed: 0, succeeded: 0, failed: 0, message: "",
+            startedAt: Date(), finishedAt: nil, errors: [])
+        run.executionSnapshot = plan
+        PlanAndTaskStore.shared.savePlan(plan)
+        PlanAndTaskStore.shared.saveTask(run)
+        defer { cleanRecoveryPlan(plan) }
+        let before = RemoteSnapshot(id: "file-1", parent: "source", name: "old-1.mkv", directory: false)
+        let wal = ReversibleWalStore.shared
+        let row = try wal.prepare(taskId: run.id, accountId: run.accountId, actionId: "action-1",
+            operation: "move", before: before, after: before.with(parent: "other"))
+        try wal.change(row, state: "applied")
+        XCTAssertEqual(ExecutionEngine.restoredProgress(run, journal: [], wal: wal.rows(taskId: run.id)), run)
+        let started = engine.start(plan: plan, drive: drive, actionIds: plan.actions.map(\.id),
+            skipDelaysForTest: true, retryOfRunId: run.id)
+        if started { await engine.stopAndWait() }
+        XCTAssertFalse(started)
+        XCTAssertTrue(engine.lastStartError?.contains("回执") == true)
+        XCTAssertEqual(PlanAndTaskStore.shared.tasks.filter { $0.planId == plan.id }, [run])
+        XCTAssertEqual(drive.moveCount("file-1") + drive.moveCount("file-2"), 0)
     }
 
     func testRetryLineageUsesLatestRepresentativeWithoutMergingUnrelatedRuns() {
@@ -434,7 +549,7 @@ final class Batch2ExecTests: XCTestCase {
         }
     }
 
-    private final class RecoveryDrive: CloudDrive, @unchecked Sendable {
+    private class RecoveryDrive: CloudDrive, @unchecked Sendable {
         enum RenameFault { case rejectOnce, landThenTimeout, alwaysReject, ambiguousDestination }
         struct Node {
             var id: String
@@ -580,7 +695,59 @@ final class Batch2ExecTests: XCTestCase {
                 return .created(fileId: id)
             }
         }
+        func pendingOperationState(taskId: String, operation: String) async throws -> PendingOperationState { .processing }
         func parentIdOf(fileId: String) async throws -> String? { lock.withLock { nodes[fileId]?.parent } }
+    }
+
+    private final class AcceptedMoveDrive: RecoveryDrive, BackgroundMoveReporting, @unchecked Sendable {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        var checks = 0
+        var jobState = PendingOperationState.processing
+
+        func moveBatch(fileIds: [String], destParentId: String,
+                       onAccepted: @Sendable (String, [String]) throws -> Void) async throws -> [String: String] {
+            try onAccepted("job", fileIds)
+            // 模拟刚收到任务号，还未得到轮询结果就强退。直接从磁盘读取，不使用事务的内存副本。
+            let rows = ReversibleWalStore(storageURL: url).uncertainRecords()
+            XCTAssertEqual(Set(rows.compactMap { $0.before?.id }), Set(fileIds))
+            XCTAssertTrue(rows.allSatisfy {
+                $0.state == "prepared" && $0.backgroundTaskId == "job" && $0.backgroundOperation == "move" && $0.mayStillComplete == true
+            })
+            throw GuangyaPendingOperationError(DriveError.network("poll interrupted"), taskId: "job", operation: "move")
+        }
+
+        override func pendingOperationState(taskId: String, operation: String) async throws -> PendingOperationState {
+            XCTAssertEqual(taskId, "job")
+            XCTAssertEqual(operation, "move")
+            checks += 1
+            return jobState
+        }
+    }
+
+    func testGuangyaAcceptedMoveIsDurableBeforePollingAndRequiresTerminalProof() async throws {
+        for count in [1, 3] {
+            let drive = AcceptedMoveDrive(count: count)
+            defer { try? FileManager.default.removeItem(at: drive.url) }
+            let tx = ReversibleTransaction(taskId: UUID().uuidString, drive: PacedDrive(delegate: drive), wal: ReversibleWalStore(storageURL: drive.url))
+            let items = (1...count).map { BatchMoveItem(action: "move-\($0)", id: "file-\($0)", parent: "source") }
+            do {
+                _ = try await tx.moveBatch(items: items, dest: "dest")
+                XCTFail("Expected interrupted polling")
+            } catch is GuangyaPendingOperationError {}
+            let wal = ReversibleWalStore(storageURL: drive.url)
+            let pending = await JournalReconciler.reconcileReversibleWal(taskId: tx.taskId, drive: drive, wal: wal)
+            XCTAssertEqual(pending.stillUncertain, count)
+            XCTAssertEqual(drive.checks, 1)
+            drive.jobState = .succeeded
+            let stale = await JournalReconciler.reconcileReversibleWal(taskId: tx.taskId, drive: drive, wal: wal)
+            XCTAssertEqual(stale.stillUncertain, count)
+            drive.jobState = .failed
+            let failed = await JournalReconciler.reconcileReversibleWal(taskId: tx.taskId, drive: drive, wal: wal)
+            XCTAssertEqual(failed.confirmedNotApplied, count)
+            XCTAssertEqual(drive.checks, 3)
+            XCTAssertFalse(wal.hasUncertain(taskId: tx.taskId))
+            XCTAssertEqual(drive.moveCount("file-1"), 0)
+        }
     }
 
     private func recoveryPlan(drive: RecoveryDrive, count: Int, operation: String = "rename") -> ScrapePlan {
@@ -1333,7 +1500,7 @@ final class Batch2ExecTests: XCTestCase {
         let drive = RecoveryDrive(count: 2, pendingBatch: true)
         let plan = recoveryPlan(drive: drive, count: 2, operation: "move")
         PlanAndTaskStore.shared.savePlan(plan); defer { cleanRecoveryPlan(plan) }
-        XCTAssertTrue(engine.start(plan: plan, drive: drive, skipDelaysForTest: true))
+        XCTAssertTrue(engine.start(plan: plan, drive: PacedDrive(delegate: drive), skipDelaysForTest: true))
         let runId = try XCTUnwrap(engine.currentRun?.id)
         let run = try await finishRecoveryRun(runId)
         XCTAssertEqual(run.status, "paused")
@@ -1526,5 +1693,74 @@ final class Batch2ExecTests: XCTestCase {
         let doneUndo = await cancelStore.apply(control: cUndo, drive: drive, journal: journal)
         XCTAssertEqual(doneUndo.state, "completed")
         XCTAssertEqual(drive.renamed.first?.1, "a.mkv")
+    }
+}
+
+extension Batch2ExecTests {
+    func testPersistedFailureIdentitySurvivesIdenticalErrorTextAndLateSuccess() throws {
+        var run = interruptedRun(2)
+        run.status = "paused"
+        run.failedActionIds = ["item-2"]
+        run.completed = 1
+        run.failed = 1
+        run.errors = ["超时"]
+        run.executionSnapshot?.actions[0].error = "超时"
+        run.executionSnapshot?.actions[1].error = "超时"
+        let saved = try JSONDecoder().decode(TaskRun.self, from: JSONEncoder().encode(run))
+        let rows = [1, 2].map { n in
+            ReversibleWalRecord(taskId: run.id, accountId: run.accountId, actionId: "item-\(n)",
+                operation: "rename", sequence: n, state: "applied",
+                after: RemoteSnapshot(id: "item-\(n)", parent: "source", name: "episode-\(n)", directory: false))
+        }
+        let partial = ExecutionEngine.restoredProgress(saved, journal: [], wal: [rows[0]])
+        XCTAssertEqual(partial.completed, 2)
+        XCTAssertEqual(partial.failedActionIds, ["item-2"])
+        XCTAssertEqual(partial.failed, 1)
+        XCTAssertEqual(partial.errors, ["超时"])
+        let final = ExecutionEngine.restoredProgress(partial, journal: [], wal: rows)
+        XCTAssertEqual(final.completed, 2)
+        XCTAssertEqual(final.succeeded, 2)
+        XCTAssertEqual(final.failed, 0)
+        XCTAssertTrue(final.errors.isEmpty)
+        XCTAssertEqual(ExecutionEngine.restoredProgress(final, journal: [], wal: rows), final)
+    }
+
+    func testLegacyRetryCountsNegativeReceiptDespiteStaleError() {
+        var run = interruptedRun(1)
+        run.status = "paused"
+        run.retryOfRunId = "first"
+        run.executionSnapshot?.actions[0].error = "旧失败"
+        let receipt = ReversibleWalRecord(taskId: run.id, accountId: run.accountId,
+            actionId: "item-1", operation: "rename", sequence: 1, state: "not_applied",
+            after: RemoteSnapshot(id: "item-1", parent: "source", name: "episode-1", directory: false))
+        let result = ExecutionEngine.restoredProgress(run, journal: [], wal: [receipt])
+        XCTAssertEqual(ExecutionEngine.restoredProgress(result, journal: [], wal: [receipt]), result)
+        XCTAssertEqual(result.failedActionIds, ["item-1"])
+        XCTAssertEqual(result.completed, 1)
+        XCTAssertEqual(result.failed, 1)
+    }
+
+    func testLegacyRetryDoesNotRemoveAnotherActionsIdenticalError() {
+        var run = interruptedRun(2)
+        run.status = "paused"
+        run.retryOfRunId = "first"
+        run.failed = 1
+        run.completed = 1
+        run.errors = ["网络超时"]
+        run.executionSnapshot?.actions[0].error = "网络超时"
+        run.executionSnapshot?.actions[1].error = "网络超时"
+        let rows = [1, 2].map { n in
+            ReversibleWalRecord(taskId: run.id, accountId: run.accountId,
+                actionId: "item-\(n)", operation: "rename", sequence: n,
+                state: n == 1 ? "not_applied" : "applied",
+                after: RemoteSnapshot(id: "item-\(n)", parent: "source", name: "episode-\(n)", directory: false))
+        }
+        let result = ExecutionEngine.restoredProgress(run, journal: [], wal: rows)
+        XCTAssertEqual(ExecutionEngine.restoredProgress(result, journal: [], wal: rows), result)
+        XCTAssertEqual(result.failedActionIds, ["item-1"])
+        XCTAssertEqual(result.completed, 2)
+        XCTAssertEqual(result.succeeded, 1)
+        XCTAssertEqual(result.failed, 1)
+        XCTAssertEqual(result.errors.count, 1)
     }
 }

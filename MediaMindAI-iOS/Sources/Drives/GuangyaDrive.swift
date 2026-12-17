@@ -92,7 +92,7 @@ public struct GuangyaOssTarget: Equatable, Sendable {
 /// - 100 项分片 `moveBatch` + `get_task_status` 异步轮询（2 完成 / 3,-1 失败）
 /// - `get_res_center_token` 秒传（156）+ 阿里云 OSS V1 HMAC-SHA1 分片上传（含 `uploadId` URL 编码守卫）+ `get_info_by_task_id` 轮询
 /// - E.164 国际手机号精准切分 + 原生两步短信登录 + `refresh_token` 并发单次刷新
-public actor GuangyaDrive: CloudDrive {
+public actor GuangyaDrive: BackgroundMoveReporting {
     public nonisolated let kind: ProviderKind = .guangya
     public nonisolated let accountId: String
     public nonisolated let rootId: String = ""
@@ -720,9 +720,13 @@ public actor GuangyaDrive: CloudDrive {
             let resp: URLResponse
             do {
                 (data, resp) = try await apiRequest(req)
-            } catch is CancellationError {
-                throw CancellationError()
             } catch {
+                // 连接中途断开时，移动可能已被受理但任务号尚未返回。不能按未写入自动重发。
+                if fullPath.hasSuffix("/move_file"),
+                   error is CancellationError || (error as? URLError)?.code == .networkConnectionLost || !Self.isConnectFailure(error) {
+                    throw GuangyaPendingOperationError(error, operation: "move")
+                }
+                if error is CancellationError { throw CancellationError() }
                 let why = Self.netReason(error)
                 if Self.isConnectFailure(error) {
                     await NetLog.shared.error(Self.tag, "\(fullPath) \(why)")
@@ -957,6 +961,11 @@ public actor GuangyaDrive: CloudDrive {
     }
 
     public func moveBatch(fileIds: [String], destParentId: String) async throws -> [String: String] {
+        try await moveBatch(fileIds: fileIds, destParentId: destParentId) { _, _ in }
+    }
+
+    func moveBatch(fileIds: [String], destParentId: String,
+                   onAccepted: @Sendable (String, [String]) throws -> Void) async throws -> [String: String] {
         guard !fileIds.isEmpty else { return [:] }
         var idx = 0
         while idx < fileIds.count {
@@ -968,8 +977,10 @@ public actor GuangyaDrive: CloudDrive {
             ])
             if let taskId = (o["data"] as? [String: Any])?["taskId"] as? String, !taskId.isEmpty {
                 let what = chunk.count > 1 ? "批量移动" : "移动"
-                do { try await waitTask(taskId: taskId, what: what) }
-                catch let DriveError.api(code, message) where code == -2 && message == "光鸭后台\(what)任务失败" {
+                do {
+                    try onAccepted(taskId, chunk)
+                    try await waitTask(taskId: taskId, what: what)
+                } catch let DriveError.api(code, message) where code == -2 && message == "光鸭后台\(what)任务失败" {
                     // 服务端明确报告终态失败，已结束的后台任务可按快照核实未生效成员。
                     throw DriveError.api(code: code, message: message)
                 } catch { throw GuangyaPendingOperationError(error, taskId: taskId, operation: "move") }

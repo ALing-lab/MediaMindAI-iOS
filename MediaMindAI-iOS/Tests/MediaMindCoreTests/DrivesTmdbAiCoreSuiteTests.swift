@@ -13,13 +13,18 @@ import Observation
 private final class GuangyaRefusalProtocol: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool {
         let host = request.url?.host ?? ""
-        return ["gy-recovery.test", "gy-pending.test", "gy-failed.test"].contains(host)
+        return ["gy-recovery.test", "gy-pending.test", "gy-failed.test", "gy-lost.test", "gy-offline.test"].contains(host)
             || (host.hasPrefix("gy-status-") && host.hasSuffix(".test"))
             || ["gy-malformed.test", "gy-malformed-empty.test"].contains(host)
     }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         guard let url = request.url, let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil) else { return }
+        if url.host == "gy-lost.test" || url.host == "gy-offline.test" {
+            let code: URLError.Code = url.host == "gy-lost.test" ? .networkConnectionLost : .notConnectedToInternet
+            client?.urlProtocol(self, didFailWithError: URLError(code))
+            return
+        }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         let payload: String
         if url.host == "gy-malformed.test" { payload = #"{"code":0,"data":{"taskId":"accepted-no-sts"}}"# }
@@ -530,6 +535,27 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
             XCTFail("读取限流应抛错")
         } catch let DriveError.api(code, _) { XCTAssertEqual(code, 127) }
         catch { XCTFail("读取限流不能误标为改名写请求被拒绝：\(error)") }
+    }
+
+    func testGuangyaLostMoveResponseIsDifferentFromOfflineBeforeDispatch() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [GuangyaRefusalProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        for host in ["lost", "offline"] {
+            let drive = GuangyaDrive(accountId: host, initialCreds: GyCreds(accessToken: "test"), session: session,
+                apiBase: "https://gy-\(host).test", pathIntervalMs: 0, retryDelaysMs: [])
+            do {
+                _ = try await drive.move(fileId: "file", destParentId: "dest")
+                XCTFail("未获得移动回执")
+            } catch let pending as GuangyaPendingOperationError {
+                XCTAssertEqual(host, "lost")
+                XCTAssertNil(pending.taskId)
+                XCTAssertEqual(pending.operation, "move")
+            } catch DriveError.network {
+                XCTAssertEqual(host, "offline")
+            }
+        }
     }
 
     func testGuangyaAcceptedBackgroundJobsPreservePendingStateOnPollingFailure() async throws {

@@ -17,7 +17,7 @@ enum TaskUploadRecovery {
         guard run.status == "paused", ExecutionEngine.shared.liveRun(id: run.id) == nil,
               let current = PlanAndTaskStore.shared.tasks.first(where: { $0.id == run.id }), current == run else { return run }
         var updated = ExecutionEngine.restoredProgress(run, journal: OperationJournal.shared.rows(forRunId: run.id),
-                                                        wal: ReversibleWalStore.shared.rows(taskId: run.id))
+                                                        wal: ReversibleWalStore.shared.recoveryRows(for: run))
         if updated.total > 0, updated.completed == updated.total, updated.failed == 0,
            updated.executionSnapshot?.actions.allSatisfy(\.done) == true, !needsReconciliation(run.id) {
             updated.status = "done"

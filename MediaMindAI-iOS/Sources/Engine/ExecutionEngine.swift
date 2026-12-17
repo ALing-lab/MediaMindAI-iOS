@@ -378,6 +378,73 @@ public final class ExecutionEngine {
         }?.after
     }
 
+    private nonisolated static func priorLocations(_ priorApplied: [ReversibleWalRecord], paths: Bool)
+        -> (IdRemap, [String: RemoteSnapshot]) {
+        let idRemap = IdRemap(pathMode: paths)
+        // 先建路径映射，再按已确认的建目录动作重建目标，不能复用未完成改名的临时目录。
+        for rec in priorApplied where rec.operation == "rename" || rec.operation == "move" || rec.operation == "quarantine" || rec.operation == "backup" {
+            if let oldId = rec.before?.id, let newId = rec.after?.id, !oldId.isEmpty, !newId.isEmpty {
+                idRemap.record(old: oldId, new: newId)
+            }
+        }
+        var priorDirectories: [String: RemoteSnapshot] = [:]
+        for rec in priorApplied.reversed() where rec.operation == "mkdir" && priorDirectories[rec.actionId] == nil {
+            priorDirectories[rec.actionId] = Self.reusableDirectory(rec, in: priorApplied)
+        }
+        return (idRemap, priorDirectories)
+    }
+
+    // 历史尝试只解析位置。动作成功必须有本次尝试的回执，且身份和最终父目录一致。
+    private nonisolated static func verifiedFileActions(
+        _ run: TaskRun, plan: ScrapePlan, records: [ReversibleWalRecord], history: [ReversibleWalRecord]
+    ) -> Set<String> {
+        guard !records.isEmpty else { return [] }
+        let priorIds = Set(plan.executionRunIds ?? []).subtracting(plan.scanPriorRunIds ?? []).subtracting([run.id])
+        let prior = history.filter {
+            priorIds.contains($0.taskId) && $0.accountId == run.accountId && ($0.state == "applied" || $0.state == "skipped")
+        }
+        let paths = ProviderKind.ofOrNull(plan.provider)?.idsArePaths == true
+        let (remap, directories) = priorLocations(prior, paths: paths)
+        var refs: [String: String] = [:]
+        for action in run.reusedDirectoryActions ?? [] {
+            if let folder = directories[action.id], folder.name == action.newName {
+                refs["action:\(action.id)"] = folder.id
+            }
+        }
+        let actions = Dictionary(plan.actions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var verified = Set<String>()
+        for row in records.sorted(by: { $0.sequence < $1.sequence }) {
+            guard row.taskId == run.id, row.accountId == run.accountId,
+                  let action = actions[row.actionId], action.op == row.operation else { continue }
+            if action.op == "mkdir", let folder = reusableDirectory(row, in: records), folder.name == action.newName {
+                refs["action:\(action.id)"] = folder.id
+                continue
+            }
+            guard action.op == "rename" || action.op == "move", row.state == "applied",
+                  let id = action.fileId, !id.isEmpty, let after = row.after, after.name == action.newName,
+                  let source = try? remap.resolve(id) else { continue }
+            let parent = action.parentId ?? plan.scanParents?[id] ?? plan.roots.first { $0.folderId == id }?.parentId
+            let origin = try? remap.resolve(parent)
+            guard parent == nil || origin != nil else { continue }
+            if let before = row.before {
+                guard before.id == source, origin == nil || origin == before.parent,
+                      before.directory == after.directory else { continue }
+            }
+            let destination: String?
+            if action.op == "rename" {
+                destination = origin ?? (paths ? DrivePaths.parentOf(source) : row.before?.parent)
+            } else {
+                destination = try? remap.resolve(resolveDest(action: action, refs: refs))
+            }
+            guard after.parent == destination else { continue }
+            let expected = paths ? DrivePaths.join(parent: after.parent, name: action.newName) : id
+            guard after.id == expected else { continue }
+            verified.insert(action.id)
+            if paths { remap.record(old: source, new: after.id) }
+        }
+        return verified
+    }
+
     /// 旧版任务可能只保存了启动时的快照。恢复与明细使用同一份结果，绝不扩大提交范围。
     nonisolated static func restoredProgress(_ run: TaskRun, journal: [JournalRow], wal: [ReversibleWalRecord]) -> TaskRun {
         guard run.status == "paused", var plan = run.executionSnapshot,
@@ -389,7 +456,9 @@ public final class ExecutionEngine {
         })
         let entries = Dictionary(journal.filter { $0.runId == run.id }.map { ($0.actionId, $0) },
                                  uniquingKeysWith: { _, newest in newest })
-        var updated = run
+        let verified = verifiedFileActions(run, plan: plan, records: Array(transactions.values), history: wal)
+        var failures: [Int: String] = [:]
+        var successes = Set<Int>()
         for i in plan.actions.indices where !plan.actions[i].done {
             let action = plan.actions[i]
             let entry = entries[action.id]
@@ -402,39 +471,77 @@ public final class ExecutionEngine {
                 // 兼容只有操作日志的原尝试，核对完整动作，绝不凭文件名跨任务推断。
                 guard entry.op == action.op, entry.kind == action.kind, entry.oldName == action.oldName,
                       entry.newName == action.newName, entry.fileId == action.fileId else { continue }
+                if action.op == "rename" || action.op == "move" {
+                    let target = action.op == "move" ? action.destParentId : action.parentId
+                    guard action.parentId == entry.parentId, let id = action.fileId, !id.isEmpty, let target,
+                          (entry.destParentId ?? entry.parentId) == target else { continue }
+                    let expected = ProviderKind.ofOrNull(run.provider)?.idsArePaths == true
+                        ? DrivePaths.join(parent: target, name: action.newName) : id
+                    guard entry.createdId == nil || entry.createdId == expected else { continue }
+                }
             }
             let status = TaskLogStatus(journalState: entry?.status.rawValue, journalError: entry?.error,
                                        walState: row?.state, walError: row?.error)
             if status.state == "not_applied" || (status.state == "skipped" && status.tone == .failure) {
-                guard action.error == nil else { continue }
-                let error = status.error ?? status.note ?? "核实确认远端未写入"
-                plan.actions[i].error = error
-                updated.errors.append(error)
-                updated.failed += 1
-                updated.completed = min(updated.total, updated.completed + 1)
+                failures[i] = status.error ?? status.note ?? "核实确认远端未写入"
                 continue
             }
             let skipped = status.state == "skipped" && row?.operation == "upload"
             guard status.state == "applied" || skipped || (row?.operation == "mkdir" && status.state == "skipped") else { continue }
             if let row {
-                if action.op == "mkdir" {
+                if action.op == "rename" || action.op == "move" {
+                    guard verified.contains(action.id) else { continue }
+                } else if action.op == "mkdir" {
                     guard reusableDirectory(row, in: records)?.name == action.newName else { continue }
                 } else {
                     guard let after = row.after, after.name == action.newName,
                           !after.id.isEmpty || action.op == "artwork" else { continue }
                 }
             }
-            if let error = action.error {
-                if let index = updated.errors.firstIndex(of: error) { updated.errors.remove(at: index) }
-                updated.failed = max(0, updated.failed - 1)
-            } else {
-                updated.completed = min(updated.total, updated.completed + 1)
-            }
-            updated.succeeded += 1
-            plan.actions[i].done = true
-            plan.actions[i].error = nil
+            successes.insert(i)
             if skipped { plan.actions[i].note = "已存在，未覆盖" }
         }
+        guard !successes.isEmpty || !failures.isEmpty else { return run }
+        var updated = run
+        var counted = run.failedActionIds ?? []
+        if run.failedActionIds == nil, run.failed > 0 {
+            // 旧重试快照可能混有上次错误。先为本次失败和未决动作保留计数，
+            // 再分配给已核实成功的动作。每条原始错误至多使用一次。
+            var remaining = run.errors.reduce(into: [String: Int]()) { $0[$1, default: 0] += 1 }
+            func reserveFailure(_ i: Int) {
+                let action = plan.actions[i]
+                guard !action.done, let error = action.error, remaining[error, default: 0] > 0 else { return }
+                remaining[error, default: 0] -= 1
+                counted.insert(action.id)
+            }
+            for i in plan.actions.indices where counted.count < run.failed && failures[i] != nil { reserveFailure(i) }
+            for i in plan.actions.indices where counted.count < run.failed && failures[i] == nil && !successes.contains(i) {
+                reserveFailure(i)
+            }
+            for i in plan.actions.indices where counted.count < run.failed && successes.contains(i) { reserveFailure(i) }
+        }
+        for i in plan.actions.indices {
+            let action = plan.actions[i]
+            if let error = failures[i] {
+                guard counted.insert(action.id).inserted else { continue }
+                plan.actions[i].error = error
+                updated.errors.append(error)
+                updated.failed += 1
+            } else if successes.contains(i) {
+                updated.succeeded += 1
+                plan.actions[i].done = true
+                plan.actions[i].error = nil
+                if counted.remove(action.id) != nil {
+                    if let error = action.error, let index = updated.errors.firstIndex(of: error) {
+                        updated.errors.remove(at: index)
+                    }
+                    updated.failed = max(0, updated.failed - 1)
+                    continue
+                }
+            } else { continue }
+            updated.completed = min(updated.total, updated.completed + 1)
+        }
+        updated.failedActionIds = counted
         updated.executionSnapshot = plan
         return updated
     }
@@ -675,6 +782,20 @@ public final class ExecutionEngine {
                 let completed = Set(rows.filter {
                     $0.taskId == retryOfRunId && $0.operation != "mkdir" && $0.after != nil
                 }.map(\.actionId))
+                let requestedFiles = Set(captured.actions.filter {
+                    ($0.op == "rename" || $0.op == "move") && $0.kind != DuplicateRetentionPlanner.kindRetentionDuplicate
+                }.map(\.id)).intersection(needed)
+                if !requestedFiles.isEmpty {
+                    let evidence = ReversibleWalStore.shared.recoveryRows(for: parent)
+                    let attempt = evidence.filter { $0.taskId == parent.id }
+                    let terminal = Set(attempt.filter { $0.state == "applied" || $0.state == "skipped" }.map(\.actionId))
+                    let logged = OperationJournal.shared.rows(forRunId: parent.id).filter { $0.status == .applied }.map(\.actionId)
+                    let claimed = requestedFiles.intersection(terminal.union(logged))
+                    let verified = Self.verifiedFileActions(parent, plan: captured, records: attempt, history: evidence)
+                    guard claimed.isSubset(of: verified), claimed.isSubset(of: completed) else {
+                        throw DriveError.invalidInput("文件回执与原动作或目标目录不符，已停止重试，请核实后重新扫描")
+                    }
+                }
                 needed.removeAll { completed.contains($0) }
             } else if approved == nil {
                 throw DriveError.invalidInput("找不到原执行记录，请重新扫描确认")
@@ -1485,7 +1606,9 @@ public final class ExecutionEngine {
             finishedAt: nil,
             errors: []
         )
+        run.failedActionIds = []
         var executionSnapshot = preparedPlan.executionSnapshot(actionIds: requestedIds)
+        for index in executionSnapshot.actions.indices { executionSnapshot.actions[index].error = nil }
         for index in executionSnapshot.groups.indices {
             let group = executionSnapshot.groups[index]
             var policy = group.policyOverride ?? PolicyOverride()
@@ -1560,19 +1683,9 @@ public final class ExecutionEngine {
                 }
             }
             var mkdirRefs: [String: String] = [:]
-            let idRemap = IdRemap(pathMode: drive.kind.idsArePaths)
             let priorApplied = prepared.priorRecords
-            // 先建路径映射，再按已确认的建目录动作重建目标，不能复用未完成改名的临时目录。
-            for rec in priorApplied where rec.operation == "rename" || rec.operation == "move" || rec.operation == "quarantine" || rec.operation == "backup" {
-                if let oldId = rec.before?.id, let newId = rec.after?.id, !oldId.isEmpty, !newId.isEmpty {
-                    idRemap.record(old: oldId, new: newId)
-                }
-            }
+            let (idRemap, priorDirectories) = Self.priorLocations(priorApplied, paths: drive.kind.idsArePaths)
             let reusedDependencies = prepared.scopeIds.subtracting(requestedIds)
-            var priorDirectories: [String: RemoteSnapshot] = [:]
-            for rec in priorApplied.reversed() where rec.operation == "mkdir" && priorDirectories[rec.actionId] == nil {
-                priorDirectories[rec.actionId] = Self.reusableDirectory(rec, in: priorApplied)
-            }
             var checkedDependencies = Set<String>()
             @MainActor func verifyReusedDirectory(_ id: String) async -> String? {
                 let reference = "action:\(id)"
@@ -1644,6 +1757,7 @@ public final class ExecutionEngine {
                     syncPlanAction(actionId, done: markDone, error: nil, note: skipped ? "已存在，未覆盖" : nil, recordInHistory: ok && !skipped)
                 } else {
                     run.failed += 1
+                    run.failedActionIds?.insert(actionId)
                     if let err { run.errors.append(err) }
                     syncPlanAction(actionId, done: false, error: err, recordInHistory: false)
                     if let failed = planActions[actionId], failed.archiveVideoId != nil && (failed.op == "rename" || failed.op == "move") {

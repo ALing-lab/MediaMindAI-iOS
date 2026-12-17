@@ -291,6 +291,19 @@ public final class ReversibleWalStore: @unchecked Sendable {
         return records.filter { $0.taskId == taskId }.sorted { $0.sequence > $1.sequence }
     }
 
+    // 仅从原执行快照已关联的尝试取得路径和复用目录，保持 WAL 的写入顺序。
+    func recoveryRows(for run: TaskRun) -> [ReversibleWalRecord] {
+        let plan = run.executionSnapshot
+        let prior = Set(plan?.executionRunIds ?? []).subtracting(plan?.scanPriorRunIds ?? [])
+        guard !prior.isEmpty, ProviderKind.ofOrNull(run.provider)?.idsArePaths == true ||
+                run.reusedDirectoryActions?.isEmpty == false else { return rows(taskId: run.id) }
+        lock.lock(); defer { lock.unlock() }
+        return records.filter {
+            $0.taskId == run.id || (prior.contains($0.taskId) && $0.accountId == run.accountId &&
+                ($0.state == "applied" || $0.state == "skipped"))
+        }
+    }
+
     public func appliedRecords(
         accountId: String,
         actionIds: Set<String>,
@@ -368,12 +381,39 @@ public final class ReversibleWalStore: @unchecked Sendable {
         }
     }
 
+    /// 每个云端批次只写一次，避免强退后只有部分成员能查到任务号。
+    fileprivate func recordAcceptedMove(_ job: String, rows: [ReversibleWalRecord]) throws {
+        lock.lock(); defer { lock.unlock() }
+        if let error = _lastStorageError { throw DriveError.invalidInput(error) }
+        let ids = Set(rows.map(\.id))
+        let indices = records.indices.filter { ids.contains(records[$0].id) }
+        guard !job.isEmpty, !rows.isEmpty, indices.count == rows.count,
+              Set(indices.map { records[$0] }) == Set(rows),
+              rows.allSatisfy({ $0.state == "prepared" && $0.backgroundTaskId == nil }) else {
+            throw DriveError.invalidInput("移动记录已变化，需核实后台任务")
+        }
+        let previous = indices.map { records[$0] }
+        let now = Date()
+        for i in indices {
+            records[i].backgroundTaskId = job
+            records[i].backgroundOperation = "move"
+            records[i].mayStillComplete = true
+            records[i].updatedAt = now
+        }
+        persistLocked()
+        if let error = _lastStorageError {
+            for (i, row) in zip(indices, previous) { records[i] = row }
+            throw DriveError.invalidInput(error)
+        }
+    }
+
     public func change(_ rec: ReversibleWalRecord, state: String, after: RemoteSnapshot? = nil, error: String? = nil, mayStillComplete: Bool? = nil, backgroundTaskId: String? = nil, backgroundOperation: String? = nil) throws {
         try update(rec) {
             $0.state = state
             if let after { $0.after = after }
             $0.error = error
-            if let mayStillComplete { $0.mayStillComplete = mayStillComplete }
+            if state == "applied", $0.backgroundOperation == "move" { $0.mayStillComplete = false }
+            else if let mayStillComplete { $0.mayStillComplete = mayStillComplete }
             if let backgroundTaskId { $0.backgroundTaskId = backgroundTaskId }
             if let backgroundOperation { $0.backgroundOperation = backgroundOperation }
         }
@@ -712,8 +752,25 @@ public final class ReversibleTransaction: @unchecked Sendable {
         try Task.checkCancellation()
         let row = try wal.prepare(taskId: taskId, accountId: drive.accountId, actionId: action, operation: operation, before: before, after: before.with(parent: dest))
         return try await write(row) {
-            try await self.drive.move(fileId: id, destParentId: dest)
+            guard self.drive.kind == .guangya, self.drive is any BackgroundMoveReporting else {
+                return try await self.drive.move(fileId: id, destParentId: dest)
+            }
+            let moved = try await self.dispatchMove([(id, row)], dest: dest)
+            return moved[id] ?? id
         }
+    }
+
+    private func dispatchMove(_ items: [(String, ReversibleWalRecord)], dest: String) async throws -> [String: String] {
+        let ids = items.map(\.0)
+        if let reporter = drive as? any BackgroundMoveReporting {
+            return try await reporter.moveBatch(fileIds: ids, destParentId: dest) { [wal] job, chunk in
+                let members = Set(chunk)
+                let rows = items.compactMap { members.contains($0.0) ? $0.1 : nil }
+                guard rows.count == members.count else { throw DriveError.invalidInput("后台移动批次不匹配") }
+                try wal.recordAcceptedMove(job, rows: rows)
+            }
+        }
+        return try await drive.moveBatch(fileIds: ids, destParentId: dest)
     }
 
     /// 1:1 复刻 `ReversibleOperations.moveBatch`：先全量核对再统一写 WAL，异常后逐项核实已到达目标的项。
@@ -784,7 +841,7 @@ public final class ReversibleTransaction: @unchecked Sendable {
 
         var batchReturned = false
         do {
-            let moved = try await drive.moveBatch(fileIds: prepared.map(\.0.id), destParentId: dest)
+            let moved = try await dispatchMove(prepared.map { ($0.0.id, $0.1) }, dest: dest)
             batchReturned = true
             let afterEntries = Dictionary(try await drive.list(folderId: dest).map { ($0.fileId, $0) }, uniquingKeysWith: { first, _ in first })
             for (item, row) in prepared {
@@ -810,12 +867,13 @@ public final class ReversibleTransaction: @unchecked Sendable {
             await Task { [prepared] in await self.reconcileBatch(prepared: prepared, dest: dest, errorMsg: "请求中断，需核实远端状态") }.value
             throw CancellationError()
         } catch {
-            if batchReturned || error is GuangyaPendingOperationError {
+            // 已逐批落盘的任务号不能被后一个批次的异常覆盖。
+            let pendingMove = error as? GuangyaPendingOperationError
+            if batchReturned || (pendingMove != nil && (pendingMove?.taskId == nil || !(drive is any BackgroundMoveReporting))) {
                 for (_, row) in prepared {
                     let current = wal.find(taskId: taskId, actionId: row.actionId) ?? row
                     try? wal.change(current, state: current.state == "applied" ? "applied" : "uncertain", error: error.localizedDescription, mayStillComplete: true,
-                        backgroundTaskId: (error as? GuangyaPendingOperationError)?.taskId,
-                        backgroundOperation: (error as? GuangyaPendingOperationError)?.operation)
+                        backgroundTaskId: pendingMove?.taskId, backgroundOperation: pendingMove?.operation)
                 }
             }
             await reconcileBatch(prepared: prepared, dest: dest, errorMsg: error.localizedDescription)

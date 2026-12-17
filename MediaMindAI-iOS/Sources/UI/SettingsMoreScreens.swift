@@ -705,15 +705,25 @@ private struct AboutMonogram: View {
 private struct AboutLicenseView: View {
     var body: some View {
         ScrollView {
-            Text(license).font(.caption.monospaced()).appCopyable(license).padding()
+            VStack(alignment: .leading, spacing: 16) {
+                Text("GNU 通用公共许可证第 3 版或更新版本").font(.headline)
+                Text("MediaMind AI iOS 源代码采用 GPL-3.0-or-later。第三方数据的许可见「开源许可与组件声明」。")
+                Link("获取 MediaMind AI iOS 源代码", destination: URL(string: "https://github.com/ALing-lab/MediaMindAI-iOS")!)
+                Link("GNU GPL v3 官方文本", destination: URL(string: "https://www.gnu.org/licenses/gpl-3.0.html")!)
+                Divider()
+                Text(license).font(.caption.monospaced()).appCopyable(license)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding()
         }
         .softTopScrollEdge()
         .navigationTitle("开源协议").navigationBarTitleDisplayMode(.inline)
     }
+
     private var license: String {
-        guard let url = Bundle.main.resourceURL?.appendingPathComponent("licenses/gpl-3.0-app.txt"),
+        guard let url = Bundle.main.url(forResource: "gpl-3.0-app", withExtension: "txt", subdirectory: "licenses"),
               let text = try? String(contentsOf: url, encoding: .utf8) else {
-            return "MediaMind AI 基于 GNU GPL v3.0 或更新版本发布。完整协议请查看仓库中的许可证。"
+            return "本机许可证文本无法读取。请使用上方链接查看协议全文。"
         }
         return text
     }
@@ -722,15 +732,41 @@ private struct AboutLicenseView: View {
 private struct AboutPrivacyView: View {
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Text("隐私政策").font(.title2.bold())
-                Text("账号配置、扫描计划、任务记录与缓存保存在设备中。使用云盘、TMDB 或 AI 识别时，应用会向你配置的相应服务发送完成该功能所需的请求；文件名、搜索词及相关元数据可能包含在请求中。")
-                Text("云盘服务、TMDB、AI 服务及 GitHub 分别按各自的隐私政策处理请求。请勿在文件名或识别输入中包含不必要的个人敏感信息。")
-                Text("你可以在「设置 → 存储与缓存」清理本机缓存、清除扫描结果和排队任务，或清除诊断日志。账号配置可在云盘页管理。已执行的云盘操作保留。")
-                Text("如有隐私相关问题，请联系 65646589@qq.com。")
-            }.font(.body).padding(24)
+            VStack(alignment: .leading, spacing: 24) {
+                policySection("本机保存的数据",
+                    "云盘账号配置、目录收藏、扫描结果、任务计划与进度、操作和回滚记录、历史记忆、缓存及诊断记录保存在本机。云盘登录凭据和 TMDB、AI 密钥保存在此设备的系统钥匙串。")
+
+                policySection("云盘连接与文件操作",
+                    "登录 123 云盘、光鸭云盘或 WebDAV 时，App 会向对应服务发送登录所需的账号、密码、手机号、短信验证码或令牌，具体字段取决于登录方式。浏览、扫描和执行整理时，云盘服务会收到必要的文件名、路径或标识、操作参数及需写入的内容，例如海报和 NFO。光鸭云盘上传还可能使用服务返回的对象存储地址。使用 HTTP 连接时，请求可能以明文传输。")
+
+                policySection("TMDB 影视资料",
+                    "查询影视资料时，App 会向所用的 TMDB API 地址发送片名等搜索词、年份或影视条目标识，以及配置的 API 密钥。获取海报等图片时，图片服务或启用的备用镜像会收到图片地址或路径。启用代理时，请求会经过配置的代理。")
+
+                policySection("AI 辅助识别",
+                    "AI 辅助识别默认关闭。启用并触发识别时，App 会向你选择的 AI 服务或自建端点发送提示词，可能包含原始文件名、目录名或 TMDB 候选条目。请求可能携带所配置的 API 密钥。AI 识别使用这些文字信息，不发送影片文件。可在「设置 → AI 智能识别」关闭自动识别。手动测试连接时也会向配置的端点发出测试请求。")
+
+                policySection("更新检查与诊断",
+                    "手动检查更新时，App 会向 GitHub 请求发布信息，并在请求中附带 App 版本。诊断和崩溃记录保存在本机。你可以主动复制日志到系统剪贴板，并自行选择是否分享及分享对象。")
+
+                policySection("管理和删除数据",
+                    "你可以在云盘页从本机移除账号及登录凭据，在「设置 → 存储与缓存」清理缓存、清除扫描结果和排队任务，或清除诊断日志和崩溃记录。密钥可在对应设置中移除。已执行的云盘操作和第三方已收到的数据由相应服务管理，清理本机数据不会撤销这些操作。外部服务的保存期限与删除方式以各服务的隐私政策为准。")
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("隐私咨询").font(.headline).accessibilityAddTraits(.isHeader)
+                    Link("65646589@qq.com", destination: URL(string: "mailto:65646589@qq.com")!)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(24)
         }
         .softTopScrollEdge()
         .navigationTitle("隐私政策").navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func policySection(_ title: String, _ description: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+            Text(description)
+        }
     }
 }

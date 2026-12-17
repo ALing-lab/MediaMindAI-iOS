@@ -181,6 +181,15 @@ public enum JournalReconciler {
                     outcome: report.outcome, detail: report.detail))
                 continue
             }
+            let movingObject = row.op == "rename" || row.op == "move"
+            if movingObject, row.kind != DuplicateRetentionPlanner.kindRetentionDuplicate, row.status != .undoPrepared,
+               let receipt = wal.find(taskId: runId, actionId: row.actionId),
+               receipt.accountId != drive.accountId || receipt.operation != row.op || needsForwardProof(receipt) {
+                stillUncertain += 1
+                entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.op,
+                    outcome: "uncertain", detail: "文件身份或位置尚未核实"))
+                continue
+            }
             guard let afterParent = row.destParentId ?? row.parentId else {
                 stillUncertain += 1
                 entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.op, outcome: "uncertain", detail: "日志缺少预期目标目录快照，需手动核实"))
@@ -199,8 +208,8 @@ public enum JournalReconciler {
                 || row.kind == LibraryDestination.kind
                 || row.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove
             )
-            let movingObject = row.op == "rename" || row.op == "move"
-            let afterId = row.createdId ?? (movingObject && !drive.kind.idsArePaths ? row.fileId : nil)
+            let expectedId = drive.kind.idsArePaths ? DrivePaths.join(parent: afterParent, name: row.newName) : row.fileId
+            let afterId = row.createdId ?? (movingObject ? expectedId : nil)
             let hasBefore = !row.oldName.isEmpty && row.parentId != nil
             let exactBefore: CloudEntry?
             let exactAfter: CloudEntry?
@@ -210,6 +219,7 @@ public enum JournalReconciler {
                 }
                 exactAfter = try namedEntry(in: afterList, name: row.newName) {
                     $0.isDir == expectDir && (afterId == nil || $0.fileId == afterId)
+                        && (!movingObject || $0.parentFileId == nil || $0.parentFileId == afterParent)
                 }
                 if hasBefore, let parent = row.parentId {
                     guard let list = await listCached(parent) else {
@@ -217,6 +227,7 @@ public enum JournalReconciler {
                     }
                     exactBefore = try namedEntry(in: list, name: row.oldName) {
                         $0.isDir == expectDir && (row.fileId == nil || $0.fileId == row.fileId)
+                            && (!movingObject || $0.parentFileId == nil || $0.parentFileId == parent)
                     }
                 } else {
                     exactBefore = nil
@@ -360,6 +371,12 @@ public enum JournalReconciler {
         drive.kind.idsArePaths && (operation == "upload" || operation == "artwork")
     }
 
+    // 手动核实不能用同名或等大覆盖自动核实保留的身份冲突。
+    private static func needsForwardProof(_ row: ReversibleWalRecord) -> Bool {
+        (row.state == "prepared" || row.state == "uncertain")
+            && (row.mayStillComplete == true || row.operation == "rename" || row.operation == "move")
+    }
+
     public static func reconcileReversibleWal(
         taskId: String,
         drive: any CloudDrive,
@@ -373,10 +390,10 @@ public enum JournalReconciler {
                     ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation, outcome: "uncertain", detail: "任务仍在执行／撤销，未核实在途请求")
                 })
         }
-        let preliminary: ReconcileReport
-        if wal.uncertainRecords().contains(where: { $0.taskId == taskId && $0.mayStillComplete == true }) {
-            preliminary = await reconcileForwardAutomatically(taskId: taskId, drive: drive, wal: wal, matchingArtwork: matchingArtwork)
-        } else { preliminary = ReconcileReport(confirmedApplied: 0, confirmedNotApplied: 0, confirmedReverted: 0, stillUncertain: 0, entries: []) }
+        let forward = wal.uncertainRecords().filter { $0.taskId == taskId && needsForwardProof($0) }
+        let preliminary = await reconcileForward(forward, drive: drive, wal: wal, matchingArtwork: matchingArtwork) {
+            !manualCheckBlocked(taskId: taskId, drive: drive)
+        }
         let pending = wal.uncertainRecords().filter { $0.taskId == taskId }
         guard !pending.isEmpty else { return preliminary }
         var applied = preliminary.confirmedApplied, notApplied = preliminary.confirmedNotApplied, reverted = 0, still = 0
@@ -390,7 +407,7 @@ public enum JournalReconciler {
                 entries.append(ReconcileEntry(id: row.id, actionId: row.actionId, operation: row.operation, outcome: "uncertain", detail: "日志账号与当前网盘不匹配，跳过核实"))
                 continue
             }
-            if row.mayStillComplete == true && (row.state == "prepared" || row.state == "uncertain") {
+            if needsForwardProof(row) {
                 still += 1
                 if let pendingResult = forwardDetails[row.id] {
                     entries.append(pendingResult)
@@ -609,6 +626,16 @@ public enum JournalReconciler {
         matchingArtwork: MatchingArtworkRetention? = nil,
         authorization: (@MainActor @Sendable () -> Bool)? = nil
     ) async -> ReconcileReport {
+        let pending = wal.uncertainRecords().filter {
+            $0.taskId == taskId && ($0.state == "prepared" || $0.state == "uncertain")
+        }
+        return await reconcileForward(pending, drive: drive, wal: wal, matchingArtwork: matchingArtwork, authorization: authorization)
+    }
+
+    private static func reconcileForward(
+        _ pending: [ReversibleWalRecord], drive: any CloudDrive, wal: ReversibleWalStore,
+        matchingArtwork: MatchingArtworkRetention?, authorization: (@MainActor @Sendable () -> Bool)? = nil
+    ) async -> ReconcileReport {
         func authorized() async -> Bool {
             guard !Task.isCancelled else { return false }
             if let authorization { return await authorization() }
@@ -625,9 +652,6 @@ public enum JournalReconciler {
                 }
             }
             return try action()
-        }
-        let pending = wal.uncertainRecords().filter {
-            $0.taskId == taskId && ($0.state == "prepared" || $0.state == "uncertain")
         }
         var applied = 0, notApplied = 0, still = 0
         var entries: [ReconcileEntry] = []
@@ -682,7 +706,8 @@ public enum JournalReconciler {
         }
         func matches(_ entry: CloudEntry, snapshot: RemoteSnapshot, expectedId: String) async -> Bool {
             guard entry.fileName == snapshot.name, entry.isDir == snapshot.directory,
-                  !expectedId.isEmpty, entry.fileId == expectedId else { return false }
+                  !expectedId.isEmpty, entry.fileId == expectedId,
+                  entry.parentFileId == nil || entry.parentFileId == snapshot.parent else { return false }
             if !snapshot.directory {
                 guard entry.size == snapshot.size else { return false }
                 if let etag = snapshot.etag, !etag.isEmpty, entry.etag != etag { return false }
@@ -808,6 +833,12 @@ public enum JournalReconciler {
                 }
             }
             let backgroundFailed = jobKey(row).map { backgroundStates[$0] == .failed } ?? false
+            if outcome == "not_applied", drive.kind == .guangya, row.operation == "move",
+               row.state == "prepared" || row.mayStillComplete == true, row.backgroundTaskId?.isEmpty != false {
+                // 可能在服务端受理后、轮询结束前退出。源位置暂时不变仍不足以允许重发。
+                unresolved(row, "缺少后台移动任务号，暂时无法确认是否已受理，请核实后再继续")
+                continue
+            }
             if outcome == "not_applied", row.mayStillComplete == true && !backgroundFailed { outcome = nil }
             guard await authorized() else { unresolved(row, "核实范围或登录已变化，未改写日志"); continue }
             guard let outcome else {

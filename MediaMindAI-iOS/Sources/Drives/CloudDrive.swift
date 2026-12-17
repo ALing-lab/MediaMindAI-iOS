@@ -147,6 +147,12 @@ public struct DriveCapabilities: Sendable {
     }
 }
 
+/// 后台移动受理后、首次轮询前，同步保存该批文件与后台任务的对应关系。
+protocol BackgroundMoveReporting: CloudDrive {
+    func moveBatch(fileIds: [String], destParentId: String,
+                   onAccepted: @Sendable (String, [String]) throws -> Void) async throws -> [String: String]
+}
+
 public protocol CloudDrive: Sendable {
     var capabilities: DriveCapabilities { get }
     var kind: ProviderKind { get }
