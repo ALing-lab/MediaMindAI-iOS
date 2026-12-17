@@ -1502,6 +1502,7 @@ private struct RunningStage: View {
                 }.map(\.groupId))
                 wroteArchive = wroteArchive || !moved.isEmpty
                 for group in plan.groups {
+                    if case .skipped = group.archiveScanStatus { return [] }
                     guard moved.contains(group.id) || LibraryDestination.existingArchivePath(
                         for: group, actions: plan.actions.filter { $0.groupId == group.id }, plan: plan
                     ) != nil else { return [] }

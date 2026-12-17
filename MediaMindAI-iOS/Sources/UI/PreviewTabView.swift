@@ -2234,6 +2234,11 @@ struct PlannedArchivePathsView: View {
                     Text("增量归档 · 补入 \(additions) 个视频 · 跳过 \(skipped) 个")
                         .font(.caption.weight(.medium))
                 }
+                if showManagedArchive, case .skipped(let reason) = group.archiveScanStatus {
+                    Label(reason, systemImage: "folder")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 ForEach(destinations) { destination in
                     VStack(alignment: .leading, spacing: 2) {
                         Label {
@@ -2719,6 +2724,11 @@ private struct MediaGroupCardRow: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("归档目录 \(path)")
                         .accessibilityHint("查看完整归档路径")
+                        if let status = archivePreview.status {
+                            Text(status)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }

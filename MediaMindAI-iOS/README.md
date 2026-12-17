@@ -1,6 +1,12 @@
-# MediaMind AI for iOS / iPadOS (v0.6.3)
+# MediaMind AI for iOS / iPadOS (v0.6.4)
 
 MediaMind AI 的原生 SwiftUI / Swift Concurrency iOS & iPadOS 移植版（与 Android v0.5.79 的完整功能对齐仍需独立验收）。
+
+## 0.6.4（构建 159）变更
+
+- 剧集预览用实际季集覆盖判断多版本。不同画质或格式的文件若只覆盖互补集数，不再误报多版本；同季有真实重叠的版本仍可识别。
+- 光鸭自适应电影归档可复用经核实的独立电影目录。散片仍按原规则独立建目录；同名冲突或身份不能确认时不移动对应目录，并在预览说明跳过原因。
+- 回归范围与尚未验证的项目见 [构建 159 验收清单](Tests/Build159RegressionChecklist.md)。
 
 ## 0.6.3（构建 158）变更
 

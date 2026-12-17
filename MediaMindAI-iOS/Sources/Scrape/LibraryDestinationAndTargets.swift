@@ -24,7 +24,12 @@ public enum LibraryDestination {
         let destinations = verifiedPreviewDestinations(for: group, actions: actions, accountId: plan.accountId,
                                                        showManagedArchive: showManagedArchive)
         let selected = destinations.filter(\.selected).map(\.path)
-        if !selected.isEmpty { return CardPreview(paths: selected, status: nil) }
+        if !selected.isEmpty {
+            let status: String?
+            if showManagedArchive, case .skipped(let reason) = group.archiveScanStatus { status = reason }
+            else { status = nil }
+            return CardPreview(paths: selected, status: status)
+        }
         guard showManagedArchive else { return CardPreview(paths: [], status: nil) }
         if let existing = existingArchivePath(for: group, actions: actions, plan: plan) {
             return CardPreview(paths: [existing], status: nil)
@@ -61,9 +66,13 @@ public enum LibraryDestination {
     }
 
     static func existingArchivePath(for group: PlanGroup, actions: [PlanAction], plan: ScrapePlan) -> String? {
-        guard group.kind == "movie" || group.kind == "tv", let folderId = group.folderId,
-              let defaults = plan.policySnapshot?.defaults.applying(plan.taskPolicy),
+        guard let defaults = plan.policySnapshot?.defaults.applying(plan.taskPolicy),
               defaults.hasArchiveTarget(for: plan.accountId) else { return nil }
+        if (group.kind == "collection" || (group.kind == "movie" && group.tmdbId == nil)),
+           case .alreadyInLibrary(let category) = group.archiveScanStatus {
+            return "/" + category.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        }
+        guard group.kind == "movie" || group.kind == "tv", let folderId = group.folderId else { return nil }
         let parentPath: String
         if case .alreadyInLibrary(let path) = group.archiveScanStatus {
             parentPath = path
@@ -128,7 +137,9 @@ public enum LibraryDestination {
             }
             let name: String
             if action.op == "move" && (action.kind == kind || action.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove) {
-                name = folderRename?.newName ?? (group.folderName.isEmpty ? action.newName : group.folderName)
+                name = action.fileId == group.folderId
+                    ? (folderRename?.newName ?? (group.folderName.isEmpty ? action.newName : group.folderName))
+                    : action.newName
             } else if action.op == "mkdir", action.kind == "folder", action.mediaKind == "movie",
                       action.note?.hasPrefix("自适应目录：") == true {
                 name = action.newName

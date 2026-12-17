@@ -618,9 +618,10 @@ public enum Scanner {
         let originalGroups = Set(original.groups.map(\.id))
         let freshGroups = Set(updated.actions.filter { !oldIds.contains($0.id) }.map(\.groupId))
         let reserved = Set(original.submittedActionIds ?? [])
-        let previousMove = original.actions.first {
+        let previousMoves = original.actions.filter {
             $0.groupId == replacedGroup?.id && $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove
         }
+        let deselectedFolders = Set(previousMoves.filter { !$0.selected }.compactMap(\.fileId))
         let previousChoices = original.actions.filter {
             $0.groupId == replacedGroup?.id && PlanSelection.executable($0) && $0.kind != "cleanup" && $0.op != "delete"
         }
@@ -636,7 +637,7 @@ public enum Scanner {
                 || (freshGroups.contains(group.id) && (!originalGroups.contains(group.id) || group.id == replacedGroup?.id))
             else { continue }
             guard !result.actions.contains(where: { $0.groupId == group.id && ($0.done || reserved.contains($0.id)) }) else { continue }
-            let sourceParent = sameFolder && previousMove?.fileId == group.folderId ? previousMove?.parentId : nil
+            let sourceParent = sameFolder ? previousMoves.first { $0.fileId == group.folderId }?.parentId : nil
             result = await AdaptiveDirectoryPlanner.apply(plan: result, policies: policies, drive: archiveDrive,
                 replacingGroupId: group.id, previousSourceParent: sourceParent)
             for index in result.actions.indices where result.actions[index].groupId == group.id {
@@ -645,7 +646,7 @@ public enum Scanner {
                 let isFolder = action.op == "mkdir" && action.note?.hasPrefix("自适应目录：") == true
                 let seasonRename = action.op == "rename" && action.archiveTargetAccountId != nil
                 if workWasDeselected || (group.confirmRequired && (isMove || isFolder || seasonRename))
-                    || (sameFolder && (isMove || seasonRename) && previousMove?.selected == false) {
+                    || (sameFolder && (isMove || seasonRename) && action.fileId.map(deselectedFolders.contains) == true) {
                     result.actions[index].selected = false
                 }
             }

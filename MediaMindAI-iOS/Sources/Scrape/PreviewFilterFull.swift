@@ -1116,6 +1116,35 @@ enum PreviewVersions {
         return rows
     }
 
+    private static func coveredEpisodes(source: String, target: String, primary: Int, season: Int?) -> [Int] {
+        func matching(_ name: String) -> [Int]? {
+            guard !name.isEmpty, let range = EpisodeRangeParser.parse(name), range.primaryEpisode == primary,
+                  range.season == nil || season == nil || range.season == season else { return nil }
+            return range.episodes
+        }
+        // 源文件的 E01E03 不等于生成文件名的 E01-E03。仅采用与当前季集编号一致的范围。
+        return matching(source) ?? (source == target ? nil : matching(target)) ?? [primary]
+    }
+
+    private static func hasEpisodeOverlap(_ rows: [EpisodeRow], season: Int, episode: (PlanAction) -> Int?) -> Bool {
+        var seen = Set<EpisodeMapping.EpisodeKey>()
+        for row in rows {
+            let complementary = row.files.count > 1 && row.partsOnly
+            var segments = Set<EpisodeMapping.EpisodeKey>()
+            for file in row.files where file.op != "unmatched" {
+                guard let primary = file.metadataEpisode ?? episode(file), primary > 0 else { continue }
+                let number = file.metadataSeason ?? season
+                for ep in coveredEpisodes(source: file.oldName, target: file.newName, primary: primary, season: number) {
+                    let slot = EpisodeMapping.EpisodeKey(season: number, episode: ep)
+                    if complementary { segments.insert(slot) }
+                    else if !seen.insert(slot).inserted { return true }
+                }
+            }
+            if segments.contains(where: { !seen.insert($0).inserted }) { return true }
+        }
+        return false
+    }
+
     static func episodeVersions(
         for items: [PlanAction],
         releaseDirName: String,
@@ -1142,9 +1171,9 @@ enum PreviewVersions {
                 return fields.contains(feature) ? details[feature] : ""
             })
             let primary = action.episode ?? MediaParser.parse(file.sourceName, folderHint: releaseDirName).episode
-            let range = [file.targetName, file.sourceName].lazy.compactMap { EpisodeRangeParser.parse($0) }
-                .first { $0.primaryEpisode == primary }
-            let numbers = range?.episodes ?? primary.map { [$0] } ?? []
+            let numbers = primary.map {
+                coveredEpisodes(source: file.sourceName, target: file.targetName, primary: $0, season: action.season)
+            } ?? []
             let entry = Entry(file: file, part: episodeKey(action), format: MediaParser.videoExts.contains(ext) ? ext.uppercased() : "", episodes: numbers)
             entriesBySpec[spec, default: []].append(entry)
             detailsByFile[file.id] = details
@@ -1281,7 +1310,7 @@ enum PreviewVersions {
                               expectedEpisodeRange: (Int) -> ClosedRange<Int>? = { _ in nil }) -> [SeasonBucket] {
         // Resolve missing numbers once per file, never inside the sort comparator.
         var seasons: [Int: [PlanAction]] = [:]
-        var keys: [String: String] = [:]
+        var keys: [String: (episode: Int, label: String)] = [:]
         for action in PreviewVersions.videoActions(actions) {
             let pending = action.op == "unmatched" && action.blocked != nil
             let name = action.oldName.isEmpty ? action.newName : action.oldName
@@ -1289,20 +1318,24 @@ enum PreviewVersions {
                 ? MediaParser.parse(name, folderHint: folder) : nil
             let season = action.season ?? parsed?.season ?? (pending ? -1 : 1)
             if !pending, let episode = action.episode ?? parsed?.episode {
-                keys[action.fileId ?? action.id] = String(format: "S%02dE%02d", season, episode)
+                keys[action.fileId ?? action.id] = (episode, String(format: "S%02dE%02d", season, episode))
             }
             seasons[season, default: []].append(action)
         }
         func key(_ action: PlanAction) -> String {
             let id = action.fileId ?? action.id
-            return keys[id] ?? id
+            return keys[id]?.label ?? id
         }
         return seasons.keys.sorted().map { season in
             let items = (seasons[season] ?? []).sorted(by: fileOrder)
             let rows = PreviewVersions.rowsByEpisode(items, episodeKey: key)
             let pending = items.lazy.filter { $0.op == "unmatched" && $0.blocked != nil }.count
             let variety = rows.contains { $0.files.count > 1 && $0.files.contains { VarietyTag.parse($0.oldName) != nil } }
-            let needsLabels = !variety && pending == 0 && (grouped || rows.count < items.count)
+            // 文件规格只用于拆分真实版本，不能凭不同规格把互补的集数拆成多个版本。
+            let multi = items.count > 1 && hasEpisodeOverlap(rows, season: season) {
+                keys[$0.fileId ?? $0.id]?.episode
+            }
+            let needsLabels = multi && !variety && pending == 0 && (grouped || rows.count < items.count)
             // TMDB counts only affect whether a mixed-format season can be joined.
             let mixed = needsLabels && Set(items.lazy.map {
                 (($0.oldName.isEmpty ? $0.newName : $0.oldName) as NSString).pathExtension.lowercased()
@@ -1312,9 +1345,6 @@ enum PreviewVersions {
                 ? PreviewVersions.episodeVersions(for: items, releaseDirName: folder,
                                                  expectedEpisodes: expected, episodeKey: key)
                 : []
-            let multi = variety || pending > 0
-                ? rows.contains { $0.files.count > 1 && !$0.partsOnly }
-                : (grouped ? versions.count > 1 : items.count > rows.count)
             return SeasonBucket(season: season, items: items, rows: rows, pendingCount: pending,
                                 inlineVariety: variety, hasMultiVersion: multi, mixedFormats: mixed,
                                 expected: expected, versions: versions)

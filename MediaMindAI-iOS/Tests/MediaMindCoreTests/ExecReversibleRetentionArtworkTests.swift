@@ -1537,6 +1537,44 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
         XCTAssertTrue(filtered.contains("<tmdbid>27205</tmdbid>"))
     }
 
+    func testGuangyaWholeMovieFolderMoveUsesOriginalParentForUndo() async throws {
+        let walURL = FileManager.default.temporaryDirectory.appendingPathComponent("wal_g_archive_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: walURL) }
+        let wal = ReversibleWalStore(storageURL: walURL)
+        let drive = InMemoryCloudDrive(kind: .guangya, accountId: "archive-fixture", rootId: "")
+        let wrapper = drive.seedDir(parentId: "", name: "系列")
+        let library = drive.seedDir(parentId: "", name: "归档目录")
+        let movies = drive.seedDir(parentId: library, name: "电影")
+        let rootMovie = drive.seedDir(parentId: "", name: "甲片 (2020) {tmdb-1}")
+        let child = drive.seedDir(parentId: wrapper, name: "乙片 (2020) {tmdb-2}")
+        let video = drive.seedFile(parentId: child, name: "乙片.mkv")
+        let unrelated = drive.seedDir(parentId: wrapper, name: "旁支")
+        let conflict = drive.seedDir(parentId: movies, name: "乙片 (2020) {tmdb-2}")
+        let tx = ReversibleTransaction(taskId: "archive-test", drive: drive, wal: wal)
+        do {
+            _ = try await tx.move(action: "child", id: child, parent: wrapper, dest: movies)
+            XCTFail("同名不能覆盖")
+        } catch {
+            XCTAssertEqual(drive.moveCallsForTest, 0)
+            XCTAssertEqual(drive.node(id: conflict)?.parentId, movies)
+            XCTAssertEqual(drive.node(id: child)?.parentId, wrapper)
+        }
+        drive.removeSilently(id: conflict)
+        _ = try await tx.move(action: "root", id: rootMovie, parent: "", dest: movies)
+        _ = try await tx.move(action: "child", id: child, parent: wrapper, dest: movies)
+        XCTAssertEqual(wal.find(taskId: "archive-test", actionId: "root")?.before?.parent, "")
+        XCTAssertEqual(drive.node(id: rootMovie)?.parentId, movies)
+        XCTAssertEqual(drive.node(id: child)?.parentId, movies)
+        XCTAssertEqual(drive.node(id: video)?.parentId, child)
+        XCTAssertEqual(drive.node(id: unrelated)?.parentId, wrapper)
+        XCTAssertEqual(drive.node(id: wrapper)?.parentId, "")
+        try await tx.undo()
+        XCTAssertEqual(drive.node(id: rootMovie)?.parentId, "")
+        XCTAssertEqual(drive.node(id: child)?.parentId, wrapper)
+        XCTAssertEqual(drive.node(id: video)?.parentId, child)
+        XCTAssertEqual(drive.node(id: unrelated)?.parentId, wrapper)
+    }
+
     func testReversibleTransactionMoveBatchAndUndo() async throws {
         let walURL = FileManager.default.temporaryDirectory.appendingPathComponent("wal_batch_\(UUID().uuidString).json")
         let wal = ReversibleWalStore(storageURL: walURL)
