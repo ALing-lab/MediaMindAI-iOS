@@ -1,6 +1,6 @@
 import Foundation
 
-enum PreviewAccountFilter: Equatable {
+enum PreviewAccountFilter: Hashable {
     case all
     case provider(ProviderKind)
     case account(String)

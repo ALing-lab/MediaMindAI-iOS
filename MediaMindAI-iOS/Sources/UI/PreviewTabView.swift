@@ -51,6 +51,50 @@ struct PreviewWorkspaceView: View {
     }
 }
 
+/// 每次真实切换只有一张旧视口快照；当前滚动视图不与离场内容共享状态。
+private struct PreviewFilterDissolve {
+    static let duration = 0.18
+    let id = UUID()
+    let target: PreviewAccountFilter
+    let snapshot: PreviewFilterSnapshot?
+    var startOpacity = 1.0
+    var startedAt: TimeInterval?
+
+    func remainingOpacity(at now: TimeInterval) -> Double {
+        guard let startedAt else { return startOpacity }
+        return startOpacity * max(0, 1 - max(0, now - startedAt) / Self.duration)
+    }
+}
+
+/// 不重排旧卡片，也不让快照触发点击、手势或旁白。安全区改变时按窗口对齐，只裁切不拉伸。
+private struct PreviewFilterSnapshot: UIViewRepresentable {
+    let view: UIView
+    let frameInWindow: CGRect
+
+    final class Surface: UIView {
+        var frameInWindow = CGRect.zero
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard let window else { return }
+            let origin = convert(frameInWindow, from: window).origin
+            subviews.first?.frame = CGRect(origin: origin, size: frameInWindow.size)
+        }
+    }
+
+    func makeUIView(context: Context) -> Surface {
+        let holder = Surface()
+        holder.isUserInteractionEnabled = false
+        holder.accessibilityElementsHidden = true
+        holder.clipsToBounds = true
+        holder.frameInWindow = frameInWindow
+        holder.addSubview(view)
+        return holder
+    }
+
+    func updateUIView(_ view: Surface, context: Context) {}
+}
+
 private struct PreviewFilteredWorkspace: View {
     typealias Source = PreviewWorkspaceView.Source
     let open: (MainRoute) -> Void
@@ -60,36 +104,66 @@ private struct PreviewFilteredWorkspace: View {
     @Binding var accountFilter: PreviewAccountFilter
     @AppStorage("previewGridLayout") private var grid = false
     @ReduceDecorativeMotion private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var removal: (plans: [ScrapePlan], name: String)?
     @State private var message: String?
+    @State private var scrollAnchor = MaterialScrollAnchor()
+    @State private var viewport: (filter: PreviewAccountFilter, width: CGFloat)?
+    @State private var dissolve: PreviewFilterDissolve?
 
     var body: some View {
-        let visible = sources.filter { accountFilter.includes($0.id, provider: $0.provider) }
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 12) {
-                if sources.isEmpty {
-                    ContentUnavailableView("暂无预览作品", systemImage: "rectangle.stack",
-                        description: Text("在媒体库中打开云盘并扫描目录，识别出的作品会在这里显示。"))
-                        .frame(maxWidth: .infinity)
-                } else {
-                    ForEach(visible) { source in
-                        sourceSection(source)
+        let requested = accountFilter
+        let filter = availableFilter(requested)
+        let visible = sources.filter { filter.includes($0.id, provider: $0.provider) }
+        let transition = !reduceMotion && scenePhase == .active && dissolve?.target == filter ? dissolve : nil
+        let waitingForFirstFrame = transition.map { $0.startedAt == nil && $0.snapshot == nil } ?? false
+        let readyTransition = viewport?.filter == filter ? transition?.id : nil
+        ZStack {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    if visible.isEmpty {
+                        ContentUnavailableView("暂无预览作品", systemImage: "rectangle.stack",
+                            description: Text("在媒体库中打开云盘并扫描目录，识别出的作品会在这里显示。"))
+                            .frame(maxWidth: .infinity)
+                    } else {
+                        ForEach(visible) { source in
+                            sourceSection(source)
+                        }
                     }
                 }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+                .background { MaterialScrollMarker(anchor: scrollAnchor).frame(width: 0, height: 0) }
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
+            .scrollBounceBehavior(.always, axes: .vertical)
+            .softTopScrollEdge()
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+                viewportDidLayout(filter, size: size)
+            }
+            // 在目标内容的首帧就采用新视口，绝不等布局改变后再动画滚回顶部。
+            .id(filter)
+            .transition(.identity)
+            .opacity(waitingForFirstFrame ? 0 : 1)
+            // 旧图可见期间不让触摸/旁白进入尚未露出的新账号，顶栏筛选仍可用。
+            .allowsHitTesting(transition == nil)
+            .accessibilityHidden(transition != nil)
         }
-        .scrollBounceBehavior(.always, axes: .vertical)
-        .softTopScrollEdge()
-        .background {
-            ZStack(alignment: .top) {
-                Color(.systemGroupedBackground).ignoresSafeArea()
-                TopAmbientGlow()
+        .overlay(alignment: .topLeading) {
+            if let transition, let snapshot = transition.snapshot {
+                snapshot
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background { workspaceBackdrop(extendsUnderBars: false) }
+                    .clipped()
+                    .opacity(transition.startedAt == nil ? transition.startOpacity : 0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .id(transition.id)
+                    .transition(.identity)
             }
         }
+        .background { workspaceBackdrop(extendsUnderBars: true) }
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) { sourceFilter(sources) }
+            ToolbarItem(placement: .topBarLeading) { sourceFilter(sources, selected: filter) }
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     $grid.withSelectionFeedback(AppHaptics.selectionChanged).wrappedValue.toggle()
@@ -105,9 +179,25 @@ private struct PreviewFilteredWorkspace: View {
                 .accessibilityIdentifier("previewLayoutToggle")
             }
         }
-        .onChange(of: visible.isEmpty && accountFilter != .all, initial: true) { _, missing in
-            if missing { accountFilter = .all }
+        // 账号移除时，本帧直接用全部账号；再同步失效的绑定，不先画一个空列表。
+        .onChange(of: requested == filter ? nil : requested, initial: true) { _, invalid in
+            guard let invalid, accountFilter == invalid else { return }
+            withoutViewAnimation { accountFilter = .all }
         }
+        .onChange(of: filter) { _, _ in
+            if dissolve?.target != availableFilter(accountFilter) { cancelDissolve() }
+        }
+        .task(id: readyTransition) { @MainActor in
+            guard let readyTransition else { return }
+            // 新视口已布局。等本轮状态提交，不用延迟滚动或定时器。
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            startDissolve(for: filter, id: readyTransition)
+        }
+        .onChange(of: reduceMotion || scenePhase != .active) { _, muted in
+            if muted { cancelDissolve() }
+        }
+        .onDisappear { cancelDissolve() }
         .alert("移出此账号的预览？", isPresented: Binding(
             get: { removal != nil }, set: { if !$0 { removal = nil } }
         ), presenting: removal) { target in
@@ -122,23 +212,86 @@ private struct PreviewFilteredWorkspace: View {
         .accessibilityIdentifier("previewWorkspace")
     }
 
-    private func selectFilter(_ filter: PreviewAccountFilter) {
-        $accountFilter.withSelectionFeedback(AppHaptics.selectionChanged).wrappedValue = filter
+    private func workspaceBackdrop(extendsUnderBars: Bool) -> some View {
+        ZStack(alignment: .top) {
+            Color(.systemGroupedBackground).ignoresSafeArea(edges: extendsUnderBars ? .all : [])
+            TopAmbientGlow()
+        }
     }
 
-    private func filterOption(_ filter: PreviewAccountFilter, title: String) -> some View {
+    private func availableFilter(_ filter: PreviewAccountFilter) -> PreviewAccountFilter {
+        sources.contains { filter.includes($0.id, provider: $0.provider) } ? filter : .all
+    }
+
+    private func selectFilter(_ filter: PreviewAccountFilter) {
+        let current = availableFilter(accountFilter)
+        guard filter != current, availableFilter(filter) == filter else { return }
+        // A→B→A 尚未布局 B 时只取消待切换，不让原本停在深处的 A 闪白。
+        let next = !reduceMotion && scenePhase == .active && viewport?.filter != filter
+            ? makeDissolve(to: filter, current: current) : nil
+        withoutViewAnimation {
+            dissolve = next
+            $accountFilter.withSelectionFeedback(AppHaptics.selectionChanged).wrappedValue = filter
+        }
+    }
+
+    private func makeDissolve(to filter: PreviewAccountFilter, current: PreviewAccountFilter) -> PreviewFilterDissolve {
+        // 连点时保留屏上同一张位图及其剩余透明度，不改抓被遮住的下一账号。
+        if let pending = dissolve {
+            return PreviewFilterDissolve(target: filter, snapshot: pending.snapshot,
+                                         startOpacity: pending.remainingOpacity(at: CACurrentMediaTime()))
+        }
+        // 只从当前已布局的滚动视口取短暂内存快照，不读取离屏内容。
+        guard viewport?.filter == current, let scroll = scrollAnchor.marker?.enclosingScrollView,
+              let window = scroll.window, !scroll.bounds.isEmpty,
+              let view = scroll.snapshotView(afterScreenUpdates: false) else {
+            return PreviewFilterDissolve(target: filter, snapshot: nil)
+        }
+        let frame = scroll.convert(scroll.bounds, to: window)
+        view.frame = CGRect(origin: .zero, size: frame.size)
+        return PreviewFilterDissolve(target: filter, snapshot: PreviewFilterSnapshot(view: view, frameInWindow: frame))
+    }
+
+    private func viewportDidLayout(_ filter: PreviewAccountFilter, size: CGSize) {
+        guard size.width > 0, size.height > 0, filter == availableFilter(accountFilter) else { return }
+        if let old = viewport, abs(old.width - size.width) > 0.5 { cancelDissolve() }
+        if viewport?.filter != filter || viewport?.width != size.width { viewport = (filter, size.width) }
+    }
+
+    private func startDissolve(for filter: PreviewAccountFilter, id: UUID) {
+        guard let pending = dissolve, pending.id == id, pending.target == filter, pending.startedAt == nil,
+              viewport?.filter == filter, accountFilter == filter, !reduceMotion, scenePhase == .active else { return }
+        withAnimation(.linear(duration: PreviewFilterDissolve.duration), completionCriteria: .removed) {
+            dissolve?.startedAt = CACurrentMediaTime()
+        } completion: {
+            // 连续点选后，旧动画的回调不能提前开放新账号的输入。
+            if dissolve?.id == id { cancelDissolve() }
+        }
+    }
+
+    private func cancelDissolve() {
+        guard dissolve != nil else { return }
+        withoutViewAnimation { dissolve = nil }
+    }
+
+    private func openPreview(_ route: MainRoute) {
+        cancelDissolve()
+        open(route)
+    }
+
+    private func filterOption(_ filter: PreviewAccountFilter, title: String, selected: PreviewAccountFilter) -> some View {
         Button { selectFilter(filter) } label: {
-            if filter == accountFilter { Label(title, systemImage: "checkmark") }
+            if filter == selected { Label(title, systemImage: "checkmark") }
             else { Text(title) }
         }
-        .accessibilityAddTraits(filter == accountFilter ? .isSelected : [])
+        .accessibilityAddTraits(filter == selected ? .isSelected : [])
     }
 
-    private func sourceFilter(_ sources: [Source]) -> some View {
+    private func sourceFilter(_ sources: [Source], selected: PreviewAccountFilter) -> some View {
         let kind: ProviderKind?
         let title: String
         let value: String
-        switch accountFilter {
+        switch selected {
         case .all:
             (kind, title, value) = (nil, "全部账号", "全部账号")
         case .provider(let provider):
@@ -148,13 +301,13 @@ private struct PreviewFilteredWorkspace: View {
             (kind, title, value) = (source?.provider, source?.label ?? "全部账号", source?.name ?? "全部账号")
         }
         return AppActionMenu(quietSelection: .immediate) {
-            filterOption(.all, title: "全部账号")
+            filterOption(.all, title: "全部账号", selected: selected)
             ForEach(ProviderKind.allCases) { provider in
-                if sources.filter({ $0.provider == provider }).count > 1 || accountFilter == .provider(provider) {
-                    filterOption(.provider(provider), title: "\(provider.label) · 全部账号")
+                if sources.filter({ $0.provider == provider }).count > 1 || selected == .provider(provider) {
+                    filterOption(.provider(provider), title: "\(provider.label) · 全部账号", selected: selected)
                 }
             }
-            ForEach(sources) { source in filterOption(.account(source.id), title: source.name) }
+            ForEach(sources) { source in filterOption(.account(source.id), title: source.name, selected: selected) }
         } label: {
             HStack(spacing: 6) {
                 Group {
@@ -185,7 +338,7 @@ private struct PreviewFilteredWorkspace: View {
         let represented = source.session == nil ? [] : PreviewWorkspaceScope.representedSources(in: source.plans)
         return Section {
             PreviewAccountCards(accountKey: source.id, plans: source.plans, cards: cards, session: source.session,
-                                represented: represented, grid: grid, open: open)
+                                represented: represented, grid: grid, open: openPreview)
         } header: {
             VStack(alignment: .leading, spacing: 0) {
                 if !source.plans.isEmpty {
@@ -211,7 +364,7 @@ private struct PreviewFilteredWorkspace: View {
     private func accountHeader(_ source: Source, matched: Int) -> some View {
         let showResults = {
             AppHaptics.navigationRowOpened()
-            self.open(.preview(source.id))
+            openPreview(.preview(source.id))
         }
         return HStack(spacing: 0) {
             Button(action: showResults) {
@@ -359,15 +512,26 @@ struct WorkBadge: View {
 
     let kind: Kind
     @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
+    @Environment(\.colorScheme) private var colorScheme
 
-    private var color: Color {
-        switch kind {
-        case .quantity: Color(red: 0xF5 / 255.0, green: 0x79 / 255.0, blue: 0x0C / 255.0)
-        case .multipleVersions: Color(red: 0x95 / 255.0, green: 0x55 / 255.0, blue: 0xB2 / 255.0)
+    private var badgeColors: (background: Color, foreground: Color) {
+        switch (kind, colorScheme) {
+        case (.quantity, .dark): (Self.rgb(0x46301E), Self.rgb(0xFFBE85))
+        case (.quantity, _): (Self.rgb(0xFBE5D2), Self.rgb(0x9A5016))
+        case (.multipleVersions, .dark): (Self.rgb(0x3B2B4A), Self.rgb(0xD7B8F0))
+        case (.multipleVersions, _): (Self.rgb(0xEADDF4), Self.rgb(0x6E4296))
         }
     }
 
+    private static func rgb(_ hex: UInt32) -> Color {
+        Color(.sRGB,
+              red: Double((hex >> 16) & 0xFF) / 255,
+              green: Double((hex >> 8) & 0xFF) / 255,
+              blue: Double(hex & 0xFF) / 255)
+    }
+
     var body: some View {
+        let palette = badgeColors
         Group {
             switch kind {
             case let .quantity(count, unit):
@@ -382,11 +546,11 @@ struct WorkBadge: View {
                     .font(.system(size: 10.5 * scale, weight: .medium))
             }
         }
-        .foregroundStyle(.white)
+        .foregroundStyle(palette.foreground)
         .lineLimit(1)
         .minimumScaleFactor(0.8)
         .frame(width: 39 * scale, height: 17 * scale)
-        .background(color, in: Capsule())
+        .background(palette.background, in: Capsule())
         .fixedSize()
     }
 }
@@ -554,6 +718,12 @@ struct PreviewTabView: View {
     private typealias Work = PreviewWorkspaceScope.Work
     private typealias Results = PreviewWorkspaceScope.Results
     private static let resultsTitle = "识别结果"
+    private static let clearVisibleSelectionRed = Color(uiColor: UIColor { traits in
+        if traits.userInterfaceStyle == .dark {
+            return UIColor(red: 1, green: 123 / 255.0, blue: 116 / 255.0, alpha: 1)
+        }
+        return UIColor(red: 184 / 255.0, green: 28 / 255.0, blue: 26 / 255.0, alpha: 1)
+    })
     let accountKey: String
     let initialWorkID: PreviewWorkspaceScope.Work.ID?
     let onReturn: () -> Void
@@ -1301,8 +1471,15 @@ struct PreviewTabView: View {
                             Section("当前显示的作品") {
                                 Button("全选显示项") { setVisibleSelection(true, groupIds: visibleIds) }
                                     .disabled(visibleActions.allSatisfy(\.selected))
-                                Button("取消勾选显示项") { setVisibleSelection(false, groupIds: visibleIds) }
-                                    .disabled(!visibleActions.contains(where: \.selected))
+                                let canClearVisibleSelection = visibleActions.contains(where: \.selected)
+                                Button(role: .destructive) {
+                                    setVisibleSelection(false, groupIds: visibleIds)
+                                } label: {
+                                    Text("取消勾选显示项")
+                                        .foregroundStyle(canClearVisibleSelection ? Self.clearVisibleSelectionRed : Color.secondary.opacity(0.65))
+                                }
+                                .accessibilityHint("取消勾选，不会移除作品或删除文件")
+                                .disabled(!canClearVisibleSelection)
                             }
                         }
                         Section("对所有已勾选作品") {
