@@ -1,6 +1,12 @@
-# MediaMind AI for iOS / iPadOS (v0.6.7)
+# MediaMind AI for iOS / iPadOS (v0.6.8)
 
 MediaMind AI 的原生 SwiftUI / Swift Concurrency iOS & iPadOS 移植版（与 Android v0.5.79 的完整功能对齐仍需独立验收）。
+
+## 0.6.8（构建 163）变更
+
+- 「识别结果」作品卡和「影视库总览」卡，用制片国家／地区替换显示评分。中国大陆与港澳台合拍且无外国地区时显示「中国」；多国合拍显示「多国合拍」。作品详情顶部展开真实制片国家／地区，仍显示年份与 TMDB 编号；空间不足时编号另起一行。
+- 只复用 TMDB 已有的正式制片地资料，不新增请求。旧记录或缓存未命中时可没有国家标签；已存评分、NFO、媒体库状态/筛选以及原归档处理不变。
+- 回归范围和未测项见 [构建 163 验收清单](Tests/Build163RegressionChecklist.md)。
 
 ## 0.6.7（构建 162）变更
 

@@ -23,6 +23,7 @@ public struct MediaDetailView: View {
     @State private var fetchedClearlogoPath: String? = nil
     @State private var fetchedBackdropPath: String? = nil
     @State private var resolvedMainPoster: (key: String, url: String)?
+    @State private var productionRegions: (source: DetailProductionSource, names: [String])?
 
     public init(
         planId: String,
@@ -111,7 +112,7 @@ public struct MediaDetailView: View {
                     fetchedBackdropPath = nil
                     currentPageID = nil
                 }
-                .task(id: "\(g.id)-\(g.tmdbId ?? 0)-\(pageIDs.joined(separator: ","))-\(eff.scrapeEnabled)-\(eff.downloadFanart)-\(eff.downloadClearlogo)-\(eff.downloadEpisodeThumb)-\(eff.episodeNfo)") {
+                .task(id: "\(planId)-\(g.id)-\(g.kind)-\(g.tmdbId ?? 0)-\(pageIDs.joined(separator: ","))-\(eff.scrapeEnabled)-\(eff.downloadFanart)-\(eff.downloadClearlogo)-\(eff.downloadEpisodeThumb)-\(eff.episodeNfo)") {
                     await loadMetadata(for: g, pageList: pageList, eff: eff)
                 }
                 .task(id: mainPosterKey) {
@@ -132,6 +133,9 @@ public struct MediaDetailView: View {
 
     private func headerCard(for g: PlanGroup, actions: [PlanAction]) -> some View {
         let fileCount = Set(actions.filter { $0.kind == "file" }.map { $0.fileId ?? $0.id }).count
+        let source = DetailProductionSource(planID: planId, group: g)
+        let countries = productionRegions.flatMap { $0.source == source ? $0.names : nil } ?? []
+        let metadata = WorkDetailIdentification(year: g.year, countries: countries, tmdbID: g.tmdbId)
         return HStack(alignment: .top, spacing: 14) {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -149,13 +153,7 @@ public struct MediaDetailView: View {
                     .font(.title3.bold())
                     .lineLimit(2)
 
-                HStack(spacing: 8) {
-                    if !g.year.isEmpty { Text(g.year) }
-                    if let r = g.rating, r > 0 { Text(String(format: "★ %.1f", r)) }
-                    if let tid = g.tmdbId { Text("TMDB \(String(tid))") }
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                WorkDetailIdentificationRow(metadata: metadata, spacing: 8)
 
                 if fileCount > 0 {
                     Text("\(fileCount) 个视频文件")
@@ -907,6 +905,14 @@ public struct MediaDetailView: View {
         return g.posterPath.flatMap { settings.imageUrl(path: $0, size: posterSize) }
     }
 
+    private func loadProductionRegions(for source: DetailProductionSource?) async {
+        guard let source, productionRegions?.source != source, !Task.isCancelled else { return }
+        let names = await TmdbClient.shared.cachedProductionRegions(kind: source.kind, id: source.tmdbID, presentation: .expanded)
+        guard !names.isEmpty, !Task.isCancelled,
+              let group, source == DetailProductionSource(planID: planId, group: group) else { return }
+        productionRegions = (source, names)
+    }
+
     private func loadMetadata(for g: PlanGroup, pageList: [DetailPage], eff: EffectivePolicy) async {
         if g.kind == "collection" {
             for page in pageList {
@@ -920,6 +926,9 @@ public struct MediaDetailView: View {
             return
         }
         guard let tid = g.tmdbId, tid > 0 else { return }
+        let productionSource = DetailProductionSource(planID: planId, group: g)
+        await loadProductionRegions(for: productionSource)
+        guard !Task.isCancelled else { return }
 
         if g.kind != "collection" {
             if eff.scrapeEnabled && eff.downloadClearlogo && fetchedClearlogoPath == nil {
@@ -930,11 +939,16 @@ public struct MediaDetailView: View {
             }
 
             if eff.scrapeEnabled && eff.downloadFanart && fetchedBackdropPath == nil {
-                let bp = g.kind == "tv"
-                    ? await TmdbClient.shared.tvDetails(id: tid)?.backdropPath
-                    : await TmdbClient.shared.movieDetails(id: tid)?.backdropPath
+                let detail = g.kind == "tv"
+                    ? await TmdbClient.shared.tvDetails(id: tid)
+                    : await TmdbClient.shared.movieDetails(id: tid)
                 guard !Task.isCancelled else { return }
-                fetchedBackdropPath = bp
+                fetchedBackdropPath = detail?.backdropPath
+                if detail != nil {
+                    // 已有素材加载填了原详情缓存，不重复请求。
+                    await loadProductionRegions(for: productionSource)
+                    guard !Task.isCancelled else { return }
+                }
             }
         }
 
@@ -969,6 +983,70 @@ public struct MediaDetailView: View {
 }
 
 // MARK: - 内部视图模型
+
+struct DetailProductionSource: Equatable {
+    let planID: String
+    let groupID: String
+    let kind: String
+    let tmdbID: Int
+
+    init?(planID: String, group: PlanGroup) {
+        guard let id = group.tmdbId, id > 0, group.kind == "movie" || group.kind == "tv" else { return nil }
+        self.planID = planID
+        groupID = group.id
+        kind = group.kind
+        tmdbID = id
+    }
+}
+
+struct WorkDetailIdentification {
+    let year: String?
+    let countries: String?
+    let tmdb: String?
+    let identification: String?
+    let accessibilityLabel: String?
+
+    init(year: String, countries: [String], tmdbID: Int?) {
+        self.year = year.isEmpty ? nil : year
+        let id = tmdbID.flatMap { $0 > 0 ? String($0) : nil }
+        self.countries = countries.isEmpty ? nil : countries.joined(separator: "／")
+        tmdb = id.map { "TMDB \($0)" }
+        let visual = [self.countries, tmdb].compactMap { $0 }
+        identification = visual.isEmpty ? nil : visual.joined(separator: " · ")
+        let regionLabel = countries.isEmpty ? nil : "制片国家或地区：\(countries.joined(separator: "、"))"
+        let spoken = [self.year, regionLabel, id.map { "TMDB 编号 \($0)" }].compactMap { $0 }
+        accessibilityLabel = spoken.isEmpty ? nil : spoken.joined(separator: "，")
+    }
+}
+
+/// 两个识别页面共用排版。中点只出现在完整同一行，空间不足时逐项换行而不缩字。
+struct WorkDetailIdentificationRow: View {
+    let metadata: WorkDetailIdentification
+    let spacing: CGFloat
+
+    var body: some View {
+        if let label = metadata.accessibilityLabel {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: spacing) {
+                    if let year = metadata.year { Text(verbatim: year) }
+                    if let identification = metadata.identification { Text(verbatim: identification) }
+                }
+                .fixedSize()
+
+                VStack(alignment: .leading, spacing: 2) {
+                    if let year = metadata.year { Text(verbatim: year) }
+                    if let countries = metadata.countries { Text(verbatim: countries) }
+                    if let tmdb = metadata.tmdb { Text(verbatim: tmdb) }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(verbatim: label))
+        }
+    }
+}
 
 private struct BaseArtworkItem: Identifiable {
     let id: String

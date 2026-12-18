@@ -53,6 +53,51 @@ public struct MatchInfo: Codable, Hashable, Sendable {
     }
 }
 
+/// 制片国家／地区只来自同一条 TMDB 详情的 production_countries。
+enum TmdbProductionRegions {
+    enum Presentation: Sendable { case compact, expanded }
+
+    private struct Detail: Decodable {
+        struct Country: Decodable {
+            let code: String?
+            private enum CodingKeys: String, CodingKey { case code = "iso_3166_1" }
+
+            init(from decoder: Decoder) throws {
+                let item = try? decoder.container(keyedBy: CodingKeys.self)
+                code = try? item?.decode(String.self, forKey: .code)
+            }
+        }
+
+        let id: Int
+        let countries: [Country]?
+        private enum CodingKeys: String, CodingKey { case id; case countries = "production_countries" }
+    }
+
+    private static let regionCodes = Set(Locale.Region.isoRegions.map(\.identifier))
+    private static let language = Locale(identifier: "zh-Hans")
+    private static let preferredNames = ["CN": "中国大陆", "TW": "中国台湾", "HK": "中国香港", "MO": "中国澳门"]
+
+    static func displayNames(in data: Data, expectedID: Int, presentation: Presentation) -> [String] {
+        guard expectedID > 0, let detail = try? JSONDecoder().decode(Detail.self, from: data),
+              detail.id == expectedID, let countries = detail.countries else { return [] }
+        var seen = Set<String>()
+        let verified = countries.compactMap { row -> (code: String, name: String)? in
+            guard let code = row.code?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+                  code.utf8.count == 2, regionCodes.contains(code), seen.insert(code).inserted,
+                  let name = preferredNames[code] ?? language.localizedString(forRegionCode: code),
+                  !name.isEmpty, name != code else { return nil }
+            return (code, name)
+        }
+        let names = verified.map(\.name)
+        guard presentation == .compact, verified.count > 1 else { return names }
+        // 「多国」只由确有依据的不同国家组触发，不把中国不同地区当作多国。
+        let chinese = verified.filter { preferredNames[$0.code] != nil }
+        let otherCount = verified.count - chinese.count
+        if otherCount > 1 || (otherCount == 1 && !chinese.isEmpty) { return ["多国合拍"] }
+        return chinese.count > 1 && chinese.contains { $0.code == "CN" } ? ["中国"] : names
+    }
+}
+
 public struct SeasonMeta: Codable, Sendable {
     public let seasonNumber: Int
     public let name: String
@@ -212,6 +257,57 @@ public actor TmdbClient {
         }
     }
 
+    private func localizedQuery(_ query: [String: String]) -> [String: String] {
+        guard query["language"] == nil else { return query }
+        var full = query
+        let lang = AppSettings.shared.tmdbLanguage
+        full["language"] = lang.isEmpty ? "zh-CN" : lang
+        return full
+    }
+
+    private func cacheKey(path: String, query: [String: String]) -> String {
+        path + "?" + query
+            .filter { $0.key != "api_key" }
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value)" }
+            .joined(separator: "&")
+    }
+
+    private func cachedData(cacheKey: String, file: URL, now: Date, freshSince: Date? = nil) -> Data? {
+        let minTs = freshSince?.timeIntervalSince1970 ?? -Double.greatestFiniteMagnitude
+        let diskMtime: TimeInterval? = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970)
+
+        // 1. 内存 LRU 快速命中（校验磁盘 mtime 一致）
+        if let mtime = diskMtime, mtime >= minTs, now.timeIntervalSince1970 - mtime < Self.cacheDays {
+            if var hit = memCache[cacheKey], abs(hit.diskMtime - mtime) < 0.001 {
+                accessCounter &+= 1
+                hit.lastAccess = accessCounter
+                memCache[cacheKey] = hit
+                return hit.data
+            }
+            // 2. 磁盘缓存命中并回填内存 LRU
+            if let diskData = try? Data(contentsOf: file), !diskData.isEmpty {
+                putMemCache(key: cacheKey, data: diskData, diskMtime: mtime)
+                return diskData
+            }
+        } else if diskMtime == nil, let hit = memCache[cacheKey], hit.diskMtime >= minTs, now.timeIntervalSince1970 - hit.diskMtime < Self.cacheDays {
+            accessCounter &+= 1
+            var updated = hit
+            updated.lastAccess = accessCounter
+            memCache[cacheKey] = updated
+            return hit.data
+        }
+        return nil
+    }
+
+    /// 详情界面只读已在本机的同身份资料，不调用 GET，也不需要设置密钥。
+    func cachedProductionRegions(kind: String, id: Int, presentation: TmdbProductionRegions.Presentation) -> [String] {
+        guard id > 0, kind == "movie" || kind == "tv" else { return [] }
+        let key = cacheKey(path: "/\(kind)/\(id)", query: localizedQuery([:]))
+        guard let data = cachedData(cacheKey: key, file: cacheFileURL(for: key), now: Date()) else { return [] }
+        return TmdbProductionRegions.displayNames(in: data, expectedID: id, presentation: presentation)
+    }
+
     // MARK: - 2. 官方双域名回退、Bearer/api_key 自动识别与核心 GET
 
     private func activeConfig() -> TmdbNetConfig {
@@ -359,41 +455,12 @@ public actor TmdbClient {
         let apiKey = KeychainStore.tmdbApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !apiKey.isEmpty else { return .transientError }
 
-        var full = query
-        if full["language"] == nil {
-            let lang = AppSettings.shared.tmdbLanguage
-            full["language"] = lang.isEmpty ? "zh-CN" : lang
-        }
-        let cacheKey = path + "?" + full
-            .filter { $0.key != "api_key" }
-            .sorted { $0.key < $1.key }
-            .map { "\($0.key)=\($0.value)" }
-            .joined(separator: "&")
-
+        let full = localizedQuery(query)
+        let cacheKey = cacheKey(path: path, query: full)
         let now = Date()
         let cp = cacheFileURL(for: cacheKey)
-        let minTs = freshSince?.timeIntervalSince1970 ?? -Double.greatestFiniteMagnitude
-        let diskMtime: TimeInterval? = (try? cp.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970)
-
-        // 1. 内存 LRU 快速命中（校验磁盘 mtime 一致）
-        if let mtime = diskMtime, mtime >= minTs, now.timeIntervalSince1970 - mtime < Self.cacheDays {
-            if var hit = memCache[cacheKey], abs(hit.diskMtime - mtime) < 0.001 {
-                accessCounter &+= 1
-                hit.lastAccess = accessCounter
-                memCache[cacheKey] = hit
-                return .ok(hit.data)
-            }
-            // 2. 磁盘缓存命中并回填内存 LRU
-            if let diskData = try? Data(contentsOf: cp), !diskData.isEmpty {
-                putMemCache(key: cacheKey, data: diskData, diskMtime: mtime)
-                return .ok(diskData)
-            }
-        } else if diskMtime == nil, let hit = memCache[cacheKey], hit.diskMtime >= minTs, now.timeIntervalSince1970 - hit.diskMtime < Self.cacheDays {
-            accessCounter &+= 1
-            var updated = hit
-            updated.lastAccess = accessCounter
-            memCache[cacheKey] = updated
-            return .ok(hit.data)
+        if let data = cachedData(cacheKey: cacheKey, file: cp, now: now, freshSince: freshSince) {
+            return .ok(data)
         }
 
         // 熔断期内快速返回瞬时错误，避免误写负缓存

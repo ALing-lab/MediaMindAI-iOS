@@ -1,4 +1,5 @@
 import XCTest
+import CryptoKit
 import Observation
 #if canImport(MediaMindCore)
 @testable import MediaMindCore
@@ -958,6 +959,105 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
     }
 
     // MARK: - 4. TmdbNet / TmdbRequestPacer / TmdbClient.connectHelp
+
+    func testDetailProductionRegionsUseOrderedDistinctKnownCodes() {
+        let json = """
+        {"id":1381967,"production_countries":[
+            null, {"iso_3166_1":true}, {"iso_3166_1":"ZZ","name":"unknown"},
+            {"iso_3166_1":" cn ","name":"do not display this string"},
+            {"iso_3166_1":"CN"},{"iso_3166_1":"HK"},{"iso_3166_1":"TW"}
+        ]}
+        """
+        XCTAssertEqual(TmdbProductionRegions.displayNames(in: Data(json.utf8), expectedID: 1381967, presentation: .expanded), ["中国大陆", "中国香港", "中国台湾"])
+        let reversed = Data(#"{"id":1381967,"production_countries":[{"iso_3166_1":"TW"},{"iso_3166_1":"MO"},{"iso_3166_1":"CN"}]}"#.utf8)
+        XCTAssertEqual(TmdbProductionRegions.displayNames(in: reversed, expectedID: 1381967, presentation: .expanded), ["中国台湾", "中国澳门", "中国大陆"])
+        let ordinary = Data(#"{"id":1381967,"production_countries":[{"iso_3166_1":"US"},{"iso_3166_1":"FR"}]}"#.utf8)
+        XCTAssertEqual(TmdbProductionRegions.displayNames(in: ordinary, expectedID: 1381967, presentation: .expanded), ["美国", "法国"])
+    }
+
+    func testRecognitionAndDetailUseDifferentPresentationsOfTheSameCountries() {
+        let china = Data(#"{"id":1381967,"production_countries":[{"iso_3166_1":"CN"},{"iso_3166_1":"HK"},{"iso_3166_1":"TW"},{"iso_3166_1":"MO"}]}"#.utf8)
+        XCTAssertEqual(TmdbProductionRegions.displayNames(in: china, expectedID: 1381967, presentation: .compact), ["中国"])
+        XCTAssertEqual(TmdbProductionRegions.displayNames(in: china, expectedID: 1381967, presentation: .expanded),
+                       ["中国大陆", "中国香港", "中国台湾", "中国澳门"])
+        let abroad = Data(#"{"id":1381967,"production_countries":[{"iso_3166_1":"US"},{"iso_3166_1":"HK"},{"iso_3166_1":"ZZ"},{"iso_3166_1":"CN"},{"iso_3166_1":"FR"},{"iso_3166_1":"HK"}]}"#.utf8)
+        XCTAssertEqual(TmdbProductionRegions.displayNames(in: abroad, expectedID: 1381967, presentation: .compact),
+                       ["多国合拍"])
+        XCTAssertEqual(TmdbProductionRegions.displayNames(in: abroad, expectedID: 1381967, presentation: .expanded),
+                       ["美国", "中国香港", "中国大陆", "法国"])
+        let regionalOnly = Data(#"{"id":1381967,"production_countries":[{"iso_3166_1":"HK"},{"iso_3166_1":"TW"}]}"#.utf8)
+        XCTAssertEqual(TmdbProductionRegions.displayNames(in: regionalOnly, expectedID: 1381967, presentation: .compact),
+                       ["中国香港", "中国台湾"])
+        let mainlandWithUS = Data(#"{"id":1381967,"production_countries":[{"iso_3166_1":"CN"},{"iso_3166_1":"HK"},{"iso_3166_1":"US"}]}"#.utf8)
+        XCTAssertEqual(TmdbProductionRegions.displayNames(in: mainlandWithUS, expectedID: 1381967, presentation: .compact), ["多国合拍"])
+        XCTAssertEqual(TmdbProductionRegions.displayNames(in: mainlandWithUS, expectedID: 1381967, presentation: .expanded),
+                       ["中国大陆", "中国香港", "美国"])
+        let usAndFrance = Data(#"{"id":1381967,"production_countries":[{"iso_3166_1":"US"},{"iso_3166_1":"FR"}]}"#.utf8)
+        XCTAssertEqual(TmdbProductionRegions.displayNames(in: usAndFrance, expectedID: 1381967, presentation: .compact), ["多国合拍"])
+        let single = Data(#"{"id":1381967,"production_countries":[{"iso_3166_1":"CN"},{"iso_3166_1":"CN"},{"iso_3166_1":"ZZ"}]}"#.utf8)
+        XCTAssertEqual(TmdbProductionRegions.displayNames(in: single, expectedID: 1381967, presentation: .compact), ["中国大陆"])
+    }
+
+    func testDetailProductionRegionsOmitUnknownAndDoNotBorrowOtherMetadata() {
+        for json in [
+            #"{"id":1381967,"production_countries":[],"origin_country":["TW"],"original_language":"zh"}"#,
+            #"{"id":1381967,"origin_country":["CN"],"title":"《影片》"}"#,
+            #"{"id":1381967,"production_countries":[{"iso_3166_1":"ZZ","name":"China"},{"name":"Taiwan"}]}"#,
+            #"{"id":1381967,"production_countries":"TW"}"#,
+            #"{"id":"1381967","production_countries":[{"iso_3166_1":"TW"}]}"#,
+            #"{"id":535167,"production_countries":[{"iso_3166_1":"CN"}]}"#
+        ] {
+            XCTAssertTrue(TmdbProductionRegions.displayNames(in: Data(json.utf8), expectedID: 1381967, presentation: .expanded).isEmpty, json)
+        }
+        let notAnID = Data(#"{"id":true,"production_countries":[{"iso_3166_1":"TW"}]}"#.utf8)
+        XCTAssertTrue(TmdbProductionRegions.displayNames(in: notAnID, expectedID: 1, presentation: .expanded).isEmpty)
+    }
+
+    func testDetailProductionCacheSeparatesCutsAndMediaTypeAndKeepsExpiry() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let language = AppSettings.shared.tmdbLanguage
+        let activeLanguage = language.isEmpty ? "zh-CN" : language
+        func seed(path: String, json: String, expired: Bool = false) throws {
+            let key = "\(path)?language=\(activeLanguage)"
+            let hash = Insecure.SHA1.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+            let file = directory.appendingPathComponent("\(hash).json")
+            try Data(json.utf8).write(to: file)
+            if expired {
+                try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-9 * 86_400)], ofItemAtPath: file.path)
+            }
+        }
+        try seed(path: "/movie/1381967", json: #"{"id":1381967,"production_countries":[{"iso_3166_1":"TW"}]}"#)
+        try seed(path: "/movie/535167", json: #"{"id":535167,"production_countries":[{"iso_3166_1":"CN"}]}"#)
+        try seed(path: "/movie/74", json: #"{"id":74,"production_countries":[{"iso_3166_1":"CN"},{"iso_3166_1":"HK"},{"iso_3166_1":"US"}]}"#)
+        try seed(path: "/tv/1381967", json: #"{"id":1381967,"production_countries":[{"iso_3166_1":"HK"}]}"#)
+        try seed(path: "/movie/145", json: #"{"id":145,"production_countries":[{"iso_3166_1":"CN"}]}"#, expired: true)
+        // 影视库卡片用同样的 compact 缓存读法，不从另一条历史记录或同号电影补资料。
+        try seed(path: "/tv/252774", json: #"{"id":252774,"production_countries":[{"iso_3166_1":"CN"},{"iso_3166_1":"HK"}]}"#)
+        try seed(path: "/movie/279388", json: #"{"id":279388,"production_countries":[{"iso_3166_1":"US"}]}"#)
+        let client = TmdbClient(cacheDirectory: directory)
+        let specialEdition = await client.cachedProductionRegions(kind: "movie", id: 1381967, presentation: .expanded)
+        let original = await client.cachedProductionRegions(kind: "movie", id: 535167, presentation: .expanded)
+        let sameNumberTV = await client.cachedProductionRegions(kind: "tv", id: 1381967, presentation: .expanded)
+        let collection = await client.cachedProductionRegions(kind: "collection", id: 1381967, presentation: .expanded)
+        let expired = await client.cachedProductionRegions(kind: "movie", id: 145, presentation: .expanded)
+        let cold = await client.cachedProductionRegions(kind: "movie", id: 187, presentation: .expanded)
+        let coProductionCard = await client.cachedProductionRegions(kind: "movie", id: 74, presentation: .compact)
+        let coProductionDetail = await client.cachedProductionRegions(kind: "movie", id: 74, presentation: .expanded)
+        XCTAssertEqual(specialEdition, ["中国台湾"])
+        XCTAssertEqual(original, ["中国大陆"])
+        XCTAssertEqual(sameNumberTV, ["中国香港"])
+        XCTAssertTrue(collection.isEmpty)
+        XCTAssertTrue(expired.isEmpty)
+        XCTAssertTrue(cold.isEmpty)
+        XCTAssertEqual(coProductionCard, ["多国合拍"])
+        XCTAssertEqual(coProductionDetail, ["中国大陆", "中国香港", "美国"])
+        let warmLibraryTV = await client.cachedProductionRegions(kind: "tv", id: 252774, presentation: .compact)
+        let coldLibraryTV = await client.cachedProductionRegions(kind: "tv", id: 279388, presentation: .compact)
+        XCTAssertEqual(warmLibraryTV, ["中国"])
+        XCTAssertTrue(coldLibraryTV.isEmpty)
+    }
 
     func testTmdbNetAndPacerAndConnectHelp() async throws {
         let cfg = TmdbNetConfig(

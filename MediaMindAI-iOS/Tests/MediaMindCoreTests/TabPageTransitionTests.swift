@@ -909,6 +909,44 @@ final class PreviewInteractionTests: XCTestCase {
     }
 }
 
+
+final class WorkDetailIdentificationTests: XCTestCase {
+    func testWorkHeaderKeepsYearAndOnlySeparatesTogetherOnTheCompactRow() {
+        let two = WorkDetailIdentification(year: "2020", countries: ["中国大陆", "中国香港"], tmdbID: 1381967)
+        XCTAssertEqual(two.year, "2020")
+        XCTAssertEqual(two.identification, "中国大陆／中国香港 · TMDB 1381967")
+        XCTAssertEqual(two.countries, "中国大陆／中国香港")
+        XCTAssertEqual(two.tmdb, "TMDB 1381967")
+        XCTAssertEqual(two.accessibilityLabel, "2020，制片国家或地区：中国大陆、中国香港，TMDB 编号 1381967")
+        let compactRow = WorkDetailIdentification(year: "2020", countries: ["多国合拍"], tmdbID: 1381967)
+        XCTAssertEqual(compactRow.identification, "多国合拍 · TMDB 1381967")
+        let allRegions = WorkDetailIdentification(year: "2020", countries: ["中国大陆", "中国香港", "中国台湾", "中国澳门"], tmdbID: 1381967)
+        XCTAssertEqual(allRegions.countries, "中国大陆／中国香港／中国台湾／中国澳门")
+        XCTAssertEqual(allRegions.tmdb, "TMDB 1381967") // 窄屏使用独立的国家行和 ID 行，不留下中点。
+        XCTAssertEqual(WorkDetailIdentification(year: "", countries: ["中国台湾"], tmdbID: 1381967).identification,
+                       "中国台湾 · TMDB 1381967")
+        XCTAssertEqual(WorkDetailIdentification(year: "2020", countries: [], tmdbID: 1381967).identification, "TMDB 1381967")
+        XCTAssertEqual(WorkDetailIdentification(year: "", countries: ["中国台湾"], tmdbID: nil).identification, "中国台湾")
+        XCTAssertNil(WorkDetailIdentification(year: "", countries: [], tmdbID: 0).identification)
+        XCTAssertNil(WorkDetailIdentification(year: "", countries: [], tmdbID: nil).accessibilityLabel)
+    }
+
+    func testWorkHeaderCountryEvidenceKeysDoNotCarryBetweenEditionsOrRematches() throws {
+        func group(id: String = "work", kind: String = "movie", tmdb: Int) -> PlanGroup {
+            PlanGroup(id: id, kind: kind, tmdbId: tmdb, title: "测试作品", year: "2020", posterPath: nil,
+                      folderId: "folder", folderName: "测试目录", folderNewName: nil, rating: 9.0,
+                      confidence: nil, note: nil, warn: nil, actionIds: [])
+        }
+        let edition = try XCTUnwrap(DetailProductionSource(planID: "plan", group: group(tmdb: 1381967)))
+        XCTAssertNotEqual(edition, DetailProductionSource(planID: "plan", group: group(tmdb: 535167)))
+        XCTAssertNotEqual(edition, DetailProductionSource(planID: "plan", group: group(kind: "tv", tmdb: 1381967)))
+        XCTAssertNotEqual(edition, DetailProductionSource(planID: "different", group: group(tmdb: 1381967)))
+        XCTAssertNotEqual(edition, DetailProductionSource(planID: "plan", group: group(id: "new-work", tmdb: 1381967)))
+        XCTAssertNil(DetailProductionSource(planID: "plan", group: group(kind: "collection", tmdb: 1381967)))
+        XCTAssertNil(DetailProductionSource(planID: "plan", group: group(tmdb: 0)))
+    }
+}
+
 final class ResultHeaderLayoutTests: XCTestCase {
     func testTitleUsesOnlyVerticalScrollWhilePagingInEitherDirection() throws {
         let offsets: [(CGFloat, CGFloat)] = [(-6, -6), (-6, -150), (-150, -6), (-6, -5_000), (-5_000, -6)]

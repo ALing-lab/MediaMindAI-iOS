@@ -19,6 +19,26 @@ public struct FilmLibraryView: View {
         let completedAt: Date
     }
 
+    private struct CompletedWorkIdentification: View {
+        let year: String
+        let tmdbID: Int?
+        let source: DetailProductionSource?
+        @State private var evidence: (source: DetailProductionSource, names: [String])?
+
+        var body: some View {
+            let countries = evidence.flatMap { $0.source == source ? $0.names : nil } ?? []
+            WorkDetailIdentificationRow(metadata: WorkDetailIdentification(year: year, countries: countries, tmdbID: tmdbID),
+                                        spacing: 6)
+                .task(id: source) {
+                    // 仅可见作品卡读取本机缓存；已整理历史不补发 TMDB 请求。
+                    guard let source, evidence?.source != source, !Task.isCancelled else { return }
+                    let names = await TmdbClient.shared.cachedProductionRegions(kind: source.kind, id: source.tmdbID, presentation: .compact)
+                    guard !Task.isCancelled, !names.isEmpty else { return }
+                    evidence = (source, names)
+                }
+        }
+    }
+
     @State private var store = PlanAndTaskStore.shared
     @State private var search = ""
     @State private var kindFilter: PreviewFilterKind = .all
@@ -162,13 +182,8 @@ public struct FilmLibraryView: View {
                     .foregroundStyle(.primary)
                     .lineLimit(2)
 
-                HStack(spacing: 6) {
-                    if !g.year.isEmpty { Text(g.year) }
-                    if let r = g.rating, r > 0 { Text(String(format: "★ %.1f", r)) }
-                    if let tid = g.tmdbId { Text("TMDB \(String(tid))") }
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                CompletedWorkIdentification(year: g.year, tmdbID: g.tmdbId,
+                                            source: DetailProductionSource(planID: rec.id.plan, group: g))
 
                 WorkMetadataRow(spacing: 6) {
                     Text(summaryLine(rec))

@@ -1373,6 +1373,7 @@ struct PreviewTabView: View {
             currentArchiveConfigured: currentArchiveConfigured
         )
         return MediaGroupCardRow(
+            planID: plan.id,
             group: group,
             actions: groupActions,
             archivePreview: archivePreview,
@@ -2739,6 +2740,7 @@ private struct EpisodeDisclosure<Detail: View>: View {
 }
 
 private struct MediaGroupCardRow: View {
+    let planID: String
     @ReduceDecorativeMotion private var reduceMotion
     @State private var seasonMotion = PageMotion()
     let group: PlanGroup
@@ -2762,6 +2764,7 @@ private struct MediaGroupCardRow: View {
     @State private var previewVersionBySeason: [Int: PreviewVersions.Version.ID] = [:]
     @State private var previewMovieVersion: PreviewVersions.Version.ID?
     @State private var inventoryKey: [String] = []
+    @State private var productionRegions: (source: DetailProductionSource, names: [String])?
     @State private var seasonEpisodeCounts: [Int: Int] = [:]
     @State private var tmdbTotalCounts: (seasons: Int, episodes: Int)? = nil
 
@@ -2870,7 +2873,10 @@ private struct MediaGroupCardRow: View {
     }
 
     var body: some View {
-        let key = [group.kind, group.tmdbId.map { String($0) } ?? "", group.episodeGroupId ?? ""]
+        let key = [planID, group.id, group.kind, group.tmdbId.map { String($0) } ?? "", group.episodeGroupId ?? ""]
+        let regionSource = DetailProductionSource(planID: planID, group: group)
+        let countries = productionRegions.flatMap { $0.source == regionSource ? $0.names : nil } ?? []
+        let metadata = WorkDetailIdentification(year: group.year, countries: countries, tmdbID: group.tmdbId)
         let buckets = group.kind == "tv" ? seasonBuckets : []
         let uniqueEpisodeCount = buckets.reduce(0) { $0 + $1.uniqueEpisodes }
         let hasMultiVersion = buckets.contains(where: \.hasMultiVersion) || (moviePreview?.versions.count ?? 0) > 1
@@ -2900,13 +2906,7 @@ private struct MediaGroupCardRow: View {
                                 .font(.headline)
                                 .foregroundStyle(.primary)
                                 .lineLimit(2)
-                            HStack(spacing: 6) {
-                                if !group.year.isEmpty { Text(group.year) }
-                                if let r = group.rating, r > 0 { Text(String(format: "★ %.1f", r)) }
-                                if let tid = group.tmdbId { Text("TMDB \(String(tid))") }
-                            }
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            WorkDetailIdentificationRow(metadata: metadata, spacing: 6)
 
                             if !buckets.isEmpty {
                                 let count = buckets.filter { $0.uniqueEpisodes > 0 }.count
@@ -3107,8 +3107,12 @@ private struct MediaGroupCardRow: View {
                 tmdbTotalCounts = nil
                 seasonEpisodeCounts = [:]
             }
+            if group.kind == "movie" { await loadProductionRegions(for: regionSource) }
             guard group.kind == "tv", let tid = group.tmdbId else { return }
             let inventory = await TmdbClient.shared.tvEpisodeInventory(id: tid)
+            // 季集清单已经用同一条详情；仅读已缓存的制作地区，不发第二次请求。
+            await loadProductionRegions(for: regionSource)
+            guard !Task.isCancelled else { return }
             var counts = inventory?.counts ?? [:]
             if let groupId = group.episodeGroupId {
                 let groups = await TmdbClient.shared.tvEpisodeGroupDetails(groupId: groupId)
@@ -3124,6 +3128,13 @@ private struct MediaGroupCardRow: View {
             }
             seasonEpisodeCounts = counts
         }
+    }
+
+    private func loadProductionRegions(for source: DetailProductionSource?) async {
+        guard let source, productionRegions?.source != source, !Task.isCancelled else { return }
+        let names = await TmdbClient.shared.cachedProductionRegions(kind: source.kind, id: source.tmdbID, presentation: .compact)
+        guard !names.isEmpty, !Task.isCancelled else { return }
+        productionRegions = (source, names)
     }
 
     private func folderPathLine(_ path: String, tint: Color = .primary,
