@@ -15,7 +15,7 @@ public struct MediaDetailView: View {
     @State private var planStore = PlanAndTaskStore.shared
     @State private var settings = AppSettings.shared
     @ReduceDecorativeMotion private var reduceMotion
-    @State private var currentPageIndex: Int = 0
+    @State private var currentPageID: String?
     @State private var pageSlideForward: Bool = true
     @State private var seasonMetas: [Int: SeasonMeta] = [:]
     @State private var episodeMetas: [String: EpisodeMeta] = [:]
@@ -51,32 +51,36 @@ public struct MediaDetailView: View {
         )
     }
 
-    private var pages: [DetailPage] {
-        guard let g = group else { return [] }
-        return buildPages(for: g, actions: allGroupActions)
-    }
-
     public var body: some View {
         Group {
             if let g = group {
                 let eff = effectivePolicy(for: g)
-                let pageList = pages
-                let safeIndex = min(max(0, currentPageIndex), max(0, pageList.count - 1))
-                let mainPoster = mainArtworkPoster(in: allGroupActions)
+                let actions = allGroupActions
+                let pageList = buildPages(for: g, actions: actions)
+                let pageIDs = pageList.map(\.id)
+                let showManagedArchive = plan.map { !$0.archiveTargetWasCleared(settings.archiveTargets[$0.accountId]) } ?? false
+                let collectionArchive = g.kind == "collection" && pageList.count > 1
+                    ? LibraryDestination.collectionArchivePreview(for: g, actions: actions, accountId: plan?.accountId,
+                        showManagedArchive: showManagedArchive, movieIDs: Set(pageList.compactMap(\.movieTmdbId)))
+                    : nil
+                let safeIndex = CollectionDetailSequence.index(in: pageIDs, selectedID: currentPageID)
+                let mainPoster = mainArtworkPoster(in: actions)
                 let mainPosterKey = artworkPreviewKey(mainPoster, quality: eff.imageQuality)
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        headerCard(for: g, actions: allGroupActions)
+                        headerCard(for: g, actions: actions)
                         quickActionsCard(for: g)
-                        baseAssetsCard(for: g, eff: eff, actions: allGroupActions)
+                        baseAssetsCard(for: g, eff: eff, actions: actions, pageList: pageList,
+                                       showManagedArchive: showManagedArchive, collectionArchive: collectionArchive)
 
                         if !pageList.isEmpty {
                             pagedContentSection(
                                 group: g,
                                 eff: eff,
                                 pageList: pageList,
-                                safeIndex: safeIndex
+                                safeIndex: safeIndex,
+                                collectionArchive: collectionArchive
                             )
                         }
                     }
@@ -99,15 +103,15 @@ public struct MediaDetailView: View {
                         }
                     }
                 }
-                .onChange(of: g.tmdbId) { _, _ in
+                .onChange(of: "\(g.id)|\(g.tmdbId ?? 0)") { _, _ in
                     seasonMetas.removeAll()
                     episodeMetas.removeAll()
                     movieMetas.removeAll()
                     fetchedClearlogoPath = nil
                     fetchedBackdropPath = nil
-                    currentPageIndex = 0
+                    currentPageID = nil
                 }
-                .task(id: "\(g.id)-\(g.tmdbId ?? 0)-\(pageList.map(\.id).joined(separator: ","))-\(eff.scrapeEnabled)-\(eff.downloadFanart)-\(eff.downloadClearlogo)-\(eff.downloadEpisodeThumb)-\(eff.episodeNfo)") {
+                .task(id: "\(g.id)-\(g.tmdbId ?? 0)-\(pageIDs.joined(separator: ","))-\(eff.scrapeEnabled)-\(eff.downloadFanart)-\(eff.downloadClearlogo)-\(eff.downloadEpisodeThumb)-\(eff.episodeNfo)") {
                     await loadMetadata(for: g, pageList: pageList, eff: eff)
                 }
                 .task(id: mainPosterKey) {
@@ -230,8 +234,10 @@ public struct MediaDetailView: View {
 
     // MARK: - 3. 基础信息与主素材真实预览卡（无勾选项，关闭项自动隐藏）
 
-    private func baseAssetsCard(for g: PlanGroup, eff: EffectivePolicy, actions: [PlanAction]) -> some View {
-        let showImages = buildBaseArtworkItems(for: g, eff: eff, actions: actions)
+    private func baseAssetsCard(for g: PlanGroup, eff: EffectivePolicy, actions: [PlanAction], pageList: [DetailPage],
+                                showManagedArchive: Bool,
+                                collectionArchive: LibraryDestination.CollectionArchivePreview?) -> some View {
+        let showImages = buildBaseArtworkItems(for: g, eff: eff, actions: actions, pageList: pageList)
         let mainNfo = actions.first {
             $0.op == "artwork" && ($0.kind == "tvshow_nfo" || $0.kind == "movie_nfo") && $0.enabled
         }
@@ -268,8 +274,9 @@ public struct MediaDetailView: View {
 
                 PlannedArchivePathsView(group: g, actions: actions,
                     hasArchiveTarget: plan?.hasConfiguredArchiveTarget ?? false, accountId: plan?.accountId,
-                    showManagedArchive: plan.map { !$0.archiveTargetWasCleared(settings.archiveTargets[$0.accountId]) } ?? false,
-                    existingArchivePath: plan.flatMap { LibraryDestination.existingArchivePath(for: g, actions: actions, plan: $0) })
+                    showManagedArchive: showManagedArchive,
+                    existingArchivePath: plan.flatMap { LibraryDestination.existingArchivePath(for: g, actions: actions, plan: $0) },
+                    collectionArchive: collectionArchive)
 
                 // 真实海报 / 背景图 / Logo 横向展示
                 if !showImages.isEmpty {
@@ -335,14 +342,15 @@ public struct MediaDetailView: View {
         group g: PlanGroup,
         eff: EffectivePolicy,
         pageList: [DetailPage],
-        safeIndex: Int
+        safeIndex: Int,
+        collectionArchive: LibraryDestination.CollectionArchivePreview?
     ) -> some View {
         let page = pageList[safeIndex]
         func select(_ index: Int) {
             guard pageList.indices.contains(index), index != safeIndex else { return }
             AppHaptics.segmentChanged()
             pageSlideForward = index > safeIndex
-            withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) { currentPageIndex = index }
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) { currentPageID = pageList[index].id }
         }
         return VStack(alignment: .leading, spacing: 10) {
             // 顶部页码选择条 + 左滑提示
@@ -379,6 +387,11 @@ public struct MediaDetailView: View {
             ZStack(alignment: .topLeading) {
                 VStack(alignment: .leading, spacing: 14) {
                     pageHeaderBlock(group: g, page: page, eff: eff)
+
+                    if let collectionArchive, let movieID = page.movieTmdbId, let archive = collectionArchive.byMovie[movieID] {
+                        ArchivePreviewDetails(destinations: archive.destinations, issues: archive.issues, allowsCopy: true,
+                                              requiresConfirmation: collectionArchive.requiresGroupConfirmation)
+                    }
 
                     if !page.episodes.isEmpty {
                         Divider()
@@ -638,7 +651,7 @@ public struct MediaDetailView: View {
         }
     }
 
-    private func buildBaseArtworkItems(for g: PlanGroup, eff: EffectivePolicy, actions: [PlanAction]) -> [BaseArtworkItem] {
+    private func buildBaseArtworkItems(for g: PlanGroup, eff: EffectivePolicy, actions: [PlanAction], pageList: [DetailPage]) -> [BaseArtworkItem] {
         guard eff.scrapeEnabled else { return [] }
         if (g.standaloneSeason != nil || actions.contains(where: { $0.archiveVideoId != nil }))
             && !actions.contains(where: { $0.op == "artwork" && $0.season == nil }) { return [] }
@@ -646,7 +659,7 @@ public struct MediaDetailView: View {
 
         if eff.downloadPoster && g.kind == "collection" {
             // 合集动作中每部电影都有 poster.jpg，不能只取第一条。
-            for page in buildPages(for: g, actions: actions) {
+            for page in pageList {
                 items.append(BaseArtworkItem(
                     id: "poster-\(page.id)",
                     fileName: page.posterFileName ?? "poster.jpg",
@@ -795,31 +808,27 @@ public struct MediaDetailView: View {
             }
         }
 
-        // 系列电影 / 合集：按每部电影（tmdbId 或 destLabel）分页，支持左滑切换第 2 部、第 3 部
+        // 同一组显示用影片身份同时喂给海报、选择条和左右滑动；不影响计划动作顺序。
         if g.kind == "collection" {
-            var bucketKeys: [String] = []
-            var bucketMap: [String: [PlanAction]] = [:]
-            for f in uniqueFiles {
-                let key = f.tmdbId.map { "tmdb-\($0)" } ?? (f.destLabel ?? f.id)
-                if bucketMap[key] == nil { bucketKeys.append(key) }
-                bucketMap[key, default: []].append(f)
-            }
-            if bucketKeys.count >= 1 {
-                return bucketKeys.enumerated().map { idx, key in
-                    let files = bucketMap[key] ?? []
-                    let first = files.first
-                    let mid = first?.tmdbId
-                    let posterAct = actions.first {
-                        $0.op == "artwork" && $0.kind == "image" && $0.tmdbId == mid
-                        && $0.newName.lowercased().contains("poster")
+            let films = CollectionDetailSequence.films(in: g, files: uniqueFiles)
+            if !films.isEmpty {
+                return films.enumerated().map { idx, film in
+                    let first = film.files.first
+                    let mid = film.tmdbId
+                    let posterAct = mid.flatMap { id in
+                        actions.first {
+                            $0.op == "artwork" && $0.kind == "image" && $0.tmdbId == id
+                                && $0.newName.lowercased().contains("poster")
+                        }
                     }
-                    let nfoAct = actions.first {
-                        $0.op == "artwork" && $0.kind == "movie_nfo" && $0.tmdbId == mid
+                    let nfoAct = mid.flatMap { id in
+                        actions.first { $0.op == "artwork" && $0.kind == "movie_nfo" && $0.tmdbId == id }
                     }
-                    let title = movieMetas[mid ?? -1]?.title ?? first?.destLabel ?? "第 \(idx + 1) 部"
+                    let tabTitle = film.tabTitle(at: idx)
+                    let title = mid.flatMap { movieMetas[$0]?.title } ?? film.title ?? first?.destLabel ?? tabTitle
                     return DetailPage(
-                        id: "movie-\(key)",
-                        tabTitle: "第 \(idx + 1) 部",
+                        id: film.id,
+                        tabTitle: tabTitle,
                         headerTitle: title,
                         seasonNumber: nil,
                         movieTmdbId: mid,
@@ -827,7 +836,7 @@ public struct MediaDetailView: View {
                         posterFileName: posterAct?.newName ?? "poster.jpg",
                         posterUrl: posterAct?.pendingArtworkURL(quality: imageQuality),
                         nfoFileName: nfoAct?.newName ?? "movie.nfo",
-                        episodes: files.map { makeEpisodeItem(from: $0, actions: actions) }
+                        episodes: film.files.map { makeEpisodeItem(from: $0, actions: actions) }
                     )
                 }
             }
@@ -894,7 +903,7 @@ public struct MediaDetailView: View {
             return settings.imageUrl(path: mp, size: posterSize)
         }
         // 单部海报尚未返回时显示占位，避免把合集海报误当成每部电影的海报。
-        if g.kind == "collection", page.movieTmdbId != nil { return nil }
+        if g.kind == "collection" { return nil }
         return g.posterPath.flatMap { settings.imageUrl(path: $0, size: posterSize) }
     }
 

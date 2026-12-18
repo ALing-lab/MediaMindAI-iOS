@@ -2302,6 +2302,7 @@ private struct ArchiveDestinationRows: View {
 struct ArchiveFolderIcon: View {
     let isOpen: Bool
     let width: CGFloat
+    var tint: Color = MMTheme.accent
     @ReduceDecorativeMotion private var reduceMotion
 
     var body: some View {
@@ -2323,7 +2324,7 @@ struct ArchiveFolderIcon: View {
                 path.addQuadCurve(to: CGPoint(x: 3, y: 28), control: CGPoint(x: 3, y: 32))
                 path.closeSubpath()
             }
-            .fill(isOpen ? MMTheme.accent.opacity(0.70) : MMTheme.accent)
+            .fill(isOpen ? tint.opacity(0.70) : tint)
 
             Group {
                 Image(systemName: "film")
@@ -2356,7 +2357,7 @@ struct ArchiveFolderIcon: View {
                     path.addQuadCurve(to: CGPoint(x: 4, y: 28), control: CGPoint(x: 2.5, y: 32))
                     path.closeSubpath()
                 }
-                .fill(MMTheme.accent)
+                .fill(tint)
                 .transition(reduceMotion ? .identity : .scale(scale: 0.88, anchor: .bottom).combined(with: .opacity))
             } else {
                 Path { seam in

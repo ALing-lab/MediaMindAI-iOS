@@ -2387,7 +2387,8 @@ private struct PreviewNavigationButtonSurface: ViewModifier {
 }
 
 struct PlannedArchivePathsView: View {
-    @ScaledMetric(relativeTo: .caption) private var archiveIconWidth: CGFloat = 16
+    @State private var unassignedExpanded = false
+    @ReduceDecorativeMotion private var reduceMotion
 
     let group: PlanGroup
     let actions: [PlanAction]
@@ -2395,50 +2396,65 @@ struct PlannedArchivePathsView: View {
     let accountId: String?
     let showManagedArchive: Bool
     let existingArchivePath: String?
+    let collectionArchive: LibraryDestination.CollectionArchivePreview?
 
     var body: some View {
-        let destinations = LibraryDestination.verifiedPreviewDestinations(for: group, actions: actions, accountId: accountId,
-                                                                          showManagedArchive: showManagedArchive)
-        let additions = actions.filter { $0.archiveVideoId != nil && $0.kind == "file" && $0.op == "move" && $0.selected && PlanSelection.executable($0) }.count
-        let skipped = actions.filter { $0.archiveVideoId != nil && $0.kind == "file" && $0.op == "skip" && $0.blocked != nil }.count
         if group.policyOverride?.renameOnly == true {
             Label("仅重命名，归档已停用", systemImage: "pencil")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-        } else if !destinations.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                if showManagedArchive && (additions > 0 || skipped > 0) {
-                    Text("增量归档 · 补入 \(additions) 个视频 · 跳过 \(skipped) 个")
-                        .font(.caption.weight(.medium))
-                }
-                if showManagedArchive, case .skipped(let reason) = group.archiveScanStatus {
-                    Label(reason, systemImage: "folder")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(destinations) { destination in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Label {
-                            Text(destination.selected ? "计划归档至" : "归档未勾选")
-                        } icon: {
-                            if destination.selected {
-                                ArchiveFolderIcon(isOpen: true, width: archiveIconWidth)
-                                    .foregroundStyle(.primary)
-                            } else {
-                                Image(systemName: "archivebox.fill")
-                            }
-                        }
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(destination.selected ? MMTheme.accent : .secondary)
-                        Text(destination.path)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+        } else {
+            if let collectionArchive {
+                collectionOverview(collectionArchive)
+            } else {
+                let changes = incrementalChanges
+                let destinations = LibraryDestination.verifiedPreviewDestinations(for: group, actions: actions,
+                    accountId: accountId, showManagedArchive: showManagedArchive)
+                if !destinations.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        archiveNotes(changes)
+                        ArchivePreviewDetails(destinations: destinations)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    noPlannedPaths(skipped: changes.skipped)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        } else if showManagedArchive && hasArchiveTarget && group.kind != "unmatched" {
+        }
+    }
+
+    private var incrementalChanges: (additions: Int, skipped: Int) {
+        guard showManagedArchive else { return (0, 0) }
+        var additions = 0
+        var skipped = 0
+        for action in actions where action.archiveVideoId != nil && action.kind == "file" {
+            if action.op == "move", action.selected, PlanSelection.executable(action) { additions += 1 }
+            if action.op == "skip", action.blocked != nil { skipped += 1 }
+        }
+        return (additions, skipped)
+    }
+
+    private var archiveSkipReason: String? {
+        guard showManagedArchive, case .skipped(let reason) = group.archiveScanStatus else { return nil }
+        return reason
+    }
+
+    @ViewBuilder
+    private func archiveNotes(_ changes: (additions: Int, skipped: Int)) -> some View {
+        if changes.additions > 0 || changes.skipped > 0 {
+            Text("增量归档 · 补入 \(changes.additions) 个视频 · 跳过 \(changes.skipped) 个")
+                .font(.caption.weight(.medium))
+        }
+        if let archiveSkipReason {
+            Label(archiveSkipReason, systemImage: "folder")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func noPlannedPaths(skipped: Int) -> some View {
+        if showManagedArchive && hasArchiveTarget && group.kind != "unmatched" {
             if let existingArchivePath {
                 VStack(alignment: .leading, spacing: 2) {
                     Label("已在归档目录", systemImage: "archivebox.fill")
@@ -2447,8 +2463,8 @@ struct PlannedArchivePathsView: View {
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            } else if case .skipped(let reason) = group.archiveScanStatus {
-                Label(skipped > 0 ? "跳过 \(skipped) 个视频 · \(reason)" : reason, systemImage: "folder")
+            } else if let archiveSkipReason {
+                Label(skipped > 0 ? "跳过 \(skipped) 个视频 · \(archiveSkipReason)" : archiveSkipReason, systemImage: "folder")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -2457,6 +2473,136 @@ struct PlannedArchivePathsView: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+
+    @ViewBuilder
+    private func collectionOverview(_ preview: LibraryDestination.CollectionArchivePreview) -> some View {
+        let changes = preview.incrementalChanges
+        let count = preview.plannedMovieCount
+        let hasDestinations = preview.hasDestinations
+        let shownGroupReason = hasDestinations || (hasArchiveTarget && existingArchivePath == nil) ? archiveSkipReason : nil
+        let issues = preview.unassignedIssues.filter { $0 != shownGroupReason }
+        let destinations = preview.unassignedDestinations
+        let hasNotes = hasDestinations && (changes.additions > 0 || changes.skipped > 0 || shownGroupReason != nil)
+        let showsUnselected = preview.showsUnselected
+        let needsReview = preview.needsReview
+        if count > 0 || showsUnselected || needsReview || hasNotes || !issues.isEmpty || !destinations.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                if count > 0 {
+                    Label {
+                        Text("归档计划 · \(count) 部")
+                    } icon: {
+                        Image(systemName: "folder.fill").foregroundStyle(MMTheme.accent)
+                            .accessibilityHidden(true)
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                } else if showsUnselected {
+                    ArchivePreviewStatusLabel(state: .unselected)
+                }
+                if needsReview { ArchivePreviewStatusLabel(state: .pending) }
+                if hasDestinations { archiveNotes(changes) }
+                // Blocked/skipped reasons are never hidden inside the disclosure.
+                if !issues.isEmpty { ArchivePreviewDetails(destinations: [], issues: issues) }
+                if !destinations.isEmpty {
+                    let unassignedDetails = ArchivePreviewDetails(destinations: destinations, allowsCopy: true,
+                        requiresConfirmation: preview.requiresGroupConfirmation, pendingPaths: preview.pendingPaths)
+                    if destinations.count == 1 {
+                        Text("归档目标无法对应到单部影片")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        unassignedDetails
+                    } else {
+                        DisclosureGroup(isExpanded: $unassignedExpanded) {
+                            unassignedDetails.padding(.top, 4)
+                        } label: {
+                            Text("无法对应到单部影片 · \(destinations.count) 个归档目标")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .transaction {
+                            if reduceMotion {
+                                $0.animation = nil
+                                $0.disablesAnimations = true
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        if !hasDestinations { noPlannedPaths(skipped: changes.skipped) }
+    }
+}
+
+struct ArchivePreviewDetails: View {
+    let destinations: [LibraryDestination.PreviewDestination]
+    var issues: [String] = []
+    var allowsCopy = false
+    var requiresConfirmation = false
+    var pendingPaths: Set<String> = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(issues, id: \.self) { issue in
+                Label(issue, systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(destinations) { destination in
+                VStack(alignment: .leading, spacing: 2) {
+                    let pending = requiresConfirmation || pendingPaths.contains(destination.path)
+                    ArchivePreviewStatusLabel(state: pending ? .pending : (destination.selected ? .selected : .unselected))
+                    let path = Text(verbatim: destination.path)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if allowsCopy { path.textSelection(.enabled) }
+                    else { path }
+                }
+            }
+        }
+    }
+}
+
+private struct ArchivePreviewStatusLabel: View {
+    enum State {
+        case selected, unselected, pending
+
+        var title: LocalizedStringKey {
+            switch self {
+            case .selected: "计划归档至"
+            case .unselected: "归档未勾选"
+            case .pending: "待核实"
+            }
+        }
+
+        var tint: Color { self == .unselected ? .secondary : MMTheme.accent }
+    }
+
+    @ScaledMetric(relativeTo: .caption) private var archiveIconWidth: CGFloat = 16
+    let state: State
+
+    var body: some View {
+        Label {
+            Text(state.title)
+        } icon: {
+            switch state {
+            case .selected:
+                ArchiveFolderIcon(isOpen: true, width: archiveIconWidth)
+                    .foregroundStyle(.primary)
+            case .unselected:
+                ArchiveFolderIcon(isOpen: false, width: archiveIconWidth, tint: .secondary)
+            case .pending:
+                Image(systemName: "folder.badge.questionmark")
+                    .frame(width: archiveIconWidth)
+                    .accessibilityHidden(true)
+            }
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(state.tint)
     }
 }
 

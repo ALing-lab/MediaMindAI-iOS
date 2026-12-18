@@ -65,6 +65,111 @@ public enum LibraryDestination {
         return shared.isEmpty ? first : "/" + shared.joined(separator: "/")
     }
 
+    struct FilmArchivePreview {
+        var destinations: [PreviewDestination] = []
+        var issues: [String] = []
+    }
+
+    struct CollectionArchivePreview {
+        var byMovie: [Int: FilmArchivePreview] = [:]
+        var unassignedDestinations: [PreviewDestination] = []
+        var unassignedIssues: [String] = []
+        var incrementalChanges = (additions: 0, skipped: 0)
+        var requiresGroupConfirmation = false
+        var hasUnverifiedTargets = false
+        var pendingPaths = Set<String>()
+
+        var needsReview: Bool { requiresGroupConfirmation || hasUnverifiedTargets || !pendingPaths.isEmpty }
+
+        var hasDestinations: Bool {
+            !unassignedDestinations.isEmpty || byMovie.values.contains { !$0.destinations.isEmpty }
+        }
+
+        var showsUnselected: Bool {
+            hasDestinations && !needsReview && !unassignedDestinations.contains(where: \.selected)
+                && !byMovie.values.contains { $0.destinations.contains(where: \.selected) }
+        }
+
+        var plannedMovieCount: Int {
+            guard !requiresGroupConfirmation else { return 0 }
+            return byMovie.values.lazy.filter { $0.destinations.contains(where: \.selected) }.count
+        }
+    }
+
+    private enum ArchivePreviewOwner: Equatable {
+        case movie(Int)
+        case unassigned
+    }
+
+    static func collectionArchivePreview(for group: PlanGroup, actions: [PlanAction], accountId: String?,
+                                         showManagedArchive: Bool, movieIDs: Set<Int>) -> CollectionArchivePreview? {
+        guard group.kind == "collection", group.policyOverride?.renameOnly != true else { return nil }
+        let verifiedAccount = accountId?.isEmpty == false ? accountId : nil
+        let groupActions = actions.filter { $0.groupId == group.id }
+        func lacksIncrementalBinding(_ action: PlanAction) -> Bool {
+            action.op == "move" && action.kind == "file" && action.archiveVideoId != nil
+                && (verifiedAccount == nil || action.archiveTargetAccountId != verifiedAccount)
+        }
+        let verified = verifiedArchiveActions(groupActions, accountId: verifiedAccount, showManagedArchive: showManagedArchive)
+        // Clearing the managed target also hides legacy incremental moves that predate account binding.
+        let scoped = showManagedArchive ? verified : verified.filter { !lacksIncrementalBinding($0) }
+        func movieID(for action: PlanAction) -> Int? {
+            // Manual moves are created for the entire group; legacy records can retain an old source ID.
+            if action.op == "move" {
+                guard action.kind != kind, let source = action.fileId, !source.isEmpty, source != group.folderId,
+                      !lacksIncrementalBinding(action) else { return nil }
+            }
+            guard action.mediaKind == "movie", let id = action.tmdbId, id > 0, movieIDs.contains(id) else { return nil }
+            return id
+        }
+
+        var result = CollectionArchivePreview()
+        result.requiresGroupConfirmation = ManualConfirmation.isPendingConfirmation(group, actions: groupActions)
+        result.hasUnverifiedTargets = showManagedArchive && groupActions.contains {
+            !$0.done && (lacksIncrementalBinding($0) || (AdaptiveDirectoryPlanner.isManagedArchiveAction($0)
+                && (verifiedAccount == nil || $0.archiveTargetAccountId != verifiedAccount)))
+        }
+        var owners: [String: ArchivePreviewOwner] = [:]
+        let destinations = previewDestinations(for: group, actions: scoped) { path, action in
+            if lacksIncrementalBinding(action) { result.pendingPaths.insert(path) }
+            let owner = movieID(for: action).map(ArchivePreviewOwner.movie) ?? .unassigned
+            // Identical paths with competing or unproven origins stay in the collection overview.
+            owners[path] = owners[path].map { $0 == owner ? owner : .unassigned } ?? owner
+        }
+
+        for destination in destinations {
+            if case .movie(let id)? = owners[destination.path] {
+                result.byMovie[id, default: FilmArchivePreview()].destinations.append(destination)
+            } else {
+                result.unassignedDestinations.append(destination)
+            }
+        }
+        for action in scoped where !action.done {
+            let incremental = action.kind == "file" && action.archiveVideoId != nil && (action.op == "move" || action.op == "skip")
+            if showManagedArchive && incremental {
+                if action.op == "move", action.selected, PlanSelection.executable(action),
+                   let source = action.fileId, !source.isEmpty, source != group.folderId,
+                   !result.requiresGroupConfirmation, !lacksIncrementalBinding(action) {
+                    result.incrementalChanges.additions += 1
+                }
+                if action.op == "skip", action.blocked != nil { result.incrementalChanges.skipped += 1 }
+            }
+            guard let issue = action.blocked, !issue.isEmpty else { continue }
+            let archiveMove = action.op == "move" && (action.kind == kind || action.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove)
+            let movieDirectory = action.op == "mkdir" && action.kind == "folder" && action.mediaKind == "movie"
+                && action.note?.hasPrefix("自适应目录：") == true
+            guard archiveMove || movieDirectory || incremental else { continue }
+            if let id = movieID(for: action) {
+                if result.byMovie[id]?.issues.contains(issue) != true {
+                    result.byMovie[id, default: FilmArchivePreview()].issues.append(issue)
+                }
+            } else if !result.unassignedIssues.contains(issue) {
+                result.unassignedIssues.append(issue)
+            }
+        }
+        return result
+    }
+
     static func existingArchivePath(for group: PlanGroup, actions: [PlanAction], plan: ScrapePlan) -> String? {
         guard let defaults = plan.policySnapshot?.defaults.applying(plan.taskPolicy),
               defaults.hasArchiveTarget(for: plan.accountId) else { return nil }
@@ -113,14 +218,24 @@ public enum LibraryDestination {
 
     static func verifiedPreviewDestinations(for group: PlanGroup, actions: [PlanAction],
                                             accountId: String?, showManagedArchive: Bool = true) -> [PreviewDestination] {
-        let verified = actions.filter {
+        previewDestinations(for: group, actions: verifiedArchiveActions(actions, accountId: accountId,
+                                                                        showManagedArchive: showManagedArchive))
+    }
+
+    private static func verifiedArchiveActions(_ actions: [PlanAction], accountId: String?,
+                                               showManagedArchive: Bool) -> [PlanAction] {
+        actions.filter {
             !AdaptiveDirectoryPlanner.isManagedArchiveAction($0)
                 || (showManagedArchive && $0.archiveTargetAccountId != nil && $0.archiveTargetAccountId == accountId)
         }
-        return previewDestinations(for: group, actions: verified)
     }
 
     static func previewDestinations(for group: PlanGroup, actions: [PlanAction]) -> [PreviewDestination] {
+        previewDestinations(for: group, actions: actions, recordOrigin: nil)
+    }
+
+    private static func previewDestinations(for group: PlanGroup, actions: [PlanAction],
+                                            recordOrigin: ((String, PlanAction) -> Void)?) -> [PreviewDestination] {
         let pending = actions.filter { $0.groupId == group.id && PlanSelection.executable($0) }
         let folderRename = selectedFolderRename(for: group, actions: pending)
         var paths: [PreviewDestination] = []
@@ -128,6 +243,7 @@ public enum LibraryDestination {
             if action.op == "move", action.kind == "file", action.archiveVideoId != nil,
                let label = action.destLabel, !label.isEmpty {
                 let path = "/" + label.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                recordOrigin?(path, action)
                 if let idx = paths.firstIndex(where: { $0.path == path }) {
                     paths[idx].selected = paths[idx].selected || action.selected
                 } else {
@@ -155,6 +271,7 @@ public enum LibraryDestination {
             guard let label = destination, !label.isEmpty, !name.isEmpty else { continue }
             let path = "/" + [label.trimmingCharacters(in: CharacterSet(charactersIn: "/")), name]
                 .filter { !$0.isEmpty }.joined(separator: "/")
+            recordOrigin?(path, action)
             if let index = paths.firstIndex(where: { $0.path == path }) {
                 paths[index].selected = paths[index].selected || action.selected
             } else {

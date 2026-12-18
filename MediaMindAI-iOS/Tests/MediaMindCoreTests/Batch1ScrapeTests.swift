@@ -869,3 +869,105 @@ final class Batch1ScrapeTests: XCTestCase {
         XCTAssertFalse(ScannerHeuristics.folderTitleMismatch(folderName: "流浪地球", matchedTitle: "流浪地球2"))
     }
 }
+
+extension Batch1ScrapeTests {
+    private func seriesDetailGroup(id: String = "destiny") -> PlanGroup {
+        PlanGroup(id: id, kind: "collection", tmdbId: 8864, collectionId: 8864,
+                  collectionName: "死神来了（系列）", title: "死神来了（系列）", year: "",
+                  posterPath: nil, folderId: "collection-root", folderName: "原始合集",
+                  folderNewName: nil, rating: nil, confidence: nil, note: nil, warn: nil, actionIds: [])
+    }
+
+    private func seriesDetailFile(_ key: String, _ name: String, movie: Int?,
+                                  group: String = "destiny", path: String? = nil) -> PlanAction {
+        PlanAction(id: "rename-\(key)", op: "rename", groupId: group, fileId: key, parentId: "src-\(key)",
+                   oldName: "\(key).mkv", newName: name, destParentId: "archive-existing", destRef: nil,
+                   destLabel: path, kind: "file", mediaKind: "movie", tmdbId: movie,
+                   season: nil, episode: nil, artworkUrl: nil, selected: true, done: false, error: nil, note: nil)
+    }
+
+    func testCollectionDetailSixFirstInputDoesNotMislabelFilmsOrSplitEditions() throws {
+        let six = seriesDetailFile("six", "死神来了6：血脉诅咒 (2025) {tmdb-574475} - 2160p.mkv", movie: 574475,
+                                   path: "/测试用归档目录/电影")
+        let one = seriesDetailFile("one", "死神来了 (2000) {tmdb-9532} - 1080p.mkv", movie: 9532)
+        let two = seriesDetailFile("two", "死神来了2 (2003) {tmdb-9358}.mkv", movie: 9358)
+        let three = seriesDetailFile("three", "死神来了3 (2006) {tmdb-9286}.mkv", movie: 9286)
+        let four = seriesDetailFile("four", "死神来了4 (2009) {tmdb-19912}.mkv", movie: 19912)
+        let five = seriesDetailFile("five", "死神来了5 (2011) {tmdb-55779}.mkv", movie: 55779)
+        let otherEdition = seriesDetailFile("six-hdr", "死神来了6：血脉诅咒 (2025) {tmdb-574475} - HDR.mkv", movie: 574475,
+                                            path: "/不同目录/同一部")
+        let unrelated = seriesDetailFile("other", "不属于这个合集 (1991) {tmdb-100}.mkv", movie: 100, group: "other")
+        let input = [six, one, two, three, four, five, otherEdition, unrelated]
+        let films = CollectionDetailSequence.films(in: seriesDetailGroup(), files: input)
+        XCTAssertEqual(films.map(\.tmdbId), [9532, 9358, 9286, 19912, 55779, 574475])
+        XCTAssertEqual(films.enumerated().map { $0.element.tabTitle(at: $0.offset) }, (1...6).map { "第 \($0) 部" })
+        XCTAssertEqual(films.first?.title, "死神来了")
+        XCTAssertEqual(films.last?.title, "死神来了6：血脉诅咒")
+        XCTAssertEqual(films.last?.files, [six, otherEdition])
+        XCTAssertEqual(input.map(\.id), [six.id, one.id, two.id, three.id, four.id, five.id, otherEdition.id, unrelated.id])
+    }
+
+    func testCollectionDetailPartialAndUnknownEvidenceNeverInventInstallments() {
+        let sixth = seriesDetailFile("six", "死神来了6 (2025) {tmdb-574475}.mkv", movie: 574475)
+        let second = seriesDetailFile("two", "死神来了2 (2003) {tmdb-9358}.mkv", movie: 9358)
+        let unknown = seriesDetailFile("2160p-1801", "假年份 (1888) {tmdb-1} - 2160p.mkv", movie: 300)
+        let mismatched = seriesDetailFile("mismatch", "/其他档案/1910 2160p 4K.mkv", movie: nil)
+        let movies = CollectionDetailSequence.films(in: seriesDetailGroup(), files: [unknown, sixth, mismatched, second])
+        XCTAssertEqual(Array(movies.prefix(2).map(\.tmdbId)), [9358, 574475])
+        XCTAssertEqual(movies[0].tabTitle(at: 0), "第 2 部")
+        XCTAssertEqual(movies[1].tabTitle(at: 1), "第 6 部")
+        XCTAssertTrue(movies.dropFirst(2).allSatisfy { $0.year == nil && $0.part == nil })
+        XCTAssertEqual(movies[2].tabTitle(at: 2), "第 3 项")
+
+        let ordinary = seriesDetailFile("base", "死神来了 (2000) {tmdb-9532}.mkv", movie: 9532)
+        let partial = CollectionDetailSequence.films(in: seriesDetailGroup(), files: [sixth, ordinary])
+        XCTAssertEqual(partial.first?.tabTitle(at: 0), "第 1 项") // No evidence that all films were scanned.
+        XCTAssertEqual(partial.last?.tabTitle(at: 1), "第 6 部")
+    }
+
+    func testCollectionDetailSameYearUsesAvailableReleaseDatesOrStableNumbering() {
+        let releasedFirst = seriesDetailFile("early", "死神来了3 (2009-01-22) {tmdb-92}.mkv", movie: 92)
+        let releasedLast = seriesDetailFile("late", "死神来了4 (2009-12-11) {tmdb-8}.mkv", movie: 8)
+        let undated = seriesDetailFile("year-only", "死神来了2 (2009) {tmdb-777}.mkv", movie: 777)
+        let group = seriesDetailGroup()
+        XCTAssertEqual(CollectionDetailSequence.films(in: group, files: [releasedLast, releasedFirst]).map(\.tmdbId), [92, 8])
+        let mixed = [releasedLast, releasedFirst, undated]
+        let ranked = CollectionDetailSequence.films(in: group, files: mixed)
+        XCTAssertEqual(ranked.map(\.tmdbId), [777, 92, 8])
+        XCTAssertEqual(CollectionDetailSequence.films(in: group, files: Array(mixed.reversed())).map(\.id), ranked.map(\.id))
+
+        let anotherThird = seriesDetailFile("alternate-title", "死神来了3 (2009) {tmdb-7777}.mkv", movie: 7777)
+        let ambiguous = CollectionDetailSequence.films(in: group, files: [releasedFirst, anotherThird])
+        XCTAssertTrue(ambiguous.allSatisfy { $0.part == nil })
+        XCTAssertEqual(ambiguous[0].tabTitle(at: 0), "第 1 项")
+    }
+
+    func testCollectionDetailRebindingUsesMovieIdentityAfterFilterOrMetadataRefresh() {
+        let initial = ["movie-tmdb-9532", "movie-tmdb-9358", "movie-tmdb-574475"]
+        let selected = initial[2]
+        XCTAssertEqual(CollectionDetailSequence.index(in: initial, selectedID: selected), 2)
+        let reordered = [initial[2], initial[1], initial[0]]
+        XCTAssertEqual(reordered[CollectionDetailSequence.index(in: reordered, selectedID: selected)], selected)
+        let filtered = [initial[0], initial[2]]
+        XCTAssertEqual(filtered[CollectionDetailSequence.index(in: filtered, selectedID: selected)], selected)
+        XCTAssertEqual(CollectionDetailSequence.index(in: Array(initial.prefix(2)), selectedID: selected), 0)
+        XCTAssertEqual(CollectionDetailSequence.index(in: [], selectedID: nil), 0)
+    }
+
+    func testCollectionDetailLegacyPathsAndActionIDsCannotAliasMovieIdentity() throws {
+        let real = seriesDetailFile("real", "死神来了 (2000) {tmdb-9532}.mkv", movie: 9532)
+        let fakeKey = seriesDetailFile("legacy-path", "未识别片.mkv", movie: nil, path: "tmdb-9532")
+        let loose = seriesDetailFile("loose-action", "另一文件.mkv", movie: nil)
+        let sameAsAction = seriesDetailFile("other-path", "第三个文件.mkv", movie: nil, path: loose.id)
+        let input = [fakeKey, loose, real, sameAsAction]
+        let movies = CollectionDetailSequence.films(in: seriesDetailGroup(), files: input)
+        XCTAssertEqual(movies.count, 4)
+        XCTAssertEqual(Set(movies.map(\.id)).count, 4)
+        let verified = try XCTUnwrap(movies.first { $0.tmdbId == 9532 })
+        XCTAssertEqual(verified.id, "movie-tmdb-9532")
+        XCTAssertEqual(verified.files, [real])
+        XCTAssertEqual(movies.first { $0.files == [fakeKey] }?.tmdbId, nil)
+        XCTAssertTrue(movies.contains { $0.files == [loose] })
+        XCTAssertTrue(movies.contains { $0.files == [sameAsAction] })
+    }
+}

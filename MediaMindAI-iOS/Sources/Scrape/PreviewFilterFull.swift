@@ -1568,6 +1568,133 @@ enum PreviewVersions {
     }
 }
 
+/// A display-only sequence. Never sort or renumber the plan's executable actions.
+enum CollectionDetailSequence {
+    struct Film {
+        let key: String
+        let tmdbId: Int?
+        let files: [PlanAction]
+        let title: String?
+        let sortTitle: String
+        let year: Int?
+        let date: String?
+        var part: Int?
+
+        var id: String { "movie-\(key)" }
+        func tabTitle(at index: Int) -> String {
+            part.map { "第 \($0) 部" } ?? "第 \(index + 1) 项"
+        }
+    }
+
+    private struct Hint {
+        let title: String
+        let year: Int
+        let date: String?
+    }
+
+    private static let identityStamp = try? NSRegularExpression(
+        pattern: #"\s*[（(]((?:18|19|20|21)[0-9]{2})(?:-([0-9]{2})-([0-9]{2}))?[）)]\s*\{tmdb-([1-9][0-9]*)\}"#,
+        options: .caseInsensitive
+    )
+    private static let collectionSuffix = #"\s*(?:[（(]\s*(?:系列|合集|collection)\s*[）)]|系列|合集|\s+collection)\s*$"#
+    private static let partSuffix = #"^\s*(?:第\s*)?([1-9][0-9]?)\s*(?:部\s*)?(?=$|[:：])"#
+    private static let locale = Locale(identifier: "en_US_POSIX")
+
+    static func films(in group: PlanGroup, files: [PlanAction]) -> [Film] {
+        guard group.kind == "collection" else { return [] }
+        let stems = Set([group.title, group.collectionName ?? ""].map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: collectionSuffix, with: "", options: [.regularExpression, .caseInsensitive])
+        }.filter { !$0.isEmpty })
+
+        let grouped = Dictionary(grouping: files.filter { $0.groupId == group.id }) { file in
+            if let mid = file.tmdbId, mid > 0 { return "tmdb-\(mid)" }
+            if let target = file.destLabel, !target.isEmpty { return "target:\(target)" }
+            return "action:\(file.id)"
+        }
+
+        var films = grouped.map { key, copies in
+            let mid = copies.first?.tmdbId.flatMap { $0 > 0 ? $0 : nil }
+            let names = Set(copies.flatMap { [$0.newName, DrivePaths.nameOf($0.destLabel ?? "")] })
+            let hints = mid.map { id in names.compactMap { hint(in: $0, identity: id) } } ?? []
+            let title = hints.map(\.title).sorted(by: before).first
+            let years = Set(hints.map(\.year))
+            let year = years.count == 1 ? years.first : nil
+            let dates = Set(hints.compactMap(\.date))
+            let ordinals = Set(hints.flatMap { hint in stems.compactMap { part(in: hint.title, stem: $0) } })
+            let fallbackTitle = copies.map { $0.newName.isEmpty ? $0.oldName : $0.newName }.sorted(by: before).first ?? ""
+            return Film(key: key, tmdbId: mid, files: copies, title: title, sortTitle: title ?? fallbackTitle,
+                        year: year, date: year != nil && dates.count == 1 ? dates.first : nil,
+                        part: ordinals.count == 1 ? ordinals.first : nil)
+        }
+
+        // An unnumbered title is only called part 1 when the matching part 2 anchors it.
+        let bases = films.indices.filter { i in
+            guard let title = films[i].title else { return false }
+            return stems.contains { $0.caseInsensitiveCompare(title) == .orderedSame }
+        }
+        if bases.count == 1, let year = films[bases[0]].year {
+            let anchor = films.filter { film in
+                film.part == 2 && film.year.map { $0 > year } == true
+                    && stems.contains { stem in
+                        stem.caseInsensitiveCompare(films[bases[0]].title ?? "") == .orderedSame
+                            && film.title.flatMap { part(in: $0, stem: stem) } == 2
+                    }
+            }
+            if anchor.count == 1 { films[bases[0]].part = 1 }
+        }
+        let counts = Dictionary(grouping: films.compactMap(\.part), by: { $0 }).mapValues(\.count)
+        for i in films.indices where films[i].part.map({ counts[$0] != 1 }) == true { films[i].part = nil }
+
+        let datedYears = Set(Dictionary(grouping: films, by: { $0.year ?? Int.max }).compactMap { year, items in
+            items.allSatisfy { $0.date != nil } ? year : nil
+        })
+        return films.sorted { left, right in
+            let ly = left.year ?? Int.max, ry = right.year ?? Int.max
+            if ly != ry { return ly < ry }
+            if datedYears.contains(ly), let l = left.date, let r = right.date, l != r { return l < r }
+            if left.part != right.part { return (left.part ?? Int.max) < (right.part ?? Int.max) }
+            if left.sortTitle != right.sortTitle { return before(left.sortTitle, right.sortTitle) }
+            return left.key < right.key   // Equal evidence: identity is only a stable tie-breaker.
+        }
+    }
+
+    static func index(in pageIDs: [String], selectedID: String?) -> Int {
+        selectedID.flatMap { pageIDs.firstIndex(of: $0) } ?? 0
+    }
+
+    private static func before(_ l: String, _ r: String) -> Bool {
+        let order = l.compare(r, options: [.caseInsensitive, .numeric], locale: locale)
+        return order == .orderedSame ? l < r : order == .orderedAscending
+    }
+
+    private static func hint(in name: String, identity: Int) -> Hint? {
+        let range = NSRange(name.startIndex..<name.endIndex, in: name)
+        guard let m = identityStamp?.firstMatch(in: name, range: range),
+              let whole = Range(m.range, in: name), let id = Range(m.range(at: 4), in: name),
+              Int(name[id]) == identity,
+              let y = Range(m.range(at: 1), in: name), let year = Int(name[y]) else { return nil }
+        let title = name[..<whole.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return nil }
+        let date: String?
+        if let mRange = Range(m.range(at: 2), in: name), let dRange = Range(m.range(at: 3), in: name),
+           let month = Int(name[mRange]), let day = Int(name[dRange]) {
+            let components = DateComponents(calendar: Calendar(identifier: .gregorian), year: year, month: month, day: day)
+            guard components.isValidDate else { return nil }
+            date = "\(name[y])-\(name[mRange])-\(name[dRange])"
+        } else {
+            date = nil
+        }
+        return Hint(title: title, year: year, date: date)
+    }
+
+    private static func part(in title: String, stem: String) -> Int? {
+        guard let prefix = title.range(of: stem, options: [.anchored, .caseInsensitive]),
+              let token = title[prefix.upperBound...].range(of: partSuffix, options: .regularExpression) else { return nil }
+        return Int(title[token].filter(\.isASCII).filter(\.isNumber))
+    }
+}
+
 /// Resolves names for the conflict sheet from the plan that produced the warning.
 struct ConflictLocations {
     let actions: [String: PlanAction]
