@@ -586,3 +586,43 @@ public final class TaskQueue {
         }
     }
 }
+
+/// Matches the undo engine's choice of WAL or legacy journal. Current uploads
+/// are moved to a recoverable location. Only legacy, proven newly created
+/// objects go through the drive's trash operation.
+struct TaskUndoImpact: Equatable {
+    private let ids: Set<String>
+    let restored: Int
+    let stashed: Int
+    let deleted: Int
+    let example: String?
+
+    var total: Int { ids.count }
+
+    init(wal: [ReversibleWalRecord], journal: [JournalRow]) {
+        if !wal.isEmpty {
+            let rows = wal.filter { ["applied", "conflict"].contains($0.state) && $0.after != nil }
+            let moves = rows.filter {
+                ["rename", "move", "backup", "quarantine", "retention_move"].contains($0.operation) && $0.before != nil
+            }
+            let additions = rows.filter { ($0.operation == "upload" || $0.operation == "mkdir") && $0.before == nil }
+            ids = Set((moves + additions).map(\.id))
+            restored = moves.count
+            stashed = additions.count
+            deleted = 0
+            example = moves.first(where: { $0.operation == "rename" }).flatMap { row in
+                guard let after = row.after, let before = row.before else { return nil }
+                return "\(after.name) → \(before.name)"
+            }
+        } else {
+            let rows = journal.filter(\.isReversible)
+            let moves = rows.filter { $0.op == "move" || $0.op == "rename" }
+            let additions = rows.filter { $0.op == "artwork" || $0.op == "mkdir" }
+            ids = Set((moves + additions).map(\.id))
+            restored = moves.count
+            stashed = 0
+            deleted = additions.count
+            example = moves.first(where: { $0.op == "rename" }).map { "\($0.newName) → \($0.oldName)" }
+        }
+    }
+}

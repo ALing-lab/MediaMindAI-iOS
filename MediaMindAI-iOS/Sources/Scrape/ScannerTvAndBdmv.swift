@@ -706,7 +706,7 @@ public enum ScannerTvAndBdmv {
             try await ScanPauseGate.checkpoint()
             guard let t = v.target else { continue }
             ensureTaken(for: t)
-            let base = StandardNaming.episodeFileBase(
+            let standard = StandardNaming.episodeFileBase(
                 title: show.fileTitle,
                 season: v.season,
                 episode: v.episode,
@@ -718,6 +718,8 @@ public enum ScannerTvAndBdmv {
             ) + EpisodeConflictReview.suffix(v.entry.fileId)
             let curName = v.node.id == t.dirId ? v.entry.fileName : ""
             var set = takenBySeason[t.season] ?? []
+            let base = set.contains((standard + v.ext).lowercased()) ? PreviewVersions.distinctBase(
+                standard, ext: v.ext, original: v.entry.fileName, folder: folder.fileName, media: show.id, actions: actions) : standard
             guard let claimed = claimName(base + v.ext, currentName: curName, taken: &set) else {
                 actions.append(conflictingEpisode(
                     v.entry, parentId: v.node.id, groupId: gid, showId: show.id,
@@ -950,6 +952,22 @@ public enum ScannerTvAndBdmv {
 
 /// 仅在用户确认的本次重规划中附加版本名。字幕和移动步骤沿用同一个命名结果。
 enum EpisodeConflictReview {
+    /// 版本名按已核对的文件身份保存。来源序号只在当前表单内有效。
+    struct Resolution: Codable, Hashable, Sendable {
+        let labels: [String: String]
+        let onlyLabel: String?
+        let moveCopies: Bool
+
+        var archiveNotice: String? {
+            onlyLabel.map { "仅重命名「" + $0 + "」，不移动整个作品目录" }
+        }
+
+        func permits(_ action: PlanAction) -> Bool {
+            guard let onlyLabel else { return true }
+            return action.op == "rename" && action.kind == "file" && labels[action.fileId ?? ""] == onlyLabel
+        }
+    }
+
     @TaskLocal static var suffixes: [String: String] = [:]
 
     static func suffix(_ id: String) -> String {
@@ -1015,9 +1033,46 @@ enum EpisodeConflictReview {
 }
 
 extension EpisodeConflictReview {
+    /// 调用方已核对新旧快照的文件身份。只对同一账号、目录、作品、季集和冲突来源复用选择。
+    static func replay(plan: ScrapePlan, group: PlanGroup, previous: ScrapePlan, oldGroup: PlanGroup,
+                       drive: any CloudDrive, policies: DefaultPolicies,
+                       provider: (any ScannerTmdbProvider)?) async throws -> ScrapePlan {
+        guard let saved = oldGroup.episodeResolution, !oldGroup.needsManualMatchReview,
+              previous.accountId == drive.accountId, previous.provider == drive.kind.rawValue,
+              previous.scanBinding == drive.approvalBinding, group.folderId == oldGroup.folderId,
+              group.kind == "tv", group.tmdbId == oldGroup.tmdbId,
+              group.episodeStrategy == oldGroup.episodeStrategy, group.episodeGroupId == oldGroup.episodeGroupId,
+              group.confirmReasons.allSatisfy({ $0.hasPrefix("命名冲突：") }) else { return plan }
+        let current = plan.actions.filter { $0.groupId == group.id }
+        guard !current.contains(where: { $0.duplicateEvidence != nil }) else { return plan }
+        let batch = Batch(current)
+        guard batch.count > 0, Set(batch.rows.map(\.id)) == Set(saved.labels.keys) else { return plan }
+        let reserved = Set(previous.submittedActionIds ?? [])
+        let old = PreviewVersions.videoActions(previous.actions.filter { $0.groupId == oldGroup.id })
+        let before = Dictionary(uniqueKeysWithValues: old.compactMap { action in action.fileId.map { ($0, action) } })
+        guard previous.scanListings != nil else { return plan }
+        var names: [Int: String] = [:]
+        for row in batch.rows {
+            guard let prior = before[row.id], !prior.done, !reserved.contains(prior.id),
+                  prior.oldName == row.file.oldName, prior.parentId == row.file.parentId,
+                  prior.season == row.file.season, prior.episode == row.file.episode,
+                  let label = saved.labels[row.id], names[row.slot] == nil || names[row.slot] == label else { return plan }
+            names[row.slot] = label
+        }
+        let onlySlot = saved.onlyLabel.flatMap { label in names.first { $0.value == label }?.key }
+        guard saved.onlyLabel == nil || onlySlot != nil else { return plan }
+        var input = plan
+        input.scanBinding = drive.approvalBinding
+        var settings = policies
+        settings.autoMoveConfirmedDuplicates = settings.autoMoveConfirmedDuplicates && saved.moveCopies
+        // 原始名称重新参与占用检查。归档由扫描器在所有作品校验完成后统一规划。
+        return try await preview(plan: input, group: group, drive: drive, names: names, policies: settings,
+                                 onlySlot: onlySlot, provider: provider, planAdaptiveArchive: false)
+    }
+
     static func preview(plan: ScrapePlan, group: PlanGroup, drive: any CloudDrive,
                         names: [Int: String], policies: DefaultPolicies, onlySlot: Int? = nil,
-                        provider: (any ScannerTmdbProvider)? = nil) async throws -> ScrapePlan {
+                        provider: (any ScannerTmdbProvider)? = nil, planAdaptiveArchive: Bool = true) async throws -> ScrapePlan {
         guard drive.accountId == plan.accountId, drive.kind.rawValue == plan.provider,
               (plan.scanBinding ?? "") == drive.approvalBinding,
               let show = group.tmdbId, show > 0, group.kind == "tv", plan.groups.contains(group)
@@ -1033,10 +1088,21 @@ extension EpisodeConflictReview {
             posterPath: group.posterPath, originalTitle: group.originalTitle, rating: group.rating,
             genreIds: group.genreIds, originalLanguage: group.originalLanguage, titleTranslations: group.titleTranslations)
         let snapshot = ScanSnapshotDrive(drive)
+        // 冲突门禁将常规操作和目录归档一起取消勾选。只在临时输入上解除这次自动取消，
+        // 避免文件重规划和目录重规划分别将其误读为手动取消。原计划在应用之前不变。
+        var input = plan
+        if group.confirmRequired {
+            for i in input.actions.indices where input.actions[i].groupId == group.id {
+                let action = input.actions[i]
+                if PlanSelection.executable(action), action.kind != "cleanup", action.op != "delete" {
+                    input.actions[i].selected = true
+                }
+            }
+        }
         var result = try await $suffixes.withValue(labels) {
-            try await Scanner.replanGroup(plan: plan, groupId: group.id, info: info, drive: snapshot,
+            try await Scanner.replanGroup(plan: input, groupId: group.id, info: info, drive: snapshot,
                 strategy: EpisodeStrategy(rawValue: group.episodeStrategy), episodeGroupId: group.episodeGroupId,
-                episodeGroupName: group.episodeGroupName, tmdbProvider: provider)
+                episodeGroupName: group.episodeGroupName, tmdbProvider: provider, planAdaptiveArchive: planAdaptiveArchive)
         }
         let fresh = result.actions.filter { $0.groupId == group.id }
         let files = PreviewVersions.videoActions(fresh)
@@ -1049,15 +1115,21 @@ extension EpisodeConflictReview {
         else { throw DriveError.invalidInput("片源、集号有变化或名称仍被占用，请调整版本名或重新扫描") }
         let reasons = Set(old.compactMap(\.blocked))
         result.flags.removeAll { reasons.contains($0) }
-        if let onlySlot {
-            let chosen = Set(batch.rows.filter { $0.slot == onlySlot }.map(\.id))
-            guard !chosen.isEmpty else { throw DriveError.invalidInput("请重新选择版本") }
+        let onlyLabel = onlySlot.flatMap { slot in
+            batch.rows.first { $0.slot == slot }.flatMap { labels[$0.id] }
+        }
+        guard onlySlot == nil || onlyLabel != nil, let index = result.groups.firstIndex(where: { $0.id == group.id })
+        else { throw DriveError.invalidInput("请重新选择版本") }
+        let resolution = Resolution(labels: labels, onlyLabel: onlyLabel, moveCopies: policies.autoMoveConfirmedDuplicates)
+        result.groups[index].episodeResolution = resolution
+        if let notice = resolution.archiveNotice {
             // 不移动父目录，防止未选择的版本随文件夹一起归档。
+            result.groups[index].archiveScanStatus = .skipped(notice)
             for i in result.actions.indices where result.actions[i].groupId == group.id {
                 let action = result.actions[i]
-                let allowed = action.kind == "file" && action.op == "rename" && chosen.contains(action.fileId ?? "")
-                result.actions[i].enabled = allowed && action.enabled
-                result.actions[i].selected = allowed && action.enabled
+                let allowed = resolution.permits(action) && PlanSelection.executable(action)
+                result.actions[i].enabled = allowed
+                result.actions[i].selected = allowed
             }
             result.actions = PlanSelection.selectingReferencedCategories(in: result.actions)
         } else if policies.autoMoveConfirmedDuplicates && policies.organizeEnabled && group.policyOverride?.renameOnly != true {
@@ -1073,9 +1145,7 @@ extension EpisodeConflictReview {
                 result.actions[i].selected = false
                 result.actions[i].enabled = false
             }
-            if let i = result.groups.firstIndex(where: { $0.id == group.id }) {
-                result.groups[i].actionIds += moves.map(\.id)
-            }
+            result.groups[index].actionIds += moves.map(\.id)
             result.actions += moves
             result.flags += checked.flags
         }

@@ -227,6 +227,37 @@ public enum Scanner {
         public let fileId: String?
     }
 
+    /// 仅传递已完成目录的简要识别结果，不把尚未提交的动作交给界面执行。
+    public struct LiveResult: Sendable {
+        let identity: RecognizedWork.Identity
+        let title: String
+        let poster: String?
+        let year: String
+        let files: Int
+        let needsReview: Bool
+        let canOrganize: Bool
+        let parts: Int
+        let seriesName: String?
+        let multipleVersions: Bool
+
+        static func rows(groups: [PlanGroup], actions: [PlanAction], events: [MergeEvent]) -> [Self] {
+            let grouped = Dictionary(grouping: actions, by: \.groupId)
+            let versions = Set(events.filter(\.isVersion).map(\.incoming))
+            return groups.map { group in
+                let items = grouped[group.id] ?? []
+                let id = RecognizedWork.Identity(kind: group.kind, tmdbID: group.tmdbId ?? 0)
+                let review = group.needsManualMatchReview || items.contains { $0.op == "unmatched" || $0.blocked != nil }
+                    || !ManualConfirmation.evaluateGroup(group, actions: items).isEmpty
+                let count = group.kind == "collection" ? PreviewVersions.collectionInfo(items, folder: group.folderName).count : 0
+                return Self(identity: id, title: group.title, poster: group.posterPath, year: group.year,
+                    files: PreviewVersions.videoActions(items).count, needsReview: review,
+                    canOrganize: items.contains { $0.selected && PlanSelection.executable($0) },
+                    parts: count, seriesName: group.collectionName, multipleVersions: versions.contains(id))
+            }
+        }
+    }
+    public typealias LiveResultHandler = @MainActor @Sendable ([LiveResult]) -> Void
+
     public struct MergeEvent: Sendable, Equatable {
         public let target: RecognizedWork.Identity
         public let incoming: RecognizedWork.Identity
@@ -234,6 +265,7 @@ public enum Scanner {
         public let poster: String?
         public let detail: String
         public var season: Int? = nil
+        var isVersion = false
     }
     public typealias MergeHandler = @MainActor @Sendable (MergeEvent) -> Void
 
@@ -272,6 +304,7 @@ public enum Scanner {
         onProcessed: (@MainActor @Sendable (Int) -> Void)? = nil,
         livePeers: [ScrapePlan] = [],
         onMerge: MergeHandler? = nil,
+        onResults: LiveResultHandler? = nil,
         onRecognition: RecognitionHandler? = nil
     ) async throws -> ScrapePlan {
         try await HybridRecognitionOrchestrator.withScanBudget {
@@ -339,7 +372,7 @@ public enum Scanner {
             }
         }
         func didProcess(_ count: Int) async throws {
-            if let onMerge {
+            if onMerge != nil || onResults != nil {
                 let batchGroups = Array(groups.dropFirst(groupCursor))
                 let batchActions = Array(actions.dropFirst(actionCursor))
                 groupCursor = groups.count
@@ -347,7 +380,13 @@ public enum Scanner {
                 let listings = await (drive as? ScanSnapshotDrive)?.captured().listings ?? [:]
                 let events = merges.ingest(groups: batchGroups, actions: batchActions, listings: listings,
                                            movies: liveMovies, tv: liveTV)
-                for event in events { try await ScanPauseGate.publish(event, to: onMerge) }
+                if let onMerge {
+                    for event in events { try await ScanPauseGate.publish(event, to: onMerge) }
+                }
+                if let onResults, !batchGroups.isEmpty {
+                    let rows = LiveResult.rows(groups: batchGroups, actions: batchActions, events: events)
+                    try await ScanPauseGate.publish(rows, to: onResults)
+                }
             }
             if let onProcessed { try await ScanPauseGate.publish(count, to: onProcessed) }
         }
@@ -592,7 +631,10 @@ public enum Scanner {
         let mergeMovies = taskPolicy?.mergeMovieSeries ?? global.mergeMovieSeries
         let mergeTv = taskPolicy?.mergeTvSeries ?? global.mergeTvSeries
         let appendTag = (taskPolicy?.movieNaming ?? global.movieNaming).folderTmdbEnabled
-        plan = SeriesMerger.mergeIfEnabled(plan, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv)
+        plan = try await complementingEpisodes(plan, provider: provider, drive: drive)
+        if let snapshot = drive as? ScanSnapshotDrive { plan.scanListings = await snapshot.captured().listings }
+        plan = SeriesMerger.mergeIfEnabled(plan, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv).protectingSurplusFolders()
+        plan.scanListings = nil
         if planAdaptiveArchive {
             plan = await AdaptiveDirectoryPlanner.apply(plan: plan, policies: global.applying(taskPolicy), drive: drive)
         }
@@ -616,6 +658,92 @@ public enum Scanner {
         }
     }
 
+    /// 在各目录已识别、尚未合并移动目标时，统一核对同一批扫描的各季。只跳过整集，不拆分视频。
+    private static func complementingEpisodes(_ plan: ScrapePlan, provider: any ScannerTmdbProvider,
+                                             drive: any CloudDrive, only groupID: String? = nil) async throws -> ScrapePlan {
+        guard plan.policySnapshot?.defaults.episodeFileComplement != false else { return plan }
+        let shows = plan.groups.filter {
+            $0.kind == "tv" && ($0.tmdbId ?? 0) > 0 && $0.episodeStrategy == EpisodeStrategy.original.rawValue &&
+                $0.episodeGroupId == nil && $0.episodeResolution == nil && !$0.needsManualMatchReview &&
+                $0.warn == nil && (groupID == nil || $0.id == groupID)
+        }
+        guard !shows.isEmpty else { return plan }
+        let reserved = Set(plan.submittedActionIds ?? [])
+        let byGroup = Dictionary(grouping: plan.actions, by: \.groupId)
+        var skipped = Set<String>()
+        var keeper: [String: String] = [:]
+        var output = plan
+        for (show, groups) in Dictionary(grouping: shows, by: \.tmdbId) {
+            guard let show else { continue }
+            let local = groups.flatMap { byGroup[$0.id] ?? [] }
+            guard !local.contains(where: { $0.done || reserved.contains($0.id) || $0.op == "unmatched" ||
+                $0.archiveVideoId != nil || $0.duplicateEvidence != nil }) else { continue }
+            let files = PreviewVersions.videoActions(local)
+            var counts: [Int: Int]?
+            for (number, season) in Dictionary(grouping: files, by: \.season) {
+                guard let number, number > 0, season.count > 1, season.allSatisfy({ file in
+                    file.fileId != nil && file.episode != nil && file.metadataEpisode == nil &&
+                        file.metadataSeason == nil && EpisodeConflictReview.suffix(file.fileId ?? "").isEmpty
+                }) else { continue }
+                // 无重叠的散集原本就不需要去掉操作，避免为每个普通季额外请求 TMDB。
+                guard Set(season.compactMap(\.episode)).count < season.count ||
+                        season.contains(where: { EpisodeRangeParser.parse($0.oldName) != nil }) else { continue }
+                let sets = Dictionary(grouping: season, by: \.groupId).values.map { PreviewVersions.inventoryNames($0) }
+                guard Set(sets).count == sets.count else { continue }
+                try await ScanPauseGate.checkpoint()
+                if counts == nil { counts = await provider.seasonCounts(showId: show) }
+                guard let count = counts?[number], count > 0,
+                      let keep = PreviewVersions.complementarySeason(season, folder: "", expected: 1...count) else { continue }
+                let extras = Set(season.compactMap(\.fileId)).subtracting(keep)
+                guard !extras.isEmpty else { continue }
+                guard let owner = season.first(where: { keep.contains($0.fileId ?? "") })?.groupId else { continue }
+                for id in extras { keeper[id] = owner }
+                skipped.formUnion(extras)
+            }
+        }
+        guard !skipped.isEmpty else { return plan }
+        var removed = Set<String>()
+        var empty = Set<String>()
+        var surplus: [String: [SurplusFile]] = [:]
+        var listings: [String: [CloudEntry]] = [:]
+        let retain = plan.policySnapshot?.defaults.surplusFileHandling == .retention
+        for group in shows {
+            let local = byGroup[group.id] ?? []
+            let videos = PreviewVersions.videoActions(local)
+            let extras = videos.filter { skipped.contains($0.fileId ?? "") }
+            guard !extras.isEmpty else { continue }
+            let links = PreviewWorkspaceScope.VersionOption.linked(videos, in: local)
+            if extras.count == videos.count { empty.insert(group.id) }
+            for action in local where empty.contains(group.id) || links[action.id].map(skipped.contains) == true ||
+                action.op == "delete" || action.kind == "cleanup" { removed.insert(action.id) }
+            // 留在原地也要保留源文件身份，供重扫校验。只有移入保留区需要额外的原件证据。
+            for file in extras {
+                guard let id = file.fileId else { continue }
+                var saved: CloudEntry?
+                if retain, let parent = file.parentId {
+                    if listings[parent] == nil { listings[parent] = try await drive.list(folderId: parent) }
+                    let matches = listings[parent]?.filter { $0.fileId == id && $0.fileName == file.oldName } ?? []
+                    if matches.count == 1, let entry = matches.first, !entry.isDir, entry.size > 0,
+                       ScanPlanUpdater.sameSource(entry, entry, paths: drive.kind.idsArePaths) { saved = entry }
+                }
+                let owner = empty.contains(group.id) ? keeper[id] ?? group.id : group.id
+                surplus[owner, default: []].append(SurplusFile(fileId: id, name: file.oldName,
+                    parent: file.parentId, path: file.folderPath, season: file.season, evidence: saved))
+            }
+        }
+        output.actions.removeAll { removed.contains($0.id) }
+        for group in shows {
+            guard let files = surplus[group.id] else { continue }
+            output.actions.append(.surplusSummary(groupId: group.id, tmdbId: group.tmdbId, files: files, retain: retain))
+        }
+        output.groups.removeAll { empty.contains($0.id) }
+        let actions = Dictionary(grouping: output.actions, by: \.groupId)
+        for i in output.groups.indices {
+            output.groups[i].actionIds = (actions[output.groups[i].id] ?? []).map(\.id)
+        }
+        return output.protectingSurplusFolders()
+    }
+
     private static func applyingScanSwitches(to plan: ScrapePlan, global: DefaultPolicies,
                                              actionIds: Set<String>? = nil) -> ScrapePlan {
         var disableIds: [String] = []
@@ -626,7 +754,7 @@ public enum Scanner {
                 disableIds.append(a.id)
             } else if a.op == "rename" && a.kind == "folder" && (!eff.organizeEnabled || !eff.renameFolders) {
                 disableIds.append(a.id)
-            } else if (!eff.organizeEnabled || !eff.seasonFolders) && a.season != nil && a.archiveVideoId == nil && a.kind != AdaptiveDirectoryPlanner.kindAdaptiveMove && ((a.op == "mkdir" && a.kind == "folder") || (a.op == "rename" && a.kind == "folder") || (a.op == "move" && a.kind != "folder")) {
+            } else if (!eff.organizeEnabled || !eff.seasonFolders) && (a.season != nil || a.isSurplusEpisode) && a.archiveVideoId == nil && a.kind != AdaptiveDirectoryPlanner.kindAdaptiveMove && ((a.op == "mkdir" && a.kind == "folder") || (a.op == "rename" && a.kind == "folder") || (a.op == "move" && a.kind != "folder")) {
                 disableIds.append(a.id)
             } else if actionIds == nil && a.op == "artwork" && !eff.allowsArtwork(a) {
                 disableIds.append(a.id)
@@ -656,6 +784,19 @@ public enum Scanner {
         // 手动重匹配和继承历史策略都可能重新生成同名目标。只复核本次冲突的作品。
         let conflicts = Set(fresh.filter { $0.op == "unmatched" && $0.blocked != nil }.map(\.groupId))
         return conflicts.isEmpty ? resolved : ManualConfirmation.applyGate(to: resolved, groupIds: conflicts)
+    }
+
+    static func restoringKeeper(_ keeper: String, in edited: ScrapePlan, original: ScrapePlan,
+                                drive: any CloudDrive) async throws -> ScrapePlan {
+        guard let group = edited.groups.first(where: { $0.id == keeper }),
+              case .skipped("归档目录已有同名作品") = group.archiveScanStatus,
+              let policies = edited.policySnapshot?.defaults.applying(edited.taskPolicy) else { return edited }
+        guard edited.accountId == drive.accountId, edited.provider == drive.kind.rawValue,
+              edited.scanBinding == nil || edited.scanBinding == drive.approvalBinding else {
+            throw DriveError.invalidInput("账号已变化，请重新扫描")
+        }
+        return await restoringArchive(in: edited, original: original, replacedGroup: group,
+                                      policies: policies, drive: drive)
     }
 
     private static func restoringArchive(
@@ -813,15 +954,16 @@ public enum Scanner {
         let appendTag = (plan.taskPolicy?.movieNaming ?? global.movieNaming).folderTmdbEnabled
         return try await StandardNaming.withPlanNaming(movie: effMovie, tv: effTv,
             fullFileSeparator: plan.policySnapshot?.fullFileSeparator == true) {
-            let updated = try await ScannerReplan.replanGroup(
+            let replanned = try await ScannerReplan.replanGroup(
                 plan: input, groupId: groupId, info: await provider.preparedForNaming(info), cloud: replanDrive,
                 strategy: strategy, episodeGroupId: episodeGroupId, episodeGroupName: episodeGroupName,
                 policyOverride: policyOverride, hooks: hooks
             )
+            let updated = try await complementingEpisodes(replanned, provider: provider, drive: replanDrive, only: groupId)
             let organized = planAdaptiveArchive
                 ? await restoringArchive(in: updated, original: plan, replacedGroup: oldGroup, policies: global, drive: drive)
                 : updated
-            let merged = SeriesMerger.mergeIfEnabled(organized, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv)
+            let merged = SeriesMerger.mergeIfEnabled(organized, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv).protectingSurplusFolders()
             return applyingReplanSwitches(to: merged, original: plan, global: global).applyingRenameOnly()
         }
     }
@@ -850,7 +992,7 @@ public enum Scanner {
                 plan: plan, actionIds: actionIds, info: info, cloud: drive, hooks: hooks
             )
             let organized = await restoringArchive(in: updated, original: plan, policies: global, drive: drive)
-            let merged = SeriesMerger.mergeIfEnabled(organized, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv)
+            let merged = SeriesMerger.mergeIfEnabled(organized, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv).protectingSurplusFolders()
             return applyingReplanSwitches(to: merged, original: plan, global: global).applyingRenameOnly()
         }
     }
@@ -882,7 +1024,7 @@ public enum Scanner {
             let organized = planAdaptiveArchive
                 ? await restoringArchive(in: updated, original: plan, policies: global, drive: drive)
                 : updated
-            let merged = SeriesMerger.mergeIfEnabled(organized, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv)
+            let merged = SeriesMerger.mergeIfEnabled(organized, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv).protectingSurplusFolders()
             return applyingReplanSwitches(to: merged, original: plan, global: global).applyingRenameOnly()
         }
     }
@@ -1180,6 +1322,7 @@ public enum ScanPlanUpdater {
                                       pauseGate: ScanPauseGate? = nil,
                                       onStageProgress: ScanStageProgress.Handler? = nil,
                                       onMerge: Scanner.MergeHandler? = nil,
+                                      onResults: Scanner.LiveResultHandler? = nil,
                                       onRecognition: Scanner.RecognitionHandler? = nil) async throws -> ScrapePlan {
         let store = injectedStore ?? PlanAndTaskStore.shared
         let domain = ObjectIdentifier(store)
@@ -1233,7 +1376,7 @@ public enum ScanPlanUpdater {
             return try await Scanner.scan(roots: roots, drive: snapshot, tmdbProvider: tmdbProvider,
                 policySnapshot: initialPolicy, planAdaptiveArchive: false,
                 preflightTmdb: preflightTmdb, persistResult: false, onProgress: onProgress,
-                onProcessed: { progress.process($0) }, livePeers: oldPlans, onMerge: onMerge, onRecognition: { progress.match($0) })
+                onProcessed: { progress.process($0) }, livePeers: oldPlans, onMerge: onMerge, onResults: onResults, onRecognition: { progress.match($0) })
         }
         let (initialCounts, draft) = try await readAndRecognize(
             snapshot: snapshot, roots: roots, streaming: streaming, progress: progress,
@@ -1249,7 +1392,7 @@ public enum ScanPlanUpdater {
         lazy var newIds = Set(files(fresh.listings).keys)
         func overlaps(_ plan: ScrapePlan) -> Bool {
             if overlap(roots, plan.roots, parents: parents, paths: drive.kind.idsArePaths) { return true }
-            return plan.actions.contains { $0.fileId.map { newIds.contains($0) } ?? false }
+            return plan.actions.contains { !newIds.isDisjoint(with: $0.sourceIDs) }
         }
         guard !active.contains(where: overlaps) else { throw DriveError.invalidInput("扫描目录与正在执行、暂停或排队的任务重叠，请结束或取消该任务后重新扫描") }
         let affected = oldPlans.filter(overlaps)
@@ -1282,6 +1425,12 @@ public enum ScanPlanUpdater {
                 snapshot = PlanPolicySnapshot(defaults: previous.withArchiveTarget(verifiedTarget, accountId: drive.accountId),
                                               nfoFields: snapshot.nfoFields, fullFileSeparator: snapshot.fullFileSeparator)
             }
+            // 这两项仅作用于扫描识别。显式重扫读取最新设置，不改已提交任务或其他命名规则。
+            var scanning = snapshot.defaults
+            scanning.episodeFileComplement = defaults.episodeFileComplement
+            scanning.surplusFileHandling = defaults.surplusFileHandling
+            snapshot = PlanPolicySnapshot(defaults: scanning, nfoFields: snapshot.nfoFields,
+                                          fullFileSeparator: snapshot.fullFileSeparator)
             return ScanPolicyOption(id: plan.id, title: "采用计划 \(plan.id) 的默认规则", snapshot: snapshot)
         }
         let currentChoice = ScanPolicyOption(id: "defaults", title: "采用当前全局默认策略",
@@ -1339,7 +1488,7 @@ public enum ScanPlanUpdater {
             plan = try await Scanner.scan(roots: union, drive: snapshot, tmdbProvider: tmdbProvider,
                 policySnapshot: selected.snapshot, planAdaptiveArchive: false,
                 preflightTmdb: preflightTmdb && !streaming, persistResult: false, onProgress: onProgress,
-                onProcessed: { planProgress.process($0) }, livePeers: oldPlans, onMerge: streaming ? nil : onMerge, onRecognition: { planProgress.match($0) })
+                onProcessed: { planProgress.process($0) }, livePeers: oldPlans, onMerge: streaming ? nil : onMerge, onResults: streaming ? nil : onResults, onRecognition: { planProgress.match($0) })
         }
         guard !plan.flags.contains(where: { $0.contains("只扫描了前") || $0.contains("目录层级太深") }) else {
             throw DriveError.invalidInput("本次扫描未覆盖完整目录，请拆分目录；旧计划未更新")
@@ -1349,7 +1498,7 @@ public enum ScanPlanUpdater {
             union.contains { contains(folder, root: $0.folderId, parents: inventory.parents, paths: drive.kind.idsArePaths) }
         }
         let newFiles = files(sourceListings)
-        let plannedSources = Set(plan.actions.compactMap(\.fileId))
+        let plannedSources = Set(plan.actions.flatMap(\.sourceIDs))
         // 必须同时有原盘结构和对应作品分组，才认可为规划器有意保护的范围。
         let protectedDiscRoots = plan.groups.compactMap(\.folderId).filter { folder in
             guard let entries = sourceListings[folder] else { return false }
@@ -1391,6 +1540,10 @@ public enum ScanPlanUpdater {
         }
         func original(_ id: String) -> String { allOldFiles[id] != nil ? id : (originalIds[id] ?? id) }
         func operationKey(_ action: PlanAction, oldSource: Bool, context: ScrapePlan) -> String {
+            if action.isSurplusEpisode {
+                let ids = action.sourceIDs.map { oldSource ? $0 : original($0) }.sorted()
+                return "surplus|\(action.op)|" + ids.map { "\($0.utf8.count):\($0)" }.joined()
+            }
             let source = action.fileId.map { oldSource ? $0 : original($0) } ?? "parent:\(action.parentId ?? "")|tmdb:\(action.tmdbId ?? 0)"
             let destination = action.destParentId
                 ?? action.destRef.flatMap { ref in context.actions.first(where: { $0.id == ref }).map { "\($0.parentId ?? "")/\($0.newName)" } }
@@ -1451,7 +1604,20 @@ public enum ScanPlanUpdater {
                         strategy: EpisodeStrategy.fromId(oldGroup.episodeStrategy), episodeGroupId: oldGroup.episodeGroupId,
                         episodeGroupName: oldGroup.episodeGroupName, policyOverride: oldGroup.policyOverride, tmdbProvider: tmdbProvider, planAdaptiveArchive: false)
                 }
+                if matches.count == 1, let (previous, prior) = matches.first, let resolution = prior.episodeResolution,
+                   resolution.labels.keys.allSatisfy(common.contains),
+                   let current = plan.groups.first(where: { $0.id == freshGroup.id }) {
+                    plan = try await EpisodeConflictReview.replay(plan: plan, group: current,
+                        previous: previous, oldGroup: prior, drive: snapshot,
+                        policies: selected.snapshot.defaults.applying(prior.policyOverride), provider: tmdbProvider)
+                }
                 plan = plan.restoringRenameOnlySelections()
+                // 旧版命名冲突会强制取消整卡勾选。身份复核通过且冲突消失时，不把它当作用户选择。
+                let resolvedNaming = !freshGroup.needsManualMatchReview && matches.allSatisfy { _, group in
+                    group.confirmRequired && !group.confirmReasons.isEmpty &&
+                        group.confirmReasons.allSatisfy { $0.hasPrefix("命名冲突：") }
+                }
+                if resolvedNaming { continue }
                 let oldActions = matches.flatMap { old, group in
                     old.restoringRenameOnlySelections().actions.filter {
                         $0.groupId == group.id && (ExecutionEngine.execOps.contains($0.op) || $0.note == VarietyEpisodes.manualNote) && !$0.done

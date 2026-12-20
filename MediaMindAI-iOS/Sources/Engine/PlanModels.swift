@@ -85,6 +85,8 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
     public var originalLanguage: String?
     public var titleTranslations: [String: String]?
     var archiveScanStatus: ArchiveScanStatus? = nil
+    var episodeResolution: EpisodeConflictReview.Resolution? = nil
+    var versionSuspendedActions: [String]? = nil
 
     /// 仅完整季名代表独立季目录。「剧名 第三季」仍是作品目录。
     var standaloneSeason: Int? {
@@ -156,7 +158,7 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
         case folderId, folderName, folderNewName, rating, confidence, note, warn, actionIds
         case policyOverride, sourceRootId, confirmRequired, confirmReasons
         case episodeStrategy, episodeGroupId, episodeGroupName, folderPath, genreIds, originalTitle, originalLanguage, titleTranslations
-        case archiveScanStatus
+        case archiveScanStatus, episodeResolution
     }
 
     public init(from decoder: Decoder) throws {
@@ -190,6 +192,7 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
         self.originalLanguage = try c.decodeIfPresent(String.self, forKey: .originalLanguage)
         self.titleTranslations = try c.decodeIfPresent([String: String].self, forKey: .titleTranslations)
         self.archiveScanStatus = try c.decodeIfPresent(ArchiveScanStatus.self, forKey: .archiveScanStatus)
+        self.episodeResolution = try c.decodeIfPresent(EpisodeConflictReview.Resolution.self, forKey: .episodeResolution)
     }
 
 }
@@ -197,6 +200,16 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
 public struct ArtworkScanState: Codable, Hashable, Sendable {
     public let alreadyPresent: Bool
     var selectionBeforeSkipping: Bool?
+}
+
+/// 互补后留下的原件清单，仅供核验、归档和撤销使用，不作为独立计划操作。
+public struct SurplusFile: Hashable, Codable, Sendable {
+    let fileId: String
+    let name: String
+    let parent: String?
+    let path: String?
+    let season: Int?
+    let evidence: CloudEntry?
 }
 
 public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
@@ -230,6 +243,38 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
     public internal(set) var replaceExisting: Bool
     public var folderPath: String?
     public var archiveTargetAccountId: String?
+    public var surplusSource: CloudEntry? // 兼容已提交的逐文件旧计划
+    public var surplusFiles: [SurplusFile]?
+    var surplusMembers: [SurplusFile] {
+        guard isSurplusEpisode else { return [] }
+        if let surplusFiles { return surplusFiles }
+        guard let fileId else { return [] }
+        return [SurplusFile(fileId: fileId, name: oldName, parent: parentId, path: folderPath,
+                             season: season, evidence: surplusSource)]
+    }
+    var sourceIDs: [String] {
+        if isSurplusEpisode { return surplusMembers.map(\.fileId) }
+        return fileId.map { [$0] } ?? []
+    }
+    var surplusDisposition: String { op == "move" && enabled ? "移入保留区" : "留在原地" }
+    func retentionKey(_ index: Int) -> String { "\(id):surplus:\(index)" }
+
+    static func surplusSummary(groupId: String, tmdbId: Int?, files: [SurplusFile], retain: Bool,
+                               id: String = UUID().uuidString) -> PlanAction {
+        let items = files.sorted { $0.fileId < $1.fileId }
+        let move = retain && !items.isEmpty && items.allSatisfy { $0.evidence != nil && $0.parent != nil }
+        let disposition = move ? "移入保留区" : "留在原地"
+        return PlanAction(id: id, op: move ? "move" : "skip", groupId: groupId, fileId: nil, parentId: nil,
+            oldName: "多余文件", newName: disposition, destParentId: nil, destRef: nil,
+            kind: "surplus_episode", mediaKind: "tv", tmdbId: tmdbId, season: nil, episode: nil, artworkUrl: nil,
+            selected: move, enabled: move, done: false, error: nil, note: "多余文件 · " + disposition, surplusFiles: items)
+    }
+    public var isSurplusEpisode: Bool { kind == "surplus_episode" }
+    var affectsSourceFolder: Bool {
+        op == "delete" || op == "trash" || kind == "cleanup" || (kind == "folder" && ["rename", "move"].contains(op)) ||
+            kind == AdaptiveDirectoryPlanner.kindAdaptiveMove || kind == LibraryDestination.kind
+    }
+    var isRetentionMove: Bool { op == "move" && (isSurplusEpisode || kind == DuplicateRetentionPlanner.kindRetentionDuplicate) }
     /// 增量归档绑定的源视频。字幕、分集素材、跳过项均使用同一标识，旧计划为 nil。
     public var archiveVideoId: String?
     public var duplicateEvidence: DuplicateRetentionPlanner.Evidence?
@@ -265,6 +310,8 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         artworkRenderConfig: ArtworkRenderConfig? = nil,
         artworkScanState: ArtworkScanState? = nil,
         archiveTargetAccountId: String? = nil,
+        surplusSource: CloudEntry? = nil,
+        surplusFiles: [SurplusFile]? = nil,
         archiveVideoId: String? = nil,
         duplicateEvidence: DuplicateRetentionPlanner.Evidence? = nil
     ) {
@@ -288,6 +335,8 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         self.artworkScanState = artworkScanState
         self.archiveVideoId = archiveVideoId
         self.archiveTargetAccountId = archiveTargetAccountId
+        self.surplusSource = surplusSource
+        self.surplusFiles = surplusFiles
         self.duplicateEvidence = duplicateEvidence
         self.artworkRenderConfig = artworkRenderConfig
         self.selected = selected
@@ -304,7 +353,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, op, groupId, fileId, parentId, oldName, newName, destParentId, destRef, destLabel
         case kind, mediaKind, tmdbId, season, episode, artworkUrl, selected, enabled, blocked, done, error, note
-        case metadataSeason, metadataEpisode, replaceExisting, folderPath, artworkUrlQuality, artworkRenderConfig, artworkScanState, archiveTargetAccountId
+        case metadataSeason, metadataEpisode, replaceExisting, folderPath, artworkUrlQuality, artworkRenderConfig, artworkScanState, archiveTargetAccountId, surplusSource, surplusFiles
         case duplicateEvidence, archiveVideoId
     }
 
@@ -329,6 +378,8 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         self.artworkUrlQuality = try c.decodeIfPresent(ImageQualityOption.self, forKey: .artworkUrlQuality)
         self.artworkScanState = try c.decodeIfPresent(ArtworkScanState.self, forKey: .artworkScanState)
         self.archiveVideoId = try c.decodeIfPresent(String.self, forKey: .archiveVideoId)
+        self.surplusFiles = try c.decodeIfPresent([SurplusFile].self, forKey: .surplusFiles)
+        self.surplusSource = try c.decodeIfPresent(CloudEntry.self, forKey: .surplusSource)
         self.archiveTargetAccountId = try c.decodeIfPresent(String.self, forKey: .archiveTargetAccountId)
         self.duplicateEvidence = try c.decodeIfPresent(DuplicateRetentionPlanner.Evidence.self, forKey: .duplicateEvidence)
         self.artworkRenderConfig = try c.decodeIfPresent(ArtworkRenderConfig.self, forKey: .artworkRenderConfig)
@@ -431,7 +482,7 @@ public struct ScrapePlan: Identifiable, Codable, Equatable, Sendable {
     /// 历史范围仍保留在计划中供依赖与日志使用，不能作为新的手动识别目标。
     public var submittedSourceIds: Set<String> {
         let submitted = Set(submittedActionIds ?? [])
-        return Set(actions.filter { submitted.contains($0.id) }.compactMap(\.fileId))
+        return Set(actions.filter { submitted.contains($0.id) }.flatMap(\.sourceIDs))
     }
 
     public func manualMatchActions(groupId: String) -> [PlanAction] {
@@ -663,7 +714,7 @@ struct BatchScrapeEdit: Identifiable {
         !group.confirmRequired && ["movie", "tv", "collection"].contains(group.kind)
     }
 
-    init(plan: ScrapePlan, mode: Mode, fallback: PlanPolicySnapshot) {
+    init(plan: ScrapePlan, mode: Mode, fallback: PlanPolicySnapshot, included: Set<String>? = nil) {
         original = plan
         self.mode = mode
         self.fallback = fallback
@@ -674,7 +725,7 @@ struct BatchScrapeEdit: Identifiable {
             $0.selected && PlanSelection.executable($0) && !(plan.submittedActionIds ?? []).contains($0.id)
         }, by: \.groupId)
         changes = plan.groups.compactMap { group in
-            guard Self.supports(group), let selected = selectedByGroup[group.id] else { return nil }
+            guard included?.contains(group.id) != false, Self.supports(group), let selected = selectedByGroup[group.id] else { return nil }
             let prior = group.policyOverride ?? PolicyOverride()
             let current = baseline.applying(prior)
             var patch = prior
@@ -733,6 +784,10 @@ public struct TaskRun: Identifiable, Codable, Equatable, Sendable {
     public var errors: [String]
     /// 本次已计入失败的动作。旧存档缺失时以已有计数和逐项回执迁移。
     var failedActionIds: Set<String>? = nil
+    var interruption: TaskResult.Interruption? = nil
+    var interruptionActionId: String? = nil
+    var interruptedAt: Date? = nil
+    var stoppedActionId: String? = nil
     public var executionSnapshot: ScrapePlan? = nil
     /// 仅显式重试关联；每次尝试仍保留独立 ID、快照和可逆日志。
     public var retryOfRunId: String? = nil
@@ -922,6 +977,14 @@ public final class PlanAndTaskStore {
         if let d = try? Data(contentsOf: tasksFile), let list = try? dec.decode([TaskRun].self, from: d) {
             tasks = list
         }
+        // 旧草稿的逐文件占位在读取时归并。已提交、排队或执行过的计划保留原回执身份。
+        for i in plans.indices where plans[i].actions.contains(where: { $0.isSurplusEpisode && $0.surplusFiles == nil }) {
+            let draft = plans[i]
+            guard (draft.submittedActionIds ?? []).isEmpty, !draft.actions.contains(where: \.done),
+                  !tasks.contains(where: { $0.planId == draft.id }),
+                  !TaskQueue.shared.items.contains(where: { $0.planId == draft.id }) else { continue }
+            plans[i] = draft.protectingSurplusFolders()
+        }
         if let d = try? Data(contentsOf: historyFile), let list = try? dec.decode([String].self, from: d) {
             organizedFolderKeys = Set(list)
         }
@@ -973,7 +1036,7 @@ public final class PlanAndTaskStore {
         let submitted = Set(plan.submittedActionIds ?? []).union(snapshots.flatMap { $0.actions.map(\.id) })
         let currentIds = Set(plan.actions.map(\.id))
         guard !submitted.intersection(currentIds).isEmpty || snapshots.contains(where: { !$0.actions.isEmpty }) else { return [] }
-        let submittedSources = Set(plan.actions.filter { submitted.contains($0.id) }.compactMap(\.fileId))
+        let submittedSources = Set(plan.actions.filter { submitted.contains($0.id) }.flatMap(\.sourceIDs))
             .union(snapshots.flatMap { $0.actions.compactMap(\.fileId) })
         let remaining = Set(plan.actions.filter { action in
             guard action.op == "unmatched", !action.done, !submitted.contains(action.id),
@@ -987,9 +1050,9 @@ public final class PlanAndTaskStore {
         if plan.reviewDisposition == "started" { return legacyUnmatchedGroupIds(in: plan) }
         let submittedActions = plan.actions.filter { reserved.contains($0.id) }
         let submittedGroups = Set(submittedActions.map(\.groupId))
-        let submittedSources = Set(submittedActions.compactMap(\.fileId))
+        let submittedSources = Set(submittedActions.flatMap(\.sourceIDs))
         let pending = Set(plan.actions.filter { action in
-            guard !action.done && !reserved.contains(action.id) else { return false }
+            guard !action.isSurplusEpisode && !action.done && !reserved.contains(action.id) else { return false }
             let untouchedSource = action.fileId.map { !submittedSources.contains($0) } ?? false
             if action.op == "unmatched" { return action.fileId == nil || untouchedSource }
             // 尚未提交的作品允许调整策略；已提交作品的禁用残留不能生成空卡片。
@@ -1041,10 +1104,10 @@ public final class PlanAndTaskStore {
 
     private func reintroducesSubmittedSource(_ edited: ScrapePlan, current: ScrapePlan) -> Bool {
         let reserved = reservedActionIds(planId: current.id)
-        let sources = Set(current.actions.filter { reserved.contains($0.id) }.compactMap(\.fileId))
+        let sources = Set(current.actions.filter { reserved.contains($0.id) }.flatMap(\.sourceIDs))
         let existingIds = Set(current.actions.map(\.id))
         return edited.actions.contains { action in
-            !existingIds.contains(action.id) && action.fileId.map { sources.contains($0) } == true
+            !existingIds.contains(action.id) && !sources.isDisjoint(with: action.sourceIDs)
         }
     }
 
@@ -1393,7 +1456,203 @@ public extension PlanAction {
             selected: selected, enabled: enabled, blocked: blocked, done: done, error: error, note: note,
             metadataSeason: metadataSeason, metadataEpisode: metadataEpisode, replaceExisting: replaceExisting,
             folderPath: folderPath, artworkUrlQuality: artworkUrlQuality, artworkRenderConfig: artworkRenderConfig,
-            artworkScanState: artworkScanState, archiveTargetAccountId: archiveTargetAccountId,
+            artworkScanState: artworkScanState, archiveTargetAccountId: archiveTargetAccountId, surplusSource: surplusSource, surplusFiles: surplusFiles,
             archiveVideoId: archiveVideoId, duplicateEvidence: duplicateEvidence)
+    }
+}
+
+// Presentation of a single execution attempt. The persisted counts stay authoritative
+// for older records, which may have no operation snapshot.
+struct TaskResult {
+    enum State: Equatable {
+        case running, stopped, interrupted, failed(stopped: Bool), succeeded, finishedWithSkips, noChanges
+    }
+
+    enum Stage: Equatable {
+        case notStarted, running, succeeded, failed(Int), stopped, interrupted
+    }
+
+    struct Counts: Equatable {
+        let total: Int
+        let success: Int
+        let failed: Int
+
+        var notRun: Int { max(0, total - success - failed) }
+        var remaining: Int { failed + notRun }
+
+        init(total: Int, success: Int, failed: Int) {
+            self.total = total
+            self.success = success
+            self.failed = failed
+        }
+
+        init(_ actions: [PlanAction]) {
+            self.init(total: actions.count,
+                      success: actions.filter(TaskResult.actionSucceeded).count,
+                      failed: actions.filter { $0.error != nil && !$0.done }.count)
+        }
+    }
+
+    enum ActionSection: String, CaseIterable, Identifiable {
+        case rename = "重命名"
+        case move = "移动归档"
+        case artwork = "海报与 NFO"
+
+        var id: Self { self }
+
+        init(_ action: PlanAction) {
+            switch action.op {
+            case "rename": self = .rename
+            case "artwork": self = .artwork
+            default: self = .move
+            }
+        }
+    }
+
+    enum Interruption: String, Codable {
+        case authorization, storageFull, network, consecutiveFailures, recovery
+
+        static func from(_ error: Error, provider: ProviderKind) -> Self? {
+            if let error = error as? DriveError {
+                switch error {
+                case .unauthorized: return .authorization
+                case .network: return .network
+                case .api(let code, _) where provider == .p123 && code == 5055: return .storageFull
+                default: break
+                }
+            }
+            let underlying = error as NSError
+            return underlying.domain == NSURLErrorDomain && underlying.code != NSURLErrorCancelled ? .network : nil
+        }
+    }
+
+    let state: State
+    let counts: Counts
+
+    init(_ run: TaskRun) {
+        counts = Counts(total: run.total, success: run.succeeded, failed: run.failed)
+        switch run.status {
+        case "running": state = .running
+        case "stopped": state = counts.failed > 0 ? .failed(stopped: true) : .stopped
+        case "paused" where run.interruption != nil: state = .interrupted
+        case "paused" where run.message.hasPrefix("已暂停"):
+            state = counts.failed > 0 ? .failed(stopped: true) : .stopped
+        case "paused" where run.message.hasPrefix("独立项已完成") && counts.failed > 0:
+            state = .failed(stopped: false)
+        case "paused": state = .interrupted
+        case "failed" where counts.failed > 0: state = .failed(stopped: false)
+        case "failed": state = .interrupted
+        case "done" where counts.failed > 0: state = .failed(stopped: false)
+        case "done" where run.isSuccessful && counts.success == counts.total: state = .succeeded
+        case "done" where counts.success > 0: state = .finishedWithSkips
+        default: state = .noChanges
+        }
+    }
+
+    func canOfferUndo(hasReversibleChanges: Bool) -> Bool {
+        state != .running && counts.success > 0 && hasReversibleChanges
+    }
+
+    func stage(_ actions: [PlanAction], active: Set<String> = [], interruptedAction: String? = nil,
+               stoppedAction: String? = nil) -> Stage {
+        guard !actions.isEmpty else { return .notStarted }
+        let stageCounts = Counts(actions)
+        if stageCounts.failed > 0 { return .failed(stageCounts.failed) }
+        if stageCounts.success == stageCounts.total { return .succeeded }
+        if actions.contains(where: { active.contains($0.id) }) { return .running }
+        if state == .interrupted, stageCounts.success > 0 || actions.contains(where: { $0.id == interruptedAction }) {
+            return .interrupted
+        }
+        if state == .stopped || state == .failed(stopped: true),
+           stageCounts.success > 0 || actions.contains(where: { $0.id == stoppedAction }) {
+            return .stopped
+        }
+        return .notStarted
+    }
+
+    static func actionSucceeded(_ action: PlanAction) -> Bool {
+        guard action.done, action.error == nil else { return false }
+        // The executor counts existing assets as satisfied, but unavailable TMDB assets have no success receipt.
+        return action.note?.hasPrefix("没有可用的图片 URL") != true
+            && action.note != "TMDB 暂无该集剧照，已跳过"
+    }
+
+    static func retryActions(in plan: ScrapePlan) -> [PlanAction] {
+        let pending = plan.actions.filter {
+            $0.selected && $0.enabled && !$0.done && $0.blocked == nil && $0.op != "unmatched" && $0.op != "skip"
+        }
+        let ids = Set(FailedRetry.retryIds(selected: pending.map(\.id), plan: plan))
+        return plan.actions.filter { ids.contains($0.id) && $0.enabled && !$0.done && $0.blocked == nil }
+    }
+}
+
+extension ScrapePlan {
+    /// 仅修改当前预览。由当次扫描快照补回保留区移动所需的证据，不在这里操作云盘。
+    func changingSurplus(_ action: PlanAction, to mode: SurplusFileHandling) throws -> ScrapePlan {
+        guard action.isSurplusEpisode, let members = action.surplusFiles, !members.isEmpty,
+              let index = actions.firstIndex(of: action), !action.done, action.error == nil,
+              !(submittedActionIds ?? []).contains(action.id),
+              let group = groups.first(where: { $0.id == action.groupId }),
+              !renameOnlyGroupIds.contains(group.id), let defaults = policySnapshot?.defaults else {
+            throw DriveError.invalidInput("计划已变化或仅允许改名，请重新扫描确认")
+        }
+        let policy = PolicyResolver.resolve(isTv: true, global: defaults, task: taskPolicy, film: group.policyOverride)
+        let retain = mode == .retention
+        guard !retain || (policy.organizeEnabled && policy.seasonFolders) else {
+            throw DriveError.invalidInput("请先开启整理和季目录整理")
+        }
+        var files = members
+        if retain {
+            guard let kind = ProviderKind.ofOrNull(provider) else { throw DriveError.invalidInput("无法确认云盘类型") }
+            for i in files.indices where files[i].evidence == nil {
+                let file = files[i]
+                guard let parent = file.parent,
+                      let entries = scanListings?[parent]?.filter({ $0.fileId == file.fileId && $0.fileName == file.name }),
+                      entries.count == 1, let entry = entries.first, !entry.isDir, entry.size > 0,
+                      ScanPlanUpdater.sameSource(entry, entry, paths: kind.idsArePaths) else {
+                    throw DriveError.invalidInput("缺少可核实的扫描记录，已留在原地，请重新扫描")
+                }
+                files[i] = SurplusFile(fileId: file.fileId, name: file.name, parent: parent, path: file.path,
+                                       season: file.season, evidence: entry)
+            }
+        }
+        var copy = self
+        var replacement = PlanAction.surplusSummary(groupId: group.id, tmdbId: group.tmdbId, files: files,
+                                                    retain: retain, id: action.id)
+        replacement.selected = replacement.enabled && !group.needsManualMatchReview && actions.contains {
+            $0.groupId == group.id && $0.kind == "file" && $0.selected && PlanSelection.executable($0)
+        }
+        copy.actions[index] = replacement
+        return copy
+    }
+
+    /// 保留区移动也可能失败，两种策略都不能先把原季目录、作品目录一起搬走。
+    func protectingSurplusFolders() -> ScrapePlan {
+        let protected = Set(actions.filter(\.isSurplusEpisode).map(\.groupId))
+        guard !protected.isEmpty else { return self }
+        let reserved = Set(submittedActionIds ?? [])
+        var result = self
+        let dropped = Set(actions.filter { action in
+            guard protected.contains(action.groupId), !action.done, !reserved.contains(action.id) else { return false }
+            return action.affectsSourceFolder
+        }.map(\.id))
+        result.actions.removeAll { dropped.contains($0.id) }
+        // 不同来源在同剧归并后共用一项。历史回执和已提交的清单保持原身份。
+        let batches = Dictionary(grouping: result.actions.filter(\.isSurplusEpisode), by: \.groupId)
+        for i in result.groups.indices where protected.contains(result.groups[i].id) {
+            result.groups[i].folderNewName = nil
+            let gid = result.groups[i].id
+            if let rows = batches[gid], let first = rows.first, rows.count > 1 || first.surplusFiles == nil,
+               rows.allSatisfy({ !$0.done && !reserved.contains($0.id) && $0.error == nil }) {
+                var summary = PlanAction.surplusSummary(groupId: gid, tmdbId: first.tmdbId,
+                    files: rows.flatMap(\.surplusMembers), retain: rows.allSatisfy(\.isRetentionMove), id: first.id)
+                summary.enabled = summary.enabled && rows.allSatisfy(\.enabled)
+                summary.selected = summary.enabled && rows.allSatisfy(\.selected)
+                result.actions.removeAll { $0.groupId == gid && $0.isSurplusEpisode }
+                result.actions.append(summary)
+            }
+            result.groups[i].actionIds = result.actions.filter { $0.groupId == gid }.map(\.id)
+        }
+        return result
     }
 }

@@ -71,16 +71,26 @@ enum PreviewWorkspaceScope {
             let binding: String?
             let kind: String
             let media: Int
+            let pending: [String]?
         }
         var index: [Identity: Int] = [:]
         var result: [Card] = []
         for plan in plans {
             let account = accountKey(provider: plan.provider, accountID: plan.accountId)
+            let conflicts = Set(plan.groups.filter {
+                $0.needsManualMatchReview && !$0.confirmReasons.isEmpty &&
+                    $0.confirmReasons.allSatisfy { $0.hasPrefix("命名冲突：") }
+            }.map(\.id))
+            let pending = conflicts.isEmpty ? [:] : Dictionary(grouping: plan.actions.filter {
+                conflicts.contains($0.groupId)
+            }, by: \.groupId)
             for work in works(in: [plan]) {
                 let group = work.group
                 let media = group.kind == "collection" ? group.collectionId : group.tmdbId
-                if !group.needsManualMatchReview, let media, media > 0, ["tv", "movie", "collection"].contains(group.kind) {
-                    let key = Identity(account: account, binding: plan.scanBinding, kind: group.kind, media: media)
+                // 只把相同片单的命名冲突放在一起，不跨过识别确认门槛。
+                let names = pending[group.id].map { PreviewVersions.inventoryNames($0) }
+                if !group.needsManualMatchReview || names?.isEmpty == false, let media, media > 0, ["tv", "movie", "collection"].contains(group.kind) {
+                    let key = Identity(account: account, binding: plan.scanBinding, kind: group.kind, media: media, pending: names)
                     if let position = index[key] {
                         result[position].sources.append(work)
                         continue
@@ -103,22 +113,32 @@ enum PreviewWorkspaceScope {
 
     struct Results {
         let sources: [String: ScrapePlan]
-        let ready: [Work]
+        private(set) var ready: [Work]
         let manual: [Work]
-        let selected: Set<Work.ID>
-        let readyCards: [Card]
+        private(set) var selected: Set<Work.ID>
+        private(set) var readyCards: [Card]
+        private(set) var manualCards: [Card]
         var selectedCardCount: Int {
             readyCards.filter { card in card.sources.contains { selected.contains($0.id) } }.count
         }
+        let checks: [Card]
         private let categories: [Work.ID: String]
         private let animatedMovies: Set<Work.ID>
 
         init(_ drafts: [ScrapePlan]) {
             sources = Dictionary(uniqueKeysWithValues: drafts.map { ($0.id, $0) })
             var selection = Set<Work.ID>()
+            var overlaps = Set<Work.ID>()
             var labels: [Work.ID: String] = [:]
             var animation = Set<Work.ID>()
             for draft in drafts {
+                var slots = Set<String>()
+                for file in PreviewVersions.videoActions(draft.actions) {
+                    let key = "\(file.groupId):\(file.metadataSeason ?? file.season ?? -1):\(file.metadataEpisode ?? file.episode ?? -1)"
+                    if !slots.insert(key).inserted || file.oldName.contains("-E") || (file.episode != nil && draft.policySnapshot?.defaults.episodeFileComplement == false) {
+                        overlaps.insert(.init(plan: draft.id, group: file.groupId))
+                    }
+                }
                 let ids = Set(ExecutionEngine.executableActionIds(plan: draft))
                 for action in draft.actions where ids.contains(action.id) {
                     selection.insert(.init(plan: draft.id, group: action.groupId))
@@ -142,8 +162,80 @@ enum PreviewWorkspaceScope {
             ready = all.filter { !$0.group.needsManualMatchReview }
             selected = selection.intersection(ready.map(\.id))
             let rank = Dictionary(uniqueKeysWithValues: all.enumerated().map { ($1.id, $0) })
-            readyCards = cards(in: drafts).filter { !$0.primary.group.needsManualMatchReview }
+            let combined = cards(in: drafts)
                 .sorted { rank[$0.id, default: 0] < rank[$1.id, default: 0] }
+            readyCards = combined.filter { !$0.primary.group.needsManualMatchReview }
+            manualCards = combined.filter { $0.primary.group.needsManualMatchReview }
+            checks = combined.filter { $0.sources.count > 1 || (overlaps.contains($0.id) && !$0.primary.group.needsManualMatchReview) }
+        }
+
+        /// 核对结果与输入快照一一对应。核对期间不允许批量提交尚未判定的来源。
+        func reviewing(_ info: [Work.ID: CardInfo]) -> Results {
+            var result = self
+            var blocked = Set<Work.ID>()
+            for card in checks where !card.primary.group.needsManualMatchReview {
+                if let detail = info[card.id], detail.duplicateSets.isEmpty { continue }
+                blocked.formUnion(card.sources.map(\.id))
+                result.manualCards.append(card)
+            }
+            result.readyCards.removeAll { blocked.contains($0.id) }
+            result.ready.removeAll { blocked.contains($0.id) }
+            result.selected.subtract(blocked)
+            return result
+        }
+
+        // 只移出本次待整理的副本。保留云盘原件、其他作品、已提交动作及仍被引用的公共目录。
+        func keeping(_ keeper: Work.ID, in copies: DuplicateSet, file: String? = nil) throws -> [(ScrapePlan, ScrapePlan)] {
+            guard copies.ids.contains(keeper), let owner = sources[keeper.plan] else {
+                throw DriveError.invalidInput("来源已变化，请重新核对")
+            }
+            let groups = Dictionary(grouping: copies.ids, by: \.plan)
+            return try groups.map { planID, ids in
+                guard let original = sources[planID], original.accountId == owner.accountId,
+                      original.provider == owner.provider, original.scanBinding == owner.scanBinding,
+                      ids.allSatisfy({ id in original.groups.contains { $0.id == id.group } }) else {
+                    throw DriveError.invalidInput("来源或账号已变化，请重新核对")
+                }
+                var excluded = Set(ids.filter { $0 != keeper }.map(\.group))
+                let reserved = Set(original.submittedActionIds ?? [])
+                var edited = original
+                if !copies.files.isEmpty {
+                    guard let file, copies.files.contains(where: { $0.work == keeper && $0.id == file && !$0.retention }) else {
+                        throw DriveError.invalidInput("请选择保留的文件")
+                    }
+                    excluded.removeAll()
+                    for group in Set(ids.map(\.group)) {
+                        let local = original.actions.filter { $0.groupId == group && !reserved.contains($0.id) }
+                        let videos = PreviewVersions.videoActions(local)
+                        let skip = Set(copies.files.filter { $0.work.plan == planID && $0.work.group == group && $0.id != file }.map(\.id))
+                        guard !skip.isEmpty else { continue }
+                        if videos.allSatisfy({ skip.contains($0.fileId ?? "") }) { excluded.insert(group); continue }
+                        let linked = VersionOption.linked(videos, in: local)
+                        let removed = Set(local.filter {
+                            linked[$0.id].map(skip.contains) == true || $0.fileId.map(skip.contains) == true ||
+                                $0.kind == "cleanup" || $0.op == "delete"
+                        }.map(\.id))
+                        edited.actions.removeAll { removed.contains($0.id) }
+                        if let i = edited.groups.firstIndex(where: { $0.id == group }) {
+                            edited.groups[i].actionIds.removeAll { removed.contains($0) }
+                        }
+                    }
+                }
+                edited.groups.removeAll { excluded.contains($0.id) }
+                edited.actions.removeAll {
+                    excluded.contains($0.groupId) && !reserved.contains($0.id) &&
+                        $0.kind != AdaptiveDirectoryPlanner.kindCategoryMkdir
+                }
+                if copies.files.isEmpty, planID == keeper.plan, edited.actions.contains(where: { $0.groupId == keeper.group && $0.duplicateEvidence != nil }) {
+                    throw DriveError.invalidInput("该来源已有移入重复保留区的计划，请选择原始来源")
+                }
+                let removed = Set(original.actions.map(\.id)).subtracting(edited.actions.map(\.id))
+                guard !edited.actions.contains(where: { $0.destRef.map(removed.contains) == true }) else {
+                    throw DriveError.invalidInput("目录仍被其他作品使用，请单独扫描后再选择")
+                }
+                edited.actions = PlanSelection.selectingReferencedCategories(in: edited.actions, reserved: reserved)
+                return (original, edited)
+            }
         }
 
         var filters: [String] {
@@ -156,14 +248,14 @@ enum PreviewWorkspaceScope {
             let query = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let animation = !isManual && category == PreviewFilterKind.animation.rawValue
             // 先筛选来源，避免批量勾选把筛选外的同名目录也算进去。
-            let rows = isManual ? manual.map { Card(primary: $0, sources: [$0]) } : readyCards
+            let rows = isManual ? manualCards : readyCards
             let matches = rows.compactMap { card -> Card? in
                 let visible = card.sources.filter {
                     (isManual || category == nil || categories[$0.id] == category || (animation && animatedMovies.contains($0.id)))
                         && PreviewFilter.matches($0.group, query: query)
                 }
                 guard let first = visible.first else { return nil }
-                return Card(primary: first, sources: visible)
+                return isManual ? card : Card(primary: first, sources: visible)
             }
             let buckets = Dictionary(grouping: matches) {
                 animation ? PreviewFilterKind.animation.rawValue : (categories[$0.id] ?? "待手动确认")
@@ -349,8 +441,188 @@ enum PreviewWorkspaceScope {
         }
     }
 
+    struct VersionOption: Identifiable, Sendable {
+        let work: Work.ID
+        let id: String
+        let label: String
+        let path: String
+        let summary: String
+        let actions: Set<String>
+        var selected: Bool
+
+        // 将字幕、附属文件和分集素材绑定到原视频。不同版本经常共用同一个季集号。
+        static func linked(_ videos: [PlanAction], in local: [PlanAction]) -> [String: String] {
+            let byParent = Dictionary(grouping: videos, by: \.parentId)
+            var linked: [String: String] = [:]
+            for file in videos {
+                guard let id = file.fileId else { continue }
+                linked["episode-\(file.id)-nfo"] = id
+                linked["episode-\(file.id)-thumb"] = id
+            }
+            for action in local {
+                if let id = action.archiveVideoId ?? (action.kind == "file" ? action.fileId : nil) {
+                    linked[action.id] = id
+                } else if ["subtitle", "companion"].contains(action.kind) {
+                    let parent = byParent[action.parentId] ?? []
+                    let owner = parent.filter { file in
+                        [(action.oldName, file.oldName), (action.newName, file.newName)].contains { pair in
+                            ScannerTvAndBdmv.companionSuffix(fileName: pair.0, videoBase: MediaParser.splitNameExt(pair.1).0) != nil
+                        }
+                    }.max { $0.oldName.count < $1.oldName.count }
+                    linked[action.id] = owner?.fileId
+                }
+            }
+            return linked
+        }
+
+        static func options(for work: Work, local: [PlanAction], sizes: [String: Int64], complement: Bool) -> [Self] {
+            let videos = PreviewVersions.videoActions(local)
+            let folder = work.group.folderName
+            let groups: [(String, [PreviewVersions.File])]
+            switch work.group.kind {
+            case "tv":
+                let seasons = PreviewVersions.seasonBuckets(local, folder: folder, grouped: true, complement: complement)
+                groups = seasons.flatMap { season -> [(String, [PreviewVersions.File])] in
+                    let prefix = seasons.count > 1 ? "第 \(season.season) 季 · " : ""
+                    if !season.versions.isEmpty {
+                        return season.versions.map { (prefix + $0.label, $0.items) }
+                    }
+                    let items = season.items.map { PreviewVersions.File(action: $0, releaseDirectory: folder) }
+                    let label = season.items.first.map { PreviewVersions.extractedLabel($0, folder: folder) } ?? ""
+                    return [(prefix + label, items)]
+                }
+            case "movie":
+                let files = videos.map { PreviewVersions.File(action: $0, releaseDirectory: folder) }
+                let versions = PreviewVersions.movieVersions(files)
+                if versions.isEmpty {
+                    groups = [(videos.first.map { PreviewVersions.extractedLabel($0, folder: folder) } ?? "", files)]
+                } else {
+                    groups = versions.map { ($0.label, $0.items) }
+                }
+            default: return []
+            }
+            let links = linked(videos, in: local)
+            return groups.compactMap { label, files in
+                guard let first = files.first else { return nil }
+                let ids = Set(files.map(\.fileId))
+                let relevant = local.filter { links[$0.id].map(ids.contains) == true }
+                let scope = groups.count == 1 ? local : relevant
+                let direct = scope.filter { PlanSelection.executable($0) && $0.op != "delete" && $0.kind != "cleanup" }
+                var stats = ScannedFiles()
+                let scanned = Set(relevant.compactMap(\.fileId)).union(ids)
+                for id in scanned { stats.record(sizes[id] ?? 0) }
+                let subtitle = relevant.contains { $0.kind == "subtitle" }
+                let nfo = relevant.contains { ($0.oldName as NSString).pathExtension.lowercased() == "nfo" }
+                let note = nfo ? (subtitle ? "含字幕和 NFO" : "含 NFO") : (subtitle ? "含字幕" : "无已识别 NFO")
+                let dirs = Set(videos.filter { ids.contains($0.fileId ?? "") }.compactMap(\.folderPath))
+                let path = dirs.count == 1 ? dirs.first ?? work.path : work.path
+                let display = files.count == 1 ? (path as NSString).appendingPathComponent(first.sourceName) : path
+                let title = label.isEmpty ? "原始规格" : label.replacingOccurrences(of: "2160p", with: "4K")
+                return Self(work: work.id, id: work.id.key + "/" + first.fileId, label: title, path: display,
+                            summary: "\(stats.fileSummary) · \(note)", actions: Set(direct.map(\.id)),
+                            selected: direct.contains(where: \.selected))
+            }
+        }
+
+        func toggled(in plan: ScrapePlan, options: [Self]) -> ScrapePlan {
+            let peers = options.filter { $0.work == work }
+            guard plan.id == work.plan, let index = plan.groups.firstIndex(where: { $0.id == work.group }),
+                  peers.contains(where: { $0.id == id }) else { return plan }
+            let reserved = Set(plan.submittedActionIds ?? [])
+            let local = plan.actions.filter { $0.groupId == work.group && !reserved.contains($0.id) }
+            let on = !selected
+            let enabled = peers.filter { $0.id == id ? on : $0.selected }
+            let all = Set(PlanSelection.groupIds(plan: plan, groupId: work.group)).subtracting(reserved)
+            if peers.count == 1 {
+                return PlanSelection.set(plan: plan, ids: Array(all), on: on)
+            }
+            var result = PlanSelection.set(plan: plan, ids: Array(actions.subtracting(reserved)), on: on)
+            // 部分选择时不能让未选版本随父目录归档；恢复全选时只恢复先前勾选的公共动作。
+            let shared = all.subtracting(peers.flatMap(\.actions))
+            let suspended = Set(plan.groups[index].versionSuspendedActions ?? []).intersection(shared)
+            if enabled.count == peers.count {
+                result = PlanSelection.set(plan: result, ids: Array(suspended), on: true)
+                result.groups[index].versionSuspendedActions = nil
+            } else {
+                let suppress = local.filter {
+                    shared.contains($0.id) && $0.selected && (enabled.isEmpty || $0.op == "move" ||
+                        ($0.kind == "folder" && $0.op == "rename"))
+                }.map(\.id)
+                result = PlanSelection.set(plan: result, ids: suppress, on: false)
+                result.groups[index].versionSuspendedActions = suspended.union(suppress).sorted()
+            }
+            return result
+        }
+    }
+
+    struct CopyFile: Identifiable, Sendable {
+        let id: String
+        let work: Work.ID
+        let path: String
+        let retention: Bool
+    }
+
+    struct DuplicateSet: Sendable {
+        let ids: [Work.ID]
+        let verified: Bool
+        var files: [CopyFile] = []
+    }
+
+    struct SourceDetail: Sendable {
+        let summary: String
+        let retention: Bool
+    }
+
+    /// 比较的是整份视频清单（含重数），避免同一集相同就把整季标成副本。
+    private struct Inventory {
+        typealias Key = DuplicateRetentionPlanner.VideoKey
+        struct Slot: Hashable {
+            let signature: PreviewVersions.SourceSignature
+            let size: Int64?
+        }
+        var ids = Set<String>()
+        var contents: [Key: Int] = [:]
+        var slots: [Slot: Int] = [:]
+        var hashes: [Slot: [Key: Int]] = [:]
+        var count = 0
+        var complete: Bool { count > 0 && contents.values.reduce(0, +) == count }
+
+        mutating func add(_ action: PlanAction, signature: PreviewVersions.SourceSignature, size: Int64?, key: Key?) {
+            count += 1
+            guard let id = action.fileId, !id.isEmpty, !action.oldName.isEmpty else { return }
+            ids.insert(id)
+            let slot = Slot(signature: signature, size: size)
+            slots[slot, default: 0] += 1
+            if let key {
+                contents[key, default: 0] += 1
+                hashes[slot, default: [:]][key, default: 0] += 1
+            }
+        }
+
+        func compare(_ other: Self) -> Bool? {
+            guard count > 0, count == other.count, ids.count == count, other.ids.count == count,
+                  ids.isDisjoint(with: other.ids) else { return nil }
+            if complete && other.complete && contents == other.contents { return true }
+            guard slots == other.slots else { return nil }
+            for (slot, keys) in hashes {
+                guard let peers = other.hashes[slot] else { continue }
+                let algorithms = Set(keys.keys.map(\.algorithm) + peers.keys.map(\.algorithm))
+                if algorithms.count == 1 {
+                    let required = Set(keys.keys).union(peers.keys).reduce(0) {
+                        $0 + max(keys[$1, default: 0], peers[$1, default: 0])
+                    }
+                    if required > slots[slot, default: 0] { return nil }
+                }
+            }
+            return false
+        }
+    }
+
     struct CardInfo: Sendable {
-        let status: String
+        var status: String
+        var duplicateSets: [DuplicateSet] = []
+        var options: [VersionOption] = []
+        var sourceDetails: [Work.ID: SourceDetail] = [:]
         var count: Int = 0
         var multipleVersions = false
         var hasCopies = false
@@ -372,15 +644,17 @@ enum PreviewWorkspaceScope {
 
         static func details(for cards: [Card], in inputs: [Self]) async -> [Work.ID: CardInfo] {
             guard let grouped = inputs.first?.grouped else { return [:] }
-            let combined = Set(cards.filter { $0.sources.count > 1 }.flatMap { $0.sources.map(\.id.plan) })
+            let combined = Set(cards.flatMap { $0.sources.map(\.id.plan) })
             var actions: [Work.ID: [PlanAction]] = [:]
             var stats: [Work.ID: ScannedFiles] = [:]
             var movies: [Work.ID: PreviewVersions.MoviePreview] = [:]
             var sizes: [String: [String: Int64]] = [:]
+            var complements: [String: Bool] = [:]
             var evidence: [String: [String: DuplicateRetentionPlanner.Video]] = [:]
             for input in inputs {
                 guard !Task.isCancelled else { return [:] }
                 let plan = input.plan
+                complements[plan.id] = plan.policySnapshot?.defaults.episodeFileComplement ?? true
                 let pending = PreviewVersions.pendingActionsByGroup(in: plan)
                 let inventory = scannedFiles(in: plan)
                 let releases = PreviewVersions.moviePreviews(plan: plan, actionsByGroup: pending)
@@ -413,6 +687,8 @@ enum PreviewWorkspaceScope {
                 var versions: [PreviewVersions.File] = []
                 var seen = Set<String>()
                 var contents = Set<DuplicateRetentionPlanner.VideoKey>()
+                var matches: [DuplicateRetentionPlanner.VideoKey: [CopyFile]] = [:]
+                var inventories: [Work.ID: Inventory] = [:]
                 var similar: [PreviewVersions.SourceSignature: (Work.ID, Int64?, DuplicateRetentionPlanner.VideoKey?)] = [:]
                 for source in card.sources {
                     if let count = stats[source.id] {
@@ -426,14 +702,32 @@ enum PreviewWorkspaceScope {
                     var uncertain = Set<String>()
                     var omitted = Set(local.compactMap { $0.duplicateEvidence?.candidate.fileId })
                     if let videos = evidence[source.id.plan] {
-                        for file in PreviewVersions.videoActions(local) {
+                        let files = PreviewVersions.videoActions(local)
+                        var inventory = Inventory()
+                        var signatures: [String: PreviewVersions.SourceSignature] = [:]
+                        for file in files {
+                            let id = file.fileId ?? ""
+                            if let key = videos[id]?.key {
+                                let path = ((file.folderPath ?? source.path) as NSString).appendingPathComponent(file.oldName)
+                                matches[key, default: []].append(.init(id: id, work: source.id, path: path, retention: omitted.contains(id)))
+                            }
+                            if card.sources.count > 1 {
+                                let signature = PreviewVersions.SourceSignature(file, folder: source.group.folderName)
+                                signatures[id] = signature
+                                inventory.add(file, signature: signature, size: sizes[source.id.plan]?[id], key: videos[id]?.key)
+                            }
+                        }
+                        inventories[source.id] = inventory
+                        info.sourceDetails[source.id] = SourceDetail(
+                            summary: stats[source.id]?.fileSummary ?? "\(files.count) 个视频",
+                            retention: !omitted.isEmpty)
+                        for file in files {
                             guard let id = file.fileId, !omitted.contains(id) else { continue }
                             if !seen.insert(id).inserted { omitted.insert(id); continue }
                             let key = videos[id]?.key
                             if let key, !contents.insert(key).inserted { omitted.insert(id); continue }
                             // 同名同规格而缺少内容证据时，仅在版本统计中暂不重复计数。
-                            guard card.sources.count > 1, !file.oldName.isEmpty else { continue }
-                            let signature = PreviewVersions.SourceSignature(file, folder: source.group.folderName)
+                            guard let signature = signatures[id], !file.oldName.isEmpty else { continue }
                             let size = sizes[source.id.plan]?[id]
                             if let (other, bytes, prior) = similar[signature], other != source.id,
                                (bytes == nil || size == nil || bytes == size),
@@ -453,21 +747,55 @@ enum PreviewWorkspaceScope {
                     }
                 }
                 if files.count > 0 { info.scannedFiles = files }
-                fill(&info, group: group, items: items, grouped: grouped)
+                let complement = card.sources.allSatisfy { complements[$0.id.plan] != false }
+                fill(&info, group: group, items: items, grouped: grouped, complement: complement)
                 if group.kind == "movie" {
                     info.multipleVersions = card.sources.count == 1 && !info.hasCopies
                         ? (movies[card.id]?.versions.count ?? 0) > 1
                         : versions.count > 1 && PreviewVersions.movieVersions(versions).count > 1
+                }
+                var assigned = Set<Work.ID>()
+                for source in card.sources where !assigned.contains(source.id) {
+                    guard let first = inventories[source.id] else { continue }
+                    var peers = [source.id]
+                    var verified = true
+                    for item in card.sources where item.id != source.id && !assigned.contains(item.id) {
+                        guard let candidate = inventories[item.id], let match = first.compare(candidate),
+                              peers.dropFirst().allSatisfy({ inventories[$0]?.compare(candidate) != nil }) else { continue }
+                        peers.append(item.id)
+                        verified = verified && match
+                    }
+                    assigned.formUnion(peers)
+                    if peers.count > 1 {
+                        info.duplicateSets.append(.init(ids: peers, verified: verified))
+                        info.status = verified ? "重复待选择" : "疑似重复待核实"
+                    }
+                }
+                // 局部重复只核对相同文件，不能移除另一来源独有的集数或其他版本。
+                if info.duplicateSets.isEmpty {
+                    let sets = matches.values.filter { $0.count > 1 && Set($0.map(\.id)).count == $0.count }
+                    for files in sets.sorted(by: { $0[0].path < $1[0].path }) {
+                        info.duplicateSets.append(.init(ids: files.map(\.work), verified: true, files: files))
+                        info.status = "重复待选择"
+                    }
+                }
+                if grouped, info.duplicateSets.isEmpty, info.multipleVersions, !group.needsManualMatchReview {
+                    let rows = card.sources.flatMap {
+                        VersionOption.options(for: $0, local: actions[$0.id] ?? [], sizes: sizes[$0.id.plan] ?? [:], complement: complement)
+                    }
+                    if rows.count > 1, Set(rows.map(\.work)).count == card.sources.count {
+                        info.options = rows
+                    }
                 }
                 result[card.id] = info
             }
             return result
         }
 
-        private static func fill(_ info: inout CardInfo, group: PlanGroup, items: [PlanAction], grouped: Bool) {
+        private static func fill(_ info: inout CardInfo, group: PlanGroup, items: [PlanAction], grouped: Bool, complement: Bool) {
             switch group.kind {
             case "tv":
-                let seasons = PreviewVersions.seasonBuckets(items, folder: group.folderName, grouped: grouped)
+                let seasons = PreviewVersions.seasonBuckets(items, folder: group.folderName, grouped: grouped, complement: complement)
                 // 整理策略可能把多季合在一个目标季，统计仍以实际识别的季为准。
                 var numbers = Set<Int>()
                 for bucket in seasons where bucket.uniqueEpisodes > 0 {
@@ -622,7 +950,7 @@ public enum PreviewTwoRowFilter {
     }
 
     public static func opMatches(_ a: PlanAction, op: String) -> Bool {
-        guard !a.done else { return false }
+        guard !a.done, !a.isSurplusEpisode else { return false }
         return op == "cleanup" ? a.kind == "cleanup" : (a.kind != "cleanup" && a.op == op)
     }
 
@@ -657,7 +985,7 @@ public enum PreviewTwoRowFilter {
         var groups: [String: GroupAgg] = [:]
         var match = 0
 
-        for a in plan.actions {
+        for a in plan.actions where !a.isSurplusEpisode {
             var g = groups[a.groupId] ?? GroupAgg()
             g.hasActions = true
             if a.done {
@@ -1009,7 +1337,7 @@ enum PreviewVersions {
                 }
                 if let reason, addedSeasons.isEmpty {
                     events.append(.init(target: target, incoming: work, title: group.title,
-                                        poster: group.posterPath, detail: reason, season: versionSeason))
+                                        poster: group.posterPath, detail: reason, season: versionSeason, isVersion: target == work))
                 }
             }
             return events
@@ -1039,6 +1367,19 @@ enum PreviewVersions {
             self.sourcePath = sourcePath
             isBdmvDirectory = false
             numberingNote = action.note?.contains("TMDB 核对") == true ? action.note : nil
+        }
+
+        init(source: String, folder: String) {
+            id = source
+            fileId = source
+            groupId = ""
+            sourceName = source
+            targetName = source
+            releaseDirectory = folder
+            sourceFolder = nil
+            sourcePath = ""
+            isBdmvDirectory = false
+            numberingNote = nil
         }
 
         init(disc group: PlanGroup) {
@@ -1137,8 +1478,15 @@ enum PreviewVersions {
         var menuSpecification: Specification?
     }
 
+    private static let codecRules = rules([
+        ("H.265", #"(?:H|X)[ ._-]*265|HEVC"#),
+        ("H.264", #"(?:H|X)[ ._-]*264|AVC"#),
+        ("AV1", #"AV[ ._-]*1"#), ("VP9", #"VP[ ._-]*9"#)
+    ])
+    private static let depthRules = rules(["8", "10", "12"].map { ($0 + "bit", $0 + "[ ._-]*bits?") })
     private static let sourceRules = rules([
         ("非蓝光", #"NON[ ._-]*BLU[ ._-]*RAY|非蓝光"#),
+        ("WEB-DL", #"WEB[ ._-]*DL"#),
         ("WEBRip", #"WEB[ ._-]*RIP"#),
         ("BluRay", #"BLU[ ._-]*RAY|BD[ ._-]*(?:RIP|REMUX)|BRRIP|蓝光"#),
         ("HDTV", #"HDTV"#),
@@ -1159,6 +1507,7 @@ enum PreviewVersions {
         ("韩语", #"韩语|韩配|KOREAN[ ._-]*AUDIO"#),
         ("原声", #"原声(?:音轨)?"#),
     ])
+    private static let numberedAudio = try? NSRegularExpression(pattern: #"(?i)(?<![a-z0-9])([1-9]\d?)[ ._-]*(?:audios?|音轨)(?![a-z0-9])"#)
     private static let audioCountRules = rules([
         ("多音轨", #"多音轨|MULTI[ ._-]*AUDIO"#),
         ("双音轨", #"双音轨|双语|DUAL[ ._-]*AUDIO"#),
@@ -1265,10 +1614,63 @@ enum PreviewVersions {
         return false
     }
 
+    /// 只在不同规格的散集能无缺口、无重叠地覆盖已知集数时合并。
+    /// 完整版本、同规格副本及不能安全拆开的连集均保留给原有流程。
+    static func complementarySeason(_ files: [PlanAction], folder: String, expected: ClosedRange<Int>) -> Set<String>? {
+        guard files.count > 1, expected.lowerBound > 0, expected.upperBound < Int.max,
+              Set(files.compactMap(\.season)).count <= 1 else { return nil }
+        struct Cohort: Hashable {
+            let spec: Specification
+            let parent: String?
+        }
+        struct Clip {
+            let id: String
+            let name: String
+            let range: ClosedRange<Int>
+            let cohort: Cohort
+        }
+        var clips = [Clip]()
+        var coverage: [Cohort: Set<Int>] = [:]
+        for file in files {
+            guard let number = file.episode, file.op != "unmatched", VarietyTag.parse(file.oldName) == nil else { return nil }
+            let numbers = coveredEpisodes(source: file.oldName, target: file.newName, primary: number, season: file.season)
+            guard let end = numbers.last, expected.contains(number), expected.contains(end), end >= number,
+                  numbers == Array(number...end) else { return nil }
+            let spec = specification(for: File(action: file, releaseDirectory: folder), ignoreExtension: true)
+            let cohort = Cohort(spec: spec, parent: file.parentId)
+            coverage[cohort, default: []].formUnion(numbers)
+            clips.append(Clip(id: file.fileId ?? file.id, name: file.oldName, range: number...end, cohort: cohort))
+        }
+        guard coverage.count > 1, coverage.values.allSatisfy({ $0.count < expected.count }),
+              Set(clips.flatMap(\.range)).count == expected.count else { return nil }
+        // 从末集回推可达的边界，避免贪心选中一个连集后无法接上下一段。
+        var next: [Int: Clip] = [:]
+        let starts = Dictionary(grouping: clips, by: { $0.range.lowerBound })
+        for start in expected.reversed() {
+            let choices = (starts[start] ?? []).filter { $0.range.upperBound == expected.upperBound || next[$0.range.upperBound + 1] != nil }
+            next[start] = choices.min {
+                let a = coverage[$0.cohort]?.count ?? 0, b = coverage[$1.cohort]?.count ?? 0
+                if a != b { return a > b }
+                if $0.cohort.spec[.resolution] != $1.cohort.spec[.resolution] {
+                    return $0.cohort.spec[.resolution].compare($1.cohort.spec[.resolution], options: .numeric) == .orderedDescending
+                }
+                return ($0.name, $0.id) < ($1.name, $1.id)
+            }
+        }
+        var start = expected.lowerBound
+        var kept = Set<String>()
+        while let clip = next[start] {
+            kept.insert(clip.id)
+            start = clip.range.upperBound + 1
+        }
+        return start > expected.upperBound ? kept : nil
+    }
+
     static func episodeVersions(
         for items: [PlanAction],
         releaseDirName: String,
         expectedEpisodes: ClosedRange<Int>? = nil,
+        complement: Bool = true,
         episodeKey: (PlanAction) -> String
     ) -> [Version] {
         guard items.count > 1 else { return [] }
@@ -1279,7 +1681,9 @@ enum PreviewVersions {
                 return []
             }
         }
-        let fields: [Feature] = [.dynamicRange, .frameRate, .resolution, .audio]
+        if complement, let expectedEpisodes, complementarySeason(items, folder: releaseDirName, expected: expectedEpisodes) != nil {
+            return []
+        }
         var entriesBySpec: [Specification: [Entry]] = [:]
         var detailsByFile: [String: Specification] = [:]
         for action in items {
@@ -1288,7 +1692,7 @@ enum PreviewVersions {
             let details = specification(for: file, ignoreExtension: true)
             let spec = Specification(values: Feature.allCases.map { feature in
                 if feature == .dynamicRange && details[feature].isEmpty { return "SDR" }
-                return fields.contains(feature) ? details[feature] : ""
+                return details[feature]
             })
             let primary = action.episode ?? MediaParser.parse(file.sourceName, folderHint: releaseDirName).episode
             let numbers = primary.map {
@@ -1302,7 +1706,7 @@ enum PreviewVersions {
         for (spec, entries) in entriesBySpec {
             let formats = Dictionary(grouping: entries, by: \.format)
             let canCombine: Bool
-            if formats.count > 1, let expectedEpisodes {
+            if complement, formats.count > 1, let expectedEpisodes {
                 let numbers = entries.flatMap(\.episodes)
                 canCombine = entries.allSatisfy { !$0.episodes.isEmpty }
                     && numbers.count == expectedEpisodes.count && Set(numbers).count == numbers.count
@@ -1312,7 +1716,7 @@ enum PreviewVersions {
             }
             let sets = canCombine ? [entries] : Array(formats.values)
             for set in sets {
-                let splitByFolder = Dictionary(grouping: set, by: \.copySlot).values.contains {
+                let splitByFolder = !complement || Dictionary(grouping: set, by: \.copySlot).values.contains {
                     Set($0.compactMap { $0.file.sourceFolder }).count > 1
                 }
                 for (folder, files) in Dictionary(grouping: set, by: { splitByFolder ? $0.file.sourceFolder : nil }) {
@@ -1332,7 +1736,7 @@ enum PreviewVersions {
 
     static func pendingActionsByGroup(in plan: ScrapePlan) -> [String: [PlanAction]] {
         let submitted = Set(plan.submittedActionIds ?? [])
-        return Dictionary(grouping: plan.actions.lazy.filter { !submitted.contains($0.id) }, by: \.groupId)
+        return Dictionary(grouping: plan.actions.lazy.filter { !$0.isSurplusEpisode && !submitted.contains($0.id) }, by: \.groupId)
     }
 
     /// 已完成卡片从保留的扫描计划识别版本，仅纳入已整理成功的片源。
@@ -1365,7 +1769,7 @@ enum PreviewVersions {
                 let hasVersions: Bool
                 switch group.kind {
                 case "tv":
-                    hasVersions = seasonBuckets(actions, folder: group.folderName, grouped: source.grouped)
+                    hasVersions = seasonBuckets(actions, folder: group.folderName, grouped: source.grouped, complement: source.plan.policySnapshot?.defaults.episodeFileComplement ?? true)
                         .contains(where: \.hasMultiVersion)
                 case "movie":
                     hasVersions = (movies[group.id]?.versions.count ?? 0) > 1
@@ -1426,7 +1830,7 @@ enum PreviewVersions {
         return na.localizedStandardCompare(nb) == .orderedAscending
     }
 
-    static func seasonBuckets(_ actions: [PlanAction], folder: String, grouped: Bool,
+    static func seasonBuckets(_ actions: [PlanAction], folder: String, grouped: Bool, complement: Bool = true,
                               expectedEpisodeRange: (Int) -> ClosedRange<Int>? = { _ in nil }) -> [SeasonBucket] {
         // Resolve missing numbers once per file, never inside the sort comparator.
         var seasons: [Int: [PlanAction]] = [:]
@@ -1447,24 +1851,32 @@ enum PreviewVersions {
             return keys[id]?.label ?? id
         }
         return seasons.keys.sorted().map { season in
-            let items = (seasons[season] ?? []).sorted(by: fileOrder)
+            var items = (seasons[season] ?? []).sorted(by: fileOrder)
+            let range = items.count > 1 ? expectedEpisodeRange(season) : nil
+            if complement, let range, let kept = complementarySeason(items, folder: folder, expected: range) {
+                items.removeAll { !kept.contains($0.fileId ?? $0.id) }
+            }
             let rows = PreviewVersions.rowsByEpisode(items, episodeKey: key)
             let pending = items.lazy.filter { $0.op == "unmatched" && $0.blocked != nil }.count
             let variety = rows.contains { $0.files.count > 1 && $0.files.contains { VarietyTag.parse($0.oldName) != nil } }
             // 文件规格只用于拆分真实版本，不能凭不同规格把互补的集数拆成多个版本。
-            let multi = items.count > 1 && hasEpisodeOverlap(rows, season: season) {
+            let overlap = items.count > 1 && hasEpisodeOverlap(rows, season: season) {
                 keys[$0.fileId ?? $0.id]?.episode
             }
-            let needsLabels = multi && !variety && pending == 0 && (grouped || rows.count < items.count)
+            let separate = !complement && season > 0 && items.count > 1
+            // 单集待确认不影响其他已识别分集的版本标签。待确认项不参与版本推断和勾选。
+            let needsLabels = !variety && (separate || (overlap && (grouped || rows.count < items.count)))
+            let identified = pending == 0 ? items : items.filter { $0.op != "unmatched" }
             // TMDB counts only affect whether a mixed-format season can be joined.
-            let mixed = needsLabels && Set(items.lazy.map {
+            let mixed = needsLabels && Set(identified.lazy.map {
                 (($0.oldName.isEmpty ? $0.newName : $0.oldName) as NSString).pathExtension.lowercased()
             }).count > 1
-            let expected = mixed ? expectedEpisodeRange(season) : nil
+            let expected = mixed ? range : nil
             let versions = needsLabels
-                ? PreviewVersions.episodeVersions(for: items, releaseDirName: folder,
-                                                 expectedEpisodes: expected, episodeKey: key)
+                ? PreviewVersions.episodeVersions(for: identified, releaseDirName: folder,
+                                                 expectedEpisodes: expected, complement: complement, episodeKey: key)
                 : []
+            let multi = overlap || (separate && versions.count > 1)
             return SeasonBucket(season: season, items: items, rows: rows, pendingCount: pending,
                                 inlineVariety: variety, hasMultiVersion: multi, mixedFormats: mixed,
                                 expected: expected, versions: versions)
@@ -1494,6 +1906,12 @@ enum PreviewVersions {
             }
         }
         return result
+    }
+
+    static func inventoryNames(_ actions: [PlanAction]) -> [String] {
+        videoActions(actions).map {
+            "\($0.metadataSeason ?? $0.season ?? -1):\($0.metadataEpisode ?? $0.episode ?? -1):\($0.oldName.lowercased())"
+        }.sorted()
     }
 
     static func videoActions(_ actions: [PlanAction]) -> [PlanAction] {
@@ -1551,6 +1969,23 @@ enum PreviewVersions {
         return candidates.count > 1 ? labeledVersions(candidates, prioritizeDiscFormat: true) : []
     }
 
+    /// 命名模板未包含版本差异时，只给同一作品、同一目标的不同规格补上标签。
+    static func distinctBase(_ base: String, ext: String, original: String, folder: String,
+                             media: Int, actions: [PlanAction]) -> String {
+        let target = (base + ext).lowercased()
+        guard let first = actions.last(where: { $0.tmdbId == media && $0.kind == "file" &&
+            $0.op != "move" && $0.newName.lowercased() == target && $0.oldName != original }) else { return base }
+        let prior = specification(for: File(action: first, releaseDirectory: folder))
+        let current = specification(for: File(source: original, folder: folder))
+        let different = Feature.displayOrder.filter { current[$0] != prior[$0] }
+        let suffix = different.map { current[$0].isEmpty ? $0.unmarkedLabel : current[$0] }.joined(separator: " ")
+        return suffix.isEmpty ? base : base + " - " + suffix.replacingOccurrences(of: "/", with: "·")
+    }
+
+    static func extractedLabel(_ action: PlanAction, folder: String) -> String {
+        specification(for: File(action: action, releaseDirectory: folder)).label(formats: [])
+    }
+
     private static func specification(for file: File, ignoreExtension: Bool = false) -> Specification {
         let stem = file.stem
         let directory = file.releaseDirectory
@@ -1577,7 +2012,12 @@ enum PreviewVersions {
         let container = file.isBdmvDirectory || taggedBdmv ? "BDMV" : (hasFormat && !ignoreExtension ? ext.uppercased() : "")
         let fileLanguage = labels(languageRules, in: stem)
         let language = fileLanguage.isEmpty ? labels(languageRules, in: directory) : fileLanguage
-        let trackCount = firstMatch(audioCountRules, in: stem) ?? firstMatch(audioCountRules, in: directory) ?? ""
+        func audioCount(_ text: String) -> String? {
+            if let result = numberedAudio?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+               let range = Range(result.range(at: 1), in: text) { return "\(text[range])音轨" }
+            return firstMatch(audioCountRules, in: text)
+        }
+        let trackCount = audioCount(stem) ?? audioCount(directory) ?? ""
         let fileTracks = StandardNaming.previewAudioTracks(in: stem)
         let tracks = fileTracks.isEmpty ? StandardNaming.previewAudioTracks(in: directory) : fileTracks
         let audio = [language, tracks, trackCount].filter { !$0.isEmpty }.joined(separator: " ")
@@ -1586,7 +2026,9 @@ enum PreviewVersions {
         let editionLabels = edition.editions.filter { !$0.hasPrefix("IMAX") && $0 != "Open Matte" }
             + (edition.threeD.map { [$0] } ?? [])
         let remux = firstMatch(remuxRules, in: stem) ?? firstMatch(remuxRules, in: directory) ?? ""
-        let release = (editionLabels + [remux, info.uhd]).filter {
+        let codec = firstMatch(codecRules, in: stem) ?? firstMatch(codecRules, in: directory) ?? ""
+        let depth = firstMatch(depthRules, in: stem) ?? firstMatch(depthRules, in: directory) ?? ""
+        let release = (editionLabels + [remux, info.uhd, codec, depth]).filter {
             !$0.isEmpty && !($0 == "UHD" && size == "2160p")
         }.joined(separator: " ")
         return Specification(values: [size, info.hdr, container, source, framing, info.fps, audio, release])
@@ -1647,6 +2089,8 @@ enum PreviewVersions {
                 let discs = grouped.keys.filter { $0[.container] == format }
                 distinguish(discs, features: Feature.allCases.filter { $0 != .container }, prefix: [.container])
             }
+        } else if Set(grouped.keys.map { [$0[.dynamicRange], $0[.frameRate], $0[.resolution], $0[.audio]] }).count < grouped.count {
+            distinguish(Array(grouped.keys), features: Feature.allCases, prefix: [])
         } else {
             for spec in grouped.keys {
                 let hdr = spec[.dynamicRange]
@@ -1948,5 +2392,115 @@ struct ConflictLocations {
             children.append(mkdir.newName)
             current = mkdir
         }
+    }
+}
+
+/// 扫描完成页使用同一账号的预览卡片，统计范围只包含本次写入的计划涉及的作品。
+struct ScanCompletionReport: Sendable {
+    struct Item: Identifiable, Sendable {
+        let id: PreviewWorkspaceScope.Work.ID
+        let title: String
+        let poster: String?
+        let badge: String
+        let detail: String
+    }
+
+    let total: Int
+    let recognized: Int
+    let ready: Int
+    let pending: Int
+    let attention: [Item]
+    let covers: [Item]
+    let arrivals: [String]
+
+    var allClear: Bool { total > 0 && ready == total && attention.isEmpty }
+    var summary: String {
+        if total == 0 { return "没有待预览的作品" }
+        if allClear { return "\(ready) 部全部可直接整理" }
+        if pending > 0 { return "\(ready) 部可直接整理，\(pending) 部待你确认" }
+        if ready == 0 { return "暂无已勾选的整理操作" }
+        return "\(ready) 部可直接整理"
+    }
+
+    static func build(for plan: ScrapePlan, peers: [ScrapePlan], grouped: Bool) async -> Self {
+        let plans = [plan] + peers.filter {
+            $0.id != plan.id && $0.accountId == plan.accountId && $0.provider == plan.provider
+                && $0.scanBinding == plan.scanBinding
+        }
+        let cards = PreviewWorkspaceScope.cards(in: plans).filter { $0.id.plan == plan.id }
+        let included = Set(cards.flatMap { $0.sources.map(\.id.plan) })
+        let inputs = plans.filter { included.contains($0.id) }.map { PreviewWorkspaceScope.CardSource(plan: $0, grouped: grouped) }
+        let info = await PreviewWorkspaceScope.CardSource.details(for: cards, in: inputs)
+        let executable = Set(ExecutionEngine.executableActionIds(plan: plan))
+        let selected = Set(plan.actions.lazy.filter { executable.contains($0.id) }.map(\.groupId))
+        let pendingActions = PreviewVersions.pendingActionsByGroup(in: plan)
+        let reserved = Set(plan.submittedActionIds ?? [])
+        let conflicts = Set(ConflictDetector.detect(in: plan.actions.filter { !$0.done && !reserved.contains($0.id) })
+            .flatMap(\.actionIds))
+        var recognized = 0, ready = 0, pending = 0
+        var reviews: [Item] = [], versions: [Item] = [], covers: [Item] = [], arrivals: [String] = []
+        for card in cards {
+            if Task.isCancelled { break }
+            let group = card.primary.group
+            let local = card.sources.filter { $0.id.plan == plan.id }
+            let actions = local.flatMap { pendingActions[$0.id.group] ?? [] }
+            let issue = actions.first { $0.op == "unmatched" || $0.blocked != nil || conflicts.contains($0.id) }
+            let duplicate = info[card.id]?.duplicateSets.first
+            let review = group.needsManualMatchReview || issue != nil || duplicate != nil
+            let actionable = !review && local.contains { selected.contains($0.id.group) }
+            if group.kind != "unmatched" { recognized += 1 }
+            if actionable { ready += 1 }
+            if review { pending += 1 }
+            let data = info[card.id]
+            let heading = PreviewWorkspaceScope.CardHeading(title: group.title, year: group.year, poster: group.posterPath,
+                kind: group.kind, info: data, metadata: nil)
+            let name = heading.title.isEmpty ? group.folderName : heading.title
+            let isVersion = data?.multipleVersions == true
+            let skipped = local.compactMap { work -> String? in
+                if case let .skipped(reason) = work.group.archiveScanStatus { return reason }
+                return nil
+            }.first
+            let detail: String
+            let badge: String
+            if let duplicate {
+                badge = duplicate.verified ? "重复" : "疑似重复"
+                detail = "\(duplicate.ids.count) 份片源，请在待手动识别中选择保留哪一份"
+            } else if review {
+                badge = "待确认"
+                detail = group.confirmReasons.first ?? issue?.blocked ?? (issue.map { conflicts.contains($0.id) } == true
+                    ? "需要确认命名冲突" : "需要确认匹配结果")
+            } else if let skipped {
+                badge = "归档提示"
+                detail = skipped
+            } else {
+                badge = isVersion ? "多版本" : (data?.unverifiedCopies == true ? "同名待核实" : (data?.hasCopies == true ? "重复视频" : ""))
+                let files = data?.scannedFiles?.count ?? PreviewVersions.videoActions(actions).count
+                detail = "\(card.sources.count) 个来源 · \(files) 个文件"
+            }
+            let item = Item(id: card.id, title: name, poster: heading.poster, badge: badge, detail: detail)
+            covers.append(item)
+            if review || skipped != nil { reviews.append(item) }
+            else if !badge.isEmpty { versions.append(item) }
+            else if actionable && arrivals.count < 2 { arrivals.append(name) }
+        }
+        return Self(total: cards.count, recognized: recognized, ready: ready, pending: pending,
+                    attention: reviews + versions, covers: reviews.isEmpty && versions.isEmpty ? covers : [], arrivals: arrivals)
+    }
+}
+
+/// 只给轮播窗口提供可见索引，跨越末尾时仍保留原作品身份。
+enum ScanPosterWindow {
+    static let capacity = 4
+    enum Motion { case still, floating, scrolling }
+
+    static func motion(count: Int, enabled: Bool) -> Motion {
+        guard enabled && count > 0 else { return .still }
+        return count > capacity ? .scrolling : .floating
+    }
+
+    static func indices(count: Int, start: Int) -> [Int] {
+        guard count > 0 else { return [] }
+        let first = (start % count + count) % count
+        return (0..<min(count, capacity)).map { (first + $0) % count }
     }
 }

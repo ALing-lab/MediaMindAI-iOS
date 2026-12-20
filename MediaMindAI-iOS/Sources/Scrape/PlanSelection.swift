@@ -73,7 +73,7 @@ public enum PlanSelection {
             let matches = all.filter { $0.id == ref }
             return matches.count == 1 && matches[0].op == "mkdir" ? matches[0] : nil
         }
-        guard move.op == "move", move.kind != DuplicateRetentionPlanner.kindRetentionDuplicate,
+        guard move.op == "move", !move.isRetentionMove,
               move.destParentId == nil, !move.groupId.isEmpty, let parent = move.parentId,
               let label = move.destLabel, !label.isEmpty else {
             return nil

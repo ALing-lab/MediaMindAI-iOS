@@ -182,7 +182,7 @@ public enum JournalReconciler {
                 continue
             }
             let movingObject = row.op == "rename" || row.op == "move"
-            if movingObject, row.kind != DuplicateRetentionPlanner.kindRetentionDuplicate, row.status != .undoPrepared,
+            if movingObject, row.kind != DuplicateRetentionPlanner.kindRetentionDuplicate, row.kind != "surplus_episode", row.status != .undoPrepared,
                let receipt = wal.find(taskId: runId, actionId: row.actionId),
                receipt.accountId != drive.accountId || receipt.operation != row.op || needsForwardProof(receipt) {
                 stillUncertain += 1

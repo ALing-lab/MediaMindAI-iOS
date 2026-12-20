@@ -295,6 +295,9 @@ public enum LibraryDestination {
         guard let group = plan.groups.first(where: { $0.id == groupId }) else {
             throw DriveError.invalidInput("影片已不在当前计划中")
         }
+        guard !plan.actions.contains(where: { $0.groupId == groupId && $0.isSurplusEpisode }) else {
+            throw DriveError.invalidInput("该作品含互补后多余的文件，请使用按文件归档，不能移动整个目录")
+        }
         guard let folder = group.folderId, !folder.isEmpty else {
             throw DriveError.invalidInput("散文件请先按影视文件夹重新扫描")
         }
@@ -555,6 +558,7 @@ public enum EpisodeAssets {
     public static func applyingPolicies(to plan: ScrapePlan, global: DefaultPolicies, groupIds: Set<String>? = nil) -> ScrapePlan {
         var result = plan
         for group in plan.groups where group.kind == "tv" && group.tmdbId != nil && (groupIds?.contains(group.id) ?? true) {
+            guard group.episodeResolution?.onlyLabel == nil else { continue }
             let effective = PolicyResolver.resolve(isTv: true, global: global, task: plan.taskPolicy, film: group.policyOverride)
             if let updated = try? configure(plan: result, groupId: group.id,
                 nfo: effective.scrapeEnabled && effective.episodeNfo,

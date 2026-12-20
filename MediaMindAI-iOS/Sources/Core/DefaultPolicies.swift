@@ -202,6 +202,10 @@ public struct MediaNamingPrefs: Codable, Hashable, Sendable {
     }
 }
 
+public enum SurplusFileHandling: String, Codable, Sendable {
+    case leaveInPlace, retention
+}
+
 /// 第 1 层：全局默认策略（对标 Android `DefaultPolicies`）。
 public struct DefaultPolicies: Codable, Hashable, Sendable {
     public var organizeEnabled: Bool = true
@@ -212,6 +216,8 @@ public struct DefaultPolicies: Codable, Hashable, Sendable {
     public var mergeSeries: Bool = true
     public var mergeMovieSeries: Bool = true
     public var mergeTvSeries: Bool = true
+    public var episodeFileComplement: Bool = true
+    public var surplusFileHandling: SurplusFileHandling = .leaveInPlace
     public var episodeStrategy: String = EpisodeStrategy.original.rawValue
     public var fullScrape: Bool = false
     public var imageQuality: ImageQualityOption = .standard
@@ -232,7 +238,7 @@ public struct DefaultPolicies: Codable, Hashable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case organizeEnabled, scrapeEnabled, renameFiles, renameFolders, seasonFolders
-        case mergeSeries, mergeMovieSeries, mergeTvSeries, episodeStrategy, fullScrape, imageQuality
+        case mergeSeries, mergeMovieSeries, mergeTvSeries, episodeFileComplement, surplusFileHandling, episodeStrategy, fullScrape, imageQuality
         case movieNaming, tvNaming, movie, tv
         case seasonPoster, episodeNfo, episodeThumb
         case adaptiveDirectory, adaptiveTargetDirId, adaptiveTargetDirPath, adaptiveTargetAccountId, autoMoveConfirmedDuplicates
@@ -248,6 +254,8 @@ public struct DefaultPolicies: Codable, Hashable, Sendable {
         self.mergeSeries = try c.decodeIfPresent(Bool.self, forKey: .mergeSeries) ?? true
         self.mergeMovieSeries = try c.decodeIfPresent(Bool.self, forKey: .mergeMovieSeries) ?? true
         self.mergeTvSeries = try c.decodeIfPresent(Bool.self, forKey: .mergeTvSeries) ?? true
+        self.surplusFileHandling = try c.decodeIfPresent(SurplusFileHandling.self, forKey: .surplusFileHandling) ?? .leaveInPlace
+        self.episodeFileComplement = try c.decodeIfPresent(Bool.self, forKey: .episodeFileComplement) ?? true
         self.episodeStrategy = try c.decodeIfPresent(String.self, forKey: .episodeStrategy) ?? EpisodeStrategy.original.rawValue
         self.fullScrape = try c.decodeIfPresent(Bool.self, forKey: .fullScrape) ?? false
         self.imageQuality = try c.decodeIfPresent(ImageQualityOption.self, forKey: .imageQuality) ?? .standard
@@ -643,6 +651,8 @@ public enum PolicyResolver {
             let isCollection = group.kind == "collection"
             let eff = resolve(isTv: isTv, global: global, task: out.taskPolicy, film: group.policyOverride)
             let fileOpts = eff.naming.fileOptions()
+            let retained: Set<String> = group.episodeResolution == nil ? [] : Set(out.actions.lazy
+                .filter { $0.groupId == group.id }.compactMap { $0.duplicateEvidence?.candidate.fileId })
             let titles = eff.naming.titles(for: group)
             let wasSelected = groupIds == nil || (!group.confirmRequired && plan.actions.contains {
                 $0.groupId == group.id && $0.selected && $0.op != "delete" && $0.kind != "cleanup"
@@ -678,13 +688,22 @@ public enum PolicyResolver {
                 return StandardNaming.folderName(title: titles.folder, year: group.year, tmdbId: group.tmdbId, prefs: eff.naming)
             }()
             if replanOrganization {
-                out.groups[gIdx].folderNewName = (eff.organizeEnabled && eff.renameFolders && targetFolder != group.folderName) ? targetFolder : nil
+                let moveFiles = isTv && out.actions.contains { $0.groupId == group.id && $0.isSurplusEpisode }
+                out.groups[gIdx].folderNewName = (!moveFiles && eff.organizeEnabled && eff.renameFolders && targetFolder != group.folderName) ? targetFolder : nil
             }
 
+            // 重算命名策略时也要沿用扫描时的差异后缀，否则原本能区分的版本会重新撞名。
+            var videoTargets: [String: PlanAction] = [:]
             var disabledMkdirIds: [String] = []
             var disabledSeasonIds: [String] = []
             for aIdx in out.actions.indices where out.actions[aIdx].groupId == group.id && !out.actions[aIdx].done && !reserved.contains(out.actions[aIdx].id) {
                 let act = out.actions[aIdx]
+                if group.episodeResolution?.permits(act) == false ||
+                    (act.kind == "file" && act.fileId.map(retained.contains) == true) {
+                    out.actions[aIdx].enabled = false
+                    out.actions[aIdx].selected = false
+                    continue
+                }
                 let maySelect = wasSelected && (groupIds == nil || (!act.enabled || act.selected))
                 if act.op == "artwork" {
                     let enabled = eff.allowsArtwork(act)
@@ -705,6 +724,9 @@ public enum PolicyResolver {
                     continue
                 }
                 guard replanOrganization else { continue }
+                if act.kind == "file" && act.op == "skip" {
+                    videoTargets[act.newName.lowercased()] = act
+                }
                 if isCollection && hasCollectionMkdir && act.op == "mkdir" && act.mediaKind == "collection" {
                     out.actions[aIdx].newName = targetFolder
                     let enableFolder = eff.organizeEnabled && eff.renameFolders
@@ -722,7 +744,7 @@ public enum PolicyResolver {
                 } else if act.op == "move" && act.archiveVideoId != nil {
                     out.actions[aIdx].enabled = eff.organizeEnabled
                     out.actions[aIdx].selected = eff.organizeEnabled && maySelect
-                } else if isTv && act.season != nil && act.kind != AdaptiveDirectoryPlanner.kindAdaptiveMove && ((act.op == "mkdir" && act.kind == "folder") || (act.op == "move" && act.kind != "folder")) {
+                } else if isTv && (act.season != nil || act.isSurplusEpisode) && act.kind != AdaptiveDirectoryPlanner.kindAdaptiveMove && ((act.op == "mkdir" && act.kind == "folder") || (act.op == "move" && act.kind != "folder")) {
                     let enableSeason = eff.organizeEnabled && eff.seasonFolders
                     out.actions[aIdx].enabled = enableSeason
                     out.actions[aIdx].selected = enableSeason && maySelect
@@ -733,6 +755,7 @@ public enum PolicyResolver {
                         let recomputed: String
                         if isTv {
                             let pm = MediaParser.parse(act.oldName, folderHint: group.folderName)
+                            let version = act.fileId.flatMap { group.episodeResolution?.labels[$0] }
                             recomputed = StandardNaming.episodeFileBase(
                                 title: titles.file,
                                 season: act.season ?? pm.season ?? 1,
@@ -744,7 +767,7 @@ public enum PolicyResolver {
                                 options: fileOpts,
                                 year: group.year,
                                 fullFileSeparator: fullFileSeparator
-                            ) + ext
+                            ) + (version.map { " - " + $0 } ?? "") + ext
                         } else {
                             recomputed = StandardNaming.movieFileBase(
                                 title: titles.file,
@@ -756,7 +779,14 @@ public enum PolicyResolver {
                                 fullFileSeparator: fullFileSeparator
                             ) + ext
                         }
-                        out.actions[aIdx].newName = recomputed
+                        if let prior = videoTargets[recomputed.lowercased()], let media = act.tmdbId {
+                            let base = MediaParser.splitNameExt(recomputed).stem
+                            out.actions[aIdx].newName = PreviewVersions.distinctBase(base, ext: ext, original: act.oldName,
+                                folder: group.folderName, media: media, actions: [prior]) + ext
+                        } else {
+                            out.actions[aIdx].newName = recomputed
+                        }
+                        videoTargets[out.actions[aIdx].newName.lowercased()] = out.actions[aIdx]
                     }
                     let enableFile = eff.organizeEnabled && eff.renameFiles
                     out.actions[aIdx].enabled = enableFile

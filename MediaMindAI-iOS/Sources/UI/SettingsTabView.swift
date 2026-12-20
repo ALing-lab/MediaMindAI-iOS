@@ -223,7 +223,7 @@ private struct RetentionZoneView: View {
             }
             if groups.isEmpty {
                 ContentUnavailableView("保留区为空", systemImage: "tray",
-                                       description: Text("自动归集的重复文件和在预览页手动暂存的文件会显示在这里。"))
+                                       description: Text("重复文件、互补后移入的多余片源和手动暂存的文件会显示在这里。"))
             }
             ForEach(groups) { group in
                 Section {
@@ -310,7 +310,7 @@ private struct RetentionZoneView: View {
     private func automaticRow(_ record: RetentionZoneEngine.Record, accountAvailable: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                sourceBadge("自动重复", automatic: true)
+                sourceBadge(record.category == RetentionZoneEngine.catSurplus ? "文件互补" : "自动重复", automatic: true)
                 Spacer()
                 if busyId == record.recordId { ProgressView().controlSize(.small) }
             }

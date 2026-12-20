@@ -133,7 +133,7 @@ public enum SeriesMerger {
 
         // 2. 跨目录同系列电影合集归并（同一父目录下 2 部以上属于同一 TMDB Collection 的独立电影目录）
         let movieColGroups = doMovies ? out.groups.filter { $0.kind == "movie" && $0.collectionId != nil && $0.folderId != nil } : []
-        let byCol = Dictionary(grouping: movieColGroups) { $0.collectionId ?? -1 }.filter { $0.key > 0 && $0.value.count >= 2 }
+        let byCol = Dictionary(grouping: movieColGroups) { $0.collectionId ?? -1 }.filter { $0.key > 0 && Set($0.value.compactMap(\.tmdbId)).count >= 2 }
         for (cid, list) in byCol {
             guard sharesOverrides(list, with: list[0]) else { continue }
             // 光鸭逐部归档与本地建合集互斥。仍合并展示卡，保留带有正确电影标记的原目录名。
@@ -261,7 +261,7 @@ public enum SeriesMerger {
         // 2. 同一 TMDB 系列电影合集（即使分散在不同目录）统一合并为一张合集作品卡
         let movieGroups = mergeMovies ? plan.groups.filter { $0.kind == "movie" && ($0.collectionId ?? 0) > 0 } : []
         let byCollection = Dictionary(grouping: movieGroups) { $0.collectionId ?? -1 }
-        for (_, bucket) in byCollection where bucket.count >= 2 {
+        for (_, bucket) in byCollection where Set(bucket.compactMap(\.tmdbId)).count >= 2 {
             guard sharesOverrides(bucket, with: bucket[0]) else { continue }
             let primary = bucket[0]
             let colName = bucket.compactMap(\.collectionName).first(where: { !$0.isEmpty }) ?? primary.title
@@ -286,7 +286,7 @@ public enum SeriesMerger {
                 metadataSeason: a.metadataSeason, metadataEpisode: a.metadataEpisode,
                 replaceExisting: a.replaceExisting, folderPath: a.folderPath,
                 artworkUrlQuality: a.artworkUrlQuality, artworkRenderConfig: a.artworkRenderConfig,
-                artworkScanState: a.artworkScanState, archiveTargetAccountId: a.archiveTargetAccountId
+                artworkScanState: a.artworkScanState, archiveTargetAccountId: a.archiveTargetAccountId, surplusSource: a.surplusSource, surplusFiles: a.surplusFiles
             )
         }
         let newGroups = plan.groups.filter { remap[$0.id] == nil }.map { g -> PlanGroup in
@@ -318,6 +318,7 @@ public enum SeriesMerger {
                   ManualConfirmation.evaluateGroup(group, actions: []).isEmpty else { return false }
             return (indices[group.id] ?? []).allSatisfy { i in
                 let a = plan.actions[i]
+                if a.kind == "surplus_episode" { return true }
                 if ["mkdir", "move", "skip"].contains(a.op) && (!a.selected || !a.enabled || a.blocked != nil) { return false }
                 return !a.done && !reserved.contains(a.id) && a.archiveVideoId == nil && a.op != "unmatched"
                     && a.kind != DuplicateRetentionPlanner.kindRetentionDuplicate
@@ -325,7 +326,24 @@ public enum SeriesMerger {
                     && (a.kind != "file" || a.tmdbId == nil || a.tmdbId == group.tmdbId)
             }
         }
+        let digests = DuplicateRetentionPlanner.verifiedVideos(in: plan)
         let verified = shows.filter { _, list in
+            // 两份相同片单必须保留独立的移动、归档及撤销边界。展示层按作品合卡。
+            var inventories = Set<[String]>()
+            var contentSets = Set<[DuplicateRetentionPlanner.VideoKey: Int]>()
+            for group in list {
+                let actions = (indices[group.id] ?? []).map { plan.actions[$0] }
+                let files = PreviewVersions.inventoryNames(actions)
+                if !digests.isEmpty {
+                    let keys = PreviewVersions.videoActions(actions).compactMap { digests[$0.fileId ?? ""]?.key }
+                    if !keys.isEmpty, keys.count == files.count {
+                        let counts = Dictionary(grouping: keys, by: { $0 }).mapValues(\.count)
+                        if !contentSets.insert(counts).inserted { return false }
+                    }
+                }
+                if !files.isEmpty, files.count > 1 || plan.scanListings != nil,
+                   !inventories.insert(files).inserted { return false }
+            }
             let folders = list.compactMap(\.folderId)
             return sharesOverrides(list, with: list[0]) && list.allSatisfy(eligible)
                 && Set(folders).count == folders.count
@@ -474,7 +492,7 @@ public enum ConflictDetector {
 
     public static func detect(in actions: [PlanAction]) -> [Conflict] {
         let claims = actions.filter { action in
-            guard action.selected, !action.newName.isEmpty else { return false }
+            guard action.selected, !action.isRetentionMove, !action.newName.isEmpty else { return false }
             if action.op == "skip" {
                 // 已符合命名的文件仍占用原路径，其他文件改名或移入时需要检查它。
                 return action.enabled && !action.done && action.blocked == nil

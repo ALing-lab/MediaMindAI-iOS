@@ -322,7 +322,7 @@ final class Batch1ScrapeTests: XCTestCase {
         XCTAssertEqual(compactLabels(["1080p.HDR.60fps.AAC", "2160p.HDR.60fps.FLAC"]), ["1080p", "2160p"])
         XCTAssertEqual(compactLabels(["2160p.HDR.60fps", "1080p.DV.24fps"]), ["HDR · 60fps", "DV · 24fps"])
         XCTAssertEqual(compactLabels(["1080p.TrueHD.7.1", "1080p.DDP.5.1"]), ["TrueHD 7.1", "DDP5.1"])
-        XCTAssertEqual(compactLabels(["1080p.BluRay", "1080p.WEB-DL"]), ["1080p · 副本 1", "1080p · 副本 2"])
+        XCTAssertEqual(compactLabels(["1080p.BluRay", "1080p.WEB-DL"]), ["BluRay", "WEB-DL"])
         XCTAssertEqual(compactLabels(["2160p.HDR", "2160p"]), ["HDR", "SDR"])
 
     }

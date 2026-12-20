@@ -145,7 +145,7 @@ public final class ExecutionEngine {
         "folder", "disc_folder", "cleanup",
         LibraryDestination.kind,
         AdaptiveDirectoryPlanner.kindAdaptiveMove,
-        DuplicateRetentionPlanner.kindRetentionDuplicate,
+        DuplicateRetentionPlanner.kindRetentionDuplicate, "surplus_episode",
     ]
 
     @MainActor @Observable
@@ -155,6 +155,7 @@ public final class ExecutionEngine {
         var phase: Int?
         var paused = false
         var stopRequested = false
+        var stoppedActionId: String?
         var actionIds: [String] = []
         var automaticallyVerifying = false
         @ObservationIgnored var task: Task<Void, Never>?
@@ -324,6 +325,7 @@ public final class ExecutionEngine {
 
     public func stop(runId: String? = nil) {
         for lane in lanes where runId == nil || lane.run.id == runId {
+            if !lane.stopRequested { lane.stoppedActionId = lane.actionIds.first }
             lane.stopRequested = true
             lane.paused = false
         }
@@ -346,9 +348,23 @@ public final class ExecutionEngine {
         let awaitingReview = Set(plan.groups.filter(\.needsManualMatchReview).map(\.id))
         var seen = Set<String>()
         let submitted = Set(plan.submittedActionIds ?? [])
-        return (requested ?? plan.actions.filter { $0.selected && !submitted.contains($0.id) }.map(\.id)).filter { id in
+        let eligible = (requested ?? plan.actions.filter { $0.selected && !submitted.contains($0.id) }.map(\.id)).filter { id in
             guard seen.insert(id).inserted, let action = byId[id] else { return false }
             return !awaitingReview.contains(action.groupId) && PlanSelection.executable(action) && execOps.contains(action.op)
+        }
+        guard eligible.contains(where: { byId[$0]?.isSurplusEpisode == true }) else { return eligible }
+        // 隐藏的保留区动作不能在取消本季文件或只选部分版本时单独执行。
+        let ids = Set(eligible)
+        let files = Dictionary(grouping: plan.actions.filter { $0.kind == "file" }, by: \.groupId)
+        return eligible.filter { id in
+            guard let action = byId[id], action.isSurplusEpisode else { return true }
+            let seasons = Set(action.surplusMembers.map(\.season))
+            return !seasons.isEmpty && seasons.allSatisfy { number in
+                let season = files[action.groupId]?.filter { $0.season == number } ?? []
+                return season.allSatisfy {
+                    $0.blocked == nil && ($0.op == "skip" || $0.done || !$0.enabled || ids.contains($0.id))
+                } && season.contains { $0.done || ids.contains($0.id) }
+            }
         }
     }
 
@@ -463,7 +479,7 @@ public final class ExecutionEngine {
             let action = plan.actions[i]
             let entry = entries[action.id]
             let row = transactions[action.id]
-            guard entry != nil || row != nil, action.kind != DuplicateRetentionPlanner.kindRetentionDuplicate else { continue }
+            guard entry != nil || row != nil, !action.isRetentionMove else { continue }
             if let row {
                 let operation = action.op == "artwork" ? "upload" : action.op
                 guard row.accountId == run.accountId, row.operation == operation else { continue }
@@ -551,10 +567,14 @@ public final class ExecutionEngine {
                                               renameOnlyGroupIds: Set<String>? = nil, alreadyApprovedRenames: [PlanAction] = []) throws
         -> (plan: ScrapePlan, actionIds: [String], scopeIds: Set<String>, renameFolders: [String: RenameOnlyScope.Folder]) {
         var byId = Dictionary(plan.actions.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        let protected = Set(plan.actions.filter(\.isSurplusEpisode).map(\.groupId))
         var visiting = Set<String>(), visited = Set<String>(), ordered: [String] = []
         func visit(_ id: String) throws {
             guard !visited.contains(id) else { return }
             guard var action = byId[id] else { throw DriveError.invalidInput("目录依赖已变化，请重新扫描确认") }
+            if protected.contains(action.groupId), action.affectsSourceFolder {
+                throw DriveError.invalidInput("互补后仍有文件占用源目录，请重新扫描后逐个归档")
+            }
             if AdaptiveDirectoryPlanner.isManagedArchiveAction(action), action.archiveTargetAccountId != plan.accountId {
                 throw DriveError.invalidInput(AdaptiveDirectoryPlanner.unverifiedTargetMessage)
             }
@@ -652,7 +672,8 @@ public final class ExecutionEngine {
         let actionsById = Dictionary(scoped.actions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let locations = Set(scoped.actions.flatMap { action -> [String] in
             let primary = action.duplicateEvidence?.primary
-            return [action.fileId, action.parentId, action.destParentId, primary?.fileId, primary?.parentFileId].compactMap { $0 }
+            let extra = action.surplusMembers.flatMap { [$0.fileId, $0.parent].compactMap { $0 } }
+            return extra + [action.fileId, action.parentId, action.destParentId, primary?.fileId, primary?.parentFileId].compactMap { $0 }
         } + scoped.groups.compactMap(\.folderId))
         func affectsLocation(_ id: String?) -> Bool {
             guard let id, !id.isEmpty else { return false }
@@ -765,8 +786,12 @@ public final class ExecutionEngine {
         let priorRunIds = Set(history.filter { $0.planId == plan.id && $0.accountId == plan.accountId }.map(\.id))
             .union(plan.executionRunIds ?? [])
         let excluded = Set(plan.scanPriorRunIds ?? [])
+        var receiptIDs = Set(plan.actions.map(\.id))
+        for action in plan.actions where action.isRetentionMove {
+            if let files = action.surplusFiles { receiptIDs.formUnion(files.indices.map(action.retentionKey)) }
+        }
         let rows = priorRunIds.isEmpty ? [] : ReversibleWalStore.shared.appliedRecords(accountId: plan.accountId,
-            actionIds: Set(plan.actions.map(\.id)), taskIds: priorRunIds).filter { !excluded.contains($0.taskId) }
+            actionIds: receiptIDs, taskIds: priorRunIds).filter { !excluded.contains($0.taskId) }
         let applied = Self.reusableDirectoryIds(in: rows)
         var needed = initialIds
         var parentAttempt: TaskRun?
@@ -783,7 +808,7 @@ public final class ExecutionEngine {
                     $0.taskId == retryOfRunId && $0.operation != "mkdir" && $0.after != nil
                 }.map(\.actionId))
                 let requestedFiles = Set(captured.actions.filter {
-                    ($0.op == "rename" || $0.op == "move") && $0.kind != DuplicateRetentionPlanner.kindRetentionDuplicate
+                    ($0.op == "rename" || $0.op == "move") && !$0.isRetentionMove
                 }.map(\.id)).intersection(needed)
                 if !requestedFiles.isEmpty {
                     let evidence = ReversibleWalStore.shared.recoveryRows(for: parent)
@@ -843,17 +868,39 @@ public final class ExecutionEngine {
         return ExecutionChangeSummary(plan: submission.plan, writeIds: submission.requestedIds)
     }
 
+    /// Read-only scope for the confirmation dialog. Reuse the submission checks so
+    /// reused directories and writes already proven by the WAL are not counted again.
+    func previewRetry(plan: ScrapePlan, actionIds: [String], attemptId: String) throws -> [PlanAction] {
+        let submission = try prepareSubmission(plan: plan, requested: actionIds, retryOfRunId: attemptId)
+        let ids = Set(submission.requestedIds)
+        return submission.plan.actions.filter { ids.contains($0.id) }
+    }
+
     /// 用户点击执行才创建一轮任务。扫描草稿只保留各自的依赖、快照和回滚边界。
-    func submitSelection(from drafts: [ScrapePlan], drive: any CloudDrive) -> Bool {
+    nonisolated static func reviewedActionIds(plan: ScrapePlan, included: Set<PreviewWorkspaceScope.Work.ID>) -> [String] {
+        var scoped = plan
+        for i in scoped.actions.indices {
+            let action = scoped.actions[i]
+            if action.kind != AdaptiveDirectoryPlanner.kindCategoryMkdir &&
+                !included.contains(.init(plan: plan.id, group: action.groupId)) {
+                scoped.actions[i].selected = false
+            }
+        }
+        scoped.actions = PlanSelection.selectingReferencedCategories(in: scoped.actions, reserved: Set(plan.submittedActionIds ?? []))
+        return executableActionIds(plan: scoped)
+    }
+
+    func submitSelection(from drafts: [ScrapePlan], drive: any CloudDrive,
+                         included: Set<PreviewWorkspaceScope.Work.ID>? = nil) -> Bool {
         let selected = drafts.compactMap { draft -> (ScrapePlan, [String])? in
-            let ids = Self.executableActionIds(plan: draft)
+            let ids = included.map { Self.reviewedActionIds(plan: draft, included: $0) } ?? Self.executableActionIds(plan: draft)
             return ids.isEmpty ? nil : (draft, ids)
         }
         guard let (first, _) = selected.first else {
             lastStartError = "请先勾选可整理的作品"
             return false
         }
-        if selected.count == 1 { return enqueueOrStart(plan: first, drive: drive) }
+        if selected.count == 1 { return enqueueOrStart(plan: first, drive: drive, actionIds: selected[0].1) }
         guard !isRollingBack, undoSessionId == nil, !isCancellingSession else {
             lastStartError = "正在停止或撤销任务，请等待后再执行"
             return false
@@ -871,9 +918,9 @@ public final class ExecutionEngine {
                     throw DriveError.invalidInput("预览或账号已变化，请重新核对已勾选的作品")
                 }
                 let prepared = try prepareSubmission(plan: raw, requested: ids, retryOfRunId: nil)
-                let files = Set(prepared.plan.actions.compactMap { action in
-                    action.kind == "file" && prepared.scopeIds.contains(action.id) ? action.fileId : nil
-                })
+                let files = Set(prepared.plan.actions.filter { action in
+                    (action.kind == "file" || action.isSurplusEpisode) && prepared.scopeIds.contains(action.id)
+                }.flatMap(\.sourceIDs))
                 guard sources.isDisjoint(with: files) else {
                     throw DriveError.invalidInput("不同扫描结果包含相同的源文件，请重新扫描共同目录后再执行")
                 }
@@ -1363,7 +1410,7 @@ public final class ExecutionEngine {
         func rank(_ id: String) -> Int {
             guard let a = actions[id] else { return 99 }
             let p = ExecPhases.of(a.op)
-            return p * 2 + (a.op == "rename" && a.kind != "folder" ? 1 : 0)
+            return p * 2 + (a.isSurplusEpisode || (a.op == "rename" && a.kind != "folder") ? 1 : 0)
         }
         func depth(_ id: String) -> Int {
             guard let a = actions[id], a.op == "rename", a.kind == "folder" else { return 0 }
@@ -1385,6 +1432,7 @@ public final class ExecutionEngine {
     }
 
     public nonisolated static func labelOf(_ a: PlanAction) -> String {
+        if a.isSurplusEpisode { return "多余文件 · " + a.surplusDisposition }
         switch a.op {
         case "rename": return "改名 \(a.oldName) → \(a.newName)"
         case "mkdir": return "新建 \(a.newName)"
@@ -1404,7 +1452,7 @@ public final class ExecutionEngine {
     nonisolated static func unresolvedMoves(_ actions: [PlanAction], refs: [String: String]) -> Set<String> {
         Set(actions.compactMap { action in
             guard action.op == "move", !action.done, action.enabled,
-                  action.kind != DuplicateRetentionPlanner.kindRetentionDuplicate,
+                  !action.isRetentionMove,
                   resolveDest(action: action, refs: refs) == nil else { return nil }
             return action.id
         })
@@ -1719,7 +1767,6 @@ public final class ExecutionEngine {
             var deferredByDep: [String: String] = [:]
             var batchConsumed = Set<String>()
             var streak = 0
-            var stoppedOnFails = false
             var stoppedEarly = false
             var recoveryPauseReason: String?
 
@@ -1768,6 +1815,25 @@ public final class ExecutionEngine {
                 }
                 lane.actionIds.removeAll { $0 == actionId }
                 lane.run = run
+            }
+
+            @MainActor func interrupt(_ reason: TaskResult.Interruption, actionId: String? = nil) {
+                guard !lane.stopRequested, !Task.isCancelled else { return }
+                if run.interruption == nil {
+                    run.interruption = reason
+                    run.interruptionActionId = actionId
+                }
+                recoveryPauseReason = recoveryPauseReason ?? "遇到错误，任务已自动停止"
+            }
+
+            @MainActor func recordFailure(_ error: Error, actionId: String, message: String) {
+                streak += 1
+                recordOutcome(actionId: actionId, ok: false, err: message)
+                if let reason = TaskResult.Interruption.from(error, provider: drive.kind) {
+                    interrupt(reason, actionId: actionId)
+                } else if streak >= Self.maxConsecutiveFails {
+                    interrupt(.consecutiveFailures)
+                }
             }
 
             @MainActor func waitIfPaused() async -> Bool {
@@ -1829,6 +1895,22 @@ public final class ExecutionEngine {
                     return (createdId, nil)
 
                 case "move":
+                    if act.isSurplusEpisode, let members = act.surplusFiles {
+                        let files = updatedPlan.actions.filter { $0.groupId == act.groupId && $0.kind == "file" }
+                        for number in Set(members.map(\.season)) {
+                            let season = files.filter { $0.season == number }
+                            guard !season.isEmpty, season.allSatisfy({
+                                $0.blocked == nil && ($0.op == "skip" || $0.done || !$0.enabled)
+                            }) else { throw DriveError.invalidInput("该季尚未整理完成，多余文件已留在原地") }
+                        }
+                        let title = planGroups[act.groupId]?.title ?? act.oldName
+                        try await DuplicateRetentionPlanner.moveSurplusBatch(action: act, workTitle: title, ops: tx,
+                            prior: priorApplied, canContinue: {
+                                guard !lane.stopRequested else { return false }
+                                return await waitIfPaused()
+                            })
+                        return (nil, "多余文件已移入保留区")
+                    }
                     guard let rawFid = act.fileId else { throw DriveError.invalidInput("缺少 fileId") }
                     let fid = ((try? idRemap.resolve(rawFid)) ?? rawFid)
                     let parent = act.parentId.map { idRemap.resolveOrSelf($0) }
@@ -1840,11 +1922,22 @@ public final class ExecutionEngine {
                     } else {
                         resolvedMoveParent = try await drive.parentIdOf(fileId: fid)
                     }
-                    if act.kind == DuplicateRetentionPlanner.kindRetentionDuplicate {
+                    if act.isRetentionMove {
                         let group = planGroups[act.groupId]
                         let title = (group?.title.isEmpty == false ? group?.title : group?.folderName) ?? act.oldName
-                        let rec = try await DuplicateRetentionPlanner.moveVerifiedCopy(
-                            action: act, workTitle: title, ops: tx, remap: idRemap, prior: priorApplied)
+                        let rec: RetentionZoneEngine.Record
+                        if act.isSurplusEpisode {
+                            let files = updatedPlan.actions.filter {
+                                $0.groupId == act.groupId && $0.season == act.season && $0.kind == "file"
+                            }
+                            guard !files.isEmpty, files.allSatisfy({ file in
+                                file.blocked == nil && (file.op == "skip" || file.done || !file.enabled)
+                            }) else { throw DriveError.invalidInput("该季尚未整理完成，多余文件已留在原地") }
+                            rec = try await DuplicateRetentionPlanner.moveSurplus(action: act, workTitle: title, ops: tx)
+                        } else {
+                            rec = try await DuplicateRetentionPlanner.moveVerifiedCopy(
+                                action: act, workTitle: title, ops: tx, remap: idRemap, prior: priorApplied)
+                        }
                         idRemap.record(old: rec.originalFileId, new: rec.retentionFileId)
                         idRemap.record(old: rawFid, new: rec.retentionFileId)
                         return (rec.retentionFileId, "已移入重复保留区")
@@ -1934,7 +2027,7 @@ public final class ExecutionEngine {
                     after = final
                 }
                 guard !after.id.isEmpty else { return nil }
-                if act.kind == DuplicateRetentionPlanner.kindRetentionDuplicate {
+                if act.isRetentionMove {
                     do { _ = try RetentionZoneEngine.shared.confirmAppliedMove(taskId: runId, actionId: act.id, accountId: drive.accountId) }
                     catch {
                         recoveryPauseReason = "云端移动已确认，保留区登记尚未完成，任务已暂停：" + error.localizedDescription
@@ -1956,6 +2049,8 @@ public final class ExecutionEngine {
                 var outcome = initial
                 func recoverable(_ error: Error) -> Bool {
                     if error is CancellationError || error is ArtworkUnavailableError { return false }
+                    let reason = TaskResult.Interruption.from(error, provider: drive.kind)
+                    if reason == .authorization || reason == .storageFull { return false }
                     if RateLimitDetector.isRateLimitError(error) || ReversibleWalStore.shared.hasUncertain(taskId: runId) { return true }
                     if case DriveError.network = error { return true }
                     return (error as NSError).domain == NSURLErrorDomain
@@ -2029,7 +2124,8 @@ public final class ExecutionEngine {
                 lane.run = run
 
                 let resolvedDest = Self.resolveDest(action: act, refs: mkdirRefs).map { idRemap.resolveOrSelf($0) }
-                let row = journal.prepare(
+                // 汇总项没有单一文件或目标目录。真实移动由每个原件的可逆日志跟踪。
+                let row = act.surplusFiles != nil ? nil : journal.prepare(
                     runId: runId, actionId: act.id, op: act.op, kind: act.kind,
                     fileId: act.fileId.map { idRemap.resolveOrSelf($0) },
                     parentId: act.parentId.map { idRemap.resolveOrSelf($0) },
@@ -2049,7 +2145,7 @@ public final class ExecutionEngine {
 
                 if case .failure = outcome, let confirmed = confirmedOutcome(act) { outcome = .success(confirmed) }
                 outcome = await recover(initial: outcome, label: Self.labelOf(act),
-                    requiresIntent: act.kind == DuplicateRetentionPlanner.kindRetentionDuplicate ? act.id : nil) {
+                    requiresIntent: act.isRetentionMove ? act.id : nil) {
                     try await executeOne(act)
                 }
                 if case .failure = outcome, let confirmed = confirmedOutcome(act) { outcome = .success(confirmed) }
@@ -2057,13 +2153,14 @@ public final class ExecutionEngine {
                 // 数据源确实无此素材（如 TMDB 暂无单集剧照）：记为跳过，标已完成但不计入历史、不重试、不计失败
                 if case .failure(let err) = outcome, err is ArtworkUnavailableError {
                     await gate.onSuccess()
-                    journal.markSkipped(rowId: row.id, error: err.localizedDescription)
+                    if let row { journal.markSkipped(rowId: row.id, error: err.localizedDescription) }
                     recordOutcome(actionId: act.id, ok: false, noopNote: err.localizedDescription, markDone: true, err: nil)
                     return
                 }
 
                 // 海报 / NFO 上传失败退避重试（2s -> 5s）；若 WAL 已存在 uncertain/prepared 行则严禁重试
-                if case .failure = outcome, act.op == "artwork", !lane.stopRequested, recoveryPauseReason == nil,
+                if case .failure(let error) = outcome, act.op == "artwork", !lane.stopRequested, recoveryPauseReason == nil,
+                   TaskResult.Interruption.from(error, provider: drive.kind) == nil,
                    !ReversibleWalStore.shared.hasUncertain(taskId: runId) {
                     for (idx, waitNs) in Self.uploadRetryDelaysNs.enumerated() {
                         if lane.stopRequested || Task.isCancelled || ReversibleWalStore.shared.hasUncertain(taskId: runId) { break }
@@ -2088,9 +2185,9 @@ public final class ExecutionEngine {
                     await gate.onSuccess()
                     let existed = res.note == "已存在"
                     if existed {
-                        journal.markSkipped(rowId: row.id, error: "已存在")
+                        if let row { journal.markSkipped(rowId: row.id, error: "已存在") }
                     } else {
-                        journal.markApplied(rowId: row.id, createdId: res.resultId)
+                        if let row { journal.markApplied(rowId: row.id, createdId: res.resultId) }
                     }
                     recordOutcome(actionId: act.id, ok: !existed, skipped: existed, err: nil)
 
@@ -2099,16 +2196,18 @@ public final class ExecutionEngine {
                     let isUncertain = (error as NSError).domain == NSURLErrorDomain
                         || ReversibleWalStore.shared.hasUncertain(taskId: runId)
                     if isUncertain {
-                        journal.markUncertain(rowId: row.id, error: errStr)
+                        if let row { journal.markUncertain(rowId: row.id, error: errStr) }
                         recoveryPauseReason = recoveryPauseReason ?? "云盘操作结果待核实，任务已暂停"
+                        interrupt(TaskResult.Interruption.from(error, provider: drive.kind) ?? .recovery, actionId: act.id)
                         run.message = recoveryPauseReason ?? "云盘操作结果待核实"
                         recordOutcome(actionId: act.id, ok: false, err: errStr)
                         return
                     }
-                    journal.markSkipped(rowId: row.id, error: errStr)
+                    if let row { journal.markSkipped(rowId: row.id, error: errStr) }
 
                     // 可挂起冲突：挂起本项及所有下游依赖项，继续处理其它独立作品
-                    if ConflictPolicy.isDeferrableConflict(error.localizedDescription) {
+                    if TaskResult.Interruption.from(error, provider: drive.kind) == nil,
+                       ConflictPolicy.isDeferrableConflict(error.localizedDescription) {
                         deferredConflicts.insert(act.id)
                         let deps = ConflictPolicy.dependentActionIds(conflictAction: act, allActions: Array(planActions.values))
                         for depId in deps where deferredByDep[depId] == nil {
@@ -2119,15 +2218,7 @@ public final class ExecutionEngine {
                         return
                     }
 
-                    streak += 1
-                    recordOutcome(actionId: act.id, ok: false, err: errStr)
-                    if streak >= Self.maxConsecutiveFails && !lane.stopRequested && recoveryPauseReason == nil {
-                        stoppedOnFails = true
-                        lane.paused = true
-                        run.status = "paused"
-                        run.message = "连续失败 \(Self.maxConsecutiveFails) 次，已自动暂停"
-                        lane.run = run
-                    }
+                    recordFailure(error, actionId: act.id, message: errStr)
                 }
             }
 
@@ -2424,10 +2515,12 @@ public final class ExecutionEngine {
                                             if isUncertain {
                                                 journal.markUncertain(rowId: row.id, error: errStr)
                                                 recoveryPauseReason = recoveryPauseReason ?? "云盘操作结果待核实，任务已暂停"
+                                                interrupt(TaskResult.Interruption.from(error, provider: drive.kind) ?? .recovery, actionId: act.id)
                                                 recordOutcome(actionId: act.id, ok: false, err: errStr)
                                             } else {
                                                 journal.markSkipped(rowId: row.id, error: errStr)
-                                                if ConflictPolicy.isDeferrableConflict(error.localizedDescription) {
+                                                if TaskResult.Interruption.from(error, provider: drive.kind) == nil,
+                                                   ConflictPolicy.isDeferrableConflict(error.localizedDescription) {
                                                     deferredConflicts.insert(act.id)
                                                     let deps = ConflictPolicy.dependentActionIds(conflictAction: act, allActions: Array(planActions.values))
                                                     for depId in deps where deferredByDep[depId] == nil {
@@ -2435,15 +2528,7 @@ public final class ExecutionEngine {
                                                     }
                                                     recordOutcome(actionId: act.id, ok: false, err: errStr)
                                                 } else {
-                                                    streak += 1
-                                                    recordOutcome(actionId: act.id, ok: false, err: errStr)
-                                                    if streak >= Self.maxConsecutiveFails && !lane.stopRequested && recoveryPauseReason == nil {
-                                                        stoppedOnFails = true
-                                                        lane.paused = true
-                                                        run.status = "paused"
-                                                        run.message = "连续失败 \(Self.maxConsecutiveFails) 次，已自动暂停"
-                                                        lane.run = run
-                                                    }
+                                                    recordFailure(error, actionId: act.id, message: errStr)
                                                 }
                                             }
                                         }
@@ -2537,9 +2622,11 @@ public final class ExecutionEngine {
             }
 
             let pausedForConflicts = !stoppedEarly && !lane.stopRequested && !Task.isCancelled && !deferredConflicts.isEmpty
-            let pausedForRecovery = recoveryPauseReason != nil && !lane.stopRequested && !Task.isCancelled
+            let pausedForRecovery = (recoveryPauseReason != nil || (run.interruption != nil && run.completed < run.total)) && !lane.stopRequested && !Task.isCancelled
             if pausedForRecovery {
                 run.status = "paused"
+                if run.interruption == nil { run.interruption = .recovery }
+                run.interruptedAt = Date()
                 run.finishedAt = nil
                 run.message = recoveryPauseReason ?? "任务已暂停，等待恢复"
                 lane.paused = true
@@ -2550,13 +2637,17 @@ public final class ExecutionEngine {
                 run.message = "独立项已完成（成功 \(run.succeeded)），另有 \(deferredConflicts.count) 项冲突已挂起\(depPart)，请在失败明细中修正或跳过后继续"
             } else if lane.stopRequested || Task.isCancelled {
                 run.status = "stopped"
+                run.interruption = nil
+                run.interruptionActionId = nil
+                run.stoppedActionId = lane.stoppedActionId ?? ordered.first {
+                    planActions[$0]?.done == false && planActions[$0]?.error == nil
+                }
                 run.finishedAt = Date()
                 run.message = "已停止（成功 \(run.succeeded) · 失败 \(run.failed)）"
             } else {
                 run.status = run.failed > 0 ? "failed" : (run.total > 0 && run.completed == run.total && run.succeeded > 0 ? "done" : "no_changes")
                 run.finishedAt = Date()
-                let extra = stoppedOnFails ? "（曾因连续失败暂停）" : ""
-                run.message = "完成：成功 \(run.succeeded) 项，失败 \(run.failed) 项\(extra)"
+                run.message = "完成：成功 \(run.succeeded) 项，失败 \(run.failed) 项"
             }
 
             guard ownsAttempt(run, lane: lane) else {

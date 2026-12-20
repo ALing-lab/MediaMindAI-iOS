@@ -46,7 +46,7 @@ public struct MediaDetailView: View {
     private var allGroupActions: [PlanAction] {
         guard let plan else { return [] }
         let submitted = Set(plan.submittedActionIds ?? [])
-        return plan.actions.filter { $0.groupId == groupId && !submitted.contains($0.id) }
+        return plan.actions.filter { $0.groupId == groupId && !$0.isSurplusEpisode && !submitted.contains($0.id) }
     }
 
     private func effectivePolicy(for g: PlanGroup) -> EffectivePolicy {
@@ -321,6 +321,12 @@ public struct MediaDetailView: View {
                     showManagedArchive: showManagedArchive,
                     existingArchivePath: plan.flatMap { LibraryDestination.existingArchivePath(for: g, actions: actions, plan: $0) },
                     collectionArchive: collectionArchive)
+
+                if let plan, let item = plan.actions.first(where: {
+                    $0.groupId == g.id && $0.surplusFiles != nil && !$0.done && !(plan.submittedActionIds ?? []).contains($0.id)
+                }) {
+                    SurplusDispositionRow(planID: plan.id, action: item)
+                }
 
                 // 真实海报 / 背景图 / Logo 横向展示
                 if !showImages.isEmpty {
@@ -1178,7 +1184,7 @@ private struct EpisodeConflictSheet: View {
                     }
                     if batch.slots.count > 1 {
                         Picker("处理范围", selection: $onlySlot) {
-                            Text("全部来源").tag(0)
+                            Text("全部来源（按作品设置归档）").tag(0)
                             ForEach(batch.slots, id: \.self) { slot in
                                 Text("仅重命名来源 \(slot)").tag(slot)
                             }
@@ -1199,8 +1205,16 @@ private struct EpisodeConflictSheet: View {
                     }
                     Button(checking ? "正在核对…" : "重新校验并预览") { check() }
                     if let problem { Text(problem).foregroundStyle(.red) }
-                    if proposed != nil {
+                    if let proposed, let work = proposed.groups.first(where: { $0.id == group.id }) {
                         Text("保留 \(batch.rows.count - copies.count) 个文件 · 移入保留区 \(copies.count) 个")
+                        if onlySlot == 0 {
+                            let actions = proposed.actions.filter { $0.groupId == work.id }
+                            PlannedArchivePathsView(group: work, actions: actions,
+                                hasArchiveTarget: proposed.hasConfiguredArchiveTarget, accountId: proposed.accountId,
+                                showManagedArchive: !proposed.archiveTargetWasCleared(AppSettings.shared.archiveTargets[proposed.accountId]),
+                                existingArchivePath: LibraryDestination.existingArchivePath(for: work, actions: actions, plan: proposed),
+                                collectionArchive: nil)
+                        }
                     }
                 }
                 ForEach(batch.rows) { row in

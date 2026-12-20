@@ -18,6 +18,7 @@ targets:
     sources:
       - path: Sources
       - path: Resources/Assets.xcassets
+      - path: Resources/TaskCenter.xcstrings
       - path: Resources/splash_dark.mp4
       - path: Resources/splash_light.mp4
       - path: Resources/licenses

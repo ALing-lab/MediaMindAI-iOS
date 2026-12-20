@@ -409,7 +409,7 @@ struct TasksTabView: View {
     private var reconcilingTaskIds: Set<String> { engine.manuallyVerifyingRunIds }
     @State private var pendingReconcileReasons: [String: String] = [:]
     @State private var keepUploadChoice: ReversibleWalRecord?
-    @State private var confirmation: SessionCommand?
+    @State private var cancelSessionID: String?
     @State private var commandBusy = false
     @State private var pendingDeleteRun: TaskRun? = nil
     @State private var cancellation = TaskCancellation.shared
@@ -419,7 +419,7 @@ struct TasksTabView: View {
     @State private var applyingAssetChoice = false
 
     private var taskOverlayPresented: Bool {
-        confirmation != nil || backupChoice != nil || assetChoice != nil || keepUploadChoice != nil || pendingDeleteRun != nil
+        cancelSessionID != nil || backupChoice != nil || assetChoice != nil || keepUploadChoice != nil || pendingDeleteRun != nil
     }
 
     private var unverifiedAssetControls: [TaskControl] {
@@ -438,79 +438,16 @@ struct TasksTabView: View {
             .sorted { $0.taskId < $1.taskId }
     }
 
-    private enum SessionCommand {
-        case cancel(String), rollback(String), stopAndRollback(ExecutionEngine.PausedRollbackTarget)
-
-        var title: String {
-            switch self {
-            case .cancel: return "取消本轮整理？"
-            case .rollback: return "回滚本轮整理？"
-            case .stopAndRollback: return "停止并回滚本轮整理？"
-            }
-        }
-
-        var button: String {
-            switch self {
-            case .cancel: return "取消任务"
-            case .rollback: return "确认回滚"
-            case .stopAndRollback: return "停止并回滚"
-            }
-        }
-
-        var message: String {
-            switch self {
-            case .cancel: return "本轮所有账号都会停止派发新操作。正在写入的项目将先核实结果，已完成的修改会保留。"
-            case .rollback: return "将尝试撤销本轮所有账号已执行的云端修改。缺少备份或无法核实的项目需另行确认。"
-            case .stopAndRollback: return "将停止本轮所有账号的剩余任务，核实云盘写入结果后再撤销已完成的修改。如有结果无法核实，将停止任务但不回滚。原任务无法继续。"
-            }
-        }
-    }
-
-    private func perform(_ command: SessionCommand) {
+    private func cancelSession(_ id: String) {
         guard !commandBusy, !engine.isRollingBack else { return }
         commandBusy = true
         Task {
             defer { commandBusy = false }
-            switch command {
-            case .cancel(let id):
-                guard id == engine.activeSessionId else { reconcileHint = "本轮状态已变化，请重新查看"; return }
-                if !(await engine.cancelSession(id: id)) { reconcileHint = engine.lastStartError ?? "未能取消全部任务，请检查未完成的操作" }
-            case .stopAndRollback(let target):
-                let summary = await engine.stopAndRollbackSession(target)
-                showRollbackResult(summary)
-            case .rollback(let id):
-                guard engine.activeSessionId == nil, engine.resultSessionId == id else {
-                    reconcileHint = "本轮状态已变化，请从已完成记录核对后再回滚"
-                    return
-                }
-                let summary = await engine.rollbackSession(id: id)
-                showRollbackResult(summary)
+            guard id == engine.activeSessionId else { reconcileHint = "本轮状态已变化，请重新查看"; return }
+            if !(await engine.cancelSession(id: id)) {
+                reconcileHint = engine.lastStartError ?? "未能取消全部任务，请检查未完成的操作"
             }
         }
-    }
-
-    private func showRollbackResult(_ summary: RollbackSummary) {
-        if summary.total == 0, let error = summary.errors.first {
-            reconcileHint = error
-        } else if summary.failed > 0 || !summary.errors.isEmpty || !summary.missingBackups.isEmpty
-                    || !summary.unverifiedAssets.isEmpty || summary.undone < summary.total {
-            reconcileHint = "回滚已处理 \(summary.undone)/\(summary.total) 项。" +
-                (summary.errors.first ?? "请查看待核实项目或在已完成记录中按账号继续处理。")
-        } else {
-            reconcileHint = "已回滚 \(summary.undone) 项操作"
-        }
-    }
-
-    private func rollbackCommand(_ session: RunningSession) -> SessionCommand? {
-        guard !commandBusy, !session.cancelling, !engine.isRollingBack else { return nil }
-        if session.terminal {
-            let runs = session.lanes.flatMap(\.runs)
-            guard !runs.contains(where: { reconcilingTaskIds.contains($0.id) }),
-                  runs.contains(where: { ExecutionEngine.hasRollbackableOperations(runId: $0.id) }) else { return nil }
-            return .rollback(session.id)
-        }
-        guard session.paused, let target = engine.pausedRollbackTarget(id: session.id) else { return nil }
-        return .stopAndRollback(target)
     }
 
     private func activeCount(_ active: String?, paused: [TaskRun]) -> Int {
@@ -545,7 +482,7 @@ struct TasksTabView: View {
 
     private func taskStatusPicker(activeCount: Int) -> some View {
         MotionSegments(pages: TaskFilterTab.allCases, selection: $selectedTab, motion: taskMotion, nativeLabel: "任务状态") { tab in
-            tab == .completed ? "已完成" : (activeCount > 0 ? "进行中 (\(activeCount))" : "进行中")
+            tab == .completed ? "已完成" : "进行中 (\(activeCount))"
         }
         .background {
             TwoPagePan(area: .listOutsideControl,
@@ -555,6 +492,7 @@ struct TasksTabView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .accessibilityHidden(true)
         }
+        .frame(minHeight: 44)
         .padding(.horizontal, 16)
         .padding(.top, 8)
         .padding(.bottom, 10)
@@ -591,8 +529,15 @@ struct TasksTabView: View {
         .scrollIndicators(shortPage || pageHeight == 0 || measuredPages[selectedTab] == nil ? .hidden : .automatic, axes: .vertical)
         .background {
             ZStack(alignment: .top) {
-                Color(.systemGroupedBackground).ignoresSafeArea()
-                TopAmbientGlow()
+                if selectedTab == .active {
+                    TaskRedesignTheme.page.ignoresSafeArea()
+                    LinearGradient(colors: [TaskRedesignTheme.centerGlow, TaskRedesignTheme.page],
+                                   startPoint: .top, endPoint: .bottom)
+                        .frame(height: 200).ignoresSafeArea(edges: .top).accessibilityHidden(true)
+                } else {
+                    Color(.systemGroupedBackground).ignoresSafeArea()
+                    TopAmbientGlow()
+                }
             }
         }
     }
@@ -763,28 +708,12 @@ struct TasksTabView: View {
         // 核实和继续并入原作品卡。其他尝试的恢复入口与核实提示仍独立显示。
         return taskPageContent(sections, pendingChecks: pending.filter { $0.id != restored?.id })
             .softTopScrollEdge()
-            .toolbar {
-                if selectedTab == .active, let session {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button("取消任务") { confirmation = .cancel(session.id) }
-                            .disabled(session.terminal || session.cancelling || engine.isRollingBack || commandBusy
-                                || restored.map { reconcilingTaskIds.contains($0.id) } == true)
-                            .accessibilityHint("取消本轮所有账号的剩余操作，保留已完成的操作")
-                    }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        let command = rollbackCommand(session)
-                        Button("回滚") { confirmation = command }
-                            .disabled(command == nil)
-                            .accessibilityHint(session.terminal ? "撤销本轮可回滚的操作" : "暂停后可确认停止本轮所有账号的剩余任务并回滚")
-                    }
-                }
-            }
-            .alert(confirmation?.title ?? "", isPresented: Binding(get: { confirmation != nil },
-                   set: { if !$0 { confirmation = nil } }), presenting: confirmation) { command in
-                Button(command.button, role: .destructive) { perform(command) }
+            .alert("取消本轮整理？", isPresented: Binding(get: { cancelSessionID != nil },
+                   set: { if !$0 { cancelSessionID = nil } }), presenting: cancelSessionID) { id in
+                Button("取消任务", role: .destructive) { cancelSession(id) }
                 Button("暂不处理", role: .cancel) {}
-            } message: { command in
-                Text(command.message)
+            } message: { _ in
+                Text("本轮所有账号都会停止派发新操作。正在写入的项目将先核实结果，已完成的修改会保留。")
             }
     }
 
@@ -926,7 +855,8 @@ struct TasksTabView: View {
             let recovery = sections.restored.map(recoveryControl)
             RunningStage(session: session, selected: selectedTab == .active, busy: commandBusy,
                          completionVisible: completionVisible && !taskOverlayPresented,
-                         openTask: openTask, display: display, recovery: recovery)
+                         openTask: openTask, display: display, recovery: recovery,
+                         cancel: { cancelSessionID = session.id })
                 .id(session.id)
                 .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.96)))
             if let recovery, recovery.needsCheck && !recovery.checking {
@@ -1632,19 +1562,20 @@ private struct RunningStage: View {
     let openTask: (TaskRun) -> Void
     let display: RunningDisplayState
     let recovery: Recovery?
+    let cancel: () -> Void
 
     @Environment(\.scenePhase) private var phase
     @ReduceDecorativeMotion private var reduceMotion
     @State private var chosen: String?
     @State private var window: RunningWork.Window?
     @State private var hold: RunningWork.Hold?
+    @State private var stopping = false
     private let engine = ExecutionEngine.shared
 
     private var animate: Bool { selected && phase == .active && !reduceMotion }
     private var transition: AnyTransition {
         guard animate else { return .identity }
-        return .asymmetric(insertion: .offset(y: 22).combined(with: .opacity),
-                           removal: .offset(y: -22).combined(with: .opacity))
+        return .asymmetric(insertion: .opacity, removal: .opacity)
     }
 
     private var title: String {
@@ -1787,13 +1718,17 @@ private struct RunningStage: View {
         }
         let attempt = session.terminal ? nil : (recovery?.run ?? live)
         let active = live.map { engine.activeActionIds(runId: $0.id) } ?? []
-        let frame = RunningWork.frame(lane: lane, attempt: attempt, active: active, previous: window,
-                                      animate: animate && recovery == nil, uncertain: session.uncertain)
         let libraries = archived
-        VStack(spacing: 18) {
-            hero.padding(.top, 32)
+        let currentPlan = live?.executionSnapshot
+        let useWorkCards = live?.status == "running" && currentPlan?.groups.contains(where: { $0.kind != "unmatched" }) == true
+        let frame: (work: RunningWork?, transition: RunningWork.Transition) = useWorkCards
+            ? (nil, .init(next: nil, closing: nil))
+            : RunningWork.frame(lane: lane, attempt: attempt, active: active, previous: window,
+                                animate: animate && recovery == nil, uncertain: session.uncertain)
+        return VStack(spacing: 18) {
+            if !useWorkCards { hero.padding(.top, 32) }
             VStack(spacing: 7) {
-                Text(title).font(.title.bold()).accessibilityAddTraits(.isHeader)
+                if !useWorkCards { Text(title).font(.title.bold()).accessibilityAddTraits(.isHeader) }
                 if !libraries.isEmpty {
                     Text("已按标准媒体库归档").font(.subheadline).foregroundStyle(.secondary)
                 }
@@ -1804,7 +1739,9 @@ private struct RunningStage: View {
             }
             if session.showSwitcher { switcher(lane?.id) }
             Group {
-                if let work = frame.work {
+                if useWorkCards, let live, let plan = currentPlan {
+                    runningCards(live, plan: plan, active: Set(active))
+                } else if let work = frame.work {
                     workView(work)
                         .id(work.id)
                         .transition(transition)
@@ -1828,6 +1765,11 @@ private struct RunningStage: View {
                 Label("正在核实网盘回执…", systemImage: "checkmark.shield")
                     .font(.footnote).foregroundStyle(.secondary)
             }
+            if !useWorkCards && !session.terminal && !session.cancelling {
+                Button("取消", action: cancel)
+                    .foregroundStyle(TaskRedesignTheme.errorLink).frame(minWidth: 44, minHeight: 44)
+                    .disabled(busy || engine.isRollingBack || recovery?.checking == true)
+            }
             if !session.terminal, let run = attempt ?? lane?.runs.last {
                 Button("查看执行详情") { openTask(run) }
                     .font(.footnote.weight(.medium)).frame(minHeight: 44)
@@ -1848,6 +1790,39 @@ private struct RunningStage: View {
             guard !Task.isCancelled else { return }
             hold = nil
             window = frame.transition.next
+        }
+    }
+
+    private func runningCards(_ run: TaskRun, plan: ScrapePlan, active: Set<String>) -> some View {
+        let byGroup = Dictionary(grouping: plan.actions, by: \.groupId)
+        let groups = plan.groups.filter { $0.kind != "unmatched" && byGroup[$0.id] != nil }
+        let current = plan.actions.first { active.contains($0.id) }
+        let focus = groups.first(where: { $0.id == current?.groupId }) ?? groups.first(where: { group in
+            byGroup[group.id]?.contains(where: { !$0.done && $0.error == nil }) == true
+        })
+        let disabled = busy || engine.isRollingBack || session.cancelling || stopping
+        return LazyVStack(spacing: 16) {
+            ForEach(groups) { group in
+                let actions = byGroup[group.id] ?? []
+                RunningTaskCard(group: group, actions: actions, activeIDs: active, result: TaskResult(run),
+                                animate: animate, disabled: disabled, cancel: cancel, stop: {
+                    guard !stopping, !engine.isCancellingSession,
+                          let current = engine.liveRun(id: run.id), RunningSession.Verification(run).matches(current) else { return }
+                    stopping = true
+                    Task {
+                        defer { stopping = false }
+                        await engine.stopAndWait(runId: run.id)
+                        if selected, let stopped = PlanAndTaskStore.shared.tasks.first(where: {
+                            RunningSession.Verification(run).matches($0)
+                        }) { openTask(stopped) }
+                    }
+                })
+                .accessibilityIdentifier(group.id == focus?.id ? "executionCurrentWork" : "executionWork-\(group.id)")
+                if group.id == focus?.id {
+                    RunningTaskOperations(actions: actions, currentID: current?.id, animate: animate)
+                        .id(group.id)
+                }
+            }
         }
     }
 
@@ -1958,6 +1933,245 @@ private struct RunningStage: View {
                 .accessibilityLabel("\(category)，已归档")
             }
         }
+    }
+}
+
+private struct RunningTaskCard: View {
+    let group: PlanGroup
+    let actions: [PlanAction]
+    let activeIDs: Set<String>
+    let result: TaskResult
+    let animate: Bool
+    let disabled: Bool
+    let cancel: () -> Void
+    let stop: () -> Void
+
+    var body: some View {
+        let counts = TaskResult.Counts(actions)
+        let active = actions.first { activeIDs.contains($0.id) }
+        let organize = actions.filter { $0.op != "artwork" }
+        let artwork = actions.filter { $0.op == "artwork" }
+        let fraction = counts.total == 0 ? 0 : min(1, Double(counts.success) / Double(counts.total))
+        let percent = Int((fraction * 100).rounded(.down))
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
+                taskWorkPoster(group, width: 52, height: 74)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(group.title.isEmpty ? group.folderName : group.title)
+                        .font(.headline).lineLimit(2)
+                    Text(taskWorkSubtitle(group, actions: actions)).font(.footnote)
+                        .foregroundStyle(TaskRedesignTheme.secondary)
+                }
+                Spacer(minLength: 0)
+                Button("取消", action: cancel)
+                    .font(.subheadline.weight(.medium)).foregroundStyle(TaskRedesignTheme.errorLink)
+                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                    .buttonStyle(.plain).disabled(disabled)
+                    .accessibilityHint("取消本轮剩余操作，保留已完成的操作")
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 5) {
+                    stage("整理", actions: organize)
+                    Rectangle().fill(TaskRedesignTheme.border).frame(width: 10, height: 1).accessibilityHidden(true)
+                    stage("刮削", actions: artwork)
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    stage("整理", actions: organize)
+                    stage("刮削", actions: artwork)
+                }
+            }
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        if let active {
+                            let episode = taskEpisodeTag(active)
+                            Text(taskCopy("正在%@", ExecPhases.label(ExecPhases.of(active.op))) + (episode.map { " \($0)" } ?? ""))
+                        } else if counts.success == counts.total && counts.total > 0 {
+                            Text("已完成")
+                        } else if counts.failed > 0 && result.state != .running {
+                            Text("有失败项")
+                        } else {
+                            Text(disabled ? "等待任务状态更新" : "等待执行")
+                        }
+                        Spacer(minLength: 0)
+                        Text("\(percent)%").monospacedDigit()
+                    }
+                    .font(.footnote.weight(.medium)).foregroundStyle(TaskRedesignTheme.link)
+                    GeometryReader { geometry in
+                        Capsule().fill(TaskRedesignTheme.track)
+                            .overlay(alignment: .leading) {
+                                Capsule().fill(TaskRedesignTheme.orange).frame(width: geometry.size.width * CGFloat(fraction))
+                            }
+                            .animation(animate ? .easeOut(duration: 0.2) : nil, value: fraction)
+                    }
+                    .frame(height: 6)
+                    .accessibilityRepresentation { ProgressView(value: fraction) { Text("整理进度") } }
+                    Text(taskCopy("已完成 %lld/%lld 项", counts.success, counts.total)).font(.caption.monospacedDigit())
+                        .foregroundStyle(TaskRedesignTheme.secondary)
+                }
+                if result.state == .running {
+                    Button(action: stop) {
+                        Image(systemName: "pause.fill")
+                            .foregroundStyle(TaskRedesignTheme.link)
+                            .frame(width: 44, height: 44)
+                            .background(TaskRedesignTheme.track, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(disabled)
+                    .accessibilityLabel("暂停并查看整理详情")
+                    .accessibilityHint("停止本次尝试的剩余操作，保留已完成的操作")
+                }
+            }
+        }
+        .multilineTextAlignment(.leading)
+        .padding(16)
+        .background(TaskRedesignTheme.card, in: RoundedRectangle(cornerRadius: 20))
+    }
+
+    private func stage(_ title: String, actions: [PlanAction]) -> some View {
+        TaskStatusChip(label: title, status: result.stage(actions, active: activeIDs), animate: animate)
+    }
+}
+
+private struct RunningTaskOperations: View {
+    let actions: [PlanAction]
+    let currentID: String?
+    let animate: Bool
+
+    @State private var recentSuccesses: Set<String> = []
+    @State private var fading: Set<String> = []
+    @State private var collapse: Task<Void, Never>?
+    @State private var manualSection: TaskResult.ActionSection?
+
+    private var successIDs: Set<String> {
+        Set(actions.lazy.filter(TaskResult.actionSucceeded).map(\.id))
+    }
+
+    var body: some View {
+        let completed = successIDs
+        let grouped = Dictionary(grouping: actions, by: TaskResult.ActionSection.init)
+        let currentSection = actions.first { $0.id == currentID }.map(TaskResult.ActionSection.init)
+        let expanded = currentSection ?? manualSection
+        VStack(spacing: 0) {
+            ForEach(TaskResult.ActionSection.allCases) { section in
+                if let rows = grouped[section] {
+                    let open = expanded == section
+                    Button {
+                        guard currentSection == nil else { return }
+                        withAnimation(animate ? .easeOut(duration: 0.2) : nil) {
+                            manualSection = open ? nil : section
+                        }
+                    } label: {
+                        HStack {
+                            Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                                .rotationEffect(.degrees(open ? 90 : 0)).accessibilityHidden(true)
+                            Text(section.rawValue).font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Text("\(rows.filter { completed.contains($0.id) }.count)/\(rows.count)")
+                                .font(.caption.monospacedDigit()).foregroundStyle(TaskRedesignTheme.secondary)
+                        }
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(currentSection != nil)
+                    .accessibilityValue(open ? "已展开" : "已收起")
+                    if open { operations(rows, completed: completed) }
+                    if section != TaskResult.ActionSection.allCases.last { Divider() }
+                }
+            }
+        }
+        .multilineTextAlignment(.leading)
+        .padding(.horizontal, 16)
+        .background(TaskRedesignTheme.card, in: RoundedRectangle(cornerRadius: 20))
+        .onChange(of: completed) { old, new in
+            let added = new.subtracting(old)
+            guard animate, !added.isEmpty else { return }
+            recentSuccesses.formUnion(added)
+            collapse?.cancel()
+            collapse = Task { @MainActor in
+                do {
+                    try await Task.sleep(for: .milliseconds(300))
+                    withAnimation(.easeOut(duration: 0.15)) { fading = recentSuccesses }
+                    try await Task.sleep(for: .milliseconds(150))
+                    withAnimation(.easeOut(duration: 0.2)) { recentSuccesses.removeAll() }
+                    fading.removeAll()
+                } catch { return }
+            }
+        }
+        .onChange(of: animate) { _, new in if !new { reset() } }
+        .onDisappear { reset() }
+    }
+
+    private func reset() {
+        collapse?.cancel()
+        collapse = nil
+        recentSuccesses.removeAll()
+        fading.removeAll()
+    }
+
+    private func operations(_ actions: [PlanAction], completed: Set<String>) -> some View {
+        let visible = actions.filter { !$0.done || recentSuccesses.contains($0.id) }
+        return ScrollViewReader { reader in
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(visible) { action in
+                        operation(action, done: completed.contains(action.id))
+                            .opacity(fading.contains(action.id) ? 0 : 1)
+                            .accessibilityHidden(fading.contains(action.id))
+                            .id(action.id)
+                            .transition(animate ? .opacity : .identity)
+                    }
+                }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .mask(alignment: .top) {
+                VStack(spacing: 0) {
+                    LinearGradient(colors: [.black.opacity(0.8), .black], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 24)
+                    Rectangle()
+                }
+            }
+            .frame(height: min(312, CGFloat(visible.count) * 60))
+            .onChange(of: currentID, initial: true) { _, id in
+                guard let id, visible.contains(where: { $0.id == id }) else { return }
+                withAnimation(animate ? .easeOut(duration: 0.2) : nil) { reader.scrollTo(id, anchor: .top) }
+            }
+        }
+    }
+
+    private func operation(_ action: PlanAction, done: Bool) -> some View {
+        let current = action.id == currentID
+        let error = action.error != nil
+        let icon = done ? "checkmark.circle.fill" : (error ? "exclamationmark.circle.fill" : (current ? "arrow.triangle.2.circlepath" : "circle"))
+        let tint = done ? TaskRedesignTheme.successText : (error ? TaskRedesignTheme.failureText
+            : (current ? TaskRedesignTheme.rotation : TaskRedesignTheme.secondary))
+        let title = action.newName.isEmpty ? action.oldName : action.newName
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: icon)
+                .foregroundStyle(tint).frame(width: 18, height: 20)
+                .modifier(ActivityRotation(rotating: animate && current, period: 1))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if let episode = taskEpisodeTag(action) {
+                        Text(episode).font(.caption.monospacedDigit().weight(.semibold))
+                            .padding(.horizontal, 4).padding(.vertical, 2)
+                            .background(TaskRedesignTheme.neutralFill, in: RoundedRectangle(cornerRadius: 4))
+                            .fixedSize()
+                    }
+                    Text(title).font(.subheadline).lineLimit(1).truncationMode(.middle)
+                }
+                if !action.oldName.isEmpty {
+                    Text("原名 \(action.oldName)").font(.caption)
+                        .foregroundStyle(TaskRedesignTheme.secondary).lineLimit(1).truncationMode(.middle)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 8)
+        .frame(minHeight: 60, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(done ? "完成" : (error ? "失败" : (current ? "进行中" : "等待")))
     }
 }
 

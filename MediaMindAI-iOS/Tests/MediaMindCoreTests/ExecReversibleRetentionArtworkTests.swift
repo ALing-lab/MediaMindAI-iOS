@@ -1426,6 +1426,70 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
     }
 
     @MainActor
+    func testSurplusMoveVerifiesSourceAndCanBeRestored() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let wal = ReversibleWalStore(storageURL: tmp.appendingPathComponent("wal.json"))
+        let engine = RetentionZoneEngine(registryURL: tmp.appendingPathComponent("registry.json"), wal: wal)
+        let drive = InMemoryCloudDrive()
+        let parent = drive.seedDir(id: "source", parentId: "0", name: "Season 01")
+        let id = drive.seedFile(id: "v", parentId: parent, name: "S01E08.mkv", size: 2048)
+        let saved = try await drive.list(folderId: parent).first!
+        let action = PlanAction(id: "surplus", op: "move", groupId: "g", fileId: id, parentId: parent,
+            oldName: saved.fileName, newName: saved.fileName, destParentId: nil, destRef: nil, kind: "surplus_episode",
+            mediaKind: "tv", tmdbId: 273119, season: 1, episode: 8, artworkUrl: nil, selected: true, done: false,
+            error: nil, note: nil, surplusSource: saved)
+        let tx = ReversibleTransaction(taskId: "test-surplus", drive: drive, wal: wal)
+        drive.mutateSize(id: id, newSize: 4096)
+        do {
+            _ = try await DuplicateRetentionPlanner.moveSurplus(action: action, workTitle: "人鱼", ops: tx, engine: engine)
+            XCTFail("已变化的文件不应移动")
+        } catch { XCTAssertEqual(drive.node(id: id)?.parentId, parent) }
+        drive.mutateSize(id: id, newSize: saved.size)
+        let rec = try await DuplicateRetentionPlanner.moveSurplus(action: action, workTitle: "人鱼", ops: tx, engine: engine)
+        XCTAssertEqual(rec.category, RetentionZoneEngine.catSurplus)
+        XCTAssertNotEqual(drive.node(id: id)?.parentId, parent)
+        _ = try await engine.restoreRecord(recordId: rec.recordId, drive: drive)
+        XCTAssertEqual(drive.node(id: id)?.parentId, parent)
+        XCTAssertTrue(drive.trashedIds.isEmpty)
+    }
+
+    @MainActor
+    func testSurplusBatchResumesAfterPartialFailureAndRestoresEachSource() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let wal = ReversibleWalStore(storageURL: tmp.appendingPathComponent("wal.json"))
+        let engine = RetentionZoneEngine(registryURL: tmp.appendingPathComponent("registry.json"), wal: wal)
+        let drive = InMemoryCloudDrive()
+        let parent = drive.seedDir(id: "source", parentId: "0", name: "Season 01")
+        for i in 1...3 { _ = drive.seedFile(id: "v\(i)", parentId: parent, name: "S01E0\(i).mkv", size: 2048) }
+        let files = try await drive.list(folderId: parent).map {
+            SurplusFile(fileId: $0.fileId, name: $0.fileName, parent: parent, path: nil, season: 1, evidence: $0)
+        }
+        let action = PlanAction.surplusSummary(groupId: "g", tmdbId: 273119, files: files, retain: true)
+        let first = ReversibleTransaction(taskId: "first", drive: drive, wal: wal)
+        drive.mutateSize(id: "v2", newSize: 4096)
+        do {
+            try await DuplicateRetentionPlanner.moveSurplusBatch(action: action, workTitle: "人鱼", ops: first, prior: [], engine: engine)
+            XCTFail("已变化的文件不应移动")
+        } catch { XCTAssertEqual(drive.node(id: "v2")?.parentId, parent) }
+        XCTAssertEqual(engine.retainedRecords().count, 1)
+        drive.mutateSize(id: "v2", newSize: 2048)
+        let retry = ReversibleTransaction(taskId: "retry", drive: drive, wal: wal)
+        for _ in 0..<2 {
+            try await DuplicateRetentionPlanner.moveSurplusBatch(action: action, workTitle: "人鱼", ops: retry,
+                prior: wal.rows(taskId: "first"), engine: engine)
+        }
+        XCTAssertEqual(engine.retainedRecords().count, 3)
+        XCTAssertEqual(drive.moveCallsForTest, 3)
+        for row in engine.retainedRecords() {
+            _ = try await engine.restoreRecord(recordId: row.recordId, drive: drive)
+            XCTAssertEqual(drive.node(id: row.originalFileId)?.parentId, parent)
+        }
+        XCTAssertTrue(drive.trashedIds.isEmpty)
+    }
+
+    @MainActor
     func testRetentionZoneMoveRestoreProtectAndCleanup() async throws {
         let tmp = FileManager.default.temporaryDirectory
         let wal = ReversibleWalStore(storageURL: tmp.appendingPathComponent("ret_wal_\(UUID().uuidString).json"))

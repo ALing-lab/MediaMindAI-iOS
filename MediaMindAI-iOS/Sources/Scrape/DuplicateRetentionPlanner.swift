@@ -74,6 +74,75 @@ public enum DuplicateRetentionPlanner {
         }
     }
 
+    /// 互补的重叠集并不一定是相同内容，只按扫描时的原件身份复核，单独登记以便恢复。
+    static func moveSurplus(action: PlanAction, workTitle: String, ops: ReversibleTransaction,
+                            engine: RetentionZoneEngine = .shared) async throws -> RetentionZoneEngine.Record {
+        guard action.isRetentionMove, action.surplusFiles == nil, let file = action.surplusMembers.first else {
+            throw DriveError.invalidInput("缺少互补片源的扫描记录，已留在原地")
+        }
+        return try await moveSurplusFile(file, key: action.id, workTitle: workTitle, ops: ops, engine: engine)
+    }
+
+    /// 计划只有一个步骤。每个原件保留独立的可撤销回执，重试时只处理未完成的原件。
+    @MainActor
+    static func moveSurplusBatch(action: PlanAction, workTitle: String, ops: ReversibleTransaction,
+                                 prior: [ReversibleWalRecord], engine: RetentionZoneEngine = .shared,
+                                 canContinue: @MainActor () async -> Bool = { true }) async throws {
+        guard action.isSurplusEpisode, action.isRetentionMove, let files = action.surplusFiles, !files.isEmpty,
+              Set(files.map(\.fileId)).count == files.count else {
+            throw DriveError.invalidInput("互补清单已变化，请重新扫描")
+        }
+        let account = ops.drive.accountId
+        let receipts = Dictionary(grouping: prior.filter {
+            $0.accountId == account && $0.operation == "retention_move" && $0.state == "applied"
+        }, by: \.actionId)
+        for (index, file) in files.enumerated() {
+            guard !Task.isCancelled, await canContinue() else { throw CancellationError() }
+            let key = action.retentionKey(index)
+            let previous = receipts[key] ?? []
+            let current = ops.wal.find(taskId: ops.taskId, actionId: key)
+            if let row = previous.first ?? current, row.state == "applied" {
+                guard previous.count <= 1, row.before?.id == file.fileId, row.before?.name == file.name,
+                      row.before?.parent == file.parent, row.before?.size == file.evidence?.size else {
+                    throw DriveError.invalidInput("保留区回执与互补清单不一致，请先核实")
+                }
+                _ = try engine.confirmAppliedMove(taskId: row.taskId, actionId: key, accountId: account)
+                continue
+            }
+            guard current == nil || current?.state == "not_applied" else {
+                throw DriveError.invalidInput("多余文件移动结果尚未核实，已暂停处理")
+            }
+            do {
+                _ = try await moveSurplusFile(file, key: key, workTitle: workTitle, ops: ops, engine: engine)
+            } catch {
+                guard ops.wal.find(taskId: ops.taskId, actionId: key)?.state == "applied" else { throw error }
+                _ = try engine.confirmAppliedMove(taskId: ops.taskId, actionId: key, accountId: account)
+            }
+        }
+    }
+
+    private static func moveSurplusFile(_ file: SurplusFile, key: String, workTitle: String, ops: ReversibleTransaction,
+                                        engine: RetentionZoneEngine) async throws -> RetentionZoneEngine.Record {
+        guard let saved = file.evidence, saved.fileId == file.fileId, saved.fileName == file.name, let parent = file.parent,
+              saved.parentFileId == nil || saved.parentFileId == parent, saved.size > 0, !saved.isDir else {
+            throw DriveError.invalidInput("缺少互补片源的扫描记录，已留在原地")
+        }
+        let drive = ops.drive
+        @Sendable func verified() async throws -> CloudEntry {
+            let live = try await RetentionFileCheck.locate(drive: drive, parent: parent, id: saved.fileId, name: saved.fileName)
+            guard ScanPlanUpdater.sameSource(saved, live, paths: drive.kind.idsArePaths),
+                  saved.etag == nil || saved.etag == live.etag,
+                  saved.contentHash == nil || (saved.contentHash == live.contentHash && saved.hashAlgorithm == live.hashAlgorithm)
+            else { throw DriveError.invalidInput("互补片源已变化，已留在原地，请重新扫描") }
+            return live
+        }
+        let entry = try await verified()
+        return try await engine.moveToRetention(ops: ops, drive: drive, taskId: ops.taskId, actionId: key,
+            entry: entry, originalParentId: parent, originalPath: file.path ?? parent, workTitle: workTitle,
+            confirmedDuplicate: false, surplusEpisode: true, reason: "散集互补后多余的文件",
+            verifyBeforeMove: { _ = try await verified() })
+    }
+
     static func moveVerifiedCopy(action: PlanAction, workTitle: String, ops: ReversibleTransaction,
                                  remap: IdRemap, prior: [ReversibleWalRecord],
                                  engine: RetentionZoneEngine = .shared) async throws -> RetentionZoneEngine.Record {
@@ -282,9 +351,6 @@ public enum DuplicateRetentionPlanner {
             let moveAct = acts.first(where: { $0.op == "move" })
             actionMetaByFileId[fid] = primaryAct
 
-            let (stem, _) = MediaParser.splitNameExt(primaryAct.oldName.isEmpty ? entry.fileName : primaryAct.oldName)
-            let ver = StandardNaming.parseVersion(fileStem: stem, releaseDirName: g.folderName)
-
             candidates.append(DuplicateDetector.Candidate(
                 accountId: stripped.accountId,
                 entry: entry,
@@ -293,7 +359,7 @@ public enum DuplicateRetentionPlanner {
                 workTitle: g.title.isEmpty ? g.folderName : g.title,
                 season: primaryAct.season ?? moveAct?.season,
                 episode: primaryAct.episode ?? moveAct?.episode,
-                versionLabel: ver.label,
+                versionLabel: PreviewVersions.extractedLabel(primaryAct, folder: g.folderName),
                 targetDir: moveAct?.destParentId ?? moveAct?.destRef ?? pid,
                 targetName: primaryAct.newName.isEmpty ? entry.fileName : primaryAct.newName
             ))

@@ -116,11 +116,11 @@ public struct AppRootView: View {
         return false
     }
 
-    private func showPreview() {
+    private func showPreview(_ route: MainRoute?) {
         scanManager.hideProgress(in: windowToken)
         previewFilter = .all
         directories.removeAll()
-        path.removeAll()
+        path = route.map { [$0] } ?? []
         selectMainTab(.preview)
     }
 
@@ -269,8 +269,10 @@ public struct AppRootView: View {
         case .cloud: CloudTabView(openDirectory: openDirectory)
         case .preview: PreviewWorkspaceView(open: openFromHome, accountFilter: $previewFilter)
         case .tasks:
-            TasksTabView(selectedTab: $taskFilter, display: runningDisplay,
-                         completionVisible: taskCompletionVisible, open: openFromHome)
+            TasksTabView(selectedTab: $taskFilter, display: runningDisplay, completionVisible: taskCompletionVisible) { route in
+                guard selectedTab == .tasks else { return }
+                openFromHome(route)
+            }
         case .settings: SettingsTabView { openFromHome(.settings($0)) }
         }
     }
@@ -296,7 +298,12 @@ public struct AppRootView: View {
                 path.append(.settings(.ruleLibrary))
             }
         case .task(let detail):
-            CompletedTaskDetailScreen(run: detail.run)
+            CompletedTaskDetailScreen(run: detail.run) {
+                guard path.last == route else { return }
+                taskFilter = .active
+                path.removeAll()
+                selectMainTab(.tasks)
+            }
         case .preview(let accountKey, let workID):
             PreviewTabView(accountKey: accountKey, initialWorkID: workID, onReturn: returnHome) {
                 guard path.last == route else { return }

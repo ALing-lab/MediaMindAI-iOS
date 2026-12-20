@@ -276,6 +276,9 @@ public enum DuplicateDetector {
                 return "\(file.versionLabel.lowercased())|\(file.entry.size)|\(release)"
             }
             for (_, matched) in byVerSize.sorted(by: { $0.key < $1.key }) where matched.count > 1 {
+                let hashes = matched.compactMap { ContentDigest.normalize(algorithm: $0.entry.hashAlgorithm, hash: $0.entry.contentHash) }
+                if hashes.count == matched.count, Set(hashes.map(\.algorithm)).count == 1,
+                   Set(hashes.map(\.digest)).count == hashes.count { continue }
                 let sz = matched[0].entry.size
                 let ver = matched[0].versionLabel
                 if sz <= 0 && ver.isEmpty { continue }

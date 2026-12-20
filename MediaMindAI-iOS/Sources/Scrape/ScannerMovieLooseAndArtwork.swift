@@ -207,9 +207,11 @@ public enum ScannerMovieLooseAndArtwork {
                     await Scanner.didRecognize(info, folder: folder, file: f)
                 }
                 v.info = info
-                let base = StandardNaming.movieFileBase(
+                let standard = StandardNaming.movieFileBase(
                     title: info.fileTitle, year: info.year, tmdbId: info.id, fileStem: stem, releaseDirName: folder.fileName
                 )
+                let base = taken.contains((standard + ext).lowercased()) ? PreviewVersions.distinctBase(
+                    standard, ext: ext, original: f.fileName, folder: folder.fileName, media: info.id, actions: actions) : standard
                 mv.append(v)
                 guard let target = ScannerTvAndBdmv.claimName(base + ext, currentName: f.fileName, taken: &taken) else {
                     flags.append("目标名已被占用（命名冲突），未改名：\(f.fileName)")
@@ -617,9 +619,11 @@ public enum ScannerMovieLooseAndArtwork {
                 continue
             }
             let season = decision?.season ?? parsed.season ?? defaultSeason ?? 1
-            let base = StandardNaming.episodeFileBase(
+            let standard = StandardNaming.episodeFileBase(
                 title: show.fileTitle, season: season, episode: epNum, episodeEnd: parsed.episodeEnd, tmdbId: show.id, fileStem: stem, year: show.year
             ) + EpisodeConflictReview.suffix(item.fileId)
+            let base = taken.contains((standard + ext).lowercased()) ? PreviewVersions.distinctBase(
+                standard, ext: ext, original: item.fileName, folder: "", media: show.id, actions: actions) : standard
             guard let target = ScannerTvAndBdmv.claimName(base + ext, currentName: item.fileName, taken: &taken) else {
                 let pending = ScannerTvAndBdmv.conflictingEpisode(
                     item, parentId: item.parentFileId, groupId: gid, showId: show.id,
@@ -890,9 +894,11 @@ public enum ScannerMovieLooseAndArtwork {
                     continue
                 }
                 let season = ep.0 ?? 1
-                let base = StandardNaming.episodeFileBase(
+                let standard = StandardNaming.episodeFileBase(
                     title: info.fileTitle, season: season, episode: ep.1, episodeEnd: parsedRange.episodeEnd.map { ep.1 + $0 - (parsedRange.episode ?? ep.1) }, tmdbId: info.id, fileStem: stem, year: info.year
                 ) + EpisodeConflictReview.suffix(item.fileId)
+                let base = taken.contains((standard + ext).lowercased()) ? PreviewVersions.distinctBase(
+                    standard, ext: ext, original: item.fileName, folder: "", media: info.id, actions: actions) : standard
                 if let target = ScannerTvAndBdmv.claimName(base + ext, currentName: item.fileName, taken: &taken) {
                     actions.append(PlanAction(
                         id: aid(), op: target == item.fileName ? "skip" : "rename", groupId: gid,
@@ -920,7 +926,9 @@ public enum ScannerMovieLooseAndArtwork {
                 continue
             }
 
-            let base = StandardNaming.movieFileBase(title: info.fileTitle, year: info.year, tmdbId: info.id, fileStem: stem)
+            let standard = StandardNaming.movieFileBase(title: info.fileTitle, year: info.year, tmdbId: info.id, fileStem: stem)
+            let base = folderMade[info.id] == nil ? standard : PreviewVersions.distinctBase(
+                standard, ext: ext, original: item.fileName, folder: "", media: info.id, actions: actions)
             let name = StandardNaming.folderName(title: info.folderTitle, year: info.year, tmdbId: info.id, isTv: info.kind == "tv")
             let existingDir = items.first(where: { $0.isDir && $0.fileName.caseInsensitiveCompare(name) == .orderedSame })
             let destPair: (dirId: String?, mkdirId: String?)

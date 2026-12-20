@@ -57,7 +57,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
     let makePage: (MainRoute, @escaping (Bool) -> Void) -> AnyView
     var showsScan = false
     var scanWindow: NSObject? = nil
-    var showPreview: () -> Void = {}
+    var showPreview: (MainRoute?) -> Void = { _ in }
     var directories: [CloudFolderRoute] = []
     var navigate: CloudFolderRoute.Navigate = { _, _ in }
 
@@ -100,7 +100,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
         private var reduceMotion = false
         private var onBack: (() -> Void)?
         private weak var scanWindow: NSObject?
-        private var showPreview: () -> Void = {}
+        private var showPreview: (MainRoute?) -> Void = { _ in }
         private var edgeStart = false
         private var dragOrigin: CGFloat = 0
 
@@ -350,7 +350,8 @@ struct TabPageContainer: UIViewControllerRepresentable {
         }
 
         func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldRequireFailureOf other: UIGestureRecognizer) -> Bool {
-            !usesDirectorySwipe && !edgeStart && other is TwoPagePan.Pan
+            // 海报带内的手势优先翻页。边缘返回仍由 TwoPagePan 的起点判定保留。
+            (levels.last == .scan || (!usesDirectorySwipe && !edgeStart)) && other is TwoPagePan.Pan
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {

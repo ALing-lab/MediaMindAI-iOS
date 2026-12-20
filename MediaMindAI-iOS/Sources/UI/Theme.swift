@@ -168,17 +168,18 @@ struct ReduceDecorativeMotion: DynamicProperty {
 /// 相位只由单调时钟决定。截图、切换前后台或视图重建都不会叠加循环动画。
 struct ActivityRotation: ViewModifier {
     let rotating: Bool
+    var period: TimeInterval = 1.2
     @ReduceDecorativeMotion private var reduceMotion
     @Environment(\.scenePhase) private var phase
 
-    static func degrees(at time: TimeInterval) -> Double {
-        (time / 1.2).truncatingRemainder(dividingBy: 1) * 360
+    static func degrees(at time: TimeInterval, period: TimeInterval = 1.2) -> Double {
+        (time / period).truncatingRemainder(dividingBy: 1) * 360
     }
 
     func body(content: Content) -> some View {
         if rotating && !reduceMotion && phase == .active {
             TimelineView(.animation(minimumInterval: 1.0 / 60)) { _ in
-                content.rotationEffect(.degrees(Self.degrees(at: CACurrentMediaTime())))
+                content.rotationEffect(.degrees(Self.degrees(at: CACurrentMediaTime(), period: period)))
                     .transaction { $0.animation = nil }
             }
         } else {
@@ -476,6 +477,7 @@ struct TwoPagePan: UIViewRepresentable {
     enum Area: Equatable { case card, listOutsideControl, detailCard(count: Int) }
     let area: Area
     let position: () -> CGFloat
+    var began: (() -> Void)? = nil
     let move: (CGFloat) -> Void
     let finish: (Int?) -> Void
 
@@ -552,7 +554,10 @@ struct TwoPagePan: UIViewRepresentable {
         }
 
         @objc private func dragged(_ gesture: UIPanGestureRecognizer) {
-            if gesture.state == .began { origin = input.position() }
+            if gesture.state == .began {
+                origin = input.position()
+                input.began?()
+            }
             guard let start = origin else { return }
             guard let window else { end(nil); return }
             let travel = (gesture.location(in: window).x - startX) * sign

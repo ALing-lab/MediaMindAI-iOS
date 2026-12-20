@@ -550,7 +550,7 @@ final class Batch2ExecTests: XCTestCase {
     }
 
     private class RecoveryDrive: CloudDrive, @unchecked Sendable {
-        enum RenameFault { case rejectOnce, landThenTimeout, alwaysReject, ambiguousDestination }
+        enum RenameFault { case rejectOnce, landThenTimeout, alwaysReject, ambiguousDestination, unauthorized }
         struct Node {
             var id: String
             var parent: String
@@ -635,6 +635,8 @@ final class Batch2ExecTests: XCTestCase {
                             faultHasOccurred = true
                             throw DriveError.api(code: 127, message: "操作过于频繁，请稍后重试")
                         }
+                    case .unauthorized:
+                        throw DriveError.unauthorized("test authentication rejection")
                     case .alwaysReject:
                         faultHasOccurred = true
                         throw DriveError.api(code: 127, message: "操作过于频繁，请稍后重试")
@@ -1165,6 +1167,30 @@ final class Batch2ExecTests: XCTestCase {
             XCTAssertEqual(OperationJournal.shared.rows(forRunId: runId).count, 1)
             XCTAssertEqual(OperationJournal.shared.rows(forRunId: runId).first?.status, .applied)
         }
+    }
+
+    @MainActor
+    func testAuthenticationFailurePersistsInterruptionWithoutDispatchingLaterFiles() async throws {
+        let engine = ExecutionEngine.shared
+        guard !engine.isRunning && !engine.isRollingBack else { throw XCTSkip("another engine test is active") }
+        let previousResolver = engine.driveResolver
+        engine.driveResolver = nil
+        defer { engine.driveResolver = previousResolver }
+        let drive = RecoveryDrive(count: 3, faults: ["file-1": .unauthorized])
+        let plan = recoveryPlan(drive: drive, count: 3)
+        PlanAndTaskStore.shared.savePlan(plan)
+        defer { cleanRecoveryPlan(plan) }
+        XCTAssertTrue(engine.start(plan: plan, drive: drive, skipDelaysForTest: true))
+        let runId = try XCTUnwrap(engine.currentRun?.id)
+        let stopped = try await finishRecoveryRun(runId)
+        XCTAssertEqual(TaskResult(stopped).state, .interrupted)
+        XCTAssertEqual(stopped.interruption, .authorization)
+        XCTAssertEqual(stopped.interruptionActionId, "action-1")
+        XCTAssertEqual(stopped.failed, 1)
+        XCTAssertEqual(TaskResult(stopped).counts.notRun, 2)
+        XCTAssertEqual(drive.renameCount("file-1"), 1)
+        XCTAssertEqual(drive.renameCount("file-2"), 0)
+        XCTAssertEqual(drive.renameCount("file-3"), 0)
     }
 
     @MainActor
@@ -1762,5 +1788,125 @@ extension Batch2ExecTests {
         XCTAssertEqual(result.succeeded, 1)
         XCTAssertEqual(result.failed, 1)
         XCTAssertEqual(result.errors.count, 1)
+    }
+}
+
+final class TaskResultPresentationTests: XCTestCase {
+    private func makeRun(_ status: String, success: Int, failed: Int, total: Int = 6,
+                         interruption: TaskResult.Interruption? = nil) -> TaskRun {
+        var run = TaskRun(id: "attempt", planId: "plan", accountId: "account", provider: "123",
+                          sourceLabel: "", status: status, total: total, completed: success + failed,
+                          succeeded: success, failed: failed, message: "", startedAt: Date(), finishedAt: nil, errors: [])
+        run.interruption = interruption
+        return run
+    }
+
+    private func makeAction(_ id: String, _ op: String, done: Bool = false, error: String? = nil,
+                            selected: Bool = true, dependency: String? = nil) -> PlanAction {
+        PlanAction(id: id, op: op, groupId: "work", fileId: id, parentId: "root",
+                   oldName: id, newName: "\(id).mkv", destParentId: nil, destRef: dependency,
+                   kind: op == "mkdir" ? "folder" : "file", mediaKind: "tv", tmdbId: nil,
+                   season: 1, episode: 2, artworkUrl: nil, selected: selected, done: done, error: error, note: nil)
+    }
+
+    func testResultStatePrecedenceAndLegacyFinishedStates() throws {
+        XCTAssertEqual(TaskResult(makeRun("paused", success: 0, failed: 0, interruption: .network)).state, .interrupted)
+        XCTAssertEqual(TaskResult(makeRun("paused", success: 2, failed: 1, interruption: .storageFull)).state, .interrupted)
+        XCTAssertEqual(TaskResult(makeRun("stopped", success: 2, failed: 1)).state, .failed(stopped: true))
+        XCTAssertEqual(TaskResult(makeRun("stopped", success: 0, failed: 0)).state, .stopped)
+        XCTAssertEqual(TaskResult(makeRun("done", success: 6, failed: 0)).state, .succeeded)
+        XCTAssertEqual(TaskResult(makeRun("failed", success: 5, failed: 1)).state, .failed(stopped: false))
+        XCTAssertEqual(TaskResult(makeRun("done", success: 5, failed: 1)).state, .failed(stopped: false))
+        XCTAssertEqual(TaskResult(makeRun("done", success: 0, failed: 0, total: 0)).state, .noChanges)
+        var completedWithSkips = makeRun("done", success: 5, failed: 0)
+        completedWithSkips.completed = 6
+        XCTAssertEqual(TaskResult(completedWithSkips).state, .finishedWithSkips)
+
+        let original = makeRun("paused", success: 0, failed: 1, interruption: .storageFull)
+        let restored = try JSONDecoder().decode(TaskRun.self, from: JSONEncoder().encode(original))
+        XCTAssertEqual(restored.interruption, .storageFull)
+    }
+
+    func testUndoVisibilityRequiresCompletedOperationAndReversibleEvidence() {
+        let states = [makeRun("stopped", success: 1, failed: 0),
+                      makeRun("stopped", success: 1, failed: 1),
+                      makeRun("paused", success: 1, failed: 1, interruption: .network),
+                      makeRun("failed", success: 5, failed: 1),
+                      makeRun("done", success: 6, failed: 0)]
+        for run in states {
+            let state = TaskResult(run)
+            XCTAssertTrue(state.canOfferUndo(hasReversibleChanges: true), run.status)
+            XCTAssertFalse(state.canOfferUndo(hasReversibleChanges: false), run.status)
+        }
+        for status in ["stopped", "failed", "paused", "done"] {
+            XCTAssertFalse(TaskResult(makeRun(status, success: 0, failed: 0))
+                .canOfferUndo(hasReversibleChanges: true), status)
+        }
+        XCTAssertFalse(TaskResult(makeRun("running", success: 1, failed: 0)).canOfferUndo(hasReversibleChanges: true))
+    }
+
+    func testRemainingIncludesFailuresAndPendingAndAddsOnlyRequiredDependency() {
+        let failed = makeAction("failure", "rename", error: "操作失败")
+        let pending = makeAction("pending", "artwork", dependency: "directory")
+        let directory = makeAction("directory", "mkdir", selected: false)
+        let complete = makeAction("complete", "rename", done: true)
+        let off = makeAction("off", "move", selected: false)
+        let plan = ScrapePlan(id: "plan", accountId: "account", provider: "123", createdAt: Date(),
+                              roots: [], groups: [], actions: [failed, pending, directory, complete, off], flags: [])
+        let actions = TaskResult.retryActions(in: plan)
+        let result = TaskResult(makeRun("stopped", success: 1, failed: 1, total: 4))
+        XCTAssertEqual(result.counts.notRun, 2)
+        XCTAssertEqual(result.counts.remaining, 3)
+        XCTAssertEqual(Set(actions.map(\.id)), ["failure", "pending", "directory"])
+        XCTAssertEqual(actions.count, result.counts.remaining)
+        XCTAssertEqual(actions.filter { TaskResult.ActionSection($0) == .artwork }.count, 1)
+    }
+
+    func testStageUsesOwnReceiptsAndVerifiedStopOrInterruptionScope() {
+        let stopped = TaskResult(makeRun("stopped", success: 0, failed: 0))
+        let interrupted = TaskResult(makeRun("paused", success: 0, failed: 1, interruption: .storageFull))
+        let organize = makeAction("rename", "rename")
+        let scrape = makeAction("upload", "artwork")
+        let failed = makeAction("failure", "rename", error: "错误")
+        XCTAssertEqual(stopped.stage([organize], stoppedAction: organize.id), .stopped)
+        XCTAssertEqual(stopped.stage([scrape], stoppedAction: organize.id), .notStarted)
+        XCTAssertEqual(interrupted.stage([scrape], interruptedAction: failed.id), .notStarted)
+        XCTAssertEqual(interrupted.stage([failed], interruptedAction: failed.id), .failed(1))
+        XCTAssertEqual(interrupted.stage([scrape], interruptedAction: scrape.id), .interrupted)
+        XCTAssertEqual(stopped.stage([makeAction("complete", "rename", done: true)]), .succeeded)
+    }
+
+    func testInterruptionClassificationDistinguishesAccountErrorsFromFileConflicts() {
+        XCTAssertEqual(TaskResult.Interruption.from(DriveError.api(code: 5055, message: ""), provider: .p123), .storageFull)
+        XCTAssertNil(TaskResult.Interruption.from(DriveError.api(code: 5055, message: ""), provider: .webdav))
+        XCTAssertNil(TaskResult.Interruption.from(DriveError.api(code: 409, message: ""), provider: .webdav))
+        XCTAssertEqual(TaskResult.Interruption.from(DriveError.unauthorized(""), provider: .webdav), .authorization)
+        XCTAssertEqual(TaskResult.Interruption.from(URLError(.notConnectedToInternet), provider: .webdav), .network)
+        XCTAssertNil(TaskResult.Interruption.from(URLError(.cancelled), provider: .webdav))
+    }
+
+    func testUndoImpactDoesNotDescribeExistingAssetsAsDeletions() {
+        let original = RemoteSnapshot(id: "original", parent: "folder", name: "old.mkv", directory: false)
+        let renamed = RemoteSnapshot(id: "renamed", parent: "folder", name: "new.mkv", directory: false)
+        let image = RemoteSnapshot(id: "image", parent: "folder", name: "poster.jpg", directory: false)
+        let rows = [
+            ReversibleWalRecord(taskId: "attempt", accountId: "account", actionId: "rename", operation: "rename",
+                                sequence: 1, state: "applied", before: original, after: renamed),
+            ReversibleWalRecord(taskId: "attempt", accountId: "account", actionId: "new", operation: "upload",
+                                sequence: 2, state: "applied", after: image),
+            ReversibleWalRecord(taskId: "attempt", accountId: "account", actionId: "existing", operation: "upload",
+                                sequence: 3, state: "skipped", before: image, after: image),
+            ReversibleWalRecord(taskId: "attempt", accountId: "account", actionId: "unverified", operation: "upload",
+                                sequence: 4, state: "uncertain", after: image)
+        ]
+        let legacy = JournalRow(runId: "attempt", actionId: "legacy", op: "artwork", fileId: nil, parentId: "folder",
+                                destParentId: "folder", oldName: "", newName: image.name, createdId: image.id, status: .applied)
+        let impact = TaskUndoImpact(wal: rows, journal: [legacy])
+        XCTAssertEqual(impact.total, 2)
+        XCTAssertEqual(impact.restored, 1)
+        XCTAssertEqual(impact.stashed, 1)
+        XCTAssertEqual(impact.deleted, 0)
+        XCTAssertEqual(impact.example, "new.mkv → old.mkv")
+        XCTAssertEqual(TaskUndoImpact(wal: [], journal: [legacy]).deleted, 1)
     }
 }

@@ -498,10 +498,17 @@ public struct DefaultPolicyScreen: View {
 
         Section {
             Toggle("多版本分组", isOn: $settings.episodeVersionGrouping)
+            Toggle("文件互补", isOn: policiesBinding.episodeFileComplement)
+            if currentPolicies.episodeFileComplement {
+                Picker("多余文件处理", selection: policiesBinding.surplusFileHandling) {
+                    Text("移入保留区").tag(SurplusFileHandling.retention)
+                    Text("留在原地").tag(SurplusFileHandling.leaveInPlace)
+                }
+            }
         } header: {
             Text("版本预览")
         } footer: {
-            Text("开启后可按版本查看整季。关闭后，同一集的所有版本一起显示。")
+            Text("多版本分组控制预览和勾选方式。\n文件互补在扫描时生效。不同来源或版本的散集能补齐一季时，合为一个版本。完整版本分别保留。\n互补后多余的片源不在识别结果和预览中显示。整理时可移入保留区，或留在原目录，仅逐个归档选中的文件。")
         }
 
         Section {
@@ -557,6 +564,8 @@ public struct DefaultPolicyScreen: View {
         switch category {
         case .episode:
             settings.episodeVersionGrouping = true
+            settings.policies.episodeFileComplement = initial.episodeFileComplement
+            settings.policies.surplusFileHandling = initial.surplusFileHandling
             settings.policies.episodeStrategy = initial.episodeStrategy
             settings.policies.mergeSeries = initial.mergeSeries
             settings.policies.mergeMovieSeries = initial.mergeMovieSeries

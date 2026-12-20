@@ -11,6 +11,8 @@ public final class RetentionZoneEngine: @unchecked Sendable {
     public static let shared = RetentionZoneEngine()
 
     public static let rootDir = "重复保留区"
+    public static let catSurplus = "surplus"
+    public static let dirSurplus = "互补多余文件"
     public static let dirConfirmed = "确定重复"
     public static let dirSuspected = "疑似重复"
     public static let catConfirmed = "confirmed"
@@ -18,7 +20,7 @@ public final class RetentionZoneEngine: @unchecked Sendable {
     public static let statusRetained = "retained"
     public static let statusRestored = "restored"
     public static let statusCleaned = "cleaned"
-    public static let cleanupWarning = "根据任务记录，保留区内可能存在以下重复文件。一键清理无法恢复，请谨慎操作。"
+    public static let cleanupWarning = "根据任务记录，保留区内有以下文件，可能包括互补后多余的片源。一键清理无法恢复，请谨慎操作。"
 
     public struct Record: Identifiable, Codable, Hashable, Sendable {
         public let recordId: String
@@ -28,7 +30,7 @@ public final class RetentionZoneEngine: @unchecked Sendable {
         public let taskId: String
         public let actionId: String
         public let workTitle: String
-        public let category: String // confirmed | suspected
+        public let category: String // confirmed | suspected | surplus
         public let reason: String
         public let originalFileId: String
         public let originalParentId: String
@@ -216,7 +218,8 @@ public final class RetentionZoneEngine: @unchecked Sendable {
     }
 
     public static func categoryDirName(_ category: String) -> String {
-        category == catConfirmed ? dirConfirmed : dirSuspected
+        if category == catSurplus { return dirSurplus }
+        return category == catConfirmed ? dirConfirmed : dirSuspected
     }
 
     private static func safeSegment(_ raw: String, fallback: String) -> String {
@@ -269,12 +272,13 @@ public final class RetentionZoneEngine: @unchecked Sendable {
         originalPath: String,
         workTitle: String,
         confirmedDuplicate: Bool,
+        surplusEpisode: Bool = false,
         reason: String,
         customRootId: String? = nil,
         verifyBeforeMove: (@Sendable () async throws -> Void)? = nil
     ) async throws -> Record {
         guard !entry.isDir else { throw DriveError.invalidInput("仅支持将重复文件移入保留区") }
-        let category = confirmedDuplicate ? Self.catConfirmed : Self.catSuspected
+        let category = surplusEpisode ? Self.catSurplus : (confirmedDuplicate ? Self.catConfirmed : Self.catSuspected)
         let catDirName = Self.categoryDirName(category)
         let taskSeg = Self.safeSegment(taskId, fallback: "task")
         let workSeg = Self.safeSegment(workTitle, fallback: "未命名")

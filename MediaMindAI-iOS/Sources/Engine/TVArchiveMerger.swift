@@ -155,16 +155,17 @@ enum TVArchiveMerger {
             metadataEpisode: video.metadataEpisode, archiveVideoId: video.fileId)
     }
 
-    static func plan(group: PlanGroup, actions: [PlanAction], show: CloudEntry, contents: [CloudEntry],
+    static func plan(group: PlanGroup, actions: [PlanAction], show: CloudEntry?, contents: [CloudEntry],
                      showPath: String, policy: EffectivePolicy, drive: any CloudDrive,
-                     otherActions: [PlanAction]) async -> Result {
+                     otherActions: [PlanAction], showRef: String? = nil) async -> Result {
         var result = Result()
         let videos = actions.filter { $0.kind == "file" && ($0.op == "skip" || $0.op == "rename") && $0.fileId != nil }
         let bySeason = Dictionary(grouping: videos, by: { $0.season ?? -1 })
         let byParent = Dictionary(grouping: videos, by: { $0.parentId ?? "" })
-        let retained = Set(actions.filter { $0.kind == DuplicateRetentionPlanner.kindRetentionDuplicate }.compactMap(\.fileId))
+        let surplus = Dictionary(grouping: actions.flatMap(\.surplusMembers), by: { $0.parent ?? "" })
+        let retained = Set(actions.filter { $0.kind == DuplicateRetentionPlanner.kindRetentionDuplicate || $0.isSurplusEpisode }.flatMap(\.sourceIDs))
         // 扫描时已标记为待确认的源文件不能被移动，也不能从计划消失。
-        result.actions = actions.filter { $0.op == "unmatched" || $0.kind == DuplicateRetentionPlanner.kindRetentionDuplicate }
+        result.actions = actions.filter { $0.op == "unmatched" || $0.kind == DuplicateRetentionPlanner.kindRetentionDuplicate || $0.isSurplusEpisode }
         var listings: [String: [CloudEntry]] = [:]
         var paired: [String: [(CloudEntry, String)]] = [:]
         for season in bySeason.keys.sorted() {
@@ -210,7 +211,7 @@ enum TVArchiveMerger {
             }
             var ref = otherActions.first {
                 $0.op == "mkdir" && $0.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir &&
-                $0.parentId == show.fileId && $0.season == season && $0.archiveTargetAccountId == drive.accountId
+                $0.parentId == show?.fileId && $0.destRef == showRef && $0.season == season && $0.archiveTargetAccountId == drive.accountId
             }?.id
             for file in files {
                 guard let id = file.fileId, let parent = file.parentId, let number = file.episode,
@@ -229,6 +230,9 @@ enum TVArchiveMerger {
                     let items = (try? await drive.list(folderId: parent)) ?? []
                     listings[parent] = items
                     for item in items where ScannerTreeEngine.isSub(item) || ScannerTreeEngine.isCompanion(item) {
+                        if surplus[parent]?.contains(where: {
+                            ScannerTvAndBdmv.companionSuffix(fileName: item.fileName, videoBase: MediaParser.splitNameExt($0.name).0) != nil
+                        }) == true { continue }
                         if let (owner, suffix) = linkedSuffix(item, candidates: byParent[parent] ?? [], actions: actions) {
                             paired[owner, default: []].append((item, suffix))
                         }
@@ -244,8 +248,8 @@ enum TVArchiveMerger {
                     let directoryId = UUID().uuidString
                     ref = directoryId
                     result.directories.append(PlanAction(id: directoryId, op: "mkdir", groupId: "", fileId: nil,
-                        parentId: show.fileId, oldName: "", newName: seasonName, destParentId: show.fileId,
-                        destRef: nil, destLabel: showPath, kind: AdaptiveDirectoryPlanner.kindCategoryMkdir,
+                        parentId: show?.fileId, oldName: "", newName: seasonName, destParentId: show?.fileId,
+                        destRef: showRef, destLabel: showPath, kind: AdaptiveDirectoryPlanner.kindCategoryMkdir,
                         mediaKind: "tv", tmdbId: group.tmdbId, season: season, episode: nil, artworkUrl: nil,
                         selected: true, done: false, error: nil, note: "增量归档：创建缺少的季目录",
                         archiveTargetAccountId: drive.accountId))
@@ -281,6 +285,21 @@ enum TVArchiveMerger {
                     }
                     result.actions.append(move(item, target, kind))
                 }
+            }
+        }
+        if let showRef {
+            for var asset in actions where asset.op == "artwork" && asset.episode == nil {
+                if let season = asset.season {
+                    guard let directory = result.directories.first(where: { $0.season == season }) else { continue }
+                    asset.destRef = directory.id
+                } else {
+                    asset.destRef = showRef
+                }
+                asset.destParentId = nil
+                asset.archiveTargetAccountId = drive.accountId
+                asset.replaceExisting = false
+                asset.artworkScanState = nil
+                result.actions.append(asset)
             }
         }
         return result
