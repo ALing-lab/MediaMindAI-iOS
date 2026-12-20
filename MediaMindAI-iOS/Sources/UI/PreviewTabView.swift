@@ -3908,6 +3908,31 @@ private struct MediaGroupCardRow: View {
         }
     }
 
+    private func previewFileLabel(_ file: PreviewVersions.File) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if let note = file.numberingNote {
+                Label(note, systemImage: "checkmark.circle")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(MMTheme.accent)
+            }
+            Text(file.targetName)
+                .font(.caption.weight(.medium))
+                .lineLimit(2)
+                .truncationMode(.middle)
+            if file.sourceName != file.targetName {
+                Text(file.sourceName)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+    }
+
+    private func previewFileRows(_ items: [PreviewVersions.File]) -> some View {
+        previewList(items, label: previewFileLabel)
+    }
+
     @ViewBuilder
     private func previewList<Item: Identifiable, Row: View>(_ items: [Item],
                                                              @ViewBuilder label: @escaping (Item) -> Row) -> some View {

@@ -1,4 +1,8 @@
-# MediaMind AI for iOS / iPadOS (v0.6.10)
+# MediaMind AI for iOS / iPadOS (v0.6.11)
+
+## 0.6.11（构建 166）本地交接
+
+恢复识别结果页共用的文件列表和文件名预览，覆盖电影、剧集和待确认分集。保留详情页版本选择及识别结果页按已选版本切换的逻辑。Xcode、XcodeGen 和更新检查的版本号已同步。
 
 ## 0.6.10（构建 165）本地交接
 
@@ -12,7 +16,7 @@
 
 文件互补按 TMDB 播出季集检查完整性。只在可以整文件补齐一季时处理重叠集。实际供片的文件夹内，多出的散集统一移入保留区。未参与互补的其他文件夹保留为可选版本。完整版本、无法核实集数或不能安全拆开的连集不自动丢弃。多余文件和本次归并腾空的目录从识别结果、详情和预览隐藏，执行时核对后移入保留区。原目录还有文件时不搬走。恢复时先恢复上级目录，再恢复其中的文件。
 
-[构建 164 的开发分支记录](https://github.com/ALing-lab/MediaMindAI-iOS/actions/runs/50647144745)通过 522 项 macOS 核心测试，iOS Release 停在状态标签编译。构建 165 待运行 Actions、生成 IPA 和真机验收。
+[构建 164 的开发分支记录](https://github.com/ALing-lab/MediaMindAI-iOS/actions/runs/50647144745)通过 522 项 macOS 核心测试，iOS Release 停在状态标签编译。构建 165 的[同版修订 #245](https://github.com/ALing-lab/MediaMindAI-iOS/actions/runs/50688814631)通过 537 项 macOS 核心测试，iOS Release 因缺失两个文件预览函数编译失败，未生成 IPA。
 
 ## 0.6.9（构建 164）本地交接
 
