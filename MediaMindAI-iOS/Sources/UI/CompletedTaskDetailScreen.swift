@@ -1257,36 +1257,39 @@ struct TaskStatusChip: View {
     let status: TaskResult.Stage
     var animate: Bool = false
 
-    var body: some View {
-        let appearance: (String, String, Color, Color)
+    private var appearance: (title: String, symbol: String, foreground: Color, background: Color) {
         switch status {
         case .notStarted:
-            appearance = (taskCopy("%@ 未开始", label), "circle", TaskRedesignTheme.secondary, TaskRedesignTheme.card)
+            return (taskCopy("%@ 未开始", label), "circle", TaskRedesignTheme.secondary, TaskRedesignTheme.card)
         case .running:
-            appearance = (taskCopy("%@中", label), "arrow.triangle.2.circlepath", TaskRedesignTheme.link, .clear)
+            return (taskCopy("%@中", label), "arrow.triangle.2.circlepath", TaskRedesignTheme.link, .clear)
         case .succeeded:
-            appearance = (taskCopy("已%@", label), "checkmark", TaskRedesignTheme.successText, TaskRedesignTheme.successFill)
+            return (taskCopy("已%@", label), "checkmark", TaskRedesignTheme.successText, TaskRedesignTheme.successFill)
         case .failed(let count):
-            appearance = (taskCopy("%@ %lld 项失败", label, count), "exclamationmark.circle.fill", TaskRedesignTheme.failureText, TaskRedesignTheme.failureFill)
+            return (taskCopy("%@ %lld 项失败", label, count), "exclamationmark.circle.fill", TaskRedesignTheme.failureText, TaskRedesignTheme.failureFill)
         case .stopped:
-            appearance = (taskCopy("%@ 已停止", label), "pause.fill", TaskRedesignTheme.text, TaskRedesignTheme.neutralFill)
+            return (taskCopy("%@ 已停止", label), "pause.fill", TaskRedesignTheme.text, TaskRedesignTheme.neutralFill)
         case .interrupted:
-            appearance = (taskCopy("%@ 已中断", label), "stop.fill", TaskRedesignTheme.failureText, TaskRedesignTheme.failureFill)
+            return (taskCopy("%@ 已中断", label), "stop.fill", TaskRedesignTheme.failureText, TaskRedesignTheme.failureFill)
         }
+    }
+
+    var body: some View {
+        let appearance = self.appearance
         HStack(spacing: 5) {
-            Image(systemName: appearance.1)
+            Image(systemName: appearance.symbol)
                 .modifier(ActivityRotation(rotating: animate && status == .running, period: 1))
-                .foregroundStyle(status == .running ? TaskRedesignTheme.rotation : appearance.2)
+                .foregroundStyle(status == .running ? TaskRedesignTheme.rotation : appearance.foreground)
                 .accessibilityHidden(true)
-            Text(appearance.0)
+            Text(appearance.title)
         }
         .font(.caption.weight(.semibold))
-        .foregroundStyle(appearance.2)
+        .foregroundStyle(appearance.foreground)
         .padding(.horizontal, 10)
         .padding(.vertical, 3)
         .frame(minHeight: 28)
         .fixedSize(horizontal: true, vertical: false)
-        .background(appearance.3, in: Capsule())
+        .background(appearance.background, in: Capsule())
         .overlay { if status == .notStarted { Capsule().strokeBorder(TaskRedesignTheme.border) } }
     }
 }

@@ -1,4 +1,10 @@
-# MediaMind AI for iOS / iPadOS (v0.6.9)
+# MediaMind AI for iOS / iPadOS (v0.6.10)
+
+## 0.6.10（构建 165）本地交接
+
+包含任务中心与整理详情改版、新扫描完成页、多版本和重复项处理。修复任务状态标签中 SwiftUI 对样式赋值的类型检查错误。
+
+[构建 164 的开发分支记录](https://github.com/ALing-lab/MediaMindAI-iOS/actions/runs/50647144745)通过 522 项 macOS 核心测试，iOS Release 停在状态标签编译。构建 165 待运行 Actions、生成 IPA 和真机验收。
 
 ## 0.6.9（构建 164）本地交接
 
