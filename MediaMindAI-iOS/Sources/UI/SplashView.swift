@@ -63,12 +63,15 @@ public struct SplashView: View {
         .compositingGroup()
         .opacity(revealingHome ? 0 : 1)
         .ignoresSafeArea()
-        .contentShape(Rectangle())
-        .onTapGesture(perform: finish)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("跳过开屏")
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction { finish() }
+        .accessibilityHidden(true)
+        .overlay {
+            Button(action: finish) {
+                Color.clear.contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("跳过开屏")
+            .ignoresSafeArea()
+        }
         .task(id: url) {
             do { try await Task.sleep(for: url == nil ? .milliseconds(500) : .seconds(6)) }
             catch { return }

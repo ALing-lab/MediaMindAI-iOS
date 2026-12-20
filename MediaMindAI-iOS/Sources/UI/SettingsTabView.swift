@@ -5,43 +5,6 @@ enum SettingsRoute: Hashable {
     case tmdb, ai, diagnostics, ruleLibrary, organize, scrape, episode, history, retention, storage, library, logs, crashes, about
 }
 
-private struct SwitchTitleBounds: PreferenceKey {
-    static var defaultValue: Anchor<CGRect>? { nil }
-
-    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
-        value = nextValue() ?? value
-    }
-}
-
-/// Keep the interactive toggle and its title layout, but draw the title outside its pressed appearance.
-private struct SettingsSwitchRow<Style: ToggleStyle>: View {
-    let title: LocalizedStringKey
-    @Binding var isOn: Bool
-    let style: Style
-
-    var body: some View {
-        Toggle(isOn: $isOn) {
-            Text(title)
-                .foregroundStyle(.clear)
-                .anchorPreference(key: SwitchTitleBounds.self, value: .bounds) { $0 }
-        }
-        .toggleStyle(style)
-        .accessibilityLabel(Text(title))
-        .overlayPreferenceValue(SwitchTitleBounds.self) { anchor in
-            if let anchor {
-                GeometryReader { geometry in
-                    let bounds = geometry[anchor]
-                    Text(title)
-                        .frame(width: bounds.width, height: bounds.height, alignment: .leading)
-                        .position(x: bounds.midX, y: bounds.midY)
-                }
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-            }
-        }
-    }
-}
-
 private struct SettingsNavigationRow: View {
     let title: String
     let value: String?
@@ -125,24 +88,14 @@ struct SettingsTabView: View {
         SettingsNavigationRow(title: title, value: value) { open(route) }
     }
 
-    private var reduceMotionPreference: Binding<Bool> {
-        Binding(get: { settings.reduceMotionEnabled }, set: { reduced in
-            guard reduced != settings.reduceMotionEnabled else { return }
-            withoutViewAnimation { settings.reduceMotionEnabled = reduced }
-            if !reduced { AppHaptics.selectionChanged() }
-        })
-    }
-
     private var settingsList: some View {
         List {
             Section("外观与交互") {
                 SettingSegments("外观主题", selection: $settings.themeMode, values: AppThemeMode.allCases,
                                 preselectOnMount: true) { $0.label }
-                    // 只在更换轨道实现时丢弃旧滑块，不打断同一模式下的轻点、拖动和回弹。
-                    .id(settings.reduceMotionEnabled)
                     .frame(height: max(32, themeControlHeight))
                     .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
-                SettingsSwitchRow(title: "减弱动态效果", isOn: reduceMotionPreference, style: QuietSwitchStyle())
+                Toggle("触感反馈", isOn: $settings.hapticsEnabled)
                     .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
             }
 
@@ -154,7 +107,7 @@ struct SettingsTabView: View {
 
             Section("扫描与全局策略") {
                 HStack {
-                    SettingsSwitchRow(title: "自动防风控限速（AIMD）", isOn: $settings.scanAutomatic, style: AppSwitchStyle())
+                    Toggle("自动防风控限速（AIMD）", isOn: $settings.scanAutomatic)
                         .frame(minHeight: 32)
                 }
                 .padding(.horizontal, 16)
@@ -681,25 +634,7 @@ private struct AiSettingsView: View {
                 Toggle("多候选歧义语义重排", isOn: $settings.aiEnableCandidateRerank)
                 Toggle("自动蒸馏本地规则（0ms 零消耗复用）", isOn: $settings.aiEnableRuleDistillation)
                 let budgetLabel = "单次扫盘 AI 预算上限：\(settings.aiMaxCallsPerScan) 次"
-                if settings.hapticsEnabled {
-                    Stepper(budgetLabel, value: $settings.aiMaxCallsPerScan.withSelectionFeedback(AppHaptics.selectionChanged), in: 1...200, step: 5)
-                } else {
-                    HStack {
-                        Text(budgetLabel)
-                        Spacer()
-                        Button { settings.aiMaxCallsPerScan = max(1, settings.aiMaxCallsPerScan - 5) } label: {
-                            Image(systemName: "minus").frame(width: 44, height: 44)
-                        }
-                        .disabled(settings.aiMaxCallsPerScan <= 1)
-                        .accessibilityLabel("减少预算")
-                        Button { settings.aiMaxCallsPerScan = min(200, settings.aiMaxCallsPerScan + 5) } label: {
-                            Image(systemName: "plus").frame(width: 44, height: 44)
-                        }
-                        .disabled(settings.aiMaxCallsPerScan >= 200)
-                        .accessibilityLabel("增加预算")
-                    }
-                    .buttonStyle(.plain)
-                }
+                Stepper(budgetLabel, value: $settings.aiMaxCallsPerScan.withSelectionFeedback(AppHaptics.selectionChanged), in: 1...200, step: 5)
             }
 
             Section("AI 服务商（支持 5 家国内直连预设）") {

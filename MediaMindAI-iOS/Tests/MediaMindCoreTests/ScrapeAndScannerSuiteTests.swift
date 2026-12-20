@@ -332,6 +332,34 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
     }
 
     @MainActor
+    func testDeviceReorderingPersistsWithoutSwitchingAccounts() async throws {
+        let suite = "device-order-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var writes = 0
+        let store = AccountStore(defaults: defaults) { _, _ in writes += 1; return true }
+        let a = try store.upsert(provider: .guangya, label: "相同名称", secret: "a")
+        let b = try store.upsert(provider: .guangya, label: "相同名称", secret: "b")
+        let c = try store.upsert(provider: .p123, label: "相同名称", secret: "c")
+        let initial = [a.id, b.id, c.id]
+        store.moveAccounts(from: IndexSet(integer: 0), to: 3, displayedIDs: initial)
+        XCTAssertEqual(store.accounts, [b, c, a])
+        let reopened = AccountStore(defaults: defaults)
+        XCTAssertEqual(reopened.accounts, [b, c, a])
+        XCTAssertEqual(reopened.activeAccountId, c.id)
+        let order = [b.id, c.id, a.id]
+        store.moveAccounts(from: IndexSet(integer: 1), to: 0, displayedIDs: initial)
+        store.moveAccounts(from: IndexSet(integer: 3), to: 0, displayedIDs: order)
+        store.moveAccounts(from: IndexSet(integer: 1), to: 4, displayedIDs: order)
+        store.moveAccounts(from: IndexSet(integer: 1), to: 2, displayedIDs: order)
+        XCTAssertEqual(store.accounts, [b, c, a])
+        store.moveAccounts(from: IndexSet(integer: 2), to: 0, displayedIDs: order)
+        XCTAssertEqual(store.accounts, [a, b, c])
+        XCTAssertEqual(store.activeAccountId, c.id)
+        XCTAssertEqual(writes, 3)
+    }
+
+    @MainActor
     func testLoginOnlyPublishesAccountAfterSecretCommitAndKeepsRenamedLabel() throws {
         let suite = "login-tests-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -2704,6 +2732,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let rootId = "0"
         let trashSupport: TrashSupport = .recycle
         var tree: [String: [CloudEntry]]
+        var beforeRead: (@Sendable (String) async throws -> Void)?
         var reads: [String] = []
         var batches: [[String]] = []
         var singleMoves = 0
@@ -2712,6 +2741,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             self.kind = kind
         }
         func list(folderId: String) async throws -> [CloudEntry] {
+            try await beforeRead?(folderId)
             reads.append(folderId)
             return tree[folderId] ?? []
         }
@@ -2842,6 +2872,35 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
     }
 
     @MainActor
+    func testEpisodeConflictRetentionSwitch() async throws {
+        let f = VarietyFixture()
+        let hash = String(repeating: "a", count: 32)
+        for digest in [hash, String(repeating: "b", count: 32), nil] {
+            let videos = ["A", "B"].map { id in
+                CloudEntry(fileId: id, fileName: "喜欢你我也是.S03E42.第9期未播 \(id).mp4",
+                    isDir: false, size: 1024, parentFileId: "season",
+                    contentHash: id == "A" ? hash : digest, hashAlgorithm: "MD5")
+            }
+            let drive = f.drive(videos)
+            let plan = try await Scanner.scan(roots: [f.root], drive: drive, tmdbProvider: f.provider,
+                globalPolicies: DefaultPolicies(), persistResult: false)
+            let group = try XCTUnwrap(plan.groups.first { $0.tmdbId == f.show.id })
+            let one = try await EpisodeConflictReview.preview(plan: plan, group: group, drive: drive,
+                names: [:], policies: DefaultPolicies(), onlySlot: 1, provider: f.provider)
+            XCTAssertEqual(one.actions.filter { $0.groupId == group.id && $0.selected }.compactMap(\.fileId), ["A"])
+            for automatic in [false, true] {
+                var settings = DefaultPolicies()
+                settings.autoMoveConfirmedDuplicates = automatic
+                let preview = try await EpisodeConflictReview.preview(plan: plan, group: group, drive: drive,
+                    names: [1: "甲", 2: "乙"], policies: settings, provider: f.provider)
+                XCTAssertEqual(preview.actions.compactMap(\.duplicateEvidence).count, automatic && digest == hash ? 1 : 0)
+                XCTAssertFalse(preview.groups.contains { $0.confirmRequired })
+                XCTAssertFalse(preview.actions.contains { $0.op == "unmatched" })
+            }
+        }
+    }
+
+    @MainActor
     func testVarietyNameCollisionRetainsSourceAndDeselectsWorkOnRescan() async throws {
         let f = VarietyFixture()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -2865,6 +2924,12 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             XCTAssertTrue(result.groups.contains { $0.confirmRequired && $0.confirmReasons.contains { $0.contains("命名冲突") } })
             XCTAssertTrue(PlanSelection.selectedIds(plan: result).isEmpty)
         }
+
+        let conflictGroup = try XCTUnwrap(plan.groups.first { $0.id == pending.groupId })
+        let resolved = try await EpisodeConflictReview.preview(plan: plan, group: conflictGroup, drive: drive,
+            names: [:], policies: DefaultPolicies(), provider: f.provider)
+        XCTAssertFalse(resolved.actions.contains { $0.op == "unmatched" && $0.episode == 42 })
+        XCTAssertEqual(Set(resolved.actions.filter { $0.kind == "file" && $0.newName.contains(" - 版本") }.compactMap(\.fileId)).count, 2)
 
         // 目标在扫描前就存在时，另一部剧仍须能正常预览，冲突不能影响整批作品。
         let target = try XCTUnwrap(old.actions.first { $0.fileId == "42" && $0.op == "rename" }?.newName)
@@ -3363,6 +3428,157 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
     }
 
     @MainActor
+    func testGuangyaSeriesArchiveUsesFilmFoldersAfterPolicyRefresh() async throws {
+        let fixture = GuangyaArchiveFixture()
+        let films = [
+            MatchInfo(kind: "movie", id: 1381967, title: "流浪地球：飞跃2020特别版", year: "2020"),
+            MatchInfo(kind: "movie", id: 535167, title: "流浪地球", year: "2019", collectionId: 1073029, collectionName: "流浪地球（系列）"),
+            MatchInfo(kind: "movie", id: 842675, title: "流浪地球 2", year: "2023", collectionId: 1073029, collectionName: "流浪地球（系列）")
+        ]
+        let root = PlanRoot(folderId: "series", name: "流浪🌏系列『双层杜比视界』", parentId: "")
+        let tmdb = MockScannerTmdb(movies: Dictionary(uniqueKeysWithValues: films.map { ($0.title, $0) }),
+                                   shows: [:], seasonCounts: [:], resolveMovieCollections: true)
+        for secondTitle in ["流浪地球 2", "流浪地球2"] {
+            let names = ["流浪地球：飞跃2020特别版 - Special Edition (2020) {tmdb-1381967}",
+                         "流浪地球 (2019) {tmdb-535167}", "\(secondTitle) (2023) {tmdb-842675}"]
+            var tree = fixture.tree()
+            tree["series"] = films.indices.map { fixture.dir("m\($0)", names[$0], "series") }
+            for i in films.indices {
+                tree["m\(i)"] = [CloudEntry(fileId: "v\(i)", fileName: names[i] + " - 2160p.mkv",
+                                           isDir: false, parentFileId: "m\(i)")]
+            }
+            let drive = ScanSnapshotDrive(fixture.drive(tree))
+            try await drive.read(roots: [root])
+            var raw = try await Scanner.scan(roots: [root], drive: drive, tmdbProvider: tmdb,
+                globalPolicies: fixture.policies, planAdaptiveArchive: false, persistResult: false)
+            raw = PolicyResolver.applyOverrides(to: raw, global: fixture.policies)
+            raw.scanParents = await drive.captured().parents
+            let result = await AdaptiveDirectoryPlanner.apply(plan: raw, policies: fixture.policies, drive: drive)
+            let group = try XCTUnwrap(result.groups.first { $0.kind == "collection" })
+            let moves = result.actions.filter { $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove }
+            XCTAssertEqual(Set(moves.compactMap(\.fileId)), ["m0", "m1", "m2"])
+            XCTAssertTrue(moves.allSatisfy { $0.parentId == "series" && $0.destParentId == "movies" })
+            XCTAssertNil(group.archiveScanStatus)
+            XCTAssertNil(group.folderNewName)
+            let preview = try XCTUnwrap(LibraryDestination.collectionArchivePreview(for: group, actions: result.actions,
+                accountId: fixture.account, showManagedArchive: true, movieIDs: [535167, 842675]))
+            XCTAssertEqual(preview.plannedMovieCount, 2)
+            XCTAssertTrue(preview.unassignedDestinations.isEmpty)
+            XCTAssertFalse(result.actions.contains { $0.op == "move" && $0.kind == "folder" || $0.mediaKind == "collection" })
+            XCTAssertEqual(Set(LibraryDestination.previewDestinations(for: group, actions: result.actions).map(\.path)),
+                           Set(names.dropFirst().map { "/测试用归档目录/电影/" + $0 }))
+        }
+    }
+
+    @MainActor
+    func testGuangyaTVVersionDirectoriesUseShowAsArchiveSource() async throws {
+        let fixture = GuangyaArchiveFixture()
+        let show = MatchInfo(kind: "tv", id: 273119, title: "人鱼", year: "2026")
+        let root = PlanRoot(folderId: "show", name: "人=鱼 (2026)[4K][WEB-DL][H265][10bit][60fps][DDP][FLAC] {tv tmdb-273119}", parentId: "")
+        let tmdb = MockScannerTmdb(movies: [:], shows: [show.title: show], seasonCounts: [show.id: [1: 18]])
+        for loose in [false, true] {
+            var tree = fixture.tree()
+            tree[""] = [fixture.dir("show", root.name, ""), fixture.dir("archive", "测试用归档目录", "")]
+            tree["show"] = [fixture.dir("normal", "Season 1 普码", "show"), fixture.dir("high", "Season 1 SDR 60fps 高码", "show")]
+            tree["high"] = [CloudEntry(fileId: "extra", fileName: "人鱼.S01E01.2160p.HDR.mkv", isDir: false, parentFileId: "high")]
+            if loose {
+                tree["normal"] = [CloudEntry(fileId: "standard", fileName: "人鱼.S01E01.1080p.mkv", isDir: false, parentFileId: "normal")]
+            }
+            let parent = loose ? "show" : "normal"
+            for i in 1...18 {
+                tree[parent, default: []].append(CloudEntry(fileId: "ep\(i)", fileName: String(format: "S01E%02d.2026.2160p.60fps.WEB-DL.FLAC.10bits.H.265.mp4", i),
+                                                           isDir: false, parentFileId: parent))
+            }
+            let plan = try await Scanner.scan(roots: [root], drive: fixture.drive(tree), tmdbProvider: tmdb,
+                                              globalPolicies: fixture.policies, persistResult: false)
+            let moves = plan.actions.filter { $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove }
+            XCTAssertEqual(moves.compactMap(\.fileId), ["show"])
+            XCTAssertEqual(moves.first?.parentId, "")
+            XCTAssertEqual(moves.first?.destLabel, "测试用归档目录/剧集")
+            XCTAssertEqual(moves.first?.selected, true)
+            let scope = try ExecutionEngine.preparedExecution(plan: plan, actionIds: moves.map(\.id), appliedDirectoryIds: [])
+            XCTAssertEqual(Set(scope.actionIds), Set(plan.actions.filter(AdaptiveDirectoryPlanner.isManagedArchiveAction).map(\.id)))
+            XCTAssertFalse(plan.actions.contains { $0.op == "unmatched" })
+            let seasonRenames = plan.actions.filter { $0.kind == "folder" && $0.op == "rename" && $0.season == 1 }
+            XCTAssertEqual(seasonRenames.map(\.newName), ["Season 01"])
+            XCTAssertEqual(Set(plan.actions.filter { $0.kind == "file" }.compactMap(\.fileId)).count, loose ? 20 : 19)
+            XCTAssertEqual(plan.groups.count, 1)
+            XCTAssertFalse(plan.actions.contains { $0.op == "delete" && $0.selected })
+            XCTAssertTrue(ConflictDetector.detect(in: plan.actions).isEmpty)
+        }
+    }
+
+    @MainActor
+    func testGuangyaManualCorrectionsRebuildOneShowFromSplitVersionCards() async throws {
+        let fixture = GuangyaArchiveFixture()
+        let show = MatchInfo(kind: "tv", id: 273119, title: "人鱼", year: "2026")
+        let root = PlanRoot(folderId: "show", name: "人=鱼 (2026) {tv tmdb-273119}", parentId: "")
+        let tmdb = MockScannerTmdb(movies: [:], shows: [
+            "人鱼": show, "普码": MatchInfo(kind: "tv", id: 321623, title: "度假季"),
+            "高码": MatchInfo(kind: "tv", id: 325270, title: "Mermaids to Lovers")
+        ], seasonCounts: [show.id: [1: 22]])
+        var tree = fixture.tree()
+        tree[""] = [fixture.dir("show", root.name, ""), fixture.dir("archive", "测试用归档目录", "")]
+        tree["show"] = [fixture.dir("normal", "Season 1 普码", "show"), fixture.dir("high", "Season 1 SDR 60fps 高码", "show")]
+        for (parent, quality, count) in [("show", "2160p.60fps", 19), ("normal", "1080p", 22), ("high", "2160p.HDR", 22)] {
+            for i in 1...count {
+                let name = parent == "show" && i == 19 ? "S01E01.720p.mkv" : String(format: "S01E%02d.", i) + quality + ".mkv"
+                tree[parent, default: []].append(CloudEntry(fileId: "\(parent)-\(i)", fileName: name, isDir: false, parentFileId: parent))
+            }
+        }
+        let drive = fixture.drive(tree)
+        // 先按普通容器扫描，模拟旧版本拆散的作品，再还原扫描根的原始名称和父链。
+        let old = try await Scanner.scan(roots: [.init(folderId: "show", name: "人鱼", parentId: "")],
+            drive: drive, tmdbProvider: tmdb, globalPolicies: fixture.policies, persistResult: false)
+        var plan = ScrapePlan(id: old.id, accountId: old.accountId, provider: old.provider, createdAt: old.createdAt,
+            roots: [root], groups: old.groups, actions: old.actions, flags: old.flags)
+        plan.policySnapshot = old.policySnapshot
+        plan.scanParents = ["normal": "show", "high": "show", "show": ""]
+        plan.scanListings = tree
+        plan.scanBinding = drive.approvalBinding
+        let normal = try XCTUnwrap(plan.groups.first { $0.folderId == "normal" })
+        let high = try XCTUnwrap(plan.groups.first { $0.folderId == "high" })
+        XCTAssertEqual(normal.tmdbId, 321623)
+        XCTAssertEqual(high.tmdbId, 325270)
+        plan = try await Scanner.replanGroup(plan: plan, groupId: normal.id, info: show, drive: drive, tmdbProvider: tmdb)
+        XCTAssertTrue(plan.groups.contains { $0.tmdbId == 325270 })
+        var held = plan
+        let move = try XCTUnwrap(held.actions.firstIndex { $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove && $0.fileId == "normal" })
+        held.actions[move].selected = false
+        let separate = try await Scanner.replanGroup(plan: held, groupId: high.id, info: show, drive: drive, tmdbProvider: tmdb)
+        XCTAssertFalse(separate.actions.contains { $0.fileId == "show" && $0.op == "move" })
+        let result = try await Scanner.replanGroup(plan: plan, groupId: high.id, info: show, drive: drive, tmdbProvider: tmdb)
+        XCTAssertEqual(result.groups.count, 1)
+        let group = try XCTUnwrap(result.groups.first)
+        XCTAssertEqual(group.folderId, "show")
+        XCTAssertEqual(group.tmdbId, show.id)
+        XCTAssertEqual(group.confidence, "手动")
+        let files = result.manualMatchActions(groupId: group.id)
+        XCTAssertEqual(Set(files.compactMap(\.fileId)).count, 63)
+        XCTAssertEqual(Set(files.compactMap(\.episode)), Set(1...22))
+        XCTAssertEqual(result.actions.filter { $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove && $0.selected }.compactMap(\.fileId), ["show"])
+        XCTAssertFalse(result.actions.contains { $0.op == "unmatched" })
+        XCTAssertTrue(ConflictDetector.detect(in: result.actions).isEmpty)
+    }
+
+    func testGuangyaVersionSeasonDoesNotAbsorbOtherTitles() async throws {
+        let fixture = GuangyaArchiveFixture()
+        let root = fixture.dir("show", "人鱼 (2026) {tv tmdb-273119}", "")
+        let children = [fixture.dir("normal", "Season 1 普码", "show"), fixture.dir("high", "Season 1 SDR 60fps 高码", "show")]
+        let other = CloudEntry(fileId: "other", fileName: "另一部剧.S01E01 {tv tmdb-888}.mkv", isDir: false, parentFileId: "high")
+        let role = try await ScannerTreeEngine.classify(dir: root, kids: children) { id in
+            id == "high" ? [other] : []
+        }
+        XCTAssertEqual(role, .container)
+        let film = CloudEntry(fileId: "film", fileName: "另一部电影.mkv", isDir: false, parentFileId: "show")
+        let looseFilm = try await ScannerTreeEngine.classify(dir: root, kids: children + [film]) { _ in [] }
+        XCTAssertEqual(looseFilm, .container)
+        let mixed = try await ScannerTreeEngine.classify(dir: root, kids: children + [fixture.dir("movie", "其他电影", "show")]) { _ in [] }
+        XCTAssertEqual(mixed, .container)
+        XCTAssertNil(ScannerTreeEngine.seasonOfDir("Season 1 普码"))
+    }
+
+    @MainActor
     func testGuangyaExistingMovieFoldersArchiveFromRealScanner() async throws {
         let fixture = GuangyaArchiveFixture()
         for (merge, existingCategory) in [(true, true), (true, false), (false, true)] {
@@ -3699,6 +3915,48 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
     // MARK: - 5. 模拟云盘端到端 Scanner.scan 与 Scanner.replanGroup
 
     @MainActor
+    func testFirstMovieAppearsWhileNextDirectoryIsStillReading() async throws {
+        let storage = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let store = PlanAndTaskStore(storageURL: storage)
+        let movie = CloudEntry(fileId: "m", fileName: "First.2020.mkv", isDir: false, size: 100, parentFileId: "a")
+        let folders = [CloudEntry(fileId: "a", fileName: "First (2020)", isDir: true, parentFileId: "0"),
+                       CloudEntry(fileId: "b", fileName: "Movies", isDir: true, parentFileId: "0")]
+        let drive = IncrementalCountingDrive(["0": folders, "a": [movie], "b": []], kind: .p123)
+        let provider = MockScannerTmdb(movies: ["first": MatchInfo(kind: "movie", id: 123, title: "First")],
+                                       shows: [:], seasonCounts: [:])
+        let gate = ScanPauseGate()
+        gate.pause()
+        let blocked = expectation(description: "reading second directory")
+        let matched = expectation(description: "first work in preview")
+        drive.beforeRead = { id in
+            if id == "b" {
+                blocked.fulfill()
+                try await gate.waitIfPaused()
+            }
+        }
+        var events: [ScanStageProgress] = []
+        var titles: [String] = []
+        let scan = Task {
+            try await ScanPlanUpdater.scan(roots: [], drive: drive, store: store, tmdbProvider: provider,
+                preflightTmdb: false, onStageProgress: { events.append($0) }, onRecognition: { work in
+                    titles.append(work.title)
+                    matched.fulfill()
+                })
+        }
+        defer { scan.cancel(); gate.resume() }
+        await fulfillment(of: [blocked, matched], timeout: 5)
+        XCTAssertEqual(titles, ["First"])
+        XCTAssertFalse(events.contains { $0.stage == .reading && $0.isComplete })
+        XCTAssertTrue(store.plans.isEmpty)
+        gate.resume()
+        _ = try await completedScan(scan)
+        XCTAssertEqual(drive.reads, ["0", "a", "b"])
+        XCTAssertEqual(titles, ["First"])
+        XCTAssertEqual(store.plans.count, 1)
+    }
+
+    @MainActor
     func testScanStageProgressCountsActualReadsAndFinishesAfterCommit() async throws {
         let storage = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: storage) }
@@ -3722,7 +3980,8 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let reads = events.filter { $0.stage == .reading }
         let recognition = events.filter { $0.stage == .recognizing }
         let checks = events.filter { $0.stage == .checking }
-        XCTAssertEqual(events, reads + recognition + checks)
+        XCTAssertEqual(Array(events.suffix(checks.count)), checks)
+        XCTAssertTrue(reads.last?.isComplete == true && recognition.last?.isComplete == true)
         for stage in [reads, recognition, checks] {
             XCTAssertEqual(stage.last?.isComplete, true)
             XCTAssertEqual(stage.last?.completed, stage.last?.total)
@@ -3733,7 +3992,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertTrue(reads.dropLast().contains { $0.completed > 0 })
         XCTAssertTrue(reads.dropLast().allSatisfy { $0.total == nil })
         XCTAssertEqual(reads.last?.completed, drive.reads.count)
-        XCTAssertEqual(recognition.first?.total, episodes.count)
+        XCTAssertEqual(recognition.compactMap(\.total).first, episodes.count)
         XCTAssertEqual(recognition.last?.completed, episodes.count)
         XCTAssertTrue(checks.dropLast().contains { $0.completed > 0 })
     }
@@ -3867,7 +4126,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
                 preflightTmdb: false, pauseGate: gate, onStageProgress: { progress in
                     events.append(progress)
                     if progress.stage == .checking && progress.completed + 1 == progress.total { gate.pause() }
-                }) { titles.append($0.title) }
+                }, onRecognition: { titles.append($0.title) })
         }
         defer { scan.cancel(); gate.resume() }
         await fulfillment(of: [secondStarted], timeout: 3)
@@ -3946,9 +4205,9 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         var progressB: [ScanStageProgress] = []
         let scanning = Task {
             try await ScanPlanUpdater.scan(roots: roots, drive: a, store: store, tmdbProvider: gate,
-                preflightTmdb: false, onStageProgress: { progressA.append($0) }) {
+                preflightTmdb: false, onStageProgress: { progressA.append($0) }, onRecognition: {
                 fromA.append(($0.title, $0.fileId))
-            }
+            })
         }
         await fulfillment(of: [secondStarted], timeout: 3)
         XCTAssertEqual(fromA.map(\.title), ["First"])
@@ -3968,9 +4227,9 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             XCTAssertTrue(error.localizedDescription.contains("已有扫描"))
         }
         let readyB = try await ScanPlanUpdater.scan(roots: roots, drive: b, store: store, tmdbProvider: btmdb,
-            preflightTmdb: false, onStageProgress: { progressB.append($0) }) {
+            preflightTmdb: false, onStageProgress: { progressB.append($0) }, onRecognition: {
             fromB.append(($0.title, $0.fileId))
-        }
+        })
         XCTAssertEqual(progressB.last?.stage, .checking)
         XCTAssertEqual(progressB.last?.isComplete, true)
         XCTAssertEqual(fromB.map(\.title), ["Other First"])
@@ -4588,6 +4847,10 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let drafts = PlanAndTaskStore(storageURL: dir).pendingPlans(accountId: drive.accountId)
         XCTAssertEqual(drafts.count, 2)
         XCTAssertTrue(store.tasks.isEmpty)
+        let results = PreviewWorkspaceScope.Results(drafts)
+        let sections = results.sections(manual: false, category: nil, query: "")
+        XCTAssertEqual(sections.flatMap(\.works).count, 1)
+        XCTAssertEqual(sections.flatMap(\.sourceIDs).count, 2)
         let card = try await mergedCardInfo(drafts)
         XCTAssertFalse(card.multipleVersions)
         XCTAssertTrue(card.hasCopies)
@@ -4598,7 +4861,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
 
     private func sourceDraft(_ dir: String, name: String = "Title.mkv", hash: String? = nil,
                              bytes: Int64 = 20, season: Int? = nil, episode: Int? = nil,
-                             account: String = "cloud", binding: String = "same-endpoint",
+                             account: String = "cloud", binding: String = "same-endpoint", provider: String = "123",
                              automatic: Bool = false) -> ScrapePlan {
         var group = makeSamplePlan().groups[0]
         group.folderId = dir
@@ -4612,7 +4875,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             oldName: name, newName: "target.mkv", destParentId: nil, destRef: nil, kind: "file",
             mediaKind: group.kind, tmdbId: group.tmdbId, season: season, episode: episode, artworkUrl: nil,
             selected: true, done: false, error: nil, note: nil)
-        var draft = ScrapePlan(id: dir, accountId: account, provider: "123", createdAt: Date(),
+        var draft = ScrapePlan(id: dir, accountId: account, provider: provider, createdAt: Date(),
             roots: [PlanRoot(folderId: dir, name: dir)], groups: [group], actions: [video], flags: [])
         var policies = DefaultPolicies()
         policies.autoMoveConfirmedDuplicates = automatic
@@ -4630,6 +4893,96 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let info = await PreviewWorkspaceScope.CardSource.details(for: cards, in: sources)
         let key = try XCTUnwrap(cards.first?.id)
         return try XCTUnwrap(info[key])
+    }
+
+    func testLiveMergesFindEarlierSeasonEditionAndSeriesAcrossInterveningWorks() {
+        var state = PreviewVersions.LiveMerges()
+        func add(_ plan: ScrapePlan, movies: Bool = true) -> [PreviewVersions.LiveMerges.Event] {
+            state.ingest(groups: plan.groups, actions: plan.actions, listings: plan.scanListings ?? [:],
+                         movies: movies, tv: true)
+        }
+        let hash = String(repeating: "a", count: 32)
+        let season = sourceDraft("S1", name: "Show.1080p.mkv", hash: hash, season: 1, episode: 1)
+        XCTAssertTrue(add(season).isEmpty)
+        var first = sourceDraft("First")
+        first.groups[0].collectionId = 77
+        XCTAssertTrue(add(first).isEmpty)
+        XCTAssertTrue(add(sourceDraft("E2", season: 1, episode: 2)).isEmpty)
+        let next = add(sourceDraft("S2", season: 2, episode: 1))
+        XCTAssertEqual(next.first?.detail, "第 2 季")
+        XCTAssertEqual(next.first?.target.kind, "tv")
+        XCTAssertEqual(next.first?.season, 2)
+        var batch = sourceDraft("S3", season: 3, episode: 1)
+        batch.actions += sourceDraft("S4", season: 4, episode: 1).actions
+        batch.actions += sourceDraft("SP", season: 0, episode: 1).actions
+        XCTAssertEqual(add(batch).compactMap(\.season), [3, 4, 0])
+        XCTAssertTrue(add(batch).isEmpty)
+        XCTAssertTrue(add(sourceDraft("copy", name: "Show.2160p.mkv", hash: hash, season: 1, episode: 1)).isEmpty)
+        let version = sourceDraft("4K", name: "Show.2160p.mkv", season: 1, episode: 1)
+        XCTAssertEqual(add(version).count, 1)
+        XCTAssertTrue(add(version).isEmpty)
+        var second = sourceDraft("Second")
+        second.groups[0].tmdbId = 7890123
+        second.groups[0].collectionId = 77
+        second.groups[0].posterPath = "/second.jpg"
+        XCTAssertTrue(add(second, movies: false).isEmpty)
+        let series = add(second)
+        XCTAssertEqual(series.first?.target.tmdbID, first.groups[0].tmdbId)
+        XCTAssertEqual(series.first?.incoming.tmdbID, second.groups[0].tmdbId)
+        XCTAssertEqual(series.first?.poster, "/second.jpg")
+        XCTAssertNil(series.first?.season)
+    }
+
+    func testResultCardsMergeVersionsOnlyWithinSameDriveAccount() async throws {
+        let hash = String(repeating: "a", count: 32)
+        for episode: Int? in [nil, 1] {
+            let a = sourceDraft("电影库/A", name: "Title.1080p.mkv", hash: hash, season: episode, episode: episode)
+            let b = sourceDraft("下载/B", name: "Title.2160p.mkv", hash: String(repeating: "b", count: 32), season: episode, episode: episode)
+            let other = try await mergedCardInfo([a,b])
+            XCTAssertTrue(other.multipleVersions)
+            XCTAssertFalse(other.hasCopies)
+            let same = sourceDraft("备份/C", name: "Title.1080p.mkv", hash: hash, season: episode, episode: episode, automatic: true)
+            let copy = try await mergedCardInfo([a,same])
+            XCTAssertTrue(copy.hasCopies)
+            XCTAssertFalse(copy.multipleVersions)
+            let pending = DuplicateRetentionPlanner.checkingCopies(in: same, against: [a])
+            XCTAssertEqual(pending.actions.compactMap(\.duplicateEvidence).count, 1)
+            let unknown = sourceDraft("其他/D", name: "Title.1080p.mkv", season: episode, episode: episode, automatic: true)
+            let uncertain = try await mergedCardInfo([a,unknown])
+            XCTAssertFalse(uncertain.hasCopies)
+            XCTAssertFalse(uncertain.multipleVersions)
+            XCTAssertTrue(uncertain.unverifiedCopies)
+            XCTAssertEqual(DuplicateRetentionPlanner.checkingCopies(in: unknown, against: [a]), unknown)
+            for (provider, account, binding) in [("another","cloud","same-endpoint"), ("123","second","same-endpoint"), ("123","cloud","changed")] {
+                let isolated = sourceDraft("独立/E", name: "Title.1080p.mkv", hash: hash, season: episode, episode: episode,
+                    account: account, binding: binding, provider: provider, automatic: true)
+                XCTAssertEqual(PreviewWorkspaceScope.Results([a,isolated]).readyCards.count, 2)
+                XCTAssertEqual(DuplicateRetentionPlanner.checkingCopies(in: isolated, against: [a]), isolated)
+            }
+        }
+    }
+
+    func testResultCardsMergeCopiesAcrossScansWithoutLosingSourceSelections() throws {
+        for episode: Int? in [nil, 1] {
+            let a = sourceDraft("A", hash: "abc", season: episode, episode: episode)
+            var b = sourceDraft("B", hash: "abc", season: episode, episode: episode)
+            let page = PreviewWorkspaceScope.Results([a, b])
+            let sections = page.sections(manual: false, category: nil, query: "")
+            XCTAssertEqual(sections.flatMap(\.works).count, 1)
+            XCTAssertEqual(sections.flatMap(\.sourceIDs).count, 2)
+            XCTAssertEqual(page.readyCards.first?.sources.map(\.path), ["/A", "/B"])
+            XCTAssertEqual(page.selected.count, 2)
+            XCTAssertEqual(page.selectedCardCount, 1)
+            b.actions[0].selected = false
+            let partial = PreviewWorkspaceScope.Results([a, b])
+            XCTAssertEqual(partial.selected.map(\.plan), ["A"])
+            XCTAssertEqual(partial.selectedCardCount, 1)
+            b.groups[0].tmdbId = 9999
+            XCTAssertEqual(PreviewWorkspaceScope.Results([a, b]).readyCards.count, 2)
+            b.scanBinding = "other"
+            b.groups[0].tmdbId = a.groups[0].tmdbId
+            XCTAssertEqual(PreviewWorkspaceScope.Results([a, b]).readyCards.count, 2)
+        }
     }
 
     func testMergedCardPreservesDistinctScopesAndNeverUsesNamesForIdentity() async throws {

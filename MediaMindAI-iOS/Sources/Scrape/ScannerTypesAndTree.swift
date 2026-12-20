@@ -226,6 +226,17 @@ public enum ScannerTreeEngine {
         return nil
     }
 
+    // 带版本说明的季目录只用于判断作品内部结构，不能当作独立季直接移动。
+    private static let versionSeasonRx = try! NSRegularExpression(
+        pattern: #"(?i)^(?:season|s)[ ._-]*(\d{1,2})(?:[ ._-]+(?:普码|高码|低码|原码|高码率|普通版|高码版|SDR|HDR10\+?|HDR|DV|HEVC|H\.?26[45]|4K|1080p|2160p|\d{2,3}fps))+$"#
+    )
+
+    static func versionSeason(_ name: String) -> Int? {
+        let value = name.trimmingCharacters(in: .whitespacesAndNewlines) as NSString
+        guard let match = versionSeasonRx.firstMatch(in: value as String, range: NSRange(location: 0, length: value.length)) else { return nil }
+        return Int(value.substring(with: match.range(at: 1)))
+    }
+
     /// 像片名的子目录（不是季 / 特别篇 / 无意义 / 分类 / 忽略目录）。
     public static func titleLikeDir(_ name: String) -> Bool {
         seasonOfDir(name) == nil && !isGenericDir(name) && !ignoredDir(name) && !isCategoryDir(name)
@@ -262,6 +273,24 @@ public enum ScannerTreeEngine {
             return .title
         }
         if titleDirs.isEmpty {
+            return .title
+        }
+
+        // 作品根可同时存放散集和不同码率的季目录，保留根目录身份供整剧归档。
+        if dirs.allSatisfy({ versionSeason($0.fileName) != nil }),
+           let hint = MediaParser.tmdbHint(name), hint.kind == "tv", hint.id > 0 {
+            func compatible(_ file: CloudEntry) -> Bool {
+                if let tag = MediaParser.tmdbHint(file.fileName) {
+                    return tag.kind != "movie" && tag.id == hint.id
+                }
+                return MediaParser.parse(MediaParser.splitNameExt(file.fileName).0).episode != nil
+            }
+            guard vids.allSatisfy(compatible) else { return .container }
+            for child in dirs {
+                let items = try await list(child.fileId)
+                guard !items.contains(where: { $0.isDir && !ignoredDir($0.fileName) }),
+                      items.filter(isVideo).allSatisfy(compatible) else { return .container }
+            }
             return .title
         }
 

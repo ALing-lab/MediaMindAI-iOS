@@ -213,7 +213,7 @@ public struct DiagnosticLogView: View {
             Section {
                 HStack {
                     Toggle("开启 2 MB 滚动落盘日志（net.log）", isOn: $settings.netLogFileEnabled)
-                        .toggleStyle(AppSwitchStyle())
+                        .toggleStyle(.switch)
                 }
                 if let last = activity.last, !last.isEmpty {
                     LabeledContent("最近活动", value: last)
@@ -332,12 +332,6 @@ public struct StorageCacheView: View {
                 ProgressView("统计存储用量…")
             }
 
-            if let statusHint {
-                Section {
-                    Text(statusHint).font(.footnote).foregroundStyle(.secondary)
-                }
-            }
-
             Section {
                 ConfirmedButton("清除缓存", message: "删除本机的 TMDB 元数据、海报与图片、AI 识别缓存。下次使用时会按需重新获取。") {
                     clean {
@@ -350,7 +344,7 @@ public struct StorageCacheView: View {
                 }
                 ConfirmedButton("清除扫描结果和排队任务",
                                 message: "将清除所有账号在「预览」和「识别结果」中尚未整理的内容，并移除排队中的整理任务。已暂停的整理任务仍可继续。任务历史、目录记忆和云盘文件会保留。") {
-                    clearPlans()
+                    Task { @MainActor in clearPlans() }
                 }
                 .disabled(!canClearPlans)
                 ConfirmedButton("清除诊断日志", message: "删除本机诊断日志与崩溃报告，无法撤销。") {
@@ -361,13 +355,25 @@ public struct StorageCacheView: View {
                     }
                 }
             } header: {
-                Text("分项清理")
+                if isCleaning {
+                    ProgressView("正在清理本机数据…")
+                } else {
+                    Text("分项清理")
+                }
             } footer: {
                 if !canClearPlans {
                     Text("请等扫描、整理或撤销结束后再清除扫描结果和排队任务。已暂停的扫描也需要先完成或取消。")
                 }
             }
             .disabled(isCleaning)
+        }
+        .alert("清理结果", isPresented: Binding(
+            get: { statusHint != nil },
+            set: { if !$0 { statusHint = nil } }
+        ), presenting: statusHint) { _ in
+            Button("好", role: .cancel) {}
+        } message: { result in
+            Text(result)
         }
         .measureStorage(revision: revision)
         .softTopScrollEdge()
@@ -393,7 +399,6 @@ public struct StorageCacheView: View {
     private func clean(_ action: @escaping @MainActor () async -> String) {
         guard !isCleaning else { return }
         isCleaning = true
-        statusHint = "正在清理本机数据…"
         Task { @MainActor in
             statusHint = await action()
             isCleaning = false
@@ -436,7 +441,7 @@ public struct HistoryManageView: View {
                                     ScrollView {
                                         Text(verbatim: run.dir)
                                             .frame(maxWidth: .infinity, alignment: .leading)
-                                            .appCopyable(run.dir)
+                                            .textSelection(.enabled)
                                             .padding()
                                     }
                                     .navigationTitle("原始目录")
@@ -734,7 +739,7 @@ private struct AboutLicenseView: View {
                 Link("获取 MediaMind AI iOS 源代码", destination: URL(string: "https://github.com/ALing-lab/MediaMindAI-iOS")!)
                 Link("GNU GPL v3 官方文本", destination: URL(string: "https://www.gnu.org/licenses/gpl-3.0.html")!)
                 Divider()
-                Text(license).font(.caption.monospaced()).appCopyable(license)
+                Text(license).font(.caption.monospaced()).textSelection(.enabled)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding()

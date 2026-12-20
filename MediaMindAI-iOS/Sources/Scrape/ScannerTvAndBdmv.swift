@@ -461,9 +461,12 @@ public enum ScannerTvAndBdmv {
         var vids: [ScannerTvVideo] = []
         var movieCands: [ScannerTvVideo] = []
         var hints: [String: Int] = [:]
+        var directorySeasons: [String: Int] = [:]
         for node in tree {
-            let season = node.chain().compactMap { ScannerTreeEngine.seasonOfDir($0.entry.fileName) }.first
-                ?? MediaParser.seasonFromName(folder.fileName)
+            let number = node.chain().compactMap { ScannerTreeEngine.seasonOfDir($0.entry.fileName) }.first
+                ?? (node.parent === root ? ScannerTreeEngine.versionSeason(node.entry.fileName) : nil)
+            directorySeasons[node.id] = number
+            let season = number ?? MediaParser.seasonFromName(folder.fileName)
             if let season {
                 for entry in node.items where ScannerTreeEngine.isVideo(entry) { hints[entry.fileId] = season }
             }
@@ -474,7 +477,7 @@ public enum ScannerTvAndBdmv {
             name: "\(show.title) \(folder.fileName) \(parentName ?? "")")
         let strategy: EpisodeStrategy = forced == nil && isVariety ? .original : strategy
         for n in tree {
-            let hint = n.chain().compactMap { ScannerTreeEngine.seasonOfDir($0.entry.fileName) }.first
+            let hint = directorySeasons[n.id]
             for f in n.items where ScannerTreeEngine.isVideo(f) {
                 try await ScanPauseGate.checkpoint()
                 let (stem, ext) = MediaParser.splitNameExt(f.fileName)
@@ -712,7 +715,7 @@ public enum ScannerTvAndBdmv {
                 fileStem: v.stem,
                 releaseDirName: folder.fileName,
                 year: show.year
-            )
+            ) + EpisodeConflictReview.suffix(v.entry.fileId)
             let curName = v.node.id == t.dirId ? v.entry.fileName : ""
             var set = takenBySeason[t.season] ?? []
             guard let claimed = claimName(base + v.ext, currentName: curName, taken: &set) else {
@@ -942,5 +945,144 @@ public enum ScannerTvAndBdmv {
             titleTranslations: show.titleTranslations
         ))
         return allVideos.count
+    }
+}
+
+/// 仅在用户确认的本次重规划中附加版本名。字幕和移动步骤沿用同一个命名结果。
+enum EpisodeConflictReview {
+    @TaskLocal static var suffixes: [String: String] = [:]
+
+    static func suffix(_ id: String) -> String {
+        suffixes[id].map { " - " + $0 } ?? ""
+    }
+
+    struct Batch {
+        struct Row: Identifiable {
+            let file: PlanAction
+            let target: String
+            let slot: Int
+            var id: String { file.fileId! }
+        }
+        let rows: [Row]
+        let count: Int
+        let slots: [Int]
+
+        init(_ actions: [PlanAction]) {
+            let files = PreviewVersions.videoActions(actions).filter { $0.fileId != nil && !$0.done }
+            let pending = files.filter { $0.op == "unmatched" && $0.blocked?.hasPrefix("命名冲突：") == true }
+            count = pending.count
+            var targets: [String: String] = [:]
+            for file in pending {
+                let prefix = "命名冲突：「\(file.oldName)」的目标名「"
+                guard let reason = file.blocked, reason.hasPrefix(prefix),
+                      let end = reason.range(of: "」已被占用", options: .backwards),
+                      end.lowerBound >= reason.index(reason.startIndex, offsetBy: prefix.count) else { continue }
+                let target = String(reason[..<end.lowerBound].dropFirst(prefix.count))
+                targets[file.fileId!] = target
+                for peer in files where peer.season == file.season && peer.episode == file.episode &&
+                    peer.newName.lowercased() == target.lowercased() {
+                    targets[peer.fileId!] = target
+                }
+            }
+            let peers = files.filter { targets[$0.fileId!] != nil }
+            let groups = Dictionary(grouping: peers) { $0.parentId ?? "" }
+            var result: [Row] = []
+            var offset = 0
+            for parent in groups.keys.sorted() {
+                let batches = Dictionary(grouping: groups[parent]!) { targets[$0.fileId!]!.lowercased() }
+                for batch in batches.values {
+                    let ordered = batch.sorted { ($0.oldName, $0.fileId!) < ($1.oldName, $1.fileId!) }
+                    for (index, file) in ordered.enumerated() {
+                        result.append(Row(file: file, target: targets[file.fileId!]!, slot: offset + index + 1))
+                    }
+                }
+                offset += batches.values.map(\.count).max() ?? 0
+            }
+            rows = result.sorted { ($0.file.season ?? 0, $0.file.episode ?? 0, $0.slot) < ($1.file.season ?? 0, $1.file.episode ?? 0, $1.slot) }
+            slots = Array(Set(rows.map(\.slot))).sorted()
+        }
+
+        func labels(_ names: [Int: String]) throws -> [String: String] {
+            let values = slots.map { (names[$0] ?? "版本\($0)").trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard count > 0, rows.filter({ $0.file.op == "unmatched" }).count == count,
+                  Set(values.map { $0.lowercased() }).count == slots.count,
+                  values.allSatisfy({ !$0.isEmpty && $0.count <= 32 && $0.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters)) == nil })
+            else { throw DriveError.invalidInput("请检查版本名称，使用不同的名称且不含路径符号") }
+            let labels = Dictionary(uniqueKeysWithValues: zip(slots, values))
+            return Dictionary(uniqueKeysWithValues: rows.map { ($0.id, labels[$0.slot]!) })
+        }
+    }
+}
+
+extension EpisodeConflictReview {
+    static func preview(plan: ScrapePlan, group: PlanGroup, drive: any CloudDrive,
+                        names: [Int: String], policies: DefaultPolicies, onlySlot: Int? = nil,
+                        provider: (any ScannerTmdbProvider)? = nil) async throws -> ScrapePlan {
+        guard drive.accountId == plan.accountId, drive.kind.rawValue == plan.provider,
+              (plan.scanBinding ?? "") == drive.approvalBinding,
+              let show = group.tmdbId, show > 0, group.kind == "tv", plan.groups.contains(group)
+        else { throw DriveError.invalidInput("请核对网盘连接并重新扫描") }
+        let old = plan.actions.filter { $0.groupId == group.id }
+        let submitted = Set(plan.submittedActionIds ?? [])
+        guard !old.contains(where: { $0.done || submitted.contains($0.id) || $0.duplicateEvidence != nil }),
+              !group.confirmReasons.contains(where: { !$0.contains("命名冲突") })
+        else { throw DriveError.invalidInput("请先核对其他待确认项或已提交的操作") }
+        let batch = Batch(old)
+        let labels = try batch.labels(names)
+        let info = MatchInfo(kind: "tv", id: show, title: group.title, year: group.year,
+            posterPath: group.posterPath, originalTitle: group.originalTitle, rating: group.rating,
+            genreIds: group.genreIds, originalLanguage: group.originalLanguage, titleTranslations: group.titleTranslations)
+        let snapshot = ScanSnapshotDrive(drive)
+        var result = try await $suffixes.withValue(labels) {
+            try await Scanner.replanGroup(plan: plan, groupId: group.id, info: info, drive: snapshot,
+                strategy: EpisodeStrategy(rawValue: group.episodeStrategy), episodeGroupId: group.episodeGroupId,
+                episodeGroupName: group.episodeGroupName, tmdbProvider: provider)
+        }
+        let fresh = result.actions.filter { $0.groupId == group.id }
+        let files = PreviewVersions.videoActions(fresh)
+        guard Set(files.compactMap(\.fileId)) == Set(PreviewVersions.videoActions(old).compactMap(\.fileId)),
+              batch.rows.allSatisfy({ row in files.contains {
+                  $0.fileId == row.id && $0.oldName == row.file.oldName && $0.parentId == row.file.parentId &&
+                  $0.season == row.file.season && $0.episode == row.file.episode && $0.op != "unmatched" &&
+                  MediaParser.splitNameExt($0.newName).stem.hasSuffix(" - " + labels[row.id]!)
+              } }), !files.contains(where: { $0.blocked != nil })
+        else { throw DriveError.invalidInput("片源、集号有变化或名称仍被占用，请调整版本名或重新扫描") }
+        let reasons = Set(old.compactMap(\.blocked))
+        result.flags.removeAll { reasons.contains($0) }
+        if let onlySlot {
+            let chosen = Set(batch.rows.filter { $0.slot == onlySlot }.map(\.id))
+            guard !chosen.isEmpty else { throw DriveError.invalidInput("请重新选择版本") }
+            // 不移动父目录，防止未选择的版本随文件夹一起归档。
+            for i in result.actions.indices where result.actions[i].groupId == group.id {
+                let action = result.actions[i]
+                let allowed = action.kind == "file" && action.op == "rename" && chosen.contains(action.fileId ?? "")
+                result.actions[i].enabled = allowed && action.enabled
+                result.actions[i].selected = allowed && action.enabled
+            }
+            result.actions = PlanSelection.selectingReferencedCategories(in: result.actions)
+        } else if policies.autoMoveConfirmedDuplicates && policies.organizeEnabled && group.policyOverride?.renameOnly != true {
+            var scope = result
+            scope.groups = result.groups.filter { $0.id == group.id }
+            scope.actions = fresh.filter { labels[$0.fileId ?? ""] != nil && $0.kind == "file" }
+            scope.flags = []
+            let checked = await DuplicateRetentionPlanner.apply(plan: scope, policies: policies, drive: snapshot)
+            let moves = checked.actions.filter { $0.duplicateEvidence != nil }
+            let copies = Set(moves.compactMap(\.fileId))
+            for i in result.actions.indices where result.actions[i].groupId == group.id &&
+                copies.contains(result.actions[i].fileId ?? "") && result.actions[i].kind == "file" {
+                result.actions[i].selected = false
+                result.actions[i].enabled = false
+            }
+            if let i = result.groups.firstIndex(where: { $0.id == group.id }) {
+                result.groups[i].actionIds += moves.map(\.id)
+            }
+            result.actions += moves
+            result.flags += checked.flags
+        }
+        let affected = Set(fresh.map(\.id))
+        guard !ConflictDetector.detect(in: result.actions).contains(where: { !affected.isDisjoint(with: $0.actionIds) }) else {
+            throw DriveError.invalidInput("新名称与其他操作冲突，请更换版本名称")
+        }
+        return result
     }
 }

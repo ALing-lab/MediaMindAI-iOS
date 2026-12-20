@@ -149,7 +149,7 @@ public struct CompletedTaskDetailScreen: View {
     }
 
     private var batchSelector: some View {
-        AppActionMenu {
+        Menu {
             ForEach(batches) { batch in
                 Button { select(batch) } label: {
                     Text("\(batchTitle(batch)) · \(attemptStatus(batch.status)) · \(batch.id)")
@@ -163,7 +163,7 @@ public struct CompletedTaskDetailScreen: View {
     }
 
     private var attemptSelector: some View {
-        AppActionMenu {
+        Menu {
             ForEach(attempts) { attempt in
                 Button {
                     select(attempt)
@@ -979,7 +979,6 @@ private struct TaskExecutionLogSheet: View {
                         let isOn = selectedTab == tab
                         DiscreteTabButton(value: tab, selection: $selectedTab) {
                             Text(tab.rawValue)
-                                .modifier(DiscreteSegmentTitle(selected: isOn))
                                 .font(isOn ? .headline.bold() : .subheadline)
                                 .foregroundStyle(isOn ? .primary : .secondary)
                         }

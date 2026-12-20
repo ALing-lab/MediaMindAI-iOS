@@ -116,8 +116,18 @@ public enum LibraryDestination {
         func movieID(for action: PlanAction) -> Int? {
             // Manual moves are created for the entire group; legacy records can retain an old source ID.
             if action.op == "move" {
-                guard action.kind != kind, let source = action.fileId, !source.isEmpty, source != group.folderId,
+                guard action.kind != kind, let source = action.fileId, !source.isEmpty,
                       !lacksIncrementalBinding(action) else { return nil }
+                // 跨目录合卡会沿用第一部的目录 ID。只在目录标记和直属片源都能证实时归给该部。
+                if source == group.folderId {
+                    guard action.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove,
+                          let tag = MediaParser.tmdbHint(action.oldName), tag.kind != "tv",
+                          tag.id == action.tmdbId, group.tmdbId == tag.id, group.collectionId != nil,
+                          groupActions.contains(where: {
+                              $0.kind == "file" && $0.mediaKind == "movie" && $0.parentId == source
+                                  && $0.tmdbId == tag.id && ($0.op == "skip" || $0.op == "rename")
+                          }) else { return nil }
+                }
             }
             guard action.mediaKind == "movie", let id = action.tmdbId, id > 0, movieIDs.contains(id) else { return nil }
             return id

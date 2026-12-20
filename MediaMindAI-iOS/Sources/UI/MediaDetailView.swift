@@ -15,6 +15,8 @@ public struct MediaDetailView: View {
     @State private var planStore = PlanAndTaskStore.shared
     @State private var settings = AppSettings.shared
     @ReduceDecorativeMotion private var reduceMotion
+    @State private var detailAppeared = false
+    @State private var reviewingNames = false
     @State private var currentPageID: String?
     @State private var pageSlideForward: Bool = true
     @State private var seasonMetas: [Int: SeasonMeta] = [:]
@@ -41,7 +43,11 @@ public struct MediaDetailView: View {
 
     private var plan: ScrapePlan? { planStore.plans.first(where: { $0.id == planId }) }
     private var group: PlanGroup? { plan?.groups.first(where: { $0.id == groupId }) }
-    private var allGroupActions: [PlanAction] { plan?.actions.filter { $0.groupId == groupId && !(plan?.submittedActionIds ?? []).contains($0.id) } ?? [] }
+    private var allGroupActions: [PlanAction] {
+        guard let plan else { return [] }
+        let submitted = Set(plan.submittedActionIds ?? [])
+        return plan.actions.filter { $0.groupId == groupId && !submitted.contains($0.id) }
+    }
 
     private func effectivePolicy(for g: PlanGroup) -> EffectivePolicy {
         PolicyResolver.resolve(
@@ -112,11 +118,13 @@ public struct MediaDetailView: View {
                     fetchedBackdropPath = nil
                     currentPageID = nil
                 }
-                .task(id: "\(planId)-\(g.id)-\(g.kind)-\(g.tmdbId ?? 0)-\(pageIDs.joined(separator: ","))-\(eff.scrapeEnabled)-\(eff.downloadFanart)-\(eff.downloadClearlogo)-\(eff.downloadEpisodeThumb)-\(eff.episodeNfo)") {
+                // 推进期间先显示本地计划，避免缓存命中后连续刷新整页。
+                .task(id: detailAppeared ? "\(planId)-\(g.id)-\(g.kind)-\(g.tmdbId ?? 0)-\(pageIDs.joined(separator: ","))-\(eff.scrapeEnabled)-\(eff.downloadFanart)-\(eff.downloadClearlogo)-\(eff.downloadEpisodeThumb)-\(eff.episodeNfo)" : nil) {
+                    guard detailAppeared else { return }
                     await loadMetadata(for: g, pageList: pageList, eff: eff)
                 }
-                .task(id: mainPosterKey) {
-                    guard g.kind != "collection", let plan, let mainPoster else { return }
+                .task(id: detailAppeared ? mainPosterKey : nil) {
+                    guard detailAppeared, g.kind != "collection", let plan, let mainPoster else { return }
                     let snapshot = plan.policySnapshot ?? .capture(accountId: plan.accountId)
                     let config = plan.artworkConfig(for: mainPoster, group: g, snapshot: snapshot)
                     guard let url = await ArtworkFetcher.shared.previewImageUrl(action: mainPoster, config: config),
@@ -125,6 +133,32 @@ public struct MediaDetailView: View {
                 }
             } else {
                 ContentUnavailableView("未找到作品记录", systemImage: "film")
+            }
+        }
+        .background {
+            DetailAppearanceObserver(appeared: $detailAppeared)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private struct DetailAppearanceObserver: UIViewControllerRepresentable {
+        @Binding var appeared: Bool
+
+        func makeUIViewController(context: Context) -> Controller {
+            let controller = Controller()
+            controller.didAppear = { appeared = true }
+            return controller
+        }
+
+        func updateUIViewController(_ controller: Controller, context: Context) {}
+
+        final class Controller: UIViewController {
+            var didAppear: (() -> Void)?
+            override func viewDidAppear(_ animated: Bool) {
+                super.viewDidAppear(animated)
+                didAppear?()
+                didAppear = nil
             }
         }
     }
@@ -191,11 +225,23 @@ public struct MediaDetailView: View {
         VStack(alignment: .leading, spacing: 0) {
             Text("快捷调整")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.primary)
                 .padding(.horizontal, 14)
                 .padding(.bottom, 6)
 
             VStack(spacing: 0) {
+                let count = allGroupActions.filter { $0.op == "unmatched" && $0.blocked?.hasPrefix("命名冲突：") == true }.count
+                if count > 0, let draft = planStore.pendingPlan(id: planId) {
+                    quickActionRow(icon: "exclamationmark.triangle.fill", title: "解决命名冲突（\(count) 项）") {
+                        reviewingNames = true
+                    }
+                    .sheet(isPresented: $reviewingNames) {
+                        EpisodeConflictSheet(draft: draft, group: g)
+                            .presentationDetents([.medium, .large])
+                            .presentationDragIndicator(.visible)
+                    }
+                    Divider().padding(.leading, 44)
+                }
                 quickActionRow(icon: "slider.horizontal.3", title: "作品设置", action: onEditPolicy)
 
                 if g.kind == "tv", let onEditEpisodeStrategy {
@@ -358,7 +404,6 @@ public struct MediaDetailView: View {
                         ForEach(Array(pageList.enumerated()), id: \.element.id) { idx, item in
                             Button { select(idx) } label: {
                                 Text(item.tabTitle)
-                                    .modifier(DiscreteSegmentTitle(selected: idx == safeIndex, style: .caption))
                                     .font(.caption.weight(idx == safeIndex ? .semibold : .regular))
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 6)
@@ -1092,5 +1137,130 @@ private struct DetailEpisodeItem: Identifiable {
     var metaLookupKey: String? {
         guard let s = metadataSeason, let e = metadataEpisode else { return nil }
         return "\(s)-\(e)"
+    }
+}
+
+private struct EpisodeConflictSheet: View {
+    let draft: ScrapePlan
+    let group: PlanGroup
+    @Environment(\.dismiss) private var dismiss
+    @State private var names: [Int: String] = [:]
+    @State private var proposed: ScrapePlan?
+    @State private var checking = false
+    @State private var problem: String?
+    @State private var onlySlot = 0
+    @State private var keepAll = false
+    @State private var original: ScrapePlan?
+
+    private var policy: DefaultPolicies {
+        var value = AppSettings.shared.policies(for: draft.accountId).applying(draft.taskPolicy).applying(group.policyOverride)
+        if !value.organizeEnabled || group.policyOverride?.renameOnly == true { value.autoMoveConfirmedDuplicates = false }
+        return value
+    }
+
+    var body: some View {
+        let batch = EpisodeConflictReview.Batch(draft.actions.filter { $0.groupId == group.id })
+        let automatic = policy.autoMoveConfirmedDuplicates
+        let copies = Set((proposed?.actions ?? []).filter { $0.groupId == group.id }.compactMap { $0.duplicateEvidence?.candidate.fileId })
+        NavigationStack {
+            Form {
+                Section("重命名 · \(batch.count) 项冲突") {
+                    Text("同一集的文件将使用相同目标名。版本名会应用到下方所有冲突集。")
+                    Text("同目录内按原文件名排序编号，请核对各集对应关系。应用只更新计划。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    ForEach(batch.slots, id: \.self) { slot in
+                        LabeledContent("来源 \(slot)") {
+                        TextField("版本\(slot)", text: Binding(
+                            get: { names[slot] ?? "版本\(slot)" },
+                            set: { names[slot] = $0; proposed = nil }
+                        )).multilineTextAlignment(.trailing)
+                        }
+                    }
+                    if batch.slots.count > 1 {
+                        Picker("处理范围", selection: $onlySlot) {
+                            Text("全部来源").tag(0)
+                            ForEach(batch.slots, id: \.self) { slot in
+                                Text("仅重命名来源 \(slot)").tag(slot)
+                            }
+                        }.onChange(of: onlySlot) { _, _ in proposed = nil }
+                    }
+                    if automatic && onlySlot == 0 {
+                        Toggle("本次全部保留", isOn: $keepAll)
+                            .onChange(of: keepAll) { _, _ in proposed = nil }
+                    }
+                    if onlySlot != 0 {
+                        Text("只重命名所选来源的冲突视频。其他文件保持原状，本次不归档、不移入保留区。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    } else {
+                        Text(automatic && !keepAll
+                             ? "自动移入保留区已开启。仅处理大小和完整哈希一致的副本，执行时复核。"
+                             : "本次不自动移入保留区。所有版本均保留，分别命名。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Button(checking ? "正在核对…" : "重新校验并预览") { check() }
+                    if let problem { Text(problem).foregroundStyle(.red) }
+                    if proposed != nil {
+                        Text("保留 \(batch.rows.count - copies.count) 个文件 · 移入保留区 \(copies.count) 个")
+                    }
+                }
+                ForEach(batch.rows) { row in
+                    Section(String(format: "S%02dE%02d · 来源 %d", row.file.season ?? 0, row.file.episode ?? 0, row.slot)) {
+                        Text(row.file.oldName)
+                        if let path = row.file.folderPath { Text(path).font(.caption).foregroundStyle(.secondary) }
+                        Text("原目标名  " + row.target).font(.caption).foregroundStyle(.orange)
+                        if onlySlot != 0 && onlySlot != row.slot {
+                            Text("保留原名和位置").foregroundStyle(.secondary)
+                        } else if copies.contains(row.id) {
+                            Label("确认重复 · 执行时移入保留区", systemImage: "doc.on.doc")
+                        } else {
+                            let parts = MediaParser.splitNameExt(row.target)
+                            let label = names[row.slot] ?? "版本\(row.slot)"
+                            let actual = proposed?.actions.first { $0.fileId == row.id && $0.kind == "file" && $0.op != "move" }
+                            Text("新名称  " + (actual?.newName ?? (parts.stem + " - " + label + parts.ext)))
+                        }
+                    }
+                }
+            }
+            .disabled(checking)
+            .navigationTitle("解决命名冲突")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("应用") {
+                        guard let original, let proposed else { return }
+                        do {
+                            try PlanAndTaskStore.shared.saveEdits([(original, proposed)])
+                            dismiss()
+                        } catch { problem = error.localizedDescription }
+                    }.disabled(proposed == nil || checking)
+                }
+            }
+            .onChange(of: automatic) { _, _ in proposed = nil }
+        }
+    }
+
+    private func check() {
+        let input = draft
+        var settings = policy
+        if keepAll { settings.autoMoveConfirmedDuplicates = false }
+        checking = true
+        problem = nil
+        proposed = nil
+        Task {
+            defer { checking = false }
+            do {
+                guard let account = AccountStore.shared.accounts.first(where: { $0.id == input.accountId })
+                else { throw DriveError.invalidInput("请先连接原网盘账号") }
+                let drive = try AccountStore.shared.buildDrive(for: account)
+                let result = try await EpisodeConflictReview.preview(plan: input, group: group,
+                    drive: drive, names: names, policies: settings, onlySlot: onlySlot == 0 ? nil : onlySlot)
+                guard policy.autoMoveConfirmedDuplicates == settings.autoMoveConfirmedDuplicates || keepAll else {
+                    throw DriveError.invalidInput("重复保留区设置已变化，请重新校验")
+                }
+                original = input
+                proposed = result
+            } catch { problem = error.localizedDescription }
+        }
     }
 }

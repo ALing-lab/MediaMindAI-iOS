@@ -111,12 +111,6 @@ public final class AppSettings: @unchecked Sendable {
         }
     }
 
-    // 沿用原触感偏好，反向显示和写入，不另存第二个开关。
-    var reduceMotionEnabled: Bool {
-        get { !hapticsEnabled }
-        set { hapticsEnabled = !newValue }
-    }
-
     @ObservationIgnored private var storedEpisodeVersionGrouping = true
     public var episodeVersionGrouping: Bool {
         get { read(\.episodeVersionGrouping) { storedEpisodeVersionGrouping } }

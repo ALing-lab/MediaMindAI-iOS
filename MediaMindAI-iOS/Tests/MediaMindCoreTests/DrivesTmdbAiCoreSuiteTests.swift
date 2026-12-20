@@ -743,25 +743,24 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
         XCTAssertTrue(AppSettings(defaults: defaults).episodeVersionGrouping)
     }
 
-    func testReduceMotionDefaultsOffAndPersistsAcrossLaunches() throws {
+    func testHapticsDefaultOnAndPersistAcrossLaunches() throws {
         let suite = "interaction-haptics-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = AppSettings(defaults: defaults)
-        XCTAssertFalse(settings.reduceMotionEnabled)
         XCTAssertTrue(settings.hapticsEnabled)
-        settings.reduceMotionEnabled = true
+        settings.hapticsEnabled = false
         XCTAssertFalse(settings.hapticsEnabled)
         XCTAssertEqual(defaults.object(forKey: "interaction_haptics_enabled") as? Bool, false)
         let reopened = AppSettings(defaults: defaults)
-        XCTAssertTrue(reopened.reduceMotionEnabled)
-        reopened.reduceMotionEnabled = false
+        XCTAssertFalse(reopened.hapticsEnabled)
+        reopened.hapticsEnabled = true
         XCTAssertTrue(reopened.hapticsEnabled)
         XCTAssertEqual(defaults.object(forKey: "interaction_haptics_enabled") as? Bool, true)
-        XCTAssertFalse(AppSettings(defaults: defaults).reduceMotionEnabled)
+        XCTAssertTrue(AppSettings(defaults: defaults).hapticsEnabled)
     }
 
-    func testReduceMotionInvertsLegacyHapticsWithoutChangingTheme() throws {
+    func testHapticsKeepLegacyPreferenceIndependentOfTheme() throws {
         let suite = "interaction-upgrade-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -769,14 +768,13 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
             defaults.set(previous, forKey: "interaction_haptics_enabled")
             defaults.set(AppThemeMode.dark.rawValue, forKey: "app_theme_mode")
             let settings = AppSettings(defaults: defaults)
-            XCTAssertEqual(settings.reduceMotionEnabled, !previous)
             XCTAssertEqual(settings.hapticsEnabled, previous)
             XCTAssertEqual(settings.themeMode, .dark)
-            settings.reduceMotionEnabled.toggle()
+            settings.hapticsEnabled.toggle()
             XCTAssertEqual(settings.hapticsEnabled, !previous)
             XCTAssertEqual(AppSettings(defaults: defaults).themeMode, .dark)
             settings.themeMode = .light
-            XCTAssertEqual(AppSettings(defaults: defaults).reduceMotionEnabled, previous)
+            XCTAssertEqual(AppSettings(defaults: defaults).hapticsEnabled, !previous)
         }
     }
 

@@ -619,7 +619,7 @@ public enum ScannerMovieLooseAndArtwork {
             let season = decision?.season ?? parsed.season ?? defaultSeason ?? 1
             let base = StandardNaming.episodeFileBase(
                 title: show.fileTitle, season: season, episode: epNum, episodeEnd: parsed.episodeEnd, tmdbId: show.id, fileStem: stem, year: show.year
-            )
+            ) + EpisodeConflictReview.suffix(item.fileId)
             guard let target = ScannerTvAndBdmv.claimName(base + ext, currentName: item.fileName, taken: &taken) else {
                 let pending = ScannerTvAndBdmv.conflictingEpisode(
                     item, parentId: item.parentFileId, groupId: gid, showId: show.id,
@@ -892,7 +892,7 @@ public enum ScannerMovieLooseAndArtwork {
                 let season = ep.0 ?? 1
                 let base = StandardNaming.episodeFileBase(
                     title: info.fileTitle, season: season, episode: ep.1, episodeEnd: parsedRange.episodeEnd.map { ep.1 + $0 - (parsedRange.episode ?? ep.1) }, tmdbId: info.id, fileStem: stem, year: info.year
-                )
+                ) + EpisodeConflictReview.suffix(item.fileId)
                 if let target = ScannerTvAndBdmv.claimName(base + ext, currentName: item.fileName, taken: &taken) {
                     actions.append(PlanAction(
                         id: aid(), op: target == item.fileName ? "skip" : "rename", groupId: gid,

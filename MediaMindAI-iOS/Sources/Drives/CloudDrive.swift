@@ -383,6 +383,21 @@ public final class AccountStore {
         accounts.first { $0.id == id }
     }
 
+    /// 与 List.onMove 一致，destination 是移除前的插入位置。拖动期间账号变化则放弃本次排序。
+    func moveAccounts(from offsets: IndexSet, to destination: Int, displayedIDs: [String]) {
+        guard !offsets.isEmpty, (0...accounts.count).contains(destination),
+              offsets.allSatisfy(accounts.indices.contains),
+              accounts.map(\.id) == displayedIDs else { return }
+        let moving = offsets.map { accounts[$0] }
+        var ordered = accounts
+        for index in offsets.reversed() { ordered.remove(at: index) }
+        let insertion = destination - offsets.count(in: 0..<destination)
+        ordered.insert(contentsOf: moving, at: insertion)
+        guard ordered != accounts else { return }
+        accounts = ordered
+        persist()
+    }
+
     public func rename(id: String, label: String) {
         let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let idx = accounts.firstIndex(where: { $0.id == id }) else { return }

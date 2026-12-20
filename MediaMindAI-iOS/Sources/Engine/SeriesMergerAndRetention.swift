@@ -136,6 +136,30 @@ public enum SeriesMerger {
         let byCol = Dictionary(grouping: movieColGroups) { $0.collectionId ?? -1 }.filter { $0.key > 0 && $0.value.count >= 2 }
         for (cid, list) in byCol {
             guard sharesOverrides(list, with: list[0]) else { continue }
+            // 光鸭逐部归档与本地建合集互斥。仍合并展示卡，保留带有正确电影标记的原目录名。
+            if plan.provider == ProviderKind.guangya.rawValue, plan.taskPolicy?.renameOnly != true,
+               let defaults = plan.policySnapshot?.defaults.applying(plan.taskPolicy),
+               defaults.hasArchiveTarget(for: plan.accountId),
+               defaults.applying(list[0].policyOverride).hasArchiveTarget(for: plan.accountId) {
+                let groupIDs = Set(list.map(\.id))
+                let submitted = Set(plan.submittedActionIds ?? [])
+                // 手动重规划可能已经生成归档动作，不能移除其依赖的改名或再次安排移动。
+                guard !out.actions.contains(where: {
+                    groupIDs.contains($0.groupId) && ($0.done || submitted.contains($0.id)
+                        || $0.kind == LibraryDestination.kind || AdaptiveDirectoryPlanner.isManagedArchiveAction($0))
+                }) else { continue }
+                var memberFolders: [String: String] = [:]
+                for movie in list {
+                    guard let tag = MediaParser.tmdbHint(movie.folderName), tag.kind != "tv",
+                          tag.id > 0, tag.id == movie.tmdbId else { continue }
+                    memberFolders[movie.id] = movie.folderId
+                }
+                out.actions.removeAll { action in
+                    guard let id = action.fileId, memberFolders[action.groupId] == id else { return false }
+                    return action.op == "rename" && action.kind == "folder" && action.mediaKind == "movie"
+                }
+                continue
+            }
             // 仅当这些电影目录共享同一个父目录时才建合集文件夹，避免跨磁盘/跨根目录误移
             let parents = Set(list.compactMap { g in out.actions.first(where: { $0.fileId == g.folderId })?.parentId })
             guard parents.count == 1, let sharedParent = parents.first else { continue }

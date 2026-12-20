@@ -42,7 +42,7 @@ struct MediaMindAIApp: App {
                         .zIndex(10)
                 }
             }
-            .toggleStyle(AppSwitchStyle())
+            .toggleStyle(.switch)
             .preferredColorScheme(preferredScheme)
         }
     }

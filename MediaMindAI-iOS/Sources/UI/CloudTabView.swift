@@ -1,6 +1,73 @@
+import Combine
 import SwiftUI
 import UIKit
 import Observation
+
+/// 两个页面共用一次加载及解码。只等待入场所需的缩略图，扫描任务不等待网络。
+@Observable @MainActor
+final class ScanPoster {
+    private static let slots = AsyncSemaphore(value: 4)
+    private(set) var image: UIImage?
+    private(set) var canEnter = false
+    @ObservationIgnored private var request: Task<Void, Never>?
+    @ObservationIgnored private var timeout: Task<Void, Never>?
+
+    let size: CardPosterSize
+
+    init(path: String?, size: CardPosterSize, event: Scanner.MergeEvent? = nil) {
+        self.size = size
+        guard path?.isEmpty == false || event != nil else { canEnter = true; return }
+        timeout = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            self?.canEnter = true
+        }
+        request = Task { [weak self] in
+            await Self.slots.acquire()
+            let poster = await Self.load(path, size: size, event: event)
+            await Self.slots.release()
+            guard !Task.isCancelled, let self else { return }
+            self.timeout?.cancel()
+            self.image = poster
+            self.canEnter = true
+        }
+    }
+
+    deinit {
+        request?.cancel()
+        timeout?.cancel()
+    }
+
+    private static func load(_ path: String?, size: CardPosterSize, event: Scanner.MergeEvent?) async -> UIImage? {
+        guard !Task.isCancelled else { return nil }
+        func thumbnail(_ path: String?) async -> UIImage? {
+            guard !Task.isCancelled, let path, !path.isEmpty,
+                  let url = AppSettings.shared.imageUrl(path: path, size: size.token) else { return nil }
+            let loader = TmdbImageLoader.shared
+            let bytes: Data?
+            if let hit = await loader.cachedCardPoster(url.absoluteString, sufficientOnly: true) {
+                bytes = hit.data
+            } else {
+                bytes = await loader.load(urlString: url.absoluteString)
+            }
+            guard !Task.isCancelled, let bytes, let raw = UIImage(data: bytes) else { return nil }
+            return await raw.byPreparingForDisplay() ?? raw
+        }
+        if let event, event.incoming.kind == "tv", let season = event.season {
+            let meta = await TmdbClient.shared.seasonMeta(tvId: event.incoming.tmdbID, season: season)
+            if let artwork = await thumbnail(meta?.posterPath) { return artwork }
+        }
+        if let artwork = await thumbnail(path) { return artwork }
+        guard !Task.isCancelled, let event, event.incoming.kind == "movie" else { return nil }
+        let movie = await TmdbClient.shared.movieDetails(id: event.incoming.tmdbID)
+        guard movie?.posterPath != path else { return nil }
+        return await thumbnail(movie?.posterPath)
+    }
+}
+
+struct ScanMergeNotice {
+    let event: Scanner.MergeEvent
+    let thumbnail: ScanPoster
+}
 
 /// Each scan is independent of its presentation and keeps only provisional work metadata.
 @Observable
@@ -22,7 +89,54 @@ final class BackgroundScanSession: Identifiable {
     var isComplete: Bool { state == .complete }
     var isDismissed: Bool { state == .dismissed }
     private(set) var works: [Scanner.RecognizedWork] = []
+    // 扫描页按事件展示最近四次识别，预览页仍按作品去重。
+    struct ScanArrival: Identifiable {
+        let id = UUID()
+        let identity: Scanner.RecognizedWork.Identity
+        let title: String
+        let thumbnail: ScanPoster
+        let subtitle: String
+    }
+    private(set) var recentArrivals: [ScanArrival] = []
+
+    private func appendArrival(_ arrival: ScanArrival) {
+        recentArrivals = Array(recentArrivals.suffix(3)) + [arrival]
+    }
+
+    private var thumbnailSize: CardPosterSize {
+        BackgroundScanManager.shared.progressSessions(in: window).contains { $0.id == id } ? .scan : .list
+    }
+
+    let mergeEvents = PassthroughSubject<ScanMergeNotice, Never>()
+    @ObservationIgnored private(set) var thumbnails: [Scanner.RecognizedWork.Source: ScanPoster] = [:]
+    @ObservationIgnored private var thumbnailOrder: [Scanner.RecognizedWork.Source] = []
+
+    fileprivate func merge(_ event: Scanner.MergeEvent) {
+        guard state == .running, !Task.isCancelled else { return }
+        let alreadyShown = event.target != event.incoming && works.contains { $0.identity == event.incoming }
+        if event.target != event.incoming {
+            // 已在识别回调中合并的系列成员，不在目录核对时重复播放。
+            guard seriesTargets[event.incoming] == nil, titles.contains(event.target) else { return }
+            seriesTargets[event.incoming] = event.target
+            works.removeAll { $0.identity == event.incoming }
+        }
+        let thumbnail = ScanPoster(path: event.poster, size: thumbnailSize, event: event)
+        if !alreadyShown {
+            appendArrival(.init(identity: event.incoming, title: event.title, thumbnail: thumbnail,
+                                subtitle: event.incoming == event.target ? event.detail : "系列电影"))
+        }
+        let target = seriesTargets[event.target] ?? event.target
+        let notice = Scanner.MergeEvent(target: target, incoming: event.incoming, title: event.title,
+                                        poster: event.poster, detail: event.detail, season: event.season)
+        mergeEvents.send(.init(event: notice, thumbnail: thumbnail))
+    }
+
     @ObservationIgnored private var seen = Set<Scanner.RecognizedWork.Source>()
+    @ObservationIgnored private var collections: [Int: Scanner.RecognizedWork.Identity] = [:]
+    @ObservationIgnored private var seriesTargets: [Scanner.RecognizedWork.Identity: Scanner.RecognizedWork.Identity] = [:]
+    @ObservationIgnored private var titles = Set<Scanner.RecognizedWork.Identity>()
+    // 仅记录事件时间，动画由各窗口的预览页独立处理。
+    @ObservationIgnored private(set) var recognizedAt: [Scanner.RecognizedWork.Source: TimeInterval] = [:]
     @ObservationIgnored private(set) var completionArcDegrees: Double?
 
     init(account: DriveAccount, binding: String, roots: [PlanRoot], window: NSObject?) {
@@ -47,12 +161,37 @@ final class BackgroundScanSession: Identifiable {
         if !isComplete { state = .dismissed }
         // 多账号页面可能仍在显示，及时释放临时作品和去重记录。
         works.removeAll()
+        recentArrivals.removeAll()
         seen.removeAll()
+        titles.removeAll()
+        collections.removeAll()
+        seriesTargets.removeAll()
+        recognizedAt.removeAll()
+        thumbnails.removeAll()
+        thumbnailOrder.removeAll()
     }
 
     fileprivate func recognize(_ work: Scanner.RecognizedWork) {
         guard state == .running, seen.insert(work.id).inserted else { return }
+        guard work.identity.tmdbID <= 0 || titles.insert(work.identity).inserted else { return }
+        if let collection = work.collectionID, collection > 0 {
+            if let first = collections[collection] {
+                merge(.init(target: first, incoming: work.identity, title: work.title,
+                            poster: work.posterPath, detail: "合并至系列"))
+                return
+            }
+            collections[collection] = work.identity
+        }
+        let thumbnail = ScanPoster(path: work.posterPath, size: thumbnailSize)
+        thumbnails[work.id] = thumbnail
+        thumbnailOrder.append(work.id)
+        // 长列表只保留最近的解码结果，旧卡片仍可使用图片加载器的内存和磁盘缓存。
+        if thumbnailOrder.count > 24 { thumbnails[thumbnailOrder.removeFirst()] = nil }
+        recognizedAt[work.id] = CACurrentMediaTime()
         works.append(work)
+        let subtitle = [work.year, work.sourceLabel].filter { !$0.isEmpty }.joined(separator: " · ")
+        appendArrival(.init(identity: work.identity, title: work.title, thumbnail: thumbnail, subtitle: subtitle))
+        progressText = "已识别 \(works.count) 部 · \(work.title)"
     }
 
     fileprivate func update(_ value: ScanStageProgress) {
@@ -61,7 +200,7 @@ final class BackgroundScanSession: Identifiable {
         let text: String
         switch value.stage {
         case .reading:
-            text = "正在扫描目录与文件结构"
+            text = works.isEmpty ? "正在扫描目录与文件结构" : "已识别 \(works.count) 部 · 已读 \(value.completed) 个目录"
         case .recognizing:
             text = works.last.map { "已识别《\($0.title)》" } ?? "正在识别影片信息"
         case .checking:
@@ -225,6 +364,7 @@ public final class BackgroundScanManager {
                 let plan = try await ScanPlanUpdater.scan(roots: roots, drive: drive, policyChoice: policyChoice,
                     expectedPolicy: expectedPolicy, pauseGate: session.pauseGate,
                     onStageProgress: { [weak session] in session?.update($0) },
+                    onMerge: { [weak session] event in session?.merge(event) },
                     onRecognition: { [weak session] work in session?.recognize(work) })
                 session.finish(plan)
             } catch let conflict as ScanPolicyConflict {
@@ -420,147 +560,7 @@ extension CloudFolderRoute {
     }
 }
 
-enum HierarchyBackMenu {
-    static let cornerRadius: CGFloat = 14
-
-    // 最近一级在最上面。长路径按手指在卡片中的位置滚动，最下方始终可达根目录。
-    static func target(at point: CGPoint, in frame: CGRect, count: Int) -> Int? {
-        guard count > 0, frame.height > 0, frame.contains(point) else { return nil }
-        // Do not select when the finger ends in a transparent corner.
-        let radius = min(cornerRadius, frame.width / 2, frame.height / 2)
-        let dx = max(0, abs(point.x - frame.midX) - (frame.width / 2 - radius))
-        let dy = max(0, abs(point.y - frame.midY) - (frame.height / 2 - radius))
-        guard dx * dx + dy * dy <= radius * radius else { return nil }
-        let row = Int((point.y - frame.minY) / frame.height * CGFloat(count))
-        return count - 1 - min(row, count - 1)
-    }
-
-    // 卡片收起时允许导航立即开始。每次长按独立持有内容，旧动画不会清掉新高亮。
-    @MainActor
-    final class Panel {
-        let surface = UIVisualEffectView(effect: nil)
-        let list = UIView()
-        let highlight = UIView()
-        private let frame: CGRect
-        private let anchor: CGRect
-        private let count: Int
-        private let reduceMotion: Bool
-        private let reduceTransparency: Bool
-        private var selection: Int?
-        private static let options: UIView.AnimationOptions = [.allowUserInteraction, .beginFromCurrentState, .curveEaseOut]
-
-        init(parents: [String], frame: CGRect, anchor: CGRect, style: UIUserInterfaceStyle,
-             reduceMotion: Bool, reduceTransparency: Bool) {
-            self.frame = frame
-            self.anchor = anchor
-            self.count = parents.count
-            self.reduceMotion = reduceMotion
-            self.reduceTransparency = reduceTransparency
-            surface.overrideUserInterfaceStyle = style
-            surface.isUserInteractionEnabled = false
-            surface.accessibilityElementsHidden = true
-            surface.frame = reduceMotion ? frame : anchor
-            if #available(iOS 26.0, *) {
-                surface.cornerConfiguration = .uniformCorners(radius: .fixed(Double(HierarchyBackMenu.cornerRadius)))
-            } else {
-                surface.layer.cornerRadius = HierarchyBackMenu.cornerRadius
-                surface.layer.cornerCurve = .continuous
-            }
-            surface.clipsToBounds = true
-            list.frame = CGRect(x: 0, y: 0, width: frame.width, height: CGFloat(count) * 44)
-            list.alpha = 0
-            surface.contentView.addSubview(list)
-            highlight.backgroundColor = .systemFill
-            highlight.layer.cornerRadius = 10
-            highlight.layer.cornerCurve = .continuous
-            highlight.alpha = 0
-            list.addSubview(highlight)
-            for (index, name) in parents.enumerated() {
-                let label = UILabel(frame: rowFrame(index).insetBy(dx: 16, dy: 0))
-                label.text = name
-                label.font = .preferredFont(forTextStyle: .body)
-                label.adjustsFontSizeToFitWidth = true
-                label.minimumScaleFactor = 0.8
-                label.lineBreakMode = .byTruncatingMiddle
-                list.addSubview(label)
-            }
-        }
-
-        private func rowFrame(_ index: Int) -> CGRect {
-            CGRect(x: 0, y: CGFloat(count - index - 1) * 44, width: frame.width, height: 44)
-        }
-
-        private var material: UIVisualEffect? {
-            if reduceTransparency { return nil }
-            #if compiler(>=6.2)
-            if #available(iOS 26.0, *), !reduceMotion {
-                return UIGlassEffect(style: .regular)
-            }
-            #endif
-            return UIBlurEffect(style: .systemUltraThinMaterial)
-        }
-
-        func show(in window: UIWindow) {
-            window.addSubview(surface)
-            surface.layoutIfNeeded()
-            // 只淡入内容和系统效果，不对 UIVisualEffectView 整体调 alpha。
-            UIView.animate(withDuration: reduceMotion ? 0.14 : 0.28, delay: 0, options: Self.options) {
-                self.surface.frame = self.frame
-                self.surface.effect = self.material
-                if self.reduceTransparency { self.surface.backgroundColor = .secondarySystemBackground }
-                self.list.alpha = 1
-            }
-        }
-
-        func dismiss(animated: Bool) {
-            guard animated else { surface.removeFromSuperview(); return }
-            UIView.animate(withDuration: reduceMotion ? 0.12 : 0.22, delay: 0,
-                           options: [.allowUserInteraction, .beginFromCurrentState, .curveEaseInOut]) {
-                if !self.reduceMotion { self.surface.frame = self.anchor }
-                self.list.alpha = 0
-                self.surface.effect = nil
-                if self.reduceTransparency { self.surface.backgroundColor = .clear }
-            } completion: { [surface] _ in
-                surface.removeFromSuperview()
-            }
-        }
-
-        // 动画中的表层位置不参与命中。松手时重新按最终菜单范围计算，不能使用滞后的高亮。
-        func target(at point: CGPoint) -> Int? {
-            HierarchyBackMenu.target(at: point, in: frame, count: count)
-        }
-
-        func track(_ point: CGPoint) {
-            let next = target(at: point)
-            if next != nil, list.bounds.height > frame.height {
-                let fraction = (point.y - frame.minY) / frame.height
-                list.frame.origin.y = fraction * (frame.height - list.bounds.height)
-            }
-            guard selection != next else { return }
-            let previous = selection
-            selection = next
-            if let next {
-                let destination = rowFrame(next).insetBy(dx: 5, dy: 3)
-                if previous == nil || reduceMotion {
-                    highlight.frame = destination
-                    if reduceMotion { highlight.alpha = 0 }
-                }
-                UIView.animate(withDuration: reduceMotion ? 0.08 : 0.15, delay: 0, options: Self.options) {
-                    self.highlight.frame = destination
-                    self.highlight.alpha = 1
-                }
-                AppHaptics.selectionChanged()
-            } else {
-                UIView.animate(withDuration: 0.10, delay: 0, options: Self.options) {
-                    self.highlight.alpha = 0
-                }
-            }
-        }
-    }
-}
-
 struct HierarchyBackButton: UIViewRepresentable {
-    @ReduceDecorativeMotion private var reduceMotion
     let tapTitle: String
     // 根页在前，显示时最近的上级排在首行。轻点以 nil 表示，由当前页面决定落点。
     let parents: [String]
@@ -574,7 +574,6 @@ struct HierarchyBackButton: UIViewRepresentable {
         button.tintColor = .label
         button.isExclusiveTouch = true
         button.addAction(UIAction { [weak button] _ in button?.go?(nil) }, for: .primaryActionTriggered)
-        button.addGestureRecognizer(button.panelPress)
         return button
     }
 
@@ -583,15 +582,8 @@ struct HierarchyBackButton: UIViewRepresentable {
         button.accessibilityLabel = "返回" + tapTitle
         button.accessibilityHint = hint
         button.go = go
-        let reduceTransparency = context.environment.accessibilityReduceTransparency
-        if !button.isEnabled || button.reduceMotion != reduceMotion || button.reduceTransparency != reduceTransparency {
-            button.dismiss()
-        }
-        button.reduceMotion = reduceMotion
-        button.reduceTransparency = reduceTransparency
-        button.useNativeMenu(AppSettings.shared.hapticsEnabled)
+        if button.menu == nil { button.installMenu() }
         guard button.parents != parents else { return }
-        button.dismiss()
         button.parents = parents
         button.accessibilityCustomActions = parents.indices.reversed().map { index in
             UIAccessibilityCustomAction(name: "返回上 \(parents.count - index) 级，\(parents[index])") { [weak button] _ in
@@ -604,70 +596,17 @@ struct HierarchyBackButton: UIViewRepresentable {
     final class BackButton: FeedbackMenuButton {
         var parents: [String] = []
         var go: ((Int?) -> Void)?
-        var reduceMotion = false
-        var reduceTransparency = false
-        lazy var panelPress = UILongPressGestureRecognizer(target: self, action: #selector(hold(_:)))
-        private var card: HierarchyBackMenu.Panel?
-
-        func useNativeMenu(_ enabled: Bool) {
-            panelPress.isEnabled = !enabled
-            if enabled, menu == nil {
-                dismiss()
-                // 轻点仍走主操作，长按交给与设置行相同的 UIKit 菜单。
-                setDeferredMenu { [weak self] in
-                    guard let self, isEnabled else { return [] }
-                    let trail = parents
-                    return trail.indices.reversed().map { index in
-                        UIAction(title: trail[index]) { [weak self] _ in
-                            guard let self, window != nil, isEnabled, menu != nil, parents == trail else { return }
-                            go?(index)
-                        }
+        func installMenu() {
+            // 轻点仍走主操作，长按交给与设置行相同的 UIKit 菜单。
+            setDeferredMenu { [weak self] in
+                guard let self, isEnabled else { return [] }
+                let trail = parents
+                return trail.indices.reversed().map { index in
+                    UIAction(title: trail[index]) { [weak self] _ in
+                        guard let self, window != nil, isEnabled, menu != nil, parents == trail else { return }
+                        go?(index)
                     }
                 }
-            } else if !enabled {
-                menu = nil
-            }
-        }
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            if window == nil { dismiss() }
-        }
-
-        func dismiss(animated: Bool = false) {
-            card?.dismiss(animated: animated)
-            card = nil
-        }
-
-        // 减弱动态效果开启时，由同一次长按负责展开、滑选和取消。
-        @objc func hold(_ gesture: UILongPressGestureRecognizer) {
-            guard let window, isEnabled else { dismiss(); return }
-            switch gesture.state {
-            case .began:
-                cancelTracking(with: nil)
-                guard !parents.isEmpty else { return }
-                let safe = window.bounds.inset(by: window.safeAreaInsets).insetBy(dx: 8, dy: 8)
-                let anchor = convert(bounds, to: window)
-                let width = min(260, safe.width)
-                let y = anchor.maxY + 6
-                let height = min(44 * CGFloat(min(parents.count, 7)), safe.maxY - y)
-                guard width > 0, height > 0 else { return }
-                let frame = CGRect(x: min(max(safe.minX, anchor.minX), safe.maxX - width), y: y,
-                                   width: width, height: height)
-                let panel = HierarchyBackMenu.Panel(parents: parents, frame: frame, anchor: anchor,
-                                                style: traitCollection.userInterfaceStyle,
-                                                reduceMotion: reduceMotion, reduceTransparency: reduceTransparency)
-                card = panel
-                panel.show(in: window)
-                AppHaptics.navigationRowOpened()
-            case .changed:
-                card?.track(gesture.location(in: window))
-            case .ended:
-                let target = card?.target(at: gesture.location(in: window))
-                dismiss(animated: true)
-                if let target { go?(target) }
-            default:
-                dismiss(animated: true)
             }
         }
     }
@@ -705,108 +644,6 @@ private struct CloudAccountAction {
         self.symbol = symbol
         self.destructive = destructive
         self.perform = perform
-    }
-}
-
-private struct QuietAccountMenu: View {
-    let actions: [CloudAccountAction]
-    @State private var open = false
-    @State private var pending: CloudAccountAction?
-    @Namespace private var list
-    @State private var frames: [String: CGRect] = [:]
-    @State private var bounds: CGRect = .zero
-    @GestureState private var touch: CGPoint?
-
-    var body: some View {
-        Button { open = true } label: {
-            Image(systemName: "ellipsis")
-                .rotationEffect(.degrees(90))
-                .font(.body.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("更多账号操作")
-        .popover(isPresented: $open, attachmentAnchor: .point(.trailing)) {
-            let drag = DragGesture(minimumDistance: 0, coordinateSpace: .named(list))
-            ViewThatFits(in: .vertical) {
-                rows
-                    .fixedSize(horizontal: false, vertical: true)
-                    .highPriorityGesture(drag
-                        .updating($touch) { value, point, _ in point = value.location }
-                        .onEnded { finish(at: $0.location) })
-                ScrollView { rows }
-                    .scrollDisabled(touch != nil)
-                    .highPriorityGesture(LongPressGesture(minimumDuration: 0.3).sequenced(before: drag)
-                        .updating($touch) { phase, point, _ in
-                            if case .second(true, let value?) = phase { point = value.location }
-                        }
-                        .onEnded { phase in
-                            if case .second(true, let value?) = phase { finish(at: value.location) }
-                        })
-            }
-            .frame(idealWidth: 260)
-            .coordinateSpace(name: list)
-            .onGeometryChange(for: CGRect.self) { CGRect(origin: .zero, size: $0.size) } action: { bounds = $0 }
-            .presentationCompactAdaptation(.popover)
-            .onDisappear {
-                // 等卡片释放后再弹出重命名或删除确认框。
-                let action = pending
-                pending = nil
-                action?.perform()
-            }
-        }
-    }
-
-    private var rows: some View {
-        let highlighted = pending?.title ?? touch.flatMap { item(at: $0)?.title }
-        return VStack(alignment: .leading, spacing: 0) {
-            ForEach(actions, id: \.title) { item in
-                if item.destructive { Divider() }
-                Button(role: item.destructive ? .destructive : nil) { choose(item) } label: {
-                    Label(item.title, systemImage: item.symbol)
-                        .foregroundStyle(item.destructive ? Color.red : Color.primary)
-                        .padding(.horizontal, 12)
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(CloudMenuRowStyle(highlighted: highlighted == item.title, tracking: touch != nil))
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(list)) } action: { frame in
-                    frames[item.title] = frame
-                }
-            }
-        }
-        .padding(8)
-    }
-
-    private func item(at point: CGPoint) -> CloudAccountAction? {
-        guard bounds.contains(point) else { return nil }
-        return actions.first { frames[$0.title]?.contains(point) == true }
-    }
-
-    private func finish(at point: CGPoint) {
-        if let action = item(at: point) { choose(action) }
-    }
-
-    private func choose(_ item: CloudAccountAction) {
-        guard open, pending == nil else { return }
-        pending = item
-        open = false
-    }
-}
-
-private struct CloudMenuRowStyle: ButtonStyle {
-    let highlighted: Bool
-    let tracking: Bool
-    var inset: CGFloat = 0
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label.background {
-            RoundedRectangle(cornerRadius: 10)
-                .fill(highlighted || (!tracking && configuration.isPressed) ? Color.primary.opacity(0.12) : .clear)
-                .padding(.horizontal, inset)
-        }
     }
 }
 
@@ -903,25 +740,27 @@ struct CloudTabView: View {
 
             TopAmbientGlow(height: 170)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    // 「我的设备 / 我的收藏」下划线分段标签
-                    HStack(spacing: 24) {
-                        tabHeaderButton(title: "我的设备", tab: .devices)
-                        tabHeaderButton(title: "我的收藏", tab: .favorites)
-                        Spacer()
-                    }
-
-                    if activeTab == .devices {
-                        devicesSection
-                    } else {
-                        favoritesSection
-                    }
+            List {
+                HStack(spacing: 24) {
+                    tabHeaderButton(title: "我的设备", tab: .devices)
+                    tabHeaderButton(title: "我的收藏", tab: .favorites)
+                    Spacer()
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 8)
-                .padding(.bottom, 24)
+                .listRowInsets(EdgeInsets(top: 8, leading: 18, bottom: 11, trailing: 18))
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+
+                if activeTab == .devices {
+                    devicesSection
+                } else {
+                    favoritesSection
+                        .listRowInsets(EdgeInsets(top: 7, leading: 18, bottom: 24, trailing: 18))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                }
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
         }
         .softTopScrollEdge()
         .sheet(isPresented: $showAddAccount) {
@@ -993,7 +832,6 @@ struct CloudTabView: View {
         return DiscreteTabButton(value: tab, selection: $activeTab) {
             VStack(spacing: 6) {
                 Text(title)
-                    .modifier(DiscreteSegmentTitle(selected: selected))
                     .font(.subheadline.weight(selected ? .semibold : .regular))
                     .foregroundStyle(selected ? .primary : .secondary)
                 Capsule()
@@ -1005,75 +843,86 @@ struct CloudTabView: View {
 
     // MARK: - 我的设备
 
+    @ViewBuilder
     private var devicesSection: some View {
-        VStack(spacing: 14) {
-            ForEach(store.accounts) { acct in
-                HStack(spacing: 14) {
-                    Button {
-                        open(account: acct, favorite: nil)
-                    } label: {
-                        HStack(spacing: 14) {
-                            ProviderBadgeIcon(kind: acct.provider, size: 46)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(acct.label)
-                                    .font(.headline)
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Text(accountSubtitle(acct))
-                                    .font(.caption)
-                                    .foregroundStyle(subtitleColor(for: acct))
-                                    .lineLimit(1)
-                            }
-                            Spacer(minLength: 0)
-                            Image(systemName: "chevron.right")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.tertiary)
+        let accounts = store.accounts
+        let ids = accounts.map(\.id)
+        ForEach(accounts) { acct in
+            HStack(spacing: 14) {
+                Button {
+                    open(account: acct, favorite: nil)
+                } label: {
+                    HStack(spacing: 14) {
+                        ProviderBadgeIcon(kind: acct.provider, size: 46)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(acct.label)
+                                .font(.headline)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text(accountSubtitle(acct))
+                                .font(.caption)
+                                .foregroundStyle(subtitleColor(for: acct))
+                                .lineLimit(1)
                         }
-                        .contentShape(Rectangle())
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.tertiary)
                     }
-                    .buttonStyle(.plain)
-
-                    accountMenu(for: acct)
-                        .viewRequest(Binding(get: { pingingAccounts.contains(acct.id) }, set: { busy in
-                            if !busy { pingingAccounts.remove(acct.id) }
-                        })) { await testConnection(for: acct) }
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 16)
-                .background(
-                    Color(.secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                )
-            }
+                .buttonStyle(.plain)
 
-            // 添加文件来源卡片
-            Button {
-                AppHaptics.navigationRowOpened()
-                showAddAccount = true
-            } label: {
-                HStack(spacing: 14) {
-                    Image(systemName: "plus.square")
-                        .font(.title2.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .frame(width: 46, height: 32)
-                    Text("添加文件来源")
-                        .font(.headline)
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 18)
-                .background(
-                    Color(.secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                )
-                .contentShape(Rectangle())
+                accountMenu(for: acct)
+                    .viewRequest(Binding(get: { pingingAccounts.contains(acct.id) }, set: { busy in
+                        if !busy { pingingAccounts.remove(acct.id) }
+                    })) { await testConnection(for: acct) }
             }
-            .buttonStyle(.plain)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 16)
+            .background(
+                Color(.secondarySystemGroupedBackground),
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+            )
+            .contentShape(.dragPreview, RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .moveDisabled(accounts.count < 2)
+            .listRowInsets(EdgeInsets(top: 7, leading: 18, bottom: 7, trailing: 18))
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
         }
+        .onMove { offsets, destination in
+            store.moveAccounts(from: offsets, to: destination, displayedIDs: ids)
+        }
+
+        Button {
+            AppHaptics.navigationRowOpened()
+            showAddAccount = true
+        } label: {
+            HStack(spacing: 14) {
+                Image(systemName: "plus.square")
+                    .font(.title2.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .frame(width: 46, height: 32)
+                Text("添加文件来源")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 18)
+            .background(
+                Color(.secondarySystemGroupedBackground),
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowInsets(EdgeInsets(top: 7, leading: 18, bottom: 24, trailing: 18))
+        .listRowSeparator(.hidden)
+        .listRowBackground(Color.clear)
     }
 
     @ViewBuilder
@@ -1095,12 +944,8 @@ struct CloudTabView: View {
                 deleteTarget = (account, store.approvalBinding(for: account.id))
             }
         ]
-        if AppSettings.shared.reduceMotionEnabled {
-            QuietAccountMenu(actions: actions)
-        } else {
-            CloudAccountMenuButton(actions: actions)
-                .frame(width: 44, height: 44)
-        }
+        CloudAccountMenuButton(actions: actions)
+            .frame(width: 44, height: 44)
     }
 
     // MARK: - 我的收藏
@@ -1281,48 +1126,10 @@ struct DirectorySwipeDirection {
 }
 
 enum DirectoryListMotion {
-    static func shouldRefresh(translation: CGPoint, overscroll: CGFloat) -> Bool {
-        overscroll >= 50 && translation.y > 50 && translation.y > abs(translation.x)
-    }
-
     // 所有目录共用同一距离。短甩可完成，回拉和微小抖动不能退出。
     static func shouldGoUp(distance: CGFloat, speed: CGFloat, width: CGFloat) -> Bool {
         guard width > 0, distance >= 24, speed > -180 else { return false }
         return distance + speed * 0.16 >= min(width / 4, 150)
-    }
-}
-
-/// 首行和空目录共用一个挂点。只配置现有识别器，不在列表上另装横滑手势。
-private struct DirectoryListObserver: UIViewRepresentable {
-    let refresh: () -> Void
-
-    func makeUIView(context: Context) -> Marker { Marker() }
-    func updateUIView(_ marker: Marker, context: Context) { marker.refresh = refresh }
-    static func dismantleUIView(_ marker: Marker, coordinator: ()) { marker.detach() }
-
-    final class Marker: UIView {
-        var refresh: (() -> Void)?
-        private weak var list: UIScrollView?
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            detach()
-            guard window != nil, let scroll = enclosingScrollView else { return }
-            list = scroll
-            scroll.panGestureRecognizer.addTarget(self, action: #selector(released(_:)))
-        }
-
-        func detach() {
-            list?.panGestureRecognizer.removeTarget(self, action: #selector(released(_:)))
-            list = nil
-        }
-
-        @objc private func released(_ pan: UIPanGestureRecognizer) {
-            guard pan.state == .ended, let list, window != nil,
-                  DirectoryListMotion.shouldRefresh(translation: pan.translation(in: list),
-                      overscroll: -list.contentOffset.y - list.adjustedContentInset.top) else { return }
-            refresh?()
-        }
     }
 }
 
@@ -1536,7 +1343,7 @@ private struct CloudDirectoryBrowserView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     if pathStack.count > 3 {
-                        AppActionMenu {
+                        Menu {
                             ForEach(0..<(pathStack.count - 2), id: \.self) { index in
                                 Button(pathStack[index].name) {
                                     browse(Array(pathStack.prefix(index + 1)))
@@ -1591,29 +1398,7 @@ private struct CloudDirectoryBrowserView: View {
 
     @ViewBuilder
     private var directoryList: some View {
-        if settings.hapticsEnabled {
-            directoryRows.refreshable { if !loading && !isOpeningArchive { await loadCurrent() } }
-        } else {
-            directoryRows
-        }
-    }
-
-    @ViewBuilder
-    private func listMarker<V: View>(_ view: V, first: Bool) -> some View {
-        if first && !settings.hapticsEnabled {
-            view.background {
-                DirectoryListObserver {
-                    Task { @MainActor in
-                        guard !settings.hapticsEnabled, !loading, !isOpeningArchive else { return }
-                        await loadCurrent()
-                    }
-                }
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-            }
-        } else {
-            view
-        }
+        directoryRows.refreshable { if !loading && !isOpeningArchive { await loadCurrent() } }
     }
 
     private var directoryRows: some View {
@@ -1624,13 +1409,13 @@ private struct CloudDirectoryBrowserView: View {
                     .padding(.vertical, 20)
                     .listRowSeparator(.hidden)
             } else if visibleEntries.isEmpty && errorMsg == nil {
-                listMarker(ContentUnavailableView("空目录", systemImage: "folder"), first: true)
+                ContentUnavailableView("空目录", systemImage: "folder")
                     .listRowSeparator(.hidden)
             } else {
                 ForEach(visibleEntries) { entry in
-                    listMarker(Group {
+                    Group {
                         if entry.isDir { folderRow(entry) } else { entryLabel(entry) }
-                    }, first: entry.id == visibleEntries.first?.id)
+                    }
                     .modifier(DirectoryRowLayout(isSelected: entry.isDir && selectedIds.contains(entry.fileId)))
                 }
             }
@@ -1792,21 +1577,17 @@ private struct CloudDirectoryBrowserView: View {
     @ViewBuilder
     private var archiveShortcut: some View {
         let presented = Binding(get: { !archiveChoices.isEmpty }, set: { if !$0 { archiveChoices = [] } })
-        if settings.reduceMotionEnabled {
-            // 尖角指向归档行。已设置目录时，从右侧的更多按钮打开。
-            let anchor = archiveTarget == nil ? UnitPoint.bottom : UnitPoint.bottomTrailing
-            archiveShortcutRow.popover(isPresented: presented, attachmentAnchor: .point(anchor), arrowEdge: .top) {
-                archiveMenu(quiet: true)
-                    .frame(idealWidth: 260)
-                    .presentationCompactAdaptation(.popover)
+        archiveShortcutRow.confirmationDialog("设置归档目录", isPresented: presented, titleVisibility: .visible) {
+            ForEach(archiveChoices, id: \.folderId) { target in
+                Button(target.displayPath) {
+                    guard !target.isInDuplicateRetentionZone else { return }
+                    saveArchiveTarget(target)
+                }
+                .disabled(target.isInDuplicateRetentionZone)
             }
-        } else {
-            archiveShortcutRow.popover(isPresented: presented) {
-                archiveMenu(quiet: false)
-                    .frame(idealWidth: 300)
-                    .modifier(ArchiveDestinationSurface())
-                    .presentationCompactAdaptation(.popover)
-            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("此后「\(account.label)」的新计划将归档到所选目录。")
         }
     }
 
@@ -1833,7 +1614,7 @@ private struct CloudDirectoryBrowserView: View {
                 .disabled(isOpeningArchive || target.isInDuplicateRetentionZone || target.folderId == currentFolder.id)
 
                 Divider().frame(height: 20)
-                AppActionMenu(quietSelection: .afterInstantDismissal) {
+                Menu {
                     Button("更换归档目录", systemImage: "folder.badge.plus") {
                         requestArchiveSetup()
                     }
@@ -1866,19 +1647,6 @@ private struct CloudDirectoryBrowserView: View {
         }
     }
 
-    private func archiveMenu(quiet: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("设置归档目录").font(.headline).padding(.horizontal)
-            Text("此后「\(account.label)」的新计划将归档到")
-                .font(.subheadline).foregroundStyle(.secondary).padding(.horizontal)
-            ArchiveDestinationRows(choices: archiveChoices, quiet: quiet) { choice in
-                if let choice { saveArchiveTarget(choice) }
-                archiveChoices = []
-            }
-        }
-        .padding(.vertical, quiet ? 8 : 16)
-        .tint(MMTheme.accent)
-    }
 
     private func folderRow(_ entry: CloudEntry) -> some View {
         let isSelected = selectedIds.contains(entry.fileId)
@@ -1890,7 +1658,7 @@ private struct CloudDirectoryBrowserView: View {
             } label: {
                 entryLabel(entry)
             }
-            .buttonStyle(TapOnlyStyle())
+            .buttonStyle(.plain)
 
             Button {
                 AppHaptics.selectionChanged()
@@ -1915,7 +1683,7 @@ private struct CloudDirectoryBrowserView: View {
                 .frame(width: 18, height: 18)
                 .frame(width: DirectoryRowLayout.columnWidth, height: DirectoryRowLayout.minimumHeight)
             }
-            .buttonStyle(TapOnlyStyle())
+            .buttonStyle(.plain)
             .accessibilityLabel(isSelected ? "取消勾选 \(entry.fileName)" : "勾选 \(entry.fileName)")
             .accessibilityAddTraits(isSelected ? [.isSelected] : [])
         }
@@ -2143,162 +1911,6 @@ private struct CloudDirectoryBrowserView: View {
     }
 }
 
-private struct ArchiveDestinationSurface: ViewModifier {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
-    func body(content: Content) -> some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *), !reduceTransparency {
-            // 只替换弹层底材，避免系统默认背景与玻璃叠加。
-            content
-                .glassEffect(.regular, in: ContainerRelativeShape())
-                .presentationBackground(.clear)
-        } else {
-            content
-        }
-        #else
-        content
-        #endif
-    }
-}
-
-private struct ArchiveDestinationRows: View {
-    let choices: [ArchiveTargetDirectory]
-    let quiet: Bool
-    let choose: (ArchiveTargetDirectory?) -> Void
-
-    @ScaledMetric(relativeTo: .body) private var scaledRowHeight: CGFloat = 44
-    @Namespace private var menu
-    @State private var listTop: CGFloat = 0
-    @GestureState private var tracking = false
-    @GestureState private var highlighted: Int?
-
-    init(choices: [ArchiveTargetDirectory], quiet: Bool, choose: @escaping (ArchiveTargetDirectory?) -> Void) {
-        self.choices = choices
-        self.quiet = quiet
-        self.choose = choose
-    }
-
-    private var rowHeight: CGFloat { max(44, scaledRowHeight) }
-    private var visibleRows: Int { min(4, choices.count) }
-    private var listHeight: CGFloat { CGFloat(visibleRows) * rowHeight }
-
-    var body: some View {
-        GeometryReader { geometry in
-            let slide = DragGesture(minimumDistance: 0, coordinateSpace: .named(menu))
-            if choices.count > visibleRows {
-                // A normal vertical swipe scrolls. Holding first starts slide-to-select.
-                rows.highPriorityGesture(
-                    LongPressGesture(minimumDuration: 0.3).sequenced(before: slide)
-                        .updating($tracking) { phase, active, _ in
-                            if case .second(true, _) = phase { active = true }
-                        }
-                        .updating($highlighted) { phase, index, _ in
-                            if case .second(true, let drag?) = phase {
-                                index = row(at: drag.location, width: geometry.size.width)
-                            }
-                        }
-                        .onEnded { phase in
-                            if case .second(true, let drag?) = phase {
-                                select(row(at: drag.location, width: geometry.size.width))
-                            }
-                        }
-                )
-            } else {
-                rows.highPriorityGesture(
-                    slide.updating($tracking) { _, active, _ in active = true }
-                    .updating($highlighted) { drag, index, _ in
-                        index = row(at: drag.location, width: geometry.size.width)
-                    }
-                    .onEnded { drag in
-                        select(row(at: drag.location, width: geometry.size.width))
-                    }
-                )
-            }
-        }
-        .frame(height: listHeight + rowHeight)
-        .coordinateSpace(name: menu)
-    }
-
-    private var rows: some View {
-        VStack(spacing: 0) {
-            if choices.count > visibleRows {
-                ScrollView {
-                    folders.onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(menu)).minY } action: { listTop = $0 }
-                }
-                .frame(height: listHeight)
-                .scrollDisabled(tracking)
-            } else {
-                folders
-            }
-            button(index: choices.count, title: "取消", isCancel: true)
-                .overlay(alignment: .top) {
-                    if quiet { Divider().padding(.horizontal, 8).allowsHitTesting(false) }
-                }
-        }
-        .contentShape(Rectangle())
-    }
-
-    private var folders: some View {
-        VStack(spacing: 0) {
-            ForEach(Array(choices.enumerated()), id: \.element.folderId) { index, choice in
-                button(index: index, title: choice.displayPath.split(separator: "/").last.map(String.init) ?? choice.displayPath,
-                       locked: choice.isInDuplicateRetentionZone)
-                    .overlay(alignment: .bottom) {
-                        if !quiet {
-                            Divider().padding(.horizontal).allowsHitTesting(false)
-                        }
-                    }
-            }
-        }
-    }
-
-    private func button(index: Int, title: String, isCancel: Bool = false, locked: Bool = false) -> some View {
-        Button(role: isCancel ? .cancel : nil) { select(index) } label: {
-            Group {
-                if quiet {
-                    Label(title, systemImage: isCancel ? "xmark" : (locked ? "lock" : "folder"))
-                        .padding(.horizontal, 20)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    Text(title)
-                        .padding(.horizontal, 28)
-                        .frame(maxWidth: .infinity)
-                        .overlay(alignment: .trailing) {
-                            if locked { Image(systemName: "lock").padding(.trailing, 12) }
-                        }
-                }
-            }
-            .lineLimit(1)
-            .truncationMode(.middle)
-            .frame(height: rowHeight)
-            .foregroundStyle(quiet || isCancel ? Color.primary : MMTheme.accent)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(CloudMenuRowStyle(highlighted: highlighted == index, tracking: tracking, inset: 8))
-        .disabled(locked)
-        .opacity(locked ? 0.4 : 1)
-    }
-
-    private func row(at point: CGPoint, width: CGFloat) -> Int? {
-        guard point.x >= 0, point.x < width, point.y >= 0, point.y < listHeight + rowHeight else { return nil }
-        if point.y >= listHeight { return choices.count }
-        let y = point.y - (choices.count > visibleRows ? listTop : 0)
-        guard y >= 0, y < CGFloat(choices.count) * rowHeight else { return nil }
-        let index = Int(y / rowHeight)
-        return choices[index].isInDuplicateRetentionZone ? nil : index
-    }
-
-    private func select(_ index: Int?) {
-        guard let index else { return }
-        if index == choices.count {
-            choose(nil)
-        } else if choices.indices.contains(index), !choices[index].isInDuplicateRetentionZone {
-            choose(choices[index])
-        }
-    }
-}
-
 struct ArchiveFolderIcon: View {
     let isOpen: Bool
     let width: CGFloat
@@ -2467,6 +2079,7 @@ private struct ScanProgressLine: View {
             if progress.stage == .reading {
                 return forAccessibility ? "已读 \(progress.completed) \(unit)" : "\(progress.completed)"
             }
+            if progress.stage == .recognizing && progress.completed > 0 { return "已处理 \(progress.completed) \(unit)" }
             return state == .paused ? "等待继续" : "正在检查"
         }
         return "\(progress.completed) / \(total) \(unit)"
@@ -2604,6 +2217,89 @@ private struct ScanProgressBarFill: View {
     }
 }
 
+/// 仅扫描页展示最近的作品；动画不写入共享会话。
+private struct ScanWorkStream: View {
+    let session: BackgroundScanSession
+    let capacity: Int
+    @ReduceDecorativeMotion private var reduceMotion
+    @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 60
+    @State private var displayed: [BackgroundScanSession.ScanArrival] = []
+
+    var body: some View {
+        let latest = Array(session.recentArrivals.suffix(capacity).prefix { $0.thumbnail.canEnter })
+        VStack(spacing: 10) {
+            ForEach(displayed) { work in
+                HStack(spacing: 12) {
+                    Group {
+                        if let poster = work.thumbnail.image {
+                            Image(uiImage: poster).resizable().scaledToFill()
+                        } else {
+                            Image(systemName: work.identity.kind == "tv" ? "tv" : "film")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                        .frame(width: 32, height: 44)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(work.title).font(.callout.weight(.semibold)).lineLimit(1)
+                        Text(work.subtitle)
+                            .font(.footnote).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
+                    Spacer(minLength: 0)
+                    Text("已识别").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 14)
+                .frame(height: rowHeight)
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+                .accessibilityElement(children: .combine)
+                .opacity(!reduceMotion && displayed.count == capacity && capacity > 1 && work.id == displayed.first?.id ? 0.48 : 1)
+                .transition(reduceMotion ? .identity : .asymmetric(
+                    insertion: .offset(y: rowHeight + 10).combined(with: .opacity),
+                    removal: .offset(y: -rowHeight - 10).combined(with: .opacity)))
+            }
+        }
+        .frame(height: CGFloat(capacity) * (rowHeight + 10) - 10, alignment: .bottom)
+        .clipped()
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.32), value: displayed.map(\.id))
+        .onChange(of: latest.map(\.id), initial: true) { _, _ in
+            if !latest.isEmpty { displayed = latest }
+        }
+    }
+}
+
+/// 保留完整进度明细，默认收起以便给实时作品留出空间。
+private struct LiveScanStatus: View {
+    let session: BackgroundScanSession
+    @State private var expanded = false
+
+    private var title: String {
+        if session.isPaused { return "扫描已暂停" }
+        if session.progress[.checking] != nil { return "正在核对计划…" }
+        if session.progress[.reading]?.isComplete == true { return "正在识别片源…" }
+        return session.works.isEmpty ? "正在读取目录…" : "正在读取目录并识别片源…"
+    }
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            ScanSessionProgress(session: session).padding(.top, 12)
+        } label: {
+            HStack(spacing: 12) {
+                if session.isPaused {
+                    Image(systemName: "pause.fill")
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+                Text(title).font(.subheadline).foregroundStyle(.secondary)
+            }
+            .frame(minHeight: 44)
+            .accessibilityHint("展开或收起扫描进度明细")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+    }
+}
+
 /// 文件来源和目录共用同一个子页。退出只关闭页面，不改变扫描任务。
 struct ScanProgressScreen: View {
     @Environment(\.colorScheme) private var scheme
@@ -2645,14 +2341,14 @@ struct ScanProgressScreen: View {
                         } else {
                             ForEach(visible) { session in
                                 if session.id != visible.first?.id { Divider().padding(.vertical, 20) }
-                                progress(for: session, diameter: diameter, multiple: visible.count > 1)
+                                progress(for: session, diameter: diameter, multiple: visible.count > 1, height: bounds.size.height)
                             }
                         }
                     }
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 420)
-                    .padding(.horizontal, 32)
-                    .padding(.vertical, 24)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 16)
                     .frame(maxWidth: .infinity, minHeight: bounds.size.height * 0.9)
                 }
                 .scrollBounceBehavior(.basedOnSize)
@@ -2662,7 +2358,7 @@ struct ScanProgressScreen: View {
                     Button(action: showPreview) {
                         Text("查看预览")
                             .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: 420, minHeight: 44)
+                            .frame(maxWidth: 420, minHeight: 54)
                             .foregroundStyle(Color.black)
                             .background(MMTheme.actionOrange, in: Capsule())
                     }
@@ -2676,6 +2372,7 @@ struct ScanProgressScreen: View {
             }
             .background((scheme == .dark ? Color(red: 0.065, green: 0.05, blue: 0.04)
                                          : Color(uiColor: .systemBackground)).ignoresSafeArea())
+            .navigationTitle(visible.count == 1 ? visible.first.map { PreviewWorkspaceScope.accountTitle($0.account) } ?? "" : "")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -2686,7 +2383,10 @@ struct ScanProgressScreen: View {
                 }
                 if visible.count == 1, let session = visible.first, !session.isComplete {
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button("取消扫描", role: .destructive) { scan.cancel(id: session.id) }
+                        Button(role: .destructive) { scan.cancel(id: session.id) } label: {
+                            Image(systemName: "stop.fill")
+                        }
+                            .accessibilityLabel("取消扫描")
                             .disabled(session.isCancelling || session.isDismissed)
                     }
                 }
@@ -2697,11 +2397,13 @@ struct ScanProgressScreen: View {
     }
 
     // 总览中每个圆圈只控制旁边的账号，某项完成后不把操作转给另一项。
-    private func progress(for session: BackgroundScanSession, diameter: CGFloat, multiple: Bool) -> some View {
+    private func progress(for session: BackgroundScanSession, diameter: CGFloat, multiple: Bool, height: CGFloat) -> some View {
         let account = session.account
         let duplicate = sessions.contains { $0.id != session.id && $0.account.label == account.label }
         let name = duplicate ? "\(account.label) · \(account.id.suffix(4))" : account.label
-        let title = session.isComplete ? "扫描完成" : (session.isPaused ? "扫描已暂停" : "扫描目录")
+        let title = session.isComplete ? "扫描完成" : (session.isPaused ? "扫描已暂停" : "正在扫描")
+        let reading = session.progress[.reading]?.completed ?? 0
+        let capacity = multiple ? 1 : min(4, max(1, Int((height - 305) / 70)))
         let action = session.isComplete ? "查看预览" : (session.isPaused ? "继续扫描" : "暂停扫描")
         let disabled = session.isCancelling || session.isDismissed
         let layout = multiple ? AnyLayout(HStackLayout(spacing: 18)) : AnyLayout(VStackLayout(spacing: 24))
@@ -2711,7 +2413,7 @@ struct ScanProgressScreen: View {
                     if session.isComplete { showPreview() }
                     else { scan.togglePause(id: session.id) }
                 } label: {
-                    ScanProgressCircle(diameter: multiple ? 76 : diameter, state: session.state,
+                    ScanProgressCircle(diameter: multiple ? 76 : min(72, diameter), state: session.state,
                                        completionArcDegrees: session.completionArcDegrees)
                         .contentShape(Circle())
                 }
@@ -2731,13 +2433,24 @@ struct ScanProgressScreen: View {
                         .foregroundStyle(.secondary)
                         .opacity(disabled ? 0 : 1)
                         .accessibilityHidden(true)
-                    Text(name).font(.subheadline.weight(.semibold))
+                    if multiple { Text(name).font(.subheadline.weight(.semibold)) }
+                    if !session.isComplete {
+                        Text("已识别 \(session.works.count) 部 · 已读 \(reading) 个目录")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
                     Text(session.source).font(.footnote).lineLimit(2).foregroundStyle(.secondary)
                 }
                 .multilineTextAlignment(multiple ? .leading : .center)
                 .frame(maxWidth: .infinity, alignment: multiple ? .leading : .center)
             }
-            ScanSessionProgress(session: session)
+            if !session.isComplete && !disabled {
+                VStack(spacing: 10) {
+                    ScanWorkStream(session: session, capacity: capacity)
+                    LiveScanStatus(session: session)
+                }
+            } else {
+                ScanSessionProgress(session: session)
+            }
             if multiple && !session.isComplete {
                 Button(role: .destructive) { scan.cancel(id: session.id) } label: {
                     Text("取消此扫描").frame(minHeight: 44).contentShape(Rectangle())
@@ -2766,7 +2479,13 @@ private struct ScanProgressCircle: View {
                                 animate: animate, progress: complete ? 1 : 0)
                 .animation(animate && completionArcDegrees != nil ? .linear(duration: fadeDuration) : nil,
                            value: complete)
-            folderTree
+            Group {
+                if diameter <= 76 {
+                    Image(systemName: "magnifyingglass").font(.title3.weight(.semibold))
+                } else {
+                    folderTree
+                }
+            }
                 .frame(width: diameter * 0.25, height: diameter * 0.25)
                 .foregroundStyle(tone)
                 .opacity(complete ? 0 : 1)

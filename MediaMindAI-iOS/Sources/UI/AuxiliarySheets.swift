@@ -63,7 +63,7 @@ public struct LicensesView: View {
                         let notice = phoneMetadataNotice
                         Text(notice)
                             .font(.caption.monospaced())
-                            .appCopyable(notice)
+                            .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding()
                     }

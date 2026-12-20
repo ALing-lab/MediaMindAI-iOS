@@ -95,7 +95,9 @@ enum PreviewWorkspaceScope {
 
     struct ResultSection: Identifiable {
         let title: String
-        let works: [Work]
+        let cards: [Card]
+        var works: [Work] { cards.map(\.primary) }
+        var sourceIDs: [Work.ID] { cards.flatMap { $0.sources.map(\.id) } }
         var id: String { title }
     }
 
@@ -104,6 +106,10 @@ enum PreviewWorkspaceScope {
         let ready: [Work]
         let manual: [Work]
         let selected: Set<Work.ID>
+        let readyCards: [Card]
+        var selectedCardCount: Int {
+            readyCards.filter { card in card.sources.contains { selected.contains($0.id) } }.count
+        }
         private let categories: [Work.ID: String]
         private let animatedMovies: Set<Work.ID>
 
@@ -135,6 +141,9 @@ enum PreviewWorkspaceScope {
             manual = all.filter { $0.group.needsManualMatchReview }
             ready = all.filter { !$0.group.needsManualMatchReview }
             selected = selection.intersection(ready.map(\.id))
+            let rank = Dictionary(uniqueKeysWithValues: all.enumerated().map { ($1.id, $0) })
+            readyCards = cards(in: drafts).filter { !$0.primary.group.needsManualMatchReview }
+                .sorted { rank[$0.id, default: 0] < rank[$1.id, default: 0] }
         }
 
         var filters: [String] {
@@ -146,15 +155,21 @@ enum PreviewWorkspaceScope {
         func sections(manual isManual: Bool, category: String?, query: String) -> [ResultSection] {
             let query = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let animation = !isManual && category == PreviewFilterKind.animation.rawValue
-            let matches = (isManual ? manual : ready).filter {
-                (isManual || category == nil || categories[$0.id] == category || (animation && animatedMovies.contains($0.id)))
-                    && PreviewFilter.matches($0.group, query: query)
+            // 先筛选来源，避免批量勾选把筛选外的同名目录也算进去。
+            let rows = isManual ? manual.map { Card(primary: $0, sources: [$0]) } : readyCards
+            let matches = rows.compactMap { card -> Card? in
+                let visible = card.sources.filter {
+                    (isManual || category == nil || categories[$0.id] == category || (animation && animatedMovies.contains($0.id)))
+                        && PreviewFilter.matches($0.group, query: query)
+                }
+                guard let first = visible.first else { return nil }
+                return Card(primary: first, sources: visible)
             }
             let buckets = Dictionary(grouping: matches) {
                 animation ? PreviewFilterKind.animation.rawValue : (categories[$0.id] ?? "待手动确认")
             }
             return PreviewSectionGrouping.order.compactMap { title in
-                buckets[title].map { ResultSection(title: title, works: $0) }
+                buckets[title].map { ResultSection(title: title, cards: $0) }
             }
         }
     }
@@ -339,6 +354,7 @@ enum PreviewWorkspaceScope {
         var count: Int = 0
         var multipleVersions = false
         var hasCopies = false
+        var unverifiedCopies = false
         var scannedFiles: ScannedFiles?
         var lookup: CardLookup?
     }
@@ -360,6 +376,7 @@ enum PreviewWorkspaceScope {
             var actions: [Work.ID: [PlanAction]] = [:]
             var stats: [Work.ID: ScannedFiles] = [:]
             var movies: [Work.ID: PreviewVersions.MoviePreview] = [:]
+            var sizes: [String: [String: Int64]] = [:]
             var evidence: [String: [String: DuplicateRetentionPlanner.Video]] = [:]
             for input in inputs {
                 guard !Task.isCancelled else { return [:] }
@@ -369,6 +386,11 @@ enum PreviewWorkspaceScope {
                 let releases = PreviewVersions.moviePreviews(plan: plan, actionsByGroup: pending)
                 if combined.contains(plan.id) {
                     evidence[plan.id] = DuplicateRetentionPlanner.verifiedVideos(in: plan)
+                    for listing in plan.scanListings?.values ?? [:].values {
+                        for entry in listing where !entry.isDir && entry.size > 0 {
+                            sizes[plan.id, default: [:]][entry.fileId] = entry.size
+                        }
+                    }
                 }
                 for group in plan.groups {
                     let id = Work.ID(plan: plan.id, group: group.id)
@@ -391,6 +413,7 @@ enum PreviewWorkspaceScope {
                 var versions: [PreviewVersions.File] = []
                 var seen = Set<String>()
                 var contents = Set<DuplicateRetentionPlanner.VideoKey>()
+                var similar: [PreviewVersions.SourceSignature: (Work.ID, Int64?, DuplicateRetentionPlanner.VideoKey?)] = [:]
                 for source in card.sources {
                     if let count = stats[source.id] {
                         files.count += count.count
@@ -400,15 +423,30 @@ enum PreviewWorkspaceScope {
                         } else { files.bytes = nil }
                     } else { files.bytes = nil }
                     let local = actions[source.id] ?? []
+                    var uncertain = Set<String>()
                     var omitted = Set(local.compactMap { $0.duplicateEvidence?.candidate.fileId })
                     if let videos = evidence[source.id.plan] {
                         for file in PreviewVersions.videoActions(local) {
                             guard let id = file.fileId, !omitted.contains(id) else { continue }
-                            if !seen.insert(id).inserted { omitted.insert(id) }
-                            else if let video = videos[id], !contents.insert(video.key).inserted { omitted.insert(id) }
+                            if !seen.insert(id).inserted { omitted.insert(id); continue }
+                            let key = videos[id]?.key
+                            if let key, !contents.insert(key).inserted { omitted.insert(id); continue }
+                            // 同名同规格而缺少内容证据时，仅在版本统计中暂不重复计数。
+                            guard card.sources.count > 1, !file.oldName.isEmpty else { continue }
+                            let signature = PreviewVersions.SourceSignature(file, folder: source.group.folderName)
+                            let size = sizes[source.id.plan]?[id]
+                            if let (other, bytes, prior) = similar[signature], other != source.id,
+                               (bytes == nil || size == nil || bytes == size),
+                               (key == nil || prior == nil || key?.algorithm != prior?.algorithm) {
+                                info.unverifiedCopies = true
+                                uncertain.insert(id)
+                            } else {
+                                similar[signature] = (source.id, size, key)
+                            }
                         }
                     }
                     if !omitted.isEmpty { info.hasCopies = true }
+                    omitted.formUnion(uncertain)
                     items += local.filter { !omitted.contains($0.fileId ?? "") }
                     if group.kind == "movie", let movie = movies[source.id] {
                         versions += movie.files.filter { !omitted.contains($0.fileId) }
@@ -896,6 +934,88 @@ struct EpisodeNumberPreview: Equatable {
 }
 
 enum PreviewVersions {
+    /// 只用于扫描中的合卡提示，不参与选择、命名、归档或删除。
+    struct LiveMerges {
+        typealias ID = Scanner.RecognizedWork.Identity
+        typealias Event = Scanner.MergeEvent
+        private struct Slot: Hashable {
+            let work: ID
+            let season: Int?
+            let episode: Int?
+            let part: Int?
+        }
+        private var files = Set<String>()
+        private var digests: [Slot: Set<String>] = [:]
+        private var specs: [Slot: Set<[String]>] = [:]
+        private var seasons: [ID: Set<Int>] = [:]
+        private var signalled: [ID: Set<[String]>] = [:]
+        private var collections: [Int: ID] = [:]
+        private var members = Set<ID>()
+
+        mutating func ingest(groups: [PlanGroup], actions: [PlanAction], listings: [String: [CloudEntry]],
+                             movies: Bool, tv: Bool) -> [Event] {
+            let byGroup = Dictionary(grouping: videoActions(actions), by: \.groupId)
+            var entries: [String: CloudEntry] = [:]
+            for parent in Set(actions.compactMap(\.parentId)) {
+                for file in listings[parent] ?? [] where !file.isDir { entries[file.fileId] = file }
+            }
+            var events: [Scanner.MergeEvent] = []
+            for group in groups where !group.needsManualMatchReview {
+                guard let id = group.tmdbId, id > 0, group.kind == "movie" || group.kind == "tv" else { continue }
+                let work = ID(kind: group.kind, tmdbID: id)
+                var target = work
+                var reason: String?
+                var versionSeason: Int?
+                var addedSeasons: [Int] = []
+                if movies, group.kind == "movie", let collection = group.collectionId, collection > 0 {
+                    target = collections[collection] ?? work
+                    collections[collection] = target
+                    if members.insert(work).inserted && target != work { reason = group.title }
+                }
+                for file in byGroup[group.id] ?? [] {
+                    guard let fid = file.fileId, !file.done, file.op != "unmatched", file.duplicateEvidence == nil,
+                          files.insert(fid).inserted else { continue }
+                    let isShow = group.kind == "tv"
+                    let season = file.metadataSeason ?? file.season
+                    let episode = file.metadataEpisode ?? file.episode
+                    if isShow {
+                        guard let season, season >= 0 else { continue }
+                        if seasons[work, default: []].insert(season).inserted,
+                           seasons[work, default: []].count > 1, tv {
+                            addedSeasons.append(season)
+                        }
+                        guard episode != nil, VarietyTag.parse(file.oldName) == nil else { continue }
+                    }
+                    let item = File(action: file, releaseDirectory: group.folderName)
+                    let slot = Slot(work: work, season: season, episode: episode,
+                                    part: EditionParser.parseStackPart(item.stem)?.index)
+                    if let entry = entries[fid],
+                       let key = ContentDigest.normalize(algorithm: entry.hashAlgorithm, hash: entry.contentHash),
+                       !digests[slot, default: []].insert(key.algorithm + ":" + key.digest).inserted { continue }
+                    let spec = specification(for: item)
+                    guard specs[slot, default: []].insert(spec.values).inserted,
+                          specs[slot, default: []].count > 1,
+                          signalled[work, default: []].insert(spec.values).inserted else { continue }
+                    let label = spec.label(formats: [])
+                    if reason == nil {
+                        reason = label.isEmpty ? "新版本" : label
+                        versionSeason = isShow ? season : nil
+                    }
+                }
+                for season in addedSeasons {
+                    events.append(.init(target: target, incoming: work, title: group.title,
+                                        poster: group.posterPath, detail: season == 0 ? "特别篇" : "第 \(season) 季",
+                                        season: season))
+                }
+                if let reason, addedSeasons.isEmpty {
+                    events.append(.init(target: target, incoming: work, title: group.title,
+                                        poster: group.posterPath, detail: reason, season: versionSeason))
+                }
+            }
+            return events
+        }
+    }
+
     struct File: Identifiable {
         let id: String
         let fileId: String
@@ -1389,6 +1509,22 @@ enum PreviewVersions {
             }
         }
         return order.compactMap { preferred[$0] }
+    }
+
+    fileprivate struct SourceSignature: Hashable {
+        let name: String
+        let media: Int?
+        let season: Int?
+        let episode: Int?
+        let features: [String]
+
+        init(_ action: PlanAction, folder: String) {
+            name = action.oldName.lowercased()
+            media = action.tmdbId
+            season = action.metadataSeason ?? action.season
+            episode = action.metadataEpisode ?? action.episode
+            features = PreviewVersions.specification(for: File(action: action, releaseDirectory: folder)).values
+        }
     }
 
     fileprivate static func movieVersions(_ files: [File]) -> [Version] {

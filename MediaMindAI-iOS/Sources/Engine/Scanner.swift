@@ -213,6 +213,12 @@ public enum Scanner {
             case folder(String, String, Int) // physical folder + media kind + metadata ID
             case file(String) // physical source, not a title or a TMDB ID
         }
+        public struct Identity: Hashable, Sendable {
+            public let kind: String
+            public let tmdbID: Int
+        }
+        public let identity: Identity
+        public let collectionID: Int?
         public let id: Source
         public let title: String
         public let year: String
@@ -221,14 +227,29 @@ public enum Scanner {
         public let fileId: String?
     }
 
-    @TaskLocal private static var recognitionHandler: RecognitionHandler?
+    public struct MergeEvent: Sendable, Equatable {
+        public let target: RecognizedWork.Identity
+        public let incoming: RecognizedWork.Identity
+        public let title: String
+        public let poster: String?
+        public let detail: String
+        public var season: Int? = nil
+    }
+    public typealias MergeHandler = @MainActor @Sendable (MergeEvent) -> Void
+
+    private struct RecognitionContext: Sendable {
+        let handler: RecognitionHandler?
+        let mergeMovies: Bool
+    }
+    @TaskLocal private static var recognitionContext: RecognitionContext?
 
     static func didRecognize(_ match: MatchInfo, folder: CloudEntry, file: CloudEntry? = nil, distinctFile: Bool = false) async {
-        guard !Task.isCancelled, let recognitionHandler else { return }
+        guard !Task.isCancelled, let context = recognitionContext, let recognitionHandler = context.handler else { return }
         let id: RecognizedWork.Source
         if distinctFile, let file { id = .file(file.fileId) }
         else { id = .folder(folder.fileId, match.kind, match.id) }
-        let work = RecognizedWork(id: id, title: match.title, year: match.year, posterPath: match.posterPath,
+        let work = RecognizedWork(identity: .init(kind: match.kind, tmdbID: match.id),
+            collectionID: context.mergeMovies && match.kind == "movie" ? match.collectionId : nil, id: id, title: match.title, year: match.year, posterPath: match.posterPath,
             sourceLabel: file?.fileName ?? folder.fileName, fileId: file?.fileId)
         try? await ScanPauseGate.publish(work, to: recognitionHandler)
     }
@@ -249,15 +270,20 @@ public enum Scanner {
         persistResult: Bool = true,
         onProgress: ProgressHandler? = nil,
         onProcessed: (@MainActor @Sendable (Int) -> Void)? = nil,
+        livePeers: [ScrapePlan] = [],
+        onMerge: MergeHandler? = nil,
         onRecognition: RecognitionHandler? = nil
     ) async throws -> ScrapePlan {
         try await HybridRecognitionOrchestrator.withScanBudget {
-        try await $recognitionHandler.withValue(onRecognition) {
-        let profile = DriveRateProfile.forDrive(drive)
-        let prefetchWidth = max(2, min(8, profile.maxConcurrentReads))
-        let rememberHistory = AppSettings.shared.rememberHistory
         let captured = policySnapshot ?? .capture(defaults: globalPolicies, accountId: drive.accountId)
         let global = captured.defaults
+        let liveMovies = (taskPolicy?.mergeSeries ?? global.mergeSeries) && (taskPolicy?.mergeMovieSeries ?? global.mergeMovieSeries)
+        let context = RecognitionContext(handler: onRecognition, mergeMovies: liveMovies)
+        return try await $recognitionContext.withValue(context) {
+        let profile = DriveRateProfile.forDrive(drive)
+        // 快照已有独立读目录任务，不等整批兄弟目录到齐才处理第一部。
+        let prefetchWidth = drive is ScanSnapshotDrive ? 1 : max(2, min(8, profile.maxConcurrentReads))
+        let rememberHistory = AppSettings.shared.rememberHistory
         let effMoviePrefs = PolicyResolver.resolve(isTv: false, global: global, task: taskPolicy).naming
         let effTvPrefs = PolicyResolver.resolve(isTv: true, global: global, task: taskPolicy).naming
         let defaultTvStrategy = EpisodeStrategy(rawValue: global.episodeStrategy) ?? .original
@@ -299,7 +325,30 @@ public enum Scanner {
             }
         }
 
+        var merges = PreviewVersions.LiveMerges()
+        var groupCursor = 0, actionCursor = 0
+        let liveTV = (taskPolicy?.mergeSeries ?? global.mergeSeries) && (taskPolicy?.mergeTvSeries ?? global.mergeTvSeries)
+        if onMerge != nil {
+            for peer in livePeers where peer.accountId == drive.accountId && peer.provider == drive.kind.rawValue
+                && peer.scanBinding == drive.approvalBinding {
+                try await ScanPauseGate.checkpoint()
+                let pending = PreviewVersions.pendingActionsByGroup(in: peer).values.flatMap { $0 }
+                // 跨计划只种入同作品的版本与季信息。系列归并遵循当前计划的范围。
+                _ = merges.ingest(groups: peer.groups, actions: pending, listings: peer.scanListings ?? [:],
+                                  movies: false, tv: liveTV)
+            }
+        }
         func didProcess(_ count: Int) async throws {
+            if let onMerge {
+                let batchGroups = Array(groups.dropFirst(groupCursor))
+                let batchActions = Array(actions.dropFirst(actionCursor))
+                groupCursor = groups.count
+                actionCursor = actions.count
+                let listings = await (drive as? ScanSnapshotDrive)?.captured().listings ?? [:]
+                let events = merges.ingest(groups: batchGroups, actions: batchActions, listings: listings,
+                                           movies: liveMovies, tv: liveTV)
+                for event in events { try await ScanPauseGate.publish(event, to: onMerge) }
+            }
             if let onProcessed { try await ScanPauseGate.publish(count, to: onProcessed) }
         }
 
@@ -655,6 +704,75 @@ public enum Scanner {
         return result
     }
 
+    /// 旧扫描可能把带码率的季目录和直属散集拆成多张卡。最后一张纠正后，
+    /// 只在整棵作品目录与待处理片源一一对应时，交回整剧规划器。
+    private static func versionShowPlan(_ plan: ScrapePlan, correcting old: PlanGroup,
+                                        to info: MatchInfo, drive: ScanSnapshotDrive) async throws -> ScrapePlan? {
+        guard info.kind == "tv", info.id > 0, let child = old.folderId,
+              ScannerTreeEngine.versionSeason(old.folderName) != nil,
+              plan.accountId == drive.accountId, plan.provider == drive.kind.rawValue,
+              plan.scanBinding?.isEmpty != false || plan.scanBinding == drive.approvalBinding,
+              let parent = plan.scanParents?[child] ?? old.sourceRootId, parent != drive.rootId,
+              let source = old.sourceRootId,
+              plan.roots.contains(where: { $0.folderId == source }),
+              ScanPlanUpdater.contains(parent, root: source, parents: plan.scanParents ?? [:], paths: drive.kind.idsArePaths)
+        else { return nil }
+        let root = plan.roots.first { $0.folderId == parent }
+        let listed = plan.scanParents?[parent].flatMap { plan.scanListings?[$0] }?
+            .first { $0.isDir && $0.fileId == parent }
+        guard let name = listed?.fileName ?? root?.name.split(separator: "/").last.map(String.init),
+              let tag = MediaParser.tmdbHint(name), tag.kind == "tv", tag.id == info.id else { return nil }
+
+        let contents = try await drive.list(folderId: parent)
+        let seasons = contents.filter(\.isDir)
+        guard seasons.contains(where: { $0.fileId == child && $0.fileName == old.folderName }),
+              seasons.allSatisfy({ ScannerTreeEngine.versionSeason($0.fileName) != nil }) else { return nil }
+        let folders = Set(seasons.map(\.fileId)).union([parent])
+        let sources = plan.actions.filter {
+            $0.kind == "file" && $0.op != "move" && $0.parentId.map(folders.contains) == true
+        }
+        let ids = Set(sources.map(\.groupId))
+        let members = plan.groups.filter { ids.contains($0.id) }
+        let submitted = Set(plan.submittedActionIds ?? [])
+        let actions = plan.actions.filter { ids.contains($0.groupId) }
+        guard plan.submittedSourceIds.isDisjoint(with: sources.compactMap(\.fileId)),
+              ids.contains(old.id), ids.count > 1, members.count == ids.count,
+              members.allSatisfy({ group in
+                  group.sourceRootId == old.sourceRootId && group.policyOverride == old.policyOverride
+                      && group.episodeGroupId == nil && group.episodeStrategy == "original"
+                      && (group.id == old.id || (group.kind == "tv" && group.tmdbId == info.id && !group.needsManualMatchReview))
+              }), !actions.contains(where: {
+                  $0.done || submitted.contains($0.id) || $0.archiveVideoId != nil || $0.kind == LibraryDestination.kind
+                      || $0.kind == DuplicateRetentionPlanner.kindRetentionDuplicate || $0.blocked != nil
+                      || ($0.kind == "file" && $0.parentId.map(folders.contains) != true)
+                      || (PlanSelection.executable($0) && !$0.selected && $0.op != "delete" && $0.kind != "cleanup")
+              }) else { return nil }
+
+        var videos = contents.filter(ScannerTreeEngine.isVideo)
+        for season in seasons {
+            let files = try await drive.list(folderId: season.fileId)
+            guard !files.contains(where: \.isDir) else { return nil }
+            videos += files.filter(ScannerTreeEngine.isVideo)
+        }
+        let byID = Dictionary(grouping: sources, by: \.fileId)
+        guard sources.count == videos.count, Set(videos.map(\.fileId)).count == videos.count,
+              videos.allSatisfy({ video in
+                  guard let rows = byID[video.fileId], rows.count == 1, let row = rows.first else { return false }
+                  return row.oldName == video.fileName && (video.parentFileId == nil || row.parentId == video.parentFileId)
+              }) else { return nil }
+
+        var result = plan
+        var work = old
+        work.folderId = parent
+        work.folderName = name
+        work.folderPath = root?.name ?? old.folderPath.map { ($0 as NSString).deletingLastPathComponent }
+        work.archiveScanStatus = nil
+        result.groups.removeAll { ids.contains($0.id) }
+        result.groups.append(work)
+        result.actions.removeAll { ids.contains($0.groupId) && $0.groupId != old.id }
+        return result
+    }
+
     // MARK: - 手动重规划快捷入口（1:1 委托 ScannerReplan + ScannerMovieLooseAndArtwork）
 
     public static func replanGroup(
@@ -678,7 +796,17 @@ public enum Scanner {
         let effTv = PolicyResolver.resolve(isTv: true, global: global, task: plan.taskPolicy, film: filmOv).naming
         let provider = tmdbProvider ?? RealScannerTmdbProvider()
         let effective = PolicyResolver.resolve(isTv: info.kind == "tv", global: global, task: plan.taskPolicy, film: filmOv)
-        let hooks = ScannerMovieLooseAndArtwork.makeReplanHooks(drive: drive, tmdb: provider, fullScrape: effective.fullScrape)
+        var input = plan
+        var replanDrive: any CloudDrive = drive
+        if planAdaptiveArchive, effective.mergeSeries, effective.mergeTvSeries, strategy == nil,
+           episodeGroupId == nil, policyOverride == nil, filmOv?.renameOnly != true, let oldGroup {
+            let snapshot = ScanSnapshotDrive(drive)
+            if let combined = try await versionShowPlan(plan, correcting: oldGroup, to: info, drive: snapshot) {
+                input = combined
+                replanDrive = snapshot
+            }
+        }
+        let hooks = ScannerMovieLooseAndArtwork.makeReplanHooks(drive: replanDrive, tmdb: provider, fullScrape: effective.fullScrape)
         let mergeEnabled = plan.taskPolicy?.mergeSeries ?? global.mergeSeries
         let mergeMovies = plan.taskPolicy?.mergeMovieSeries ?? global.mergeMovieSeries
         let mergeTv = plan.taskPolicy?.mergeTvSeries ?? global.mergeTvSeries
@@ -686,7 +814,7 @@ public enum Scanner {
         return try await StandardNaming.withPlanNaming(movie: effMovie, tv: effTv,
             fullFileSeparator: plan.policySnapshot?.fullFileSeparator == true) {
             let updated = try await ScannerReplan.replanGroup(
-                plan: plan, groupId: groupId, info: await provider.preparedForNaming(info), cloud: drive,
+                plan: input, groupId: groupId, info: await provider.preparedForNaming(info), cloud: replanDrive,
                 strategy: strategy, episodeGroupId: episodeGroupId, episodeGroupName: episodeGroupName,
                 policyOverride: policyOverride, hooks: hooks
             )
@@ -770,7 +898,7 @@ public struct ScanPolicyConflict: Error, Sendable {
     public let options: [ScanPolicyOption]
 }
 
-/// 先完整读取源目录，再让规划器在固定快照上工作，绝不通过此代理执行写请求。
+/// 单一读取者逐目录发布不可变列表。规划器等待所需目录，不发起第二次网盘请求。
 public actor ScanSnapshotDrive: CloudDrive {
     public nonisolated let kind: ProviderKind
     public nonisolated let accountId: String
@@ -787,7 +915,33 @@ public actor ScanSnapshotDrive: CloudDrive {
         self.base = base; kind = base.kind; accountId = base.accountId; rootId = base.rootId
         approvalBinding = base.approvalBinding; isLanEndpoint = base.isLanEndpoint; trashSupport = base.trashSupport
     }
+    private var streaming = false
+    private var streamFailure: Error?
+    private var waiting: [String: [CheckedContinuation<Void, Error>]] = [:]
+
+    fileprivate func beginStreaming() { streaming = true }
+
+    private func finishStreaming(_ error: Error? = nil) {
+        if streaming { streamFailure = error }
+        streaming = false
+        for pending in waiting.values {
+            for waiter in pending {
+                if let error { waiter.resume(throwing: error) }
+                else { waiter.resume() }
+            }
+        }
+        waiting.removeAll()
+    }
+
     public func list(folderId: String) async throws -> [CloudEntry] {
+        if let streamFailure { throw streamFailure }
+        if streaming && listings[folderId] == nil {
+            try await withCheckedThrowingContinuation { waiting[folderId, default: []].append($0) }
+        }
+        return try await fetch(folderId: folderId)
+    }
+
+    private func fetch(folderId: String) async throws -> [CloudEntry] {
         try await ScanPauseGate.checkpoint()
         if let cached = listings[folderId] { return cached }
         let entries = try await base.list(folderId: folderId)
@@ -807,7 +961,19 @@ public actor ScanSnapshotDrive: CloudDrive {
     @discardableResult
     fileprivate func read(roots: [PlanRoot], onStageProgress: ScanStageProgress.Handler?,
                           countSources: Bool = false) async throws -> (folders: Int, sources: Int) {
-        var visited = Set<String>(), queue = roots.map { ($0.folderId, 0) }, count = 0
+        do {
+            let result = try await traverse(roots: roots, onStageProgress: onStageProgress, countSources: countSources)
+            finishStreaming()
+            return result
+        } catch {
+            finishStreaming(error)
+            throw error
+        }
+    }
+
+    private func traverse(roots: [PlanRoot], onStageProgress: ScanStageProgress.Handler?,
+                          countSources: Bool) async throws -> (folders: Int, sources: Int) {
+        var visited = Set<String>(), queue = roots.reversed().map { ($0.folderId, 0) }, count = 0
         var sources = 0
         for root in roots {
             if let parent = root.parentId { parents[root.folderId] = parent }
@@ -820,11 +986,11 @@ public actor ScanSnapshotDrive: CloudDrive {
         }
         while !queue.isEmpty {
             try Task.checkCancellation()
-            let (folder, depth) = queue.removeFirst()
+            let (folder, depth) = queue.removeLast()
             guard visited.insert(folder).inserted else { continue }
             guard visited.count <= 2000 && depth <= 64 else { throw DriveError.invalidInput("扫描范围过大，请拆分目录；旧计划未更新") }
             let fresh = listings[folder] == nil
-            let entries = try await list(folderId: folder)
+            let entries = try await fetch(folderId: folder)
             count += entries.count
             guard count <= 200_000 else { throw DriveError.invalidInput("扫描文件过多，请拆分目录；旧计划未更新") }
             if fresh, let onStageProgress {
@@ -833,6 +999,7 @@ public actor ScanSnapshotDrive: CloudDrive {
                     try await ScanPauseGate.publish(.init(stage: .reading, completed: readCount, total: nil), to: onStageProgress)
                 }
             }
+            for waiter in waiting.removeValue(forKey: folder) ?? [] { waiter.resume() }
             // 原盘由既有规划器整体保护，不读取其中的 Extras 等附属视频子树。
             let folders = entries.filter(\.isDir)
             if StandardNaming.isBdmvRoot(directChildDirNames: folders.map(\.fileName)) {
@@ -842,7 +1009,8 @@ public actor ScanSnapshotDrive: CloudDrive {
             if countSources, onStageProgress != nil {
                 sources += entries.lazy.filter(ScannerTreeEngine.isVideo).count
             }
-            for child in folders where !ScannerTreeEngine.ignoredDir(child.fileName) && !["BDMV", "CERTIFICATE"].contains(child.fileName.uppercased()) {
+            // 与规划器保持相同的深度优先顺序，优先交齐当前作品的季目录。
+            for child in folders.reversed() where !ScannerTreeEngine.ignoredDir(child.fileName) && !["BDMV", "CERTIFICATE"].contains(child.fileName.uppercased()) {
                 queue.append((child.fileId, depth + 1))
             }
         }
@@ -864,6 +1032,46 @@ public actor ScanSnapshotDrive: CloudDrive {
     public func mkdir(parentId: String, name: String) async throws -> String { throw DriveError.unsupported("扫描快照禁止写入") }
     public func move(fileId: String, destParentId: String) async throws -> String { throw DriveError.unsupported("扫描快照禁止写入") }
     public func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt { throw DriveError.unsupported("扫描快照禁止写入") }
+}
+
+@MainActor private final class ScanRecognitionProgress {
+    private let stage: ScanStageProgress.Handler?
+    private let recognition: Scanner.RecognitionHandler?
+    private let gate: ScanPauseGate?
+    private var settled = 0, matched = 0, published = 0
+    private var total: Int?
+    private var throttle = ScanProgressThrottle()
+
+    init(_ stage: ScanStageProgress.Handler?, _ recognition: Scanner.RecognitionHandler?, _ gate: ScanPauseGate?) {
+        self.stage = stage
+        self.recognition = recognition
+        self.gate = gate
+    }
+
+    func setTotal(_ count: Int) {
+        total = count
+        stage?(.init(stage: .recognizing, completed: published, total: count > published ? count : nil))
+    }
+
+    func match(_ work: Scanner.RecognizedWork) {
+        guard !Task.isCancelled else { return }
+        recognition?(work)
+        if work.fileId != nil { matched += 1; publish() }
+    }
+
+    func process(_ count: Int) {
+        settled += count
+        matched = 0
+        publish()
+    }
+
+    private func publish() {
+        let count = settled + matched
+        guard !Task.isCancelled, gate?.isPaused != true, count > published,
+              count < (total ?? Int.max), throttle.shouldPublish() else { return }
+        published = count
+        stage?(.init(stage: .recognizing, completed: count, total: total))
+    }
 }
 
 public enum ScanPlanUpdater {
@@ -947,6 +1155,23 @@ public enum ScanPlanUpdater {
         ExecutionEngine.shared.isExecuting(accountId: accountId) ? "此云盘正在整理或回滚，请在任务结束后再扫描。" : nil
     }
 
+    @MainActor private static func readAndRecognize(
+        snapshot: ScanSnapshotDrive, roots: [PlanRoot], streaming: Bool,
+        progress: ScanRecognitionProgress, onStageProgress: ScanStageProgress.Handler?,
+        recognize: @escaping @Sendable () async throws -> ScrapePlan?
+    ) async throws -> ((folders: Int, sources: Int), ScrapePlan?) {
+        try await withThrowingTaskGroup(of: ScrapePlan?.self) { group in
+            if streaming { group.addTask { try await recognize() } }
+            let counts = try await snapshot.read(roots: roots, onStageProgress: onStageProgress, countSources: true)
+            try await ScanPauseGate.checkpoint()
+            guard streaming else { return (counts, nil) }
+            onStageProgress?(.init(stage: .reading, completed: counts.folders, total: counts.folders))
+            try await ScanPauseGate.checkpoint()
+            progress.setTotal(counts.sources)
+            return (counts, try await group.next() ?? nil)
+        }
+    }
+
     /// 返回前完成一次原子本地提交；任意取消、读取失败、修订冲突均不会替换旧卡片。
     @MainActor public static func scan(roots: [PlanRoot], drive: any CloudDrive, policyChoice: String? = nil,
                                       onProgress: Scanner.ProgressHandler? = nil, store injectedStore: PlanAndTaskStore? = nil,
@@ -954,6 +1179,7 @@ public enum ScanPlanUpdater {
                                       expectedPolicy: PlanPolicySnapshot? = nil,
                                       pauseGate: ScanPauseGate? = nil,
                                       onStageProgress: ScanStageProgress.Handler? = nil,
+                                      onMerge: Scanner.MergeHandler? = nil,
                                       onRecognition: Scanner.RecognitionHandler? = nil) async throws -> ScrapePlan {
         let store = injectedStore ?? PlanAndTaskStore.shared
         let domain = ObjectIdentifier(store)
@@ -996,7 +1222,22 @@ public enum ScanPlanUpdater {
         onProgress?("核对目录与文件变化…", 0)
         try await ScanPauseGate.checkpoint()
         onStageProgress?(.init(stage: .reading, completed: 0, total: nil))
-        try await snapshot.read(roots: roots, onStageProgress: onStageProgress)
+        let initialPolicy = expectedPolicy ?? currentDefaults
+        let streaming = !roots.isEmpty && activePlans(drive.accountId, store: store).isEmpty
+        let progress = ScanRecognitionProgress(onStageProgress, onRecognition, pauseGate)
+        if streaming { await snapshot.beginStreaming() }
+        @Sendable func recognizeStream() async throws -> ScrapePlan? {
+            guard streaming, let first = roots.first else { return nil }
+            // 等待读取者建立根目录祖先链，避免重复查询父目录。
+            _ = try await snapshot.list(folderId: first.folderId)
+            return try await Scanner.scan(roots: roots, drive: snapshot, tmdbProvider: tmdbProvider,
+                policySnapshot: initialPolicy, planAdaptiveArchive: false,
+                preflightTmdb: preflightTmdb, persistResult: false, onProgress: onProgress,
+                onProcessed: { progress.process($0) }, livePeers: oldPlans, onMerge: onMerge, onRecognition: { progress.match($0) })
+        }
+        let (initialCounts, draft) = try await readAndRecognize(
+            snapshot: snapshot, roots: roots, streaming: streaming, progress: progress,
+            onStageProgress: onStageProgress, recognize: recognizeStream)
         let fresh = await snapshot.captured()
         try await ScanPauseGate.checkpoint()
         var parents = fresh.parents
@@ -1081,39 +1322,25 @@ public enum ScanPlanUpdater {
             }
             await snapshot.overlay(listing, outside: roots, graph: parents)
         }
-        let counts = try await snapshot.read(roots: union, onStageProgress: onStageProgress, countSources: true)
+        let counts = union == roots ? initialCounts :
+            try await snapshot.read(roots: union, onStageProgress: onStageProgress, countSources: true)
         try await ScanPauseGate.checkpoint()
-        var recognize = onRecognition
-        var processed: (@MainActor @Sendable (Int) -> Void)?
-        if let onStageProgress {
-            onStageProgress(.init(stage: .reading, completed: counts.folders, total: counts.folders))
-            try await ScanPauseGate.checkpoint()
-            onStageProgress(.init(stage: .recognizing, completed: 0, total: counts.sources > 0 ? counts.sources : nil))
-            // 散片命中即可推进。整批结束时以实际处理数结算，包含未命中、多集作品，避免重复计数。
-            var settled = 0, matched = 0, published = 0
-            var throttle = ScanProgressThrottle()
-            @MainActor func publish() {
-                let count = settled + matched
-                guard !Task.isCancelled, pauseGate?.isPaused != true, count > published, count < counts.sources, throttle.shouldPublish() else { return }
-                published = count
-                onStageProgress(.init(stage: .recognizing, completed: count, total: counts.sources))
-            }
-            recognize = { work in
-                guard !Task.isCancelled else { return }
-                onRecognition?(work)
-                if work.fileId != nil { matched += 1; publish() }
-            }
-            processed = { count in
-                settled += count
-                matched = 0
-                publish()
-            }
+        if !streaming {
+            onStageProgress?(.init(stage: .reading, completed: counts.folders, total: counts.folders))
         }
         try await ScanPauseGate.checkpoint()
-        var plan = try await Scanner.scan(roots: union, drive: snapshot, tmdbProvider: tmdbProvider,
-            policySnapshot: selected.snapshot, planAdaptiveArchive: false,
-            preflightTmdb: preflightTmdb, persistResult: false, onProgress: onProgress,
-            onProcessed: processed, onRecognition: recognize)
+        let reusable = streaming && roots == union && selected.snapshot == initialPolicy
+        let planProgress = reusable ? progress : ScanRecognitionProgress(onStageProgress, onRecognition, pauseGate)
+        if !reusable { planProgress.setTotal(counts.sources) }
+        var plan: ScrapePlan
+        if reusable, let draft {
+            plan = draft
+        } else {
+            plan = try await Scanner.scan(roots: union, drive: snapshot, tmdbProvider: tmdbProvider,
+                policySnapshot: selected.snapshot, planAdaptiveArchive: false,
+                preflightTmdb: preflightTmdb && !streaming, persistResult: false, onProgress: onProgress,
+                onProcessed: { planProgress.process($0) }, livePeers: oldPlans, onMerge: streaming ? nil : onMerge, onRecognition: { planProgress.match($0) })
+        }
         guard !plan.flags.contains(where: { $0.contains("只扫描了前") || $0.contains("目录层级太深") }) else {
             throw DriveError.invalidInput("本次扫描未覆盖完整目录，请拆分目录；旧计划未更新")
         }

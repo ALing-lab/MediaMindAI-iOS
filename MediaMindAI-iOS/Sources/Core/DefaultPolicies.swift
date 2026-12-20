@@ -649,6 +649,9 @@ public enum PolicyResolver {
                     && PlanSelection.executable($0) && !reserved.contains($0.id)
             })
 
+            let hasCollectionMkdir = isCollection && out.actions.contains(where: {
+                $0.groupId == group.id && $0.op == "mkdir" && $0.mediaKind == "collection"
+            })
             let targetFolder: String = {
                 if out.actions.contains(where: { $0.groupId == group.id && $0.archiveVideoId != nil }) {
                     return group.folderName
@@ -660,6 +663,13 @@ public enum PolicyResolver {
                     }?.newName ?? group.folderName
                 }
                 if isCollection {
+                    // 合卡保留了第一部的目录，逐部归档时不能把它重命名为合集。
+                    if group.collectionId != nil && !hasCollectionMkdir {
+                        return out.actions.first {
+                            $0.groupId == group.id && $0.kind == "folder" && $0.op == "rename"
+                                && $0.fileId == group.folderId && $0.mediaKind == "movie"
+                        }?.newName ?? group.folderName
+                    }
                     let cid = group.collectionId ?? group.tmdbId ?? 0
                     return cid > 0
                         ? MediaParser.buildCollectionName(name: group.title, collectionId: cid, appendTag: eff.naming.folderTmdbEnabled)
@@ -671,9 +681,6 @@ public enum PolicyResolver {
                 out.groups[gIdx].folderNewName = (eff.organizeEnabled && eff.renameFolders && targetFolder != group.folderName) ? targetFolder : nil
             }
 
-            let hasCollectionMkdir = isCollection && out.actions.contains(where: {
-                $0.groupId == group.id && $0.op == "mkdir" && $0.mediaKind == "collection"
-            })
             var disabledMkdirIds: [String] = []
             var disabledSeasonIds: [String] = []
             for aIdx in out.actions.indices where out.actions[aIdx].groupId == group.id && !out.actions[aIdx].done && !reserved.contains(out.actions[aIdx].id) {

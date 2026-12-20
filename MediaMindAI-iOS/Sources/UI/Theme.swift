@@ -162,7 +162,7 @@ enum AppHaptics {
 @propertyWrapper
 struct ReduceDecorativeMotion: DynamicProperty {
     @Environment(\.accessibilityReduceMotion) private var system
-    var wrappedValue: Bool { system || AppSettings.shared.reduceMotionEnabled }
+    var wrappedValue: Bool { system }
 }
 
 /// 相位只由单调时钟决定。截图、切换前后台或视图重建都不会叠加循环动画。
@@ -202,103 +202,6 @@ extension Binding where Value: Equatable {
             self.transaction(transaction).wrappedValue = value
             feedback()
         })
-    }
-}
-
-/// Native switches provide their own feedback. Use a quiet control when muted.
-struct AppSwitchStyle: ToggleStyle {
-    @ViewBuilder
-    func makeBody(configuration: Configuration) -> some View {
-        if AppSettings.shared.hapticsEnabled {
-            Toggle(configuration).toggleStyle(.switch)
-        } else {
-            Toggle(configuration).toggleStyle(QuietSwitchStyle())
-        }
-    }
-}
-
-struct QuietSwitchStyle: ToggleStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.layoutDirection) private var direction
-
-    func makeBody(configuration: Configuration) -> some View {
-        Button {
-            configuration.isOn.toggle()
-        } label: {
-            HStack {
-                configuration.label
-                Spacer(minLength: 8)
-                QuietSwitchFace(isOn: configuration.isOn, reduceMotion: reduceMotion)
-                    .fixedSize()
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                    .overlay {
-                        Color.clear.contentShape(Rectangle())
-                            .highPriorityGesture(DragGesture(minimumDistance: 8).onEnded { drag in
-                                guard abs(drag.translation.width) > abs(drag.translation.height) else { return }
-                                configuration.isOn = (drag.translation.width > 0) == (direction == .leftToRight)
-                            })
-                    }
-            }
-            .frame(minHeight: 32)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityRepresentation { Toggle(configuration).toggleStyle(.switch) }
-    }
-}
-
-/// UIKit renders its own thumb and spring; only the surrounding SwiftUI button handles touch.
-private struct QuietSwitchFace: UIViewRepresentable {
-    var isOn: Bool
-    var reduceMotion: Bool
-
-    @MainActor
-    final class Coordinator {
-        var pendingValue: Bool?
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeUIView(context: Context) -> UISwitch {
-        let face = UISwitch()
-        face.isUserInteractionEnabled = false
-        face.isAccessibilityElement = false
-        face.onTintColor = UIColor(MMTheme.accent)
-        face.setOn(isOn, animated: false)
-        return face
-    }
-
-    func updateUIView(_ face: UISwitch, context: Context) {
-        let coordinator = context.coordinator
-        guard !reduceMotion, face.window != nil else {
-            coordinator.pendingValue = nil
-            if face.isOn != isOn { face.setOn(isOn, animated: false) }
-            return
-        }
-
-        // Form/List may suppress UIKit animations during a row refresh. Keep the
-        // binding synchronous and let UISwitch start its own spring after that update.
-        if coordinator.pendingValue != nil {
-            coordinator.pendingValue = isOn
-            return
-        }
-        guard face.isOn != isOn else { return }
-        coordinator.pendingValue = isOn
-        DispatchQueue.main.async { [weak face, weak coordinator] in
-            guard let coordinator, let target = coordinator.pendingValue else { return }
-            coordinator.pendingValue = nil
-            guard let face, face.isOn != target else { return }
-            face.setOn(target, animated: face.window != nil && !UIAccessibility.isReduceMotionEnabled)
-        }
-    }
-
-    static func dismantleUIView(_ uiView: UISwitch, coordinator: Coordinator) {
-        coordinator.pendingValue = nil
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UISwitch, context: Context) -> CGSize? {
-        uiView.sizeThatFits(UIView.layoutFittingCompressedSize)
     }
 }
 
@@ -416,7 +319,7 @@ final class NativeSegmentPan: UIGestureRecognizer {
             guard let self, let control, self.generation == ending else { return }
             let final = SwipeLanding.selection(origin: drag.origin, fallback: target,
                 native: self.nativeSelection, count: drag.count, releasedInside: inside)
-            guard control.window != nil, control.isEnabled, AppSettings.shared.hapticsEnabled,
+            guard control.window != nil, control.isEnabled,
                   control.numberOfSegments == drag.count, control.bounds.width == drag.width,
                   self.modelIndex == drag.origin else { self.restore(); return }
             self.clear()
@@ -552,9 +455,6 @@ struct SettingSegments<Value: Hashable>: View {
     let values: [Value]
     let preselectOnMount: Bool
     let title: (Value) -> String
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var motion = PageMotion()
-    @State private var release = MediaPageMovement()
 
     init(_ label: String, selection: Binding<Value>, values: [Value], preselectOnMount: Bool = false,
          title: @escaping (Value) -> String) {
@@ -566,38 +466,8 @@ struct SettingSegments<Value: Hashable>: View {
     }
 
     var body: some View {
-        if AppSettings.shared.hapticsEnabled {
-            NativeSegments(label: label, selection: $selection, values: values,
-                           preselectOnMount: preselectOnMount, title: title)
-        } else {
-            MotionSegments(pages: values, selection: $selection, motion: motion, title: title)
-                .accessibilityLabel(label)
-                .onReceive(motion.commands) { command in
-                    switch command {
-                    case .scrub(let position):
-                        release.reset()
-                        motion.releaseIndex = position
-                    case .snap(let index):
-                        if let displayed = motion.releaseIndex, values.indices.contains(index) {
-                            selection = values[index]
-                            release.settle(from: displayed, to: CGFloat(index), animated: !reduceMotion,
-                                           onFrame: { motion.releaseIndex = $0 }) {
-                                motion.releaseIndex = nil
-                            }
-                            return
-                        }
-                        withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) {
-                            motion.index = nil
-                            if values.indices.contains(index) { selection = values[index] }
-                        }
-                    }
-                }
-                .onDisappear {
-                    release.reset()
-                    motion.releaseIndex = nil
-                    motion.fingerIndex = nil
-                }
-        }
+        NativeSegments(label: label, selection: $selection, values: values,
+                       preselectOnMount: preselectOnMount, title: title)
     }
 }
 
@@ -724,20 +594,20 @@ extension UITouch {
         var hit = view
         while let current = hit {
             if current is UISwitch || current is UISegmentedControl || current is UISlider ||
-               current is QuietTrackInput.Surface || current is UITextField || current is UITextView { return true }
+               current is PageTrackInput.Surface || current is UITextField || current is UITextView { return true }
             hit = current.superview
         }
         return false
     }
 }
 
-/// Both SwiftUI tracks and the frame-driven policy preview use this tap response.
-enum QuietSegmentMotion {
+/// 可横向滚动的季选择条使用连续滑块。
+enum PageSegmentMotion {
     static let tapSpring = Spring.smooth(duration: 0.28)
     static let tapAnimation = Animation.spring(tapSpring)
 }
 
-struct QuietSegmentIndicator: View, Animatable {
+struct PageSegmentIndicator: View, Animatable {
     var progress: CGFloat
     let count: Int
     let rtl: Bool
@@ -803,7 +673,7 @@ final class PageMotion {
 
 /// A held finger belongs to the segment track until it lifts. The underlying
 /// SwiftUI buttons remain the accessibility elements; ordinary taps use their actions.
-struct QuietTrackInput: UIViewRepresentable {
+struct PageTrackInput: UIViewRepresentable {
     let count: Int
     var scrollable = false
     let thumbPosition: () -> CGFloat
@@ -821,14 +691,14 @@ struct QuietTrackInput: UIViewRepresentable {
     }
 
     final class Surface: UIView, UIGestureRecognizerDelegate {
-        var input: QuietTrackInput
+        var input: PageTrackInput
         private let pan = UIPanGestureRecognizer()
         private var touchStart: CGFloat = 0
         private var holdOrigin = CGPoint.zero
         private var isScrubbingHold = false
         private var grabOffset: CGFloat = 0
 
-        init(_ input: QuietTrackInput) {
+        init(_ input: PageTrackInput) {
             self.input = input
             super.init(frame: .zero)
             accessibilityElementsHidden = true
@@ -972,7 +842,7 @@ struct PageTrackDrag: ViewModifier {
     func body(content: Content) -> some View {
         if count > 1 {
             content.overlay {
-                QuietTrackInput(count: count, scrollable: scrollable,
+                PageTrackInput(count: count, scrollable: scrollable,
                                 thumbPosition: { motion.indicatorIndex ?? CGFloat(selectedIndex) },
                                 shortDragOrigin: selectedIndex,
                                 press: { motion.pressedIndex = $0 },
@@ -1027,7 +897,7 @@ struct MotionSegments<Page: Hashable>: View {
     }
 
     var body: some View {
-        if let nativeLabel, AppSettings.shared.hapticsEnabled {
+        if let nativeLabel {
             NativeSegments(label: nativeLabel, selection: $selection, values: pages, title: title)
         } else {
             track
@@ -1045,8 +915,6 @@ struct MotionSegments<Page: Hashable>: View {
                     select(page)
                 } label: {
                     Text(title(page))
-                        .modifier(SegmentLabelWeight(position: indicatorPosition, index: index,
-                                                     pressedIndex: motion.pressedIndex, highlightsTintedTitle: tint != nil))
                         .font(.subheadline.weight(selection == page ? .semibold : .regular))
                         .lineLimit(1).minimumScaleFactor(0.75)
                         .frame(maxWidth: .infinity, minHeight: 32)
@@ -1069,7 +937,7 @@ struct MotionSegments<Page: Hashable>: View {
                         .position(x: PageTrackGeometry.center(for: index, width: geo.size.width, count: pages.count,
                                                               rightToLeft: direction == .rightToLeft), y: geo.size.height / 2)
                 } else {
-                    QuietSegmentIndicator(progress: index, count: pages.count, rtl: direction == .rightToLeft)
+                    PageSegmentIndicator(progress: index, count: pages.count, rtl: direction == .rightToLeft)
                 }
             }
         }
@@ -1087,7 +955,7 @@ struct MotionSegments<Page: Hashable>: View {
         }
         guard selection != page else { return }
         AppHaptics.segmentChanged()
-        withAnimation(reduceMotion ? nil : QuietSegmentMotion.tapAnimation) { selection = page }
+        withAnimation(reduceMotion ? nil : PageSegmentMotion.tapAnimation) { selection = page }
     }
 }
 
@@ -1106,67 +974,6 @@ struct DiscreteTabButton<Value: Equatable, Label: View>: View {
         } label: { label() }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selection == value ? .isSelected : [])
-    }
-}
-
-/// Underlines and individual tab buttons have a discrete selection rather than a moving thumb.
-struct DiscreteSegmentTitle: ViewModifier {
-    let selected: Bool
-    var style: Font = .subheadline
-
-    func body(content: Content) -> some View {
-        if AppSettings.shared.hapticsEnabled {
-            content
-        } else {
-            content
-                .font(style.weight(selected ? .semibold : .regular))
-                .transaction { $0.animation = nil }
-        }
-    }
-}
-
-/// Resolve the weight from the same interpolated position as the thumb, including during taps.
-struct SegmentLabelWeight: AnimatableModifier {
-    var position: CGFloat
-    let index: Int
-    let pressedIndex: Int?
-
-    let highlightsTintedTitle: Bool
-    let pointSize: CGFloat?
-    @ScaledMetric(relativeTo: .subheadline) private var defaultSize: CGFloat = 15
-    @Environment(\.legibilityWeight) private var legibilityWeight
-
-    init(position: CGFloat, index: Int, pressedIndex: Int?, pointSize: CGFloat? = nil, highlightsTintedTitle: Bool = false) {
-        self.position = position
-        self.index = index
-        self.pressedIndex = pressedIndex
-        self.highlightsTintedTitle = highlightsTintedTitle
-        self.pointSize = pointSize
-    }
-
-    var animatableData: CGFloat {
-        get { position }
-        set { position = newValue }
-    }
-
-    func body(content: Content) -> some View {
-        if AppSettings.shared.hapticsEnabled {
-            content
-        } else {
-            let coverage = max(0, 1 - abs(position - CGFloat(index)))
-            let normal: UIFont.Weight = legibilityWeight == .bold ? .medium : .regular
-            let selected: UIFont.Weight = legibilityWeight == .bold ? .bold : .semibold
-            let weight = UIFont.Weight(rawValue: normal.rawValue + coverage * (selected.rawValue - normal.rawValue))
-            let font = UIFont.systemFont(ofSize: pointSize ?? defaultSize, weight: weight)
-            let label = content.font(Font(font))
-                .opacity(pressedIndex == index ? 0.45 : 1)
-                .transaction { $0.animation = nil }
-            if highlightsTintedTitle {
-                label.foregroundStyle(Int(position.rounded()) == index ? Color.white : Color.primary)
-            } else {
-                label
-            }
-        }
     }
 }
 
@@ -1467,6 +1274,33 @@ public struct ProviderBadgeIcon: View {
     }
 }
 
+/// 卡片独立于素材下载画质。只在同一图片地址的缩略图档位间复用缓存。
+enum CardPosterSize: Int, CaseIterable {
+    case scan = 92, list = 185, grid = 342
+    var token: String { "w\(rawValue)" }
+
+    static func forGrid(pixels: CGFloat) -> Self { pixels > 185 ? .grid : .list }
+
+    static func candidates(for target: String) -> [(url: String, sufficient: Bool)] {
+        guard let size = allCases.first(where: { target.contains("/t/p/\($0.token)/") }) else { return [] }
+        let ordered = [size] + allCases.filter { $0.rawValue > size.rawValue }
+            + allCases.reversed().filter { $0.rawValue < size.rawValue }
+        return ordered.map { value in
+            (target.replacingOccurrences(of: "/t/p/\(size.token)/", with: "/t/p/\(value.token)/"),
+             value.rawValue >= size.rawValue)
+        }
+    }
+}
+
+extension TmdbImageLoader {
+    func cachedCardPoster(_ target: String, sufficientOnly: Bool = false) -> (data: Data, sufficient: Bool)? {
+        for candidate in CardPosterSize.candidates(for: target) where !sufficientOnly || candidate.sufficient {
+            if let data = cachedData(for: candidate.url) { return (data, candidate.sufficient) }
+        }
+        return nil
+    }
+}
+
 /// TMDB 代理海报缩略图组件（1:1 对标 Android `TmdbImage.kt`）：
 /// 走 `TmdbImageLoader`（代理 + 镜像回退 + 防劫持）；无图显示占位图标；失败显示点击重试图标。
 public struct TmdbImageView: View {
@@ -1475,6 +1309,7 @@ public struct TmdbImageView: View {
     public var allowRetry: Bool
     public var hidePlaceholderOnFailure: Bool
     public var fadeOnLoad: Bool
+    private let cardThumbnail: Bool
     @ReduceDecorativeMotion private var reduceMotion
 
     #if canImport(UIKit)
@@ -1489,13 +1324,15 @@ public struct TmdbImageView: View {
         placeholderSystemName: String = "film",
         allowRetry: Bool = true,
         hidePlaceholderOnFailure: Bool = false,
-        fadeOnLoad: Bool = false
+        fadeOnLoad: Bool = false,
+        cardThumbnail: Bool = false
     ) {
         self.url = url
         self.placeholderSystemName = placeholderSystemName
         self.allowRetry = allowRetry
         self.hidePlaceholderOnFailure = hidePlaceholderOnFailure
         self.fadeOnLoad = fadeOnLoad
+        self.cardThumbnail = cardThumbnail
     }
 
     public var body: some View {
@@ -1567,6 +1404,16 @@ public struct TmdbImageView: View {
                 #endif
             }
             failed = false
+            #if canImport(UIKit)
+            if cardThumbnail, attempt == 0,
+               let hit = await TmdbImageLoader.shared.cachedCardPoster(targetUrl),
+               let cached = UIImage(data: hit.data) {
+                guard !Task.isCancelled else { return }
+                decodedImage = cached
+                loadedUrl = targetUrl
+                if hit.sufficient { return }
+            }
+            #endif
             let data = await TmdbImageLoader.shared.load(urlString: targetUrl, bypassCache: attempt > 0)
             guard !Task.isCancelled else { return }
             #if canImport(UIKit)
@@ -1579,8 +1426,10 @@ public struct TmdbImageView: View {
                 loadedUrl = targetUrl
                 failed = false
             } else {
-                decodedImage = nil
-                failed = true
+                if !cardThumbnail || decodedImage == nil {
+                    decodedImage = nil
+                    failed = true
+                }
             }
             #else
             failed = (data == nil)
@@ -1843,7 +1692,7 @@ public extension View {
 
 extension View {
     func removalSwipe(_ title: String = "删除", enabled: Bool = true, action: @escaping () -> Void) -> some View {
-        swipeActions(allowsFullSwipe: AppSettings.shared.hapticsEnabled) {
+        swipeActions(allowsFullSwipe: true) {
             if enabled { Button(title, role: .destructive, action: action) }
         }
     }
@@ -1857,20 +1706,6 @@ extension View {
             if !Task.isCancelled { busy.wrappedValue = false }
         }
         .onDisappear { if busy.wrappedValue { busy.wrappedValue = false } }
-    }
-}
-
-// 普通按钮允许拖出后回到热区松手。这里仅在系统识别为轻点时触发，
-// 不另加零距离拖动，以免抢走 List 的滚动或导航栈的返回手势。
-struct TapOnlyStyle: PrimitiveButtonStyle {
-    @Environment(\.isEnabled) private var isEnabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .contentShape(Rectangle())
-            .onTapGesture { if isEnabled { configuration.trigger() } }
-            .accessibilityAddTraits(.isButton)
-            .accessibilityAction { if isEnabled { configuration.trigger() } }
     }
 }
 
@@ -1935,7 +1770,7 @@ struct SelectionButton: View {
             .font(.title3)
             .frame(width: 44, height: 44)
         }
-        .buttonStyle(TapOnlyStyle())
+        .buttonStyle(.plain)
         .accessibilityLabel((selected ? "取消勾选 " : "勾选 ") + name)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -1966,116 +1801,8 @@ struct ConfirmedButton: View {
     }
 }
 
-/// 筛选只更新当前页面。需要另开弹窗的操作仍在弹层退出后执行。
-enum QuietMenuSelection {
-    case immediate
-    case afterDismissal
-    case afterInstantDismissal
-
-    @MainActor
-    func choose(_ action: @escaping () -> Void, open isOpen: Binding<Bool>, pending: Binding<(() -> Void)?>) {
-        guard isOpen.wrappedValue, pending.wrappedValue == nil else { return }
-        switch self {
-        case .immediate:
-            withoutViewAnimation {
-                action()
-                isOpen.wrappedValue = false
-            }
-        case .afterDismissal:
-            pending.wrappedValue = action
-            isOpen.wrappedValue = false
-        case .afterInstantDismissal:
-            pending.wrappedValue = action
-            withoutViewAnimation { isOpen.wrappedValue = false }
-        }
-    }
-}
-
-/// Use the platform's slide-to-select menu when feedback is enabled.
-struct AppActionMenu<Actions: View, Title: View>: View {
-    var quietSelection: QuietMenuSelection = .afterDismissal
-    @ViewBuilder let actions: () -> Actions
-    @ViewBuilder let label: () -> Title
-    @State private var open = false
-
-    var body: some View {
-        if AppSettings.shared.hapticsEnabled {
-            Menu(content: actions, label: label)
-        } else {
-            Button { open = true } label: { label() }
-                .buttonStyle(.plain)
-                .modifier(QuietMenuPresentation(open: $open, selection: quietSelection, actions: actions))
-        }
-    }
-}
-
-struct QuietMenuPresentation<Actions: View>: ViewModifier {
-    @Binding var open: Bool
-    var presentsBelow = false
-    var selection: QuietMenuSelection = .afterDismissal
-    @ViewBuilder let actions: () -> Actions
-    @State private var pending: (() -> Void)?
-
-    func body(content: Content) -> some View {
-        if presentsBelow {
-            content.popover(isPresented: $open, attachmentAnchor: .point(.bottom), arrowEdge: .top) { menu }
-        } else {
-            content.popover(isPresented: $open, attachmentAnchor: .point(.trailing)) { menu }
-        }
-    }
-
-    private var menu: some View {
-        ViewThatFits(in: .vertical) {
-            menuItems
-            ScrollView { menuItems }
-        }
-        .frame(idealWidth: 260)
-        .presentationCompactAdaptation(.popover)
-        .onDisappear {
-            let action = pending
-            pending = nil
-            action?()
-        }
-    }
-
-    private var menuItems: some View {
-        VStack(alignment: .leading, spacing: 0) { actions() }
-            .padding(8)
-            .buttonStyle(QuietMenuItemStyle { action in
-                selection.choose(action, open: $open, pending: $pending)
-            })
-    }
-}
-
-private struct QuietMenuItemStyle: PrimitiveButtonStyle {
-    let choose: (@escaping () -> Void) -> Void
-    func makeBody(configuration: Configuration) -> some View {
-        Button(role: configuration.role) { choose { configuration.trigger() } } label: {
-            configuration.label
-                .padding(.horizontal, 12)
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-private struct QuietCopyAction: ViewModifier {
-    let text: String
-    @State private var open = false
-
-    private func copy() { UIPasteboard.general.string = text }
-
-    func body(content: Content) -> some View {
-        content.simultaneousGesture(LongPressGesture().onEnded { _ in open = true })
-            .modifier(QuietMenuPresentation(open: $open) { Button("复制", action: copy) })
-            .accessibilityAction(named: Text("复制")) { copy() }
-    }
-}
-
 /// 从行尾的当前值与箭头打开菜单。
 public struct OptionSheetPickerRow<Value: Hashable>: View {
-    @State private var quietOptionsOpen = false
     public let title: String
     @Binding public var selection: Value
     public let options: [(value: Value, label: String)]
@@ -2093,33 +1820,11 @@ public struct OptionSheetPickerRow<Value: Hashable>: View {
                 .foregroundStyle(.primary)
                 .accessibilityHidden(true)
             Spacer(minLength: 12)
-            if AppSettings.shared.hapticsEnabled {
-                NativeOptionMenu(title: title, currentLabel: currentLabel) {
-                    options.map { option in
-                        UIAction(title: option.label, state: option.value == selection ? .on : .off) { _ in
-                            select(option.value)
-                        }
+            NativeOptionMenu(title: title, currentLabel: currentLabel) {
+                options.map { option in
+                    UIAction(title: option.label, state: option.value == selection ? .on : .off) { _ in
+                        select(option.value)
                     }
-                }
-            } else {
-                Button { quietOptionsOpen = true } label: {
-                    HStack(spacing: 4) {
-                        Text(currentLabel).lineLimit(1)
-                        Image(systemName: "chevron.up.chevron.down").font(.caption2.weight(.semibold))
-                    }
-                    .foregroundStyle(MMTheme.accent)
-                    .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(title)
-                .accessibilityValue(currentLabel)
-                .popover(isPresented: $quietOptionsOpen, attachmentAnchor: .point(.trailing)) {
-                    PopoverOptions(title: title, options: options, selected: selection) { value in
-                        select(value)
-                        quietOptionsOpen = false
-                    }
-                    .presentationCompactAdaptation(.popover)
                 }
             }
         }
@@ -2134,84 +1839,6 @@ public struct OptionSheetPickerRow<Value: Hashable>: View {
     }
 }
 
-/// Short lists support sliding inside the open menu. Long lists keep native scrolling.
-struct PopoverOptions<Value: Hashable>: View {
-    let title: String
-    let options: [(value: Value, label: String)]
-    let selected: Value
-    var selectedTitleColor: Color? = nil
-    var rowVerticalPadding: CGFloat = 0
-    let choose: (Value) -> Void
-    @Namespace private var list
-    @State private var frames: [Value: CGRect] = [:]
-    @GestureState private var highlighted: Value?
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Text(title).font(.footnote).foregroundStyle(.secondary).padding(8)
-            ViewThatFits(in: .vertical) {
-                rows(measure: true)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .highPriorityGesture(DragGesture(minimumDistance: 5, coordinateSpace: .named(list))
-                        .updating($highlighted) { drag, value, _ in value = option(at: drag.location) }
-                        .onEnded { drag in
-                            if let value = option(at: drag.location) { choose(value) }
-                        })
-                    .coordinateSpace(name: list)
-                ScrollView { rows(measure: false) }
-            }
-        }
-        .padding(8)
-        .frame(idealWidth: 260)
-    }
-
-    private func option(at point: CGPoint) -> Value? {
-        options.first { frames[$0.value]?.contains(point) == true }?.value
-    }
-
-    private func rows(measure: Bool) -> some View {
-        VStack(spacing: 0) {
-            ForEach(options, id: \.value) { option in
-                Button { choose(option.value) } label: {
-                    HStack {
-                        if let selectedTitleColor {
-                            Text(option.label)
-                                .foregroundStyle(selected == option.value ? selectedTitleColor : Color.primary)
-                                .multilineTextAlignment(.leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                        } else {
-                            Text(option.label)
-                            Spacer(minLength: 12)
-                            if selected == option.value { Image(systemName: "checkmark").foregroundStyle(MMTheme.accent) }
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, rowVerticalPadding)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .background(highlighted == option.value ? Color.primary.opacity(0.12) : .clear,
-                                in: RoundedRectangle(cornerRadius: 10))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected == option.value ? .isSelected : [])
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(list)) } action: { frame in
-                    if measure { frames[option.value] = frame }
-                }
-            }
-        }
-    }
-}
-
-extension View {
-    @ViewBuilder
-    func appCopyable(_ text: String) -> some View {
-        if AppSettings.shared.hapticsEnabled {
-            self.textSelection(.enabled)
-        } else {
-            self.modifier(QuietCopyAction(text: text))
-        }
-    }
-}
 
 /// 原生菜单实际展开时才反馈，避免额外的轻点识别器和取消时误反馈。
 class FeedbackMenuButton: UIButton {
@@ -2282,3 +1909,27 @@ private struct NativeOptionMenu: UIViewRepresentable {
         button.accessibilityValue = currentLabel
     }
 }
+
+struct WorkCardSurface: ViewModifier {
+    var radius: CGFloat = 14
+    var lifted = false
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let dark = scheme == .dark
+        content
+            .clipShape(shape)
+            .background {
+                shape.fill(Color(uiColor: .secondarySystemGroupedBackground))
+                    .shadow(color: .black.opacity(dark ? 0.32 : 0.08), radius: 1.5, y: 1)
+                    .shadow(color: .black.opacity(dark ? 0.38 : 0.10),
+                            radius: lifted ? 14 : 6, y: lifted ? 10 : 3)
+            }
+            .overlay {
+                shape.strokeBorder(.white.opacity(dark ? 0.09 : 0.5), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+    }
+}
+

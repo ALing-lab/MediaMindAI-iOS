@@ -173,39 +173,6 @@ final class TabPageTransitionTests: XCTestCase {
         XCTAssertEqual(size.height, 520, accuracy: 1)
     }
 
-    @MainActor
-    func testPreviewFilterCommitsBeforeQuietPopoverDisappears() {
-        var showing = true
-        var deferred: (() -> Void)?
-        let open = Binding(get: { showing }, set: { showing = $0 })
-        let pending = Binding(get: { deferred }, set: { deferred = $0 })
-        var selected = PreviewAccountFilter.all
-        for target in [PreviewAccountFilter.account("A"), .provider(.p123), .all, .account("B")] {
-            showing = true
-            QuietMenuSelection.immediate.choose({ selected = target }, open: open, pending: pending)
-            XCTAssertEqual(selected, target)
-            XCTAssertFalse(showing)
-            XCTAssertNil(deferred)
-            QuietMenuSelection.immediate.choose({ XCTFail("重复提交") }, open: open, pending: pending)
-        }
-    }
-
-    @MainActor
-    func testQuietMenusOpeningDialogsStillWaitForDismissal() {
-        for mode in [QuietMenuSelection.afterDismissal, .afterInstantDismissal] {
-            var showing = true
-            var deferred: (() -> Void)?
-            let open = Binding(get: { showing }, set: { showing = $0 })
-            let pending = Binding(get: { deferred }, set: { deferred = $0 })
-            var calls = 0
-            mode.choose({ calls += 1 }, open: open, pending: pending)
-            XCTAssertFalse(showing)
-            XCTAssertEqual(calls, 0)
-            deferred?()
-            XCTAssertEqual(calls, 1)
-        }
-    }
-
     func testBothSurfacesUseTheSameProgress() {
         for width: CGFloat in [320, 375, 390, 428, 744, 1024] {
             let size = CGSize(width: width, height: 926)
@@ -321,15 +288,6 @@ final class TabPageTransitionTests: XCTestCase {
         XCTAssertTrue(direction.returningToOrigin)
     }
 
-    func testQuietDirectoryRefreshNeedsRealVerticalOverscroll() {
-        XCTAssertTrue(DirectoryListMotion.shouldRefresh(translation: CGPoint(x: 8, y: 110), overscroll: 50))
-        XCTAssertFalse(DirectoryListMotion.shouldRefresh(translation: CGPoint(x: 8, y: 110), overscroll: 49))
-        for translation in [CGPoint(x: 140, y: 70), CGPoint(x: -90, y: 52), CGPoint(x: 2, y: -120),
-                            CGPoint(x: 0, y: 50), CGPoint(x: 20, y: 0), CGPoint(x: 60, y: 60)] {
-            XCTAssertFalse(DirectoryListMotion.shouldRefresh(translation: translation, overscroll: 80))
-        }
-    }
-
     func testLegacyDirectoryReturnAcceptsQuarterWidthOrFlick() {
         for width: CGFloat in [320, 390, 428, 768, 1024] {
             let target = min(width / 4, 150)
@@ -346,117 +304,17 @@ final class TabPageTransitionTests: XCTestCase {
     }
 
     @MainActor
-    func testCloudBackMenuSwitchesTriggerWithoutTakingOverTap() {
-        let button = HierarchyBackButton.BackButton(type: .system)
-        button.useNativeMenu(false)
-        XCTAssertNil(button.menu)
-        XCTAssertTrue(button.panelPress.isEnabled)
-
-        button.useNativeMenu(true)
-        XCTAssertNotNil(button.menu)
-        XCTAssertFalse(button.panelPress.isEnabled)
-        XCTAssertFalse(button.showsMenuAsPrimaryAction)
-
-        button.useNativeMenu(false)
-        XCTAssertNil(button.menu)
-        XCTAssertTrue(button.panelPress.isEnabled)
-    }
-
-    func testCloudBackMenuSelectsByDepthAndCancelsOutside() {
-        let frame = CGRect(x: 14, y: 100, width: 220, height: 132)
-        func target(_ x: CGFloat, _ y: CGFloat, count: Int = 3) -> Int? {
-            HierarchyBackMenu.target(at: CGPoint(x: x, y: y), in: frame, count: count)
+    func testCloudBackMenuPreservesPrimaryTapWithOrWithoutFeedback() {
+        let settings = AppSettings.shared
+        let original = settings.hapticsEnabled
+        defer { settings.hapticsEnabled = original }
+        for enabled in [true, false] {
+            settings.hapticsEnabled = enabled
+            let button = HierarchyBackButton.BackButton(type: .system)
+            button.installMenu()
+            XCTAssertNotNil(button.menu)
+            XCTAssertFalse(button.showsMenuAsPrimaryAction)
         }
-        XCTAssertNil(target(100, 122, count: 0))
-        XCTAssertNil(target(15, 101), "圆角外松手应取消")
-        XCTAssertNil(HierarchyBackMenu.target(at: .zero, in: .zero, count: 2))
-        for depth in [2, 7, 8, 32, 100] {
-            for row in 0..<depth {
-                let y = frame.minY + frame.height * (CGFloat(row) + 0.5) / CGFloat(depth)
-                XCTAssertEqual(target(100, y, count: depth), depth - 1 - row)
-            }
-        }
-        XCTAssertEqual(target(100, 122, count: 1), 0)
-        XCTAssertEqual(target(100, 122), 2)
-        XCTAssertEqual(target(100, 166), 1)
-        XCTAssertEqual(target(100, 210), 0)
-        for (x, y) in [(42, 71), (13, 122), (235, 166), (96, 235)] {
-            XCTAssertNil(target(CGFloat(x), CGFloat(y)))
-        }
-        XCTAssertEqual(target(100, 166), 1)
-    }
-
-    @MainActor
-    func testCloudBackPanelUsesSystemMaterialAndTracksReleaseIndependentlyOfHighlight() throws {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let window = UIWindow(windowScene: scene)
-        let anchor = CGRect(x: 16, y: 58, width: 44, height: 44)
-        let frame = CGRect(x: 16, y: 108, width: 260, height: 88)
-        for reduced in [false, true] {
-            for opaque in [false, true] {
-                let menu = HierarchyBackMenu.Panel(parents: ["根目录", "上级"], frame: frame, anchor: anchor,
-                                               style: .dark, reduceMotion: reduced, reduceTransparency: opaque)
-                XCTAssertEqual(menu.surface.frame, reduced ? frame : anchor)
-                UIView.performWithoutAnimation { menu.show(in: window) }
-                XCTAssertEqual(menu.surface.frame, frame)
-                XCTAssertTrue(menu.surface.superview === window)
-                XCTAssertEqual(menu.surface.overrideUserInterfaceStyle, .dark)
-                XCTAssertFalse(menu.surface.isUserInteractionEnabled)
-                if opaque {
-                    XCTAssertNil(menu.surface.effect)
-                    XCTAssertNotNil(menu.surface.backgroundColor)
-                } else if #available(iOS 26.0, *), !reduced {
-                    XCTAssertTrue(menu.surface.effect is UIGlassEffect)
-                } else {
-                    XCTAssertTrue(menu.surface.effect is UIBlurEffect)
-                }
-
-                let first = CGPoint(x: 60, y: 130)
-                let last = CGPoint(x: 60, y: 174)
-                XCTAssertEqual(menu.highlight.alpha, 0)
-                menu.track(first)
-                XCTAssertEqual(menu.highlight.frame.midY, 22)
-                XCTAssertEqual(menu.target(at: last), 0)
-                menu.track(last)
-                XCTAssertEqual(menu.highlight.frame.midY, 66)
-                menu.track(.zero)
-                XCTAssertEqual(menu.highlight.alpha, 0)
-                XCTAssertNil(menu.target(at: anchor.origin))
-                menu.track(first)
-                XCTAssertEqual(menu.highlight.alpha, 1)
-                XCTAssertEqual(menu.target(at: first), 1)
-                menu.dismiss(animated: false)
-                XCTAssertNil(menu.surface.superview)
-            }
-        }
-    }
-
-    @MainActor
-    func testCloudBackPanelDeepScrollAndReopenDuringDismissal() async throws {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let window = UIWindow(windowScene: scene)
-        let frame = CGRect(x: 8, y: 100, width: 260, height: 308)
-        let anchor = CGRect(x: 8, y: 50, width: 44, height: 44)
-        let parents = (0..<32).map { "目录\($0)" }
-        func panel() -> HierarchyBackMenu.Panel {
-            HierarchyBackMenu.Panel(parents: parents, frame: frame, anchor: anchor,
-                                style: .light, reduceMotion: false, reduceTransparency: false)
-        }
-        let old = panel()
-        old.show(in: window)
-        let bottom = CGPoint(x: frame.midX, y: frame.maxY - 1)
-        old.track(bottom)
-        XCTAssertEqual(old.target(at: bottom), 0)
-        XCTAssertLessThan(old.list.frame.minY, 0)
-        old.dismiss(animated: true)
-        let next = panel()
-        next.show(in: window)
-        defer { next.dismiss(animated: false) }
-        try await Task.sleep(for: .milliseconds(450))
-        XCTAssertNil(old.surface.superview)
-        XCTAssertTrue(next.surface.superview === window)
-        XCTAssertEqual(next.list.frame.minY, 0)
-        XCTAssertEqual(next.highlight.alpha, 0)
     }
 
     @MainActor
@@ -515,16 +373,16 @@ final class TabPageTransitionTests: XCTestCase {
     }
 
     @MainActor
-    func testSplashTimingInBothMotionModes() async throws {
+    func testSplashTimingWithAndWithoutHaptics() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         let settings = AppSettings.shared
-        let original = (settings.themeMode, settings.reduceMotionEnabled)
+        let original = (settings.themeMode, settings.hapticsEnabled)
         defer {
             window.isHidden = true
             window.rootViewController = nil
             settings.themeMode = original.0
-            settings.reduceMotionEnabled = original.1
+            settings.hapticsEnabled = original.1
         }
 
         func findPlayer(_ view: UIView) -> AVPlayer? {
@@ -549,11 +407,12 @@ final class TabPageTransitionTests: XCTestCase {
             XCTAssertEqual(duration.seconds, 3.4, accuracy: 0.001)
             XCTAssertEqual(duration.seconds + SplashTransition.duration, 4, accuracy: 0.001)
 
-            for reduced in [false, true] {
+            for enabled in [false, true] {
+                settings.hapticsEnabled = enabled
                 settings.themeMode = theme
-                settings.reduceMotionEnabled = reduced
                 var completions = 0
-                let host = UIHostingController(rootView: SplashView { completions += 1 }.background(Color.gray))
+                let host = UIHostingController(rootView: SplashView { completions += 1 }
+                    .background(Color.gray))
                 window.rootViewController = host
                 window.isHidden = false
                 window.layoutIfNeeded()

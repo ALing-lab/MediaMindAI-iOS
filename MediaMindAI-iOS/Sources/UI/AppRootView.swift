@@ -180,7 +180,7 @@ public struct AppRootView: View {
         }
         .environment(\.openCloudDirectory, openDirectory)
         .tint(MMTheme.accent)
-        .toggleStyle(AppSwitchStyle())
+        .toggleStyle(.switch)
     }
 
     // 每个标签只管理自己的标题和工具栏。推入子页不会改变主页导航状态。
@@ -193,7 +193,7 @@ public struct AppRootView: View {
             }
         }
         .tint(MMTheme.accent)
-        .toggleStyle(AppSwitchStyle())
+        .toggleStyle(.switch)
     }
 
     private func homeScreen(_ tab: MainTab) -> some View {
@@ -253,7 +253,7 @@ public struct AppRootView: View {
             }
             .environment(\.openCloudDirectory, openDirectory)
             .tint(MMTheme.accent)
-            .toggleStyle(AppSwitchStyle())
+            .toggleStyle(.switch)
         )
     }
 

@@ -575,9 +575,6 @@ struct TasksTabView: View {
                                      shortPageViewport: pageHeight) { tab in
                     taskPageRows(for: tab, sections: sections, pendingChecks: pendingChecks, emptyHeight: pageHeight)
                         .frame(maxWidth: .infinity, alignment: .top)
-                        .transaction(value: selectedTab) {
-                            if !AppSettings.shared.hapticsEnabled { $0.animation = nil }
-                        }
                 }
                 .scrollBounceBehavior(.basedOnSize, axes: .vertical)
             }
@@ -658,7 +655,7 @@ struct TasksTabView: View {
                             .foregroundStyle(MMTheme.accent)
                     }
                     .padding(12)
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .modifier(WorkCardSurface(radius: 12))
                 }
 
                 if showRecovery {
@@ -675,6 +672,7 @@ struct TasksTabView: View {
                 }
             }
             .padding(.horizontal, 16)
+            .padding(.top, 6)
             .padding(.bottom, 24)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measuredPages[tab] = $0 }
         }
@@ -687,7 +685,7 @@ struct TasksTabView: View {
             if pending.count == 1, let task = pending.first {
                 reconciliationButton(taskId: task.id, title: "手动核实 · \(task.id)", busyTitle: "核实中…")
             } else {
-                AppActionMenu {
+                Menu {
                     ForEach(pending) { task in
                         Button("\(task.id) · \(task.actionCount) 项待核实") {
                             Task { await runReconcile(taskId: task.id) }
@@ -706,7 +704,7 @@ struct TasksTabView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+        .modifier(WorkCardSurface(radius: 14))
     }
 
     private func reconciliationButton(taskId: String, title: String, busyTitle: String) -> some View {
@@ -1100,6 +1098,8 @@ struct TasksTabView: View {
 
         }
         .padding(.vertical, 10)
+        .padding(.horizontal, 14)
+        .modifier(WorkCardSurface(radius: 16))
     }
 
     private func startQueuedTask(_ item: QueuedTaskItem) {
@@ -1142,6 +1142,8 @@ struct TasksTabView: View {
             }
         }
         .padding(.vertical, 10)
+        .padding(.horizontal, 14)
+        .modifier(WorkCardSurface(radius: 16))
     }
 
     // MARK: - 4. 已完成 / 已取消历史卡片（对应参考图 2）
@@ -1264,7 +1266,7 @@ struct TasksTabView: View {
                 )
             }
             .padding(14)
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .modifier(WorkCardSurface(radius: 16))
             .contentShape(Rectangle())
         } actions: {
             if run.status == "paused",
@@ -1892,7 +1894,7 @@ private struct RunningStage: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 6)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .modifier(WorkCardSurface(radius: 20))
             }
         }
         .multilineTextAlignment(.leading)
@@ -1964,30 +1966,14 @@ private struct TaskHistoryCardLink<Card: View, Actions: View>: View {
     let openDetail: () -> Void
     @ViewBuilder let card: () -> Card
     @ViewBuilder let actions: () -> Actions
-    @State private var menuOpen = false
 
     var body: some View {
-        if allowsMenu && !AppSettings.shared.hapticsEnabled {
-            card()
-                .gesture(LongPressGesture().exclusively(before: TapGesture()).onEnded { result in
-                    switch result {
-                    case .first: menuOpen = true
-                    case .second: openDetail()
-                    }
-                })
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(.isButton)
-                .accessibilityAction { openDetail() }
-                .accessibilityAction(named: Text("更多操作")) { menuOpen = true }
-                .modifier(QuietMenuPresentation(open: $menuOpen, presentsBelow: true, actions: actions))
+        let link = Button(action: openDetail) { card() }
+            .buttonStyle(.plain)
+        if allowsMenu {
+            link.contextMenu(menuItems: actions)
         } else {
-            let link = Button(action: openDetail) { card() }
-                .buttonStyle(.plain)
-            if allowsMenu {
-                link.contextMenu(menuItems: actions)
-            } else {
-                link
-            }
+            link
         }
     }
 }

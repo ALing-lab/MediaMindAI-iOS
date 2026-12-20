@@ -35,8 +35,6 @@ public struct DefaultPolicyScreen: View {
     @State private var fileNamingExpanded = true
     @State private var folderNamingExpanded = true
     @State private var scrapeIsTv: Bool = true
-    @State private var seriesExtrasHeight: CGFloat = 0
-    @State private var basicFieldsHeight: CGFloat = 0
     @State private var archiveAccountId: String?
     @Environment(\.openCloudDirectory) private var openCloudDirectory
     @State private var destinationAccount: DriveAccount?
@@ -319,9 +317,7 @@ public struct DefaultPolicyScreen: View {
 
         if currentPolicies.scrapeEnabled {
             Section {
-                let fieldsDelta: CGFloat = (currentPolicies.tv.nfo ? 1 : 0) - (currentPolicies.movie.nfo ? 1 : 0)
-                PolicyMediaPager(isTV: $scrapeIsTv, tvFirst: true,
-                                 materialHeightDelta: seriesExtrasHeight + fieldsDelta * basicFieldsHeight) {
+                PolicyMediaPager(isTV: $scrapeIsTv, tvFirst: true) {
                     VStack(alignment: .leading, spacing: 2) {
                         OptionSheetPickerRow(
                             "图片清晰度",
@@ -335,25 +331,17 @@ public struct DefaultPolicyScreen: View {
                     }
                 } page: { isTV, reveal in
                     VStack(spacing: 0) {
-                        if settings.hapticsEnabled {
-                            // Rebind the existing native switches when the preview crosses the midpoint.
-                            primaryMaterialCard(isTV, reveal: reveal)
-                                .transaction(value: isTV) {
-                                    $0.animation = nil
-                                    $0.disablesAnimations = true
-                                }
-                        } else {
-                            primaryMaterialCard(isTV, reveal: reveal)
-                                .id(isTV)
-                        }
+                        // Rebind the existing native switches when the preview crosses the midpoint.
+                        primaryMaterialCard(isTV, reveal: reveal)
+                            .transaction(value: isTV) {
+                                $0.animation = nil
+                                $0.disablesAnimations = true
+                            }
                         revealedMaterialRows(progress: reveal, active: isTV) {
                             seriesMaterialCards.padding(.top, 16)
-                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { seriesExtrasHeight = $0 }
                         }
                     }
                 }
-                .fixedSize(horizontal: false, vertical: !settings.hapticsEnabled)
-                .frame(maxHeight: settings.hapticsEnabled ? nil : .infinity, alignment: .top)
                 // Include the gaps between material cards in the outer pager's swipe area.
                 .contentShape(.interaction, Rectangle())
                 .listRowInsets(EdgeInsets())
@@ -437,7 +425,6 @@ public struct DefaultPolicyScreen: View {
                 Divider()
                 nfoFieldsButton(isEpisode: false, isTv: isTv)
             }
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { basicFieldsHeight = $0 }
         }
         Divider()
         materialToggle("海报 · poster.jpg", isOn: media.poster)
@@ -892,7 +879,7 @@ public struct NfoFieldsSheet: View {
             .background(Color(uiColor: .systemBackground))
             .clipShape(RoundedRectangle(cornerRadius: 12))
         }
-        .buttonStyle(TapOnlyStyle())
+        .buttonStyle(.plain)
         .accessibilityLabel(label)
         .accessibilityAddTraits(isOn.wrappedValue ? .isSelected : [])
     }
@@ -945,24 +932,19 @@ private struct NamingPreferenceCard<Content: View>: View {
 private struct PolicyMediaPager<Header: View, Page: View>: View {
     @Binding var isTV: Bool
     let tvFirst: Bool
-    let materialHeightDelta: CGFloat
     let namingPreferences: Binding<Bool>?
     @ViewBuilder let header: () -> Header
     @ViewBuilder let page: (Bool, CGFloat) -> Page
     @Environment(\.layoutDirection) private var direction
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var movement = MediaPageMovement()
-    @State private var materialReveal = MediaPageMovement()
-    @State private var materialScroll = MaterialScrollAnchor()
-    @State private var pressedIndex: Int?
     @State private var dragOrigin: Bool?
     @State private var heldThumb: CGFloat?
 
-    init(isTV: Binding<Bool>, tvFirst: Bool, materialHeightDelta: CGFloat = 0, namingPreferences: Binding<Bool>? = nil, @ViewBuilder header: @escaping () -> Header,
+    init(isTV: Binding<Bool>, tvFirst: Bool, namingPreferences: Binding<Bool>? = nil, @ViewBuilder header: @escaping () -> Header,
          @ViewBuilder page: @escaping (Bool, CGFloat) -> Page) {
         _isTV = isTV
         self.tvFirst = tvFirst
-        self.materialHeightDelta = materialHeightDelta
         self.namingPreferences = namingPreferences
         self.header = header
         self.page = page
@@ -985,25 +967,19 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
                 VStack(alignment: .leading, spacing: 10) {
                     header()
                     Divider().padding(.horizontal, 20)
-                    typeControl(at: progress).padding(.horizontal, 20)
+                    typeControl.padding(.horizontal, 20)
                 }
                 .padding(.vertical, 12)
-                .fixedSize(horizontal: false, vertical: !usesNativeControl)
                 .background(Color(uiColor: .secondarySystemGroupedBackground),
                             in: RoundedRectangle(cornerRadius: 18))
 
-                if usesNativeControl {
-                    page(tv(at: progress), tvFirst ? 1 - progress : progress)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .allowsHitTesting(movement.position == nil)
-                        .accessibilityHidden(tv(at: progress) != isTV)
-                } else {
-                    page(isTV, materialReveal.position ?? (isTV ? 1 : 0))
-                        .background { MaterialScrollMarker(anchor: materialScroll) }
-                }
+                page(tv(at: progress), tvFirst ? 1 - progress : progress)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .allowsHitTesting(movement.position == nil)
+                    .accessibilityHidden(tv(at: progress) != isTV)
             } else {
-                typeControl(at: progress)
+                typeControl
                 Divider()
                 previewPages(at: progress)
                     .background {
@@ -1018,16 +994,12 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
         }
         .padding(.horizontal, hasMaterialCards ? 0 : 16)
         .padding(.vertical, hasMaterialCards ? 0 : 12)
-        .onChange(of: usesNativeControl) { _, _ in resetInteraction() }
         .onDisappear { resetInteraction() }
     }
 
     private func resetInteraction() {
-        pressedIndex = nil
         heldThumb = nil
         movement.reset()
-        materialReveal.reset()
-        materialScroll.cancel()
         dragOrigin = nil
         if let namingPreferences, namingPreferences.wrappedValue != isTV {
             namingPreferences.wrappedValue = isTV
@@ -1051,56 +1023,18 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
         .contentShape(Rectangle())
     }
 
-    private var usesNativeControl: Bool { AppSettings.shared.hapticsEnabled }
-
-    @ViewBuilder private func typeControl(at position: CGFloat) -> some View {
-        if usesNativeControl {
-            NativeSegments(label: "媒体类型",
-                           selection: Binding(get: { heldThumb.map { tv(at: $0) } ?? isTV },
-                                              set: { applySelection($0) }),
-                           values: pageOrder) { $0 ? "剧集" : "电影" }
-        } else {
-            HStack(spacing: 0) {
-                ForEach(pageOrder, id: \.self) { tv in
-                    Button {
-                        tapSegment(tv)
-                    } label: {
-                        Text(tv ? "剧集" : "电影")
-                            .modifier(SegmentLabelWeight(position: position, index: Int(index(for: tv)), pressedIndex: pressedIndex))
-                            .lineLimit(1).minimumScaleFactor(0.75)
-                            .foregroundStyle(.primary)
-                            .frame(maxWidth: .infinity, minHeight: 32)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(tv == isTV ? .isSelected : [])
-                }
-            }
-            .background {
-                QuietSegmentIndicator(progress: position, count: 2, rtl: direction == .rightToLeft)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-            .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
-            .overlay {
-                QuietTrackInput(count: 2, thumbPosition: { progress },
-                                shortDragOrigin: Int(index(for: dragOrigin ?? isTV)),
-                                press: { pressedIndex = $0 }, tap: { tapSegment(pageOrder[$0]) },
-                                move: trackPreview,
-                                end: { settlePreview(onTV: tv(at: $0)) }, cancel: { applySelection(dragOrigin ?? isTV) })
-                    .accessibilityHidden(true)
-                    .onDisappear { pressedIndex = nil }
-            }
-        }
+    private var typeControl: some View {
+        NativeSegments(label: "媒体类型",
+                       selection: Binding(get: { heldThumb.map { tv(at: $0) } ?? isTV },
+                                          set: { applySelection($0) }),
+                       values: pageOrder) { $0 ? "剧集" : "电影" }
     }
 
-    // The quiet thumb and the naming examples share one continuous position.
-    // In native mode only a swipe on the examples can reach this method.
     private func trackPreview(_ position: CGFloat) {
         let next = min(1, max(0, position))
         guard dragOrigin == nil || movement.position != next else { return }
         withoutViewAnimation {
-            if usesNativeControl && !reduceMotion {
+            if !reduceMotion {
                 if heldThumb == nil { heldThumb = index(for: isTV) }
             } else {
                 heldThumb = nil
@@ -1119,15 +1053,9 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
         }
     }
 
-    private func tapSegment(_ tv: Bool) {
-        guard tv != isTV else { return }
-        AppHaptics.segmentChanged()
-        finishSelection(onTV: tv, timing: .segmentTap)
-    }
-
     private func settlePreview(onTV tv: Bool) {
         if tv != (dragOrigin ?? isTV) { AppHaptics.segmentChanged() }
-        guard heldThumb != nil, !reduceMotion, AppSettings.shared.hapticsEnabled else {
+        guard heldThumb != nil, !reduceMotion else {
             applySelection(tv)
             return
         }
@@ -1145,16 +1073,6 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
     private func finishSelection(onTV tv: Bool, timing: MediaPageMovement.Timing = .snap, completion: (() -> Void)? = nil) {
         let start = progress
         dragOrigin = nil
-        if hasMaterialCards && !usesNativeControl && isTV != tv {
-            let from = materialReveal.position ?? (isTV ? 1 : 0)
-            let followCollapse = materialScroll.begin(removingHeight: tv ? 0 : from * materialHeightDelta)
-            materialReveal.settle(from: from, to: tv ? 1 : 0, animated: !reduceMotion, timing: .materialCards,
-                                  onFrame: followCollapse ? { remaining in
-                                      materialScroll.advanceCollapse(1 - remaining / from)
-                                  } : nil) {
-                materialScroll.finish()
-            }
-        }
         isTV = tv
         movement.settle(from: start, to: index(for: tv), animated: !reduceMotion, timing: timing, completion: completion)
         showNamingPreferences(for: tv)
@@ -1169,11 +1087,10 @@ final class MediaPageMovement {
     private(set) var position: CGFloat?
     @ObservationIgnored private var link: CADisplayLink?
     enum Timing {
-        case segmentTap, resultTap, snap, materialCards, tabPage
+        case resultTap, snap, materialCards, tabPage
 
         var duration: CFTimeInterval {
             switch self {
-            case .segmentTap: return QuietSegmentMotion.tapSpring.settlingDuration
             case .resultTap: return 0.32
             case .snap: return 0.28
             case .materialCards: return 0.44
@@ -1183,8 +1100,6 @@ final class MediaPageMovement {
 
         func fraction(after elapsed: CFTimeInterval) -> CGFloat {
             switch self {
-            case .segmentTap:
-                return QuietSegmentMotion.tapSpring.value(target: CGFloat(1), time: elapsed)
             case .snap:
                 let remaining = 1 - CGFloat(elapsed / duration)
                 return 1 - remaining * remaining * remaining
@@ -1223,7 +1138,7 @@ final class MediaPageMovement {
         self.timing = timing
         self.completion = completion
         // Material layout can occupy the tap frame. Start the spring on its first displayed frame.
-        startTime = startOnFirstFrame || timing == .segmentTap || timing == .snap || onFrame != nil ? nil : CACurrentMediaTime()
+        startTime = startOnFirstFrame || timing == .snap || onFrame != nil ? nil : CACurrentMediaTime()
         let link = CADisplayLink(target: self, selector: #selector(advance(_:)))
         self.link = link
         link.add(to: .main, forMode: .common)
@@ -1266,98 +1181,6 @@ final class MediaPageMovement {
         onFrame = nil
         completion = nil
     }
-}
-
-/// Preserve the Form's reading position while its material row changes height.
-/// UIKit may otherwise anchor the reset row below it during a self-sizing pass.
-@MainActor
-final class MaterialScrollAnchor {
-    weak var marker: UIView?
-    private weak var scroll: UIScrollView?
-    private var observation: NSKeyValueObservation?
-    private var referenceY: CGFloat = 0
-    private var collapseTravel: CGFloat = 0
-    private var generation = 0
-
-    /// Only the part of the current offset outside the movie page needs to move.
-    func begin(removingHeight: CGFloat) -> Bool {
-        cancel()
-        var ancestor = marker?.superview
-        while let view = ancestor {
-            if let form = view as? UIScrollView, form is UICollectionView || form is UITableView {
-                guard !form.isDragging, !form.isDecelerating else { return false }
-                scroll = form
-                referenceY = form.contentOffset.y
-                let top = -form.adjustedContentInset.top
-                let bottom = form.contentSize.height + form.adjustedContentInset.bottom - form.bounds.height
-                if removingHeight > 0 {
-                    collapseTravel = max(0, referenceY - max(top, bottom - removingHeight))
-                    if collapseTravel > 0.5 { return true }
-                }
-
-                let current = generation
-                observation = form.observe(\.contentSize, options: [.new]) { [weak self] _, _ in
-                    DispatchQueue.main.async {
-                        guard let self, self.generation == current else { return }
-                        self.restoreOffset()
-                    }
-                }
-                return false
-            }
-            ancestor = view.superview
-        }
-        return false
-    }
-
-    func advanceCollapse(_ fraction: CGFloat) {
-        restoreOffset(travel: collapseTravel * min(1, max(0, fraction)))
-    }
-
-    func finish() {
-        guard scroll != nil else { return }
-        let current = generation
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.generation == current else { return }
-            self.scroll?.layoutIfNeeded()
-            self.restoreOffset(travel: self.collapseTravel)
-            self.cancel()
-        }
-    }
-
-    private func restoreOffset(travel: CGFloat = 0) {
-        guard let scroll else { return }
-        guard !scroll.isDragging, !scroll.isDecelerating else {
-            cancel()
-            return
-        }
-        let top = -scroll.adjustedContentInset.top
-        let bottom = max(top, scroll.contentSize.height + scroll.adjustedContentInset.bottom - scroll.bounds.height)
-        let y = min(max(top, referenceY - travel), bottom)
-        if abs(y - scroll.contentOffset.y) > 0.5 {
-            scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: y), animated: false)
-        }
-    }
-
-    func cancel() {
-        generation += 1
-        collapseTravel = 0
-        observation?.invalidate()
-        observation = nil
-        scroll = nil
-    }
-}
-
-struct MaterialScrollMarker: UIViewRepresentable {
-    let anchor: MaterialScrollAnchor
-
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
-        view.isUserInteractionEnabled = false
-        anchor.marker = view
-        return view
-    }
-
-    func updateUIView(_ view: UIView, context: Context) {}
 }
 
 /// Match the 12 pt gap between examples without shrinking either page at rest.
