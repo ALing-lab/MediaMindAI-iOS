@@ -40,6 +40,7 @@ public final class RetentionZoneEngine: @unchecked Sendable {
         public let contentHash: String?
         public let hashAlgorithm: String?
         public let etag: String?
+        public var isDirectory: Bool?
         public var retentionFileId: String
         public let retentionParentId: String
         public let retentionPath: String
@@ -277,7 +278,12 @@ public final class RetentionZoneEngine: @unchecked Sendable {
         customRootId: String? = nil,
         verifyBeforeMove: (@Sendable () async throws -> Void)? = nil
     ) async throws -> Record {
-        guard !entry.isDir else { throw DriveError.invalidInput("仅支持将重复文件移入保留区") }
+        if entry.isDir {
+            guard surplusEpisode, !confirmedDuplicate, verifyBeforeMove != nil, entry.fileId != drive.rootId,
+                  try await drive.list(folderId: entry.fileId).isEmpty else {
+                throw DriveError.invalidInput("仅允许转存本次归并后已核实的空目录")
+            }
+        }
         let category = surplusEpisode ? Self.catSurplus : (confirmedDuplicate ? Self.catConfirmed : Self.catSuspected)
         let catDirName = Self.categoryDirName(category)
         let taskSeg = Self.safeSegment(taskId, fallback: "task")
@@ -319,6 +325,7 @@ public final class RetentionZoneEngine: @unchecked Sendable {
             status: Self.statusRetained,
             accountBinding: drive.approvalBinding
         )
+        if entry.isDir { intent.isDirectory = true }
         try upsert(intent)
 
         let movedId: String
@@ -387,7 +394,7 @@ public final class RetentionZoneEngine: @unchecked Sendable {
 
     private func locateInRetention(drive: any CloudDrive, rec: Record) async throws -> CloudEntry? {
         let matches = try await drive.list(folderId: rec.retentionParentId).filter { entry in
-            !entry.isDir && (entry.fileId == rec.retentionFileId ||
+            entry.isDir == (rec.isDirectory == true) && (entry.fileId == rec.retentionFileId ||
                 (rec.retentionFileId.isEmpty && entry.fileName.caseInsensitiveCompare(rec.originalName) == .orderedSame))
         }
         return matches.count == 1 ? matches[0] : nil
@@ -421,7 +428,17 @@ public final class RetentionZoneEngine: @unchecked Sendable {
         }
         let original = CloudEntry(fileId: rec.retentionFileId, fileName: rec.originalName, isDir: false,
                                   size: rec.size, etag: rec.etag, contentHash: rec.contentHash, hashAlgorithm: rec.hashAlgorithm)
-        try RetentionFileCheck.compare(original, with: inRetention)
+        if rec.isDirectory == true {
+            guard rec.category == Self.catSurplus, !rec.retentionFileId.isEmpty, inRetention.fileName == rec.originalName,
+                  try await drive.list(folderId: inRetention.fileId).isEmpty else {
+                throw DriveError.invalidInput("保留区目录内容已变化，请核实")
+            }
+        } else {
+            try RetentionFileCheck.compare(original, with: inRetention)
+        }
+        guard !retainedRecords(category: Self.catSurplus, accountId: rec.accountId).contains(where: {
+            $0.isDirectory == true && $0.originalFileId == rec.originalParentId
+        }) else { throw DriveError.invalidInput("请先恢复原位置的上级目录") }
         let origSiblings = try await drive.list(folderId: rec.originalParentId)
         guard !origSiblings.contains(where: { $0.fileName.caseInsensitiveCompare(rec.originalName) == .orderedSame }) else {
             throw DriveError.invalidInput("原位置已存在同名文件，未覆盖")
@@ -495,6 +512,7 @@ public final class RetentionZoneEngine: @unchecked Sendable {
         guard !Self.isProtectedPath(rec.retentionPath), !rec.retentionFileId.isEmpty else {
             throw DriveError.invalidInput("保留路径不安全或移动尚未确认，请核实")
         }
+        guard rec.isDirectory != true else { throw DriveError.invalidInput("空目录可单独恢复，不参与文件批量删除") }
         let saved = CloudEntry(fileId: rec.retentionFileId, fileName: rec.originalName, isDir: false,
                                size: rec.size, parentFileId: rec.retentionParentId, etag: rec.etag,
                                contentHash: rec.contentHash, hashAlgorithm: rec.hashAlgorithm)

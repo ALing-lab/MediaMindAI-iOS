@@ -206,6 +206,13 @@ public enum SurplusFileHandling: String, Codable, Sendable {
     case leaveInPlace, retention
 }
 
+enum SeriesMergeMode: String, CaseIterable, Sendable {
+    case both = "电影和剧集"
+    case movies = "仅电影"
+    case shows = "仅剧集"
+    case off = "关闭"
+}
+
 /// 第 1 层：全局默认策略（对标 Android `DefaultPolicies`）。
 public struct DefaultPolicies: Codable, Hashable, Sendable {
     public var organizeEnabled: Bool = true
@@ -216,8 +223,21 @@ public struct DefaultPolicies: Codable, Hashable, Sendable {
     public var mergeSeries: Bool = true
     public var mergeMovieSeries: Bool = true
     public var mergeTvSeries: Bool = true
+    // 沿用原有的三个存储字段，旧版关闭总开关后保留的子项不会自行生效。
+    var seriesMergeMode: SeriesMergeMode {
+        get {
+            guard mergeSeries else { return .off }
+            if mergeMovieSeries { return mergeTvSeries ? .both : .movies }
+            return mergeTvSeries ? .shows : .off
+        }
+        set {
+            mergeSeries = newValue != .off
+            mergeMovieSeries = newValue == .both || newValue == .movies
+            mergeTvSeries = newValue == .both || newValue == .shows
+        }
+    }
     public var episodeFileComplement: Bool = true
-    public var surplusFileHandling: SurplusFileHandling = .leaveInPlace
+    public private(set) var surplusFileHandling: SurplusFileHandling = .retention
     public var episodeStrategy: String = EpisodeStrategy.original.rawValue
     public var fullScrape: Bool = false
     public var imageQuality: ImageQualityOption = .standard
@@ -254,7 +274,8 @@ public struct DefaultPolicies: Codable, Hashable, Sendable {
         self.mergeSeries = try c.decodeIfPresent(Bool.self, forKey: .mergeSeries) ?? true
         self.mergeMovieSeries = try c.decodeIfPresent(Bool.self, forKey: .mergeMovieSeries) ?? true
         self.mergeTvSeries = try c.decodeIfPresent(Bool.self, forKey: .mergeTvSeries) ?? true
-        self.surplusFileHandling = try c.decodeIfPresent(SurplusFileHandling.self, forKey: .surplusFileHandling) ?? .leaveInPlace
+        // 旧总开关关闭时两个独立开关都从关闭开始，避免误启另一项。
+        if !mergeSeries { mergeMovieSeries = false; mergeTvSeries = false }
         self.episodeFileComplement = try c.decodeIfPresent(Bool.self, forKey: .episodeFileComplement) ?? true
         self.episodeStrategy = try c.decodeIfPresent(String.self, forKey: .episodeStrategy) ?? EpisodeStrategy.original.rawValue
         self.fullScrape = try c.decodeIfPresent(Bool.self, forKey: .fullScrape) ?? false
@@ -643,6 +664,7 @@ public enum PolicyResolver {
         var out = plan
         let reserved = Set(plan.submittedActionIds ?? [])
         let fullFileSeparator = plan.policySnapshot?.fullFileSeparator == true
+        let suffixes = SeriesMerger.separateSuffixes(in: plan)
         for gIdx in out.groups.indices {
             let group = out.groups[gIdx]
             guard groupIds?.contains(group.id) ?? true else { continue }
@@ -685,10 +707,11 @@ public enum PolicyResolver {
                         ? MediaParser.buildCollectionName(name: group.title, collectionId: cid, appendTag: eff.naming.folderTmdbEnabled)
                         : group.title
                 }
-                return StandardNaming.folderName(title: titles.folder, year: group.year, tmdbId: group.tmdbId, prefs: eff.naming)
+                let base = StandardNaming.folderName(title: titles.folder, year: group.year, tmdbId: group.tmdbId, prefs: eff.naming)
+                return base + (eff.mergeTvSeries ? "" : suffixes[group.id] ?? "")
             }()
             if replanOrganization {
-                let moveFiles = isTv && out.actions.contains { $0.groupId == group.id && $0.isSurplusEpisode }
+                let moveFiles = isTv && out.actions.contains { $0.groupId == group.id && $0.protectsSourceTree }
                 out.groups[gIdx].folderNewName = (!moveFiles && eff.organizeEnabled && eff.renameFolders && targetFolder != group.folderName) ? targetFolder : nil
             }
 
@@ -744,7 +767,7 @@ public enum PolicyResolver {
                 } else if act.op == "move" && act.archiveVideoId != nil {
                     out.actions[aIdx].enabled = eff.organizeEnabled
                     out.actions[aIdx].selected = eff.organizeEnabled && maySelect
-                } else if isTv && (act.season != nil || act.isSurplusEpisode) && act.kind != AdaptiveDirectoryPlanner.kindAdaptiveMove && ((act.op == "mkdir" && act.kind == "folder") || (act.op == "move" && act.kind != "folder")) {
+                } else if isTv && (act.season != nil || act.protectsSourceTree) && act.kind != AdaptiveDirectoryPlanner.kindAdaptiveMove && ((act.op == "mkdir" && act.kind == "folder") || (act.op == "move" && act.kind != "folder")) {
                     let enableSeason = eff.organizeEnabled && eff.seasonFolders
                     out.actions[aIdx].enabled = enableSeason
                     out.actions[aIdx].selected = enableSeason && maySelect
@@ -781,8 +804,11 @@ public enum PolicyResolver {
                         }
                         if let prior = videoTargets[recomputed.lowercased()], let media = act.tmdbId {
                             let base = MediaParser.splitNameExt(recomputed).stem
-                            out.actions[aIdx].newName = PreviewVersions.distinctBase(base, ext: ext, original: act.oldName,
-                                folder: group.folderName, media: media, actions: [prior]) + ext
+                            let distinct = PreviewVersions.distinctBase(base, ext: ext, original: act.oldName,
+                                folder: group.folderName, media: media, actions: [prior])
+                            let separate = isTv && prior.parentId != act.parentId && distinct == base &&
+                                MediaParser.splitNameExt(act.newName).stem.hasSuffix(" - 版本 2")
+                            out.actions[aIdx].newName = distinct + (separate ? " - 版本 2" : "") + ext
                         } else {
                             out.actions[aIdx].newName = recomputed
                         }

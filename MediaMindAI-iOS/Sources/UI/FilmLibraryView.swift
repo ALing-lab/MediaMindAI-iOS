@@ -107,8 +107,7 @@ public struct FilmLibraryView: View {
     public var body: some View {
         let completedRecords = self.completedRecords
         let filteredRecords = filter(completedRecords)
-        let grouped = AppSettings.shared.episodeVersionGrouping
-        let versionSources = store.plans.map { PreviewWorkspaceScope.CardSource(plan: $0, grouped: grouped) }
+        let versionSources = store.plans.map { PreviewWorkspaceScope.CardSource(plan: $0, grouped: true) }
         VStack(spacing: 0) {
             if !completedRecords.isEmpty {
                 SettingSegments("分类筛选", selection: $kindFilter, values: PreviewFilterKind.visibleCases) { $0.rawValue }

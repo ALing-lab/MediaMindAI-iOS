@@ -89,9 +89,11 @@ final class BackgroundScanSession: Identifiable {
     var isComplete: Bool { state == .complete }
     var isDismissed: Bool { state == .dismissed }
     private(set) var works: [Scanner.RecognizedWork] = []
-    // 扫描页按事件展示最近四次识别，预览页仍按作品去重。
+    // 首次识别决定顺序，目录核对、版本和季信息只更新原卡。
     struct ScanArrival: Identifiable {
+        static let limit = 4
         let id = UUID()
+        let enteredAt = CACurrentMediaTime()
         let identity: Scanner.RecognizedWork.Identity
         var title: String
         let thumbnail: ScanPoster
@@ -100,10 +102,6 @@ final class BackgroundScanSession: Identifiable {
         var status = "已识别"
     }
     private(set) var recentArrivals: [ScanArrival] = []
-
-    private func appendArrival(_ arrival: ScanArrival) {
-        recentArrivals = Array(recentArrivals.suffix(3)) + [arrival]
-    }
 
     private var thumbnailSize: CardPosterSize {
         BackgroundScanManager.shared.progressSessions(in: window).contains { $0.id == id } ? .scan : .list
@@ -115,19 +113,18 @@ final class BackgroundScanSession: Identifiable {
 
     fileprivate func merge(_ event: Scanner.MergeEvent) {
         guard state == .running, !Task.isCancelled else { return }
-        let alreadyShown = event.target != event.incoming && works.contains { $0.identity == event.incoming }
-        if event.target != event.incoming {
-            // 已在识别回调中合并的系列成员，不在目录核对时重复播放。
-            guard seriesTargets[event.incoming] == nil, titles.contains(event.target) else { return }
-            seriesTargets[event.incoming] = event.target
-            works.removeAll { $0.identity == event.incoming }
-        }
-        let thumbnail = ScanPoster(path: event.poster, size: thumbnailSize, event: event)
-        if !alreadyShown {
-            appendArrival(.init(identity: event.incoming, title: event.title, thumbnail: thumbnail,
-                                subtitle: event.incoming == event.target ? event.detail : "系列电影"))
-        }
         let target = seriesTargets[event.target] ?? event.target
+        if event.target != event.incoming {
+            // 识别和目录核对可能按不同顺序报告同一合集，不能把主卡再合并到自己。
+            guard target != event.incoming, seriesTargets[event.incoming] == nil, titles.contains(target) else { return }
+            seriesTargets[event.incoming] = target
+            liveSummary.merge(event.incoming, into: target)
+            works.removeAll { $0.identity == event.incoming }
+            recentArrivals.removeAll { $0.identity == event.incoming }
+            publishLiveCounts()
+        }
+        // 合并提示仅供预览页的原卡播放，不插入扫描列表。
+        let thumbnail = ScanPoster(path: event.poster, size: thumbnailSize, event: event)
         let notice = Scanner.MergeEvent(target: target, incoming: event.incoming, title: event.title,
                                         poster: event.poster, detail: event.detail, season: event.season, isVersion: event.isVersion)
         mergeEvents.send(.init(event: notice, thumbnail: thumbnail))
@@ -141,40 +138,44 @@ final class BackgroundScanSession: Identifiable {
     @ObservationIgnored private(set) var recognizedAt: [Scanner.RecognizedWork.Source: TimeInterval] = [:]
     private(set) var completedPlanID: String?
     private(set) var report: ScanCompletionReport?
-    private struct LiveCount {
-        var files = 0
-        var movies = Set<Int>()
+    @ObservationIgnored private var liveSummary = Scanner.LiveSummary()
+    // 会话结束时释放作品明细，保留最后一组数字直到完成报告就绪。
+    private(set) var liveCounts = (recognized: 0, ready: 0, pending: 0)
+
+    private func publishLiveCounts() {
+        let counts = (works.count, liveSummary.ready, liveSummary.pending)
+        if counts != liveCounts { liveCounts = counts }
     }
-    @ObservationIgnored private var liveCounts: [Scanner.RecognizedWork.Identity: LiveCount] = [:]
 
     fileprivate func updateRows(_ rows: [Scanner.LiveResult]) {
         guard state == .running, !Task.isCancelled else { return }
         var recent = recentArrivals
         for row in rows {
             let key = seriesTargets[row.identity] ?? row.identity
-            var counts = liveCounts[key] ?? LiveCount()
-            counts.files += row.files
-            if row.identity.kind == "movie" { counts.movies.insert(row.identity.tmdbID) }
+            let known = titles.contains(key) || liveSummary.hasResult(for: key)
+            let counts = liveSummary.record(row, as: key)
             let parts = max(row.parts, counts.movies.count)
-            if key.tmdbID > 0 { liveCounts[key] = counts }
-            let index = key.tmdbID > 0 ? recent.lastIndex { (seriesTargets[$0.identity] ?? $0.identity) == key } : nil
-            var arrival = index.map { recent.remove(at: $0) } ?? ScanArrival(identity: key, title: row.title,
+            let index = key.tmdbID > 0 ? recent.firstIndex { $0.identity == key } : nil
+            // 已滚出窗口的作品仍累计统计，但不因迟到的目录结果再次入场。
+            if index == nil && known { continue }
+            var arrival = index.map { recent[$0] } ?? ScanArrival(identity: key, title: row.title,
                 thumbnail: ScanPoster(path: row.poster, size: thumbnailSize), subtitle: "")
-            if index != nil {
-                // 入场与合卡可能各产生一行，目录核对结束后只留合并后的结果。
-                recent.removeAll { (seriesTargets[$0.identity] ?? $0.identity) == key }
-            }
             if parts > 1 {
                 arrival.title = row.seriesName ?? arrival.title
                 arrival.badge = "\(parts) 部"
             } else if row.multipleVersions { arrival.badge = "多版本" }
             arrival.subtitle = [parts > 1 ? "系列" : row.year, "\(counts.files) 个文件"]
                 .filter { !$0.isEmpty }.joined(separator: " · ")
-            arrival.status = row.needsReview ? "待确认" : (row.canOrganize ? "可整理" : "已识别")
-            recent.append(arrival)
-            if recent.count > 4 { recent.removeFirst() }
+            arrival.status = counts.needsReview ? "待确认" : (counts.ready ? "可整理" : "已识别")
+            if let index {
+                recent[index] = arrival
+            } else {
+                recent.append(arrival)
+                if recent.count > ScanArrival.limit { recent.removeFirst() }
+            }
         }
         recentArrivals = recent
+        publishLiveCounts()
     }
 
     /// 仅在结果页可见时生成一次摘要。离页取消不影响已提交的计划。
@@ -186,7 +187,7 @@ final class BackgroundScanSession: Identifiable {
             progressText = "没有待预览的作品"
             return
         }
-        let value = await ScanCompletionReport.build(for: plan, peers: peers, grouped: AppSettings.shared.episodeVersionGrouping)
+        let value = await ScanCompletionReport.build(for: plan, peers: peers, grouped: true)
         guard !Task.isCancelled, isComplete else { return }
         report = value
     }
@@ -212,7 +213,7 @@ final class BackgroundScanSession: Identifiable {
         // 多账号页面可能仍在显示，及时释放临时作品和去重记录。
         works.removeAll()
         recentArrivals.removeAll()
-        liveCounts.removeAll()
+        liveSummary = Scanner.LiveSummary()
         seen.removeAll()
         titles.removeAll()
         collections.removeAll()
@@ -240,8 +241,12 @@ final class BackgroundScanSession: Identifiable {
         if thumbnailOrder.count > 24 { thumbnails[thumbnailOrder.removeFirst()] = nil }
         recognizedAt[work.id] = CACurrentMediaTime()
         works.append(work)
+        publishLiveCounts()
         let subtitle = [work.year, work.sourceLabel].filter { !$0.isEmpty }.joined(separator: " · ")
-        appendArrival(.init(identity: work.identity, title: work.title, thumbnail: thumbnail, subtitle: subtitle))
+        if !liveSummary.hasResult(for: work.identity) {
+            let arrival = ScanArrival(identity: work.identity, title: work.title, thumbnail: thumbnail, subtitle: subtitle)
+            recentArrivals = Array(recentArrivals.suffix(ScanArrival.limit - 1)) + [arrival]
+        }
         progressText = "已识别 \(works.count) 部 · \(work.title)"
     }
 
@@ -2306,6 +2311,7 @@ private struct ScanCover: View {
     let title: String
     var path: String?
     var thumbnail: ScanPoster?
+    var attentionBadge: String?
     var large = false
 
     var body: some View {
@@ -2313,8 +2319,13 @@ private struct ScanCover: View {
                      ScanInk.color(0x20393B, 0xD5E8E8), ScanInk.color(0x4A1B25, 0xF3C9CF)]
         let ink = [ScanInk.color(0xEBDD8A, 0x6B5E0A), ScanInk.color(0xBCD7F0, 0x1F4E79),
                    ScanInk.color(0xB5DDE0, 0x1E5A5E), ScanInk.color(0xF2B3BF, 0x8A1F32)]
-        let index = Int(title.unicodeScalars.first?.value ?? 0) % fills.count
+        let index = switch attentionBadge {
+        case "待确认": 1
+        case "多版本": 2
+        default: Int(title.unicodeScalars.first?.value ?? 0) % fills.count
+        }
         Text(String(title.prefix(1))).font(large ? .headline : .subheadline.bold())
+            .lineLimit(1).minimumScaleFactor(0.6)
             .foregroundStyle(ink[index])
             .frame(width: large ? 44 : 32, height: large ? 60 : 44)
             .background(fills[index])
@@ -2360,30 +2371,46 @@ private struct ScanWorkStream: View {
     let capacity: Int
     @ReduceDecorativeMotion private var reduceMotion
 
+    private var arrivalAnimation: Animation? {
+        guard !reduceMotion else { return nil }
+        let duration = 0.3
+        // 同批或快速连续到达的作品直接落位，避免多张卡同时穿过同一行。
+        let last = session.recentArrivals.suffix(2)
+        if let first = last.first, let next = last.last, first.id != next.id,
+           next.enteredAt - first.enteredAt < duration { return nil }
+        return .easeOut(duration: duration)
+    }
+
     var body: some View {
-        let recent = Array(session.recentArrivals.suffix(capacity).filter { $0.thumbnail.canEnter })
+        // 首字占位，海报回填不改变卡片数量或顺序。入场动画只作用于作品区域。
+        let recent = Array(session.recentArrivals.suffix(capacity))
         VStack(spacing: 10) {
-            ForEach(recent) { work in
-                HStack(spacing: 12) {
-                    ScanCover(title: work.title, thumbnail: work.thumbnail)
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 8) {
-                            Text(work.title).font(.callout.weight(.semibold)).lineLimit(1)
-                            if let badge = work.badge { ScanPill(text: badge, small: true) }
+            VStack(spacing: 10) {
+                ForEach(recent) { work in
+                    HStack(spacing: 12) {
+                        ScanCover(title: work.title, thumbnail: work.thumbnail)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 8) {
+                                Text(work.title).font(.callout.weight(.semibold)).lineLimit(1)
+                                if let badge = work.badge { ScanPill(text: badge, small: true) }
+                            }
+                            Text(work.subtitle).font(.footnote).foregroundStyle(ScanInk.secondary)
+                                .lineLimit(1).truncationMode(.middle)
                         }
-                        Text(work.subtitle).font(.footnote).foregroundStyle(ScanInk.secondary)
-                            .lineLimit(1).truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        ScanPill(text: work.status)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    ScanPill(text: work.status)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(ScanInk.surface, in: RoundedRectangle(cornerRadius: 16))
+                    .opacity(reduceMotion || recent.count < 4 ? 1 : (work.id == recent[0].id ? 0.45 : (work.id == recent[1].id ? 0.7 : 1)))
+                    .accessibilityElement(children: .combine)
+                    .transition(reduceMotion ? .identity : .asymmetric(
+                        insertion: .offset(y: 70).combined(with: .opacity), removal: .offset(y: -70).combined(with: .opacity)))
                 }
-                .padding(.horizontal, 14).padding(.vertical, 8)
-                .background(ScanInk.surface, in: RoundedRectangle(cornerRadius: 16))
-                .opacity(reduceMotion || recent.count < 4 ? 1 : (work.id == recent[0].id ? 0.45 : (work.id == recent[1].id ? 0.7 : 1)))
-                .accessibilityElement(children: .combine)
-                .transition(reduceMotion ? .identity : .asymmetric(
-                    insertion: .offset(y: 40).combined(with: .opacity), removal: .offset(y: -40).combined(with: .opacity)))
             }
+            .frame(minHeight: CGFloat(capacity * 70 - 10), alignment: .bottom)
+            .clipped()
+            .animation(arrivalAnimation, value: recent.map(\.id))
             HStack(spacing: 12) {
                 RoundedRectangle(cornerRadius: 6).fill(ScanInk.divider).frame(width: 32, height: 44)
                 VStack(alignment: .leading, spacing: 8) {
@@ -2397,7 +2424,6 @@ private struct ScanWorkStream: View {
             .background(ScanInk.surface, in: RoundedRectangle(cornerRadius: 16))
             .accessibilityElement(children: .combine)
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.3), value: recent.map(\.id))
     }
 }
 
@@ -2443,6 +2469,8 @@ private struct ScanPosterReel: View {
         }
         let motion = ScanPosterWindow.motion(count: items.count, enabled: phase == .active && !reduceMotion && !voiceOver)
         let playing = motion == .scrolling && !dragging
+        // 只让海报在窗口内移动，右侧余数按钮固定。
+        let step: CGFloat = 44 + 10
         HStack(spacing: 10) {
             HStack(spacing: 10) {
                 ForEach(visible, id: \.position) { slot in
@@ -2453,10 +2481,11 @@ private struct ScanPosterReel: View {
                     .buttonStyle(.plain).accessibilityLabel(item.title)
                     .accessibilityHint("查看作品详情")
                     .transition(reduceMotion ? .identity : .asymmetric(
-                        insertion: .offset(x: forward ? 54 : -54).combined(with: .opacity),
-                        removal: .offset(x: forward ? -54 : 54).combined(with: .opacity)))
+                        insertion: .offset(x: forward ? step : -step).combined(with: .opacity),
+                        removal: .offset(x: forward ? -step : step).combined(with: .opacity)))
                 }
             }
+            .frame(width: max(0, CGFloat(visible.count) * step - 10), height: 60)
             .clipped()
             if items.count > visible.count {
                 Button { advance(1) } label: {
@@ -2471,7 +2500,7 @@ private struct ScanPosterReel: View {
         }
         .modifier(ScanPosterFloat(active: motion == .floating))
         .opacity(appeared || motion == .still ? 1 : 0)
-        .offset(y: appeared || motion == .still ? 0 : 12)
+        .offset(y: !appeared && motion == .floating ? 12 : 0)
         .onAppear {
             withAnimation(motion == .still ? nil : .easeOut(duration: 0.5)) { appeared = true }
         }
@@ -2498,77 +2527,53 @@ private struct ScanPosterReel: View {
 
 private struct ScanResultsBody: View {
     let report: ScanCompletionReport
-    let compact: Bool
     let progress: [ScanStageProgress.Stage: ScanStageProgress]
     let open: (ScanCompletionReport.Item) -> Void
-    @ReduceDecorativeMotion private var reduceMotion
-    @Environment(\.scenePhase) private var phase
-    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
-    @State private var gathering = false
-    @State private var animated = false
-
-    private var lines: [(String, String)] {
-        [("读取目录", "\(progress[.reading]?.completed ?? 0) 个"),
-         ("识别片源", "\(progress[.recognizing]?.completed ?? 0) 项"),
-         ("核对计划", "\(progress[.checking]?.completed ?? 0) 步")]
-    }
+    @Environment(\.dynamicTypeSize) private var dynamicType
 
     var body: some View {
         let clear = report.attention.isEmpty
         VStack(spacing: 0) {
             Text(report.summary).font(.subheadline).foregroundStyle(ScanInk.secondary)
                 .multilineTextAlignment(.center).frame(minHeight: 22)
-            if compact || clear {
-                Text("已读取 \(lines[0].1)目录 · 识别 \(lines[1].1) · 核对 \(lines[2].1)")
-                    .font(.caption).foregroundStyle(ScanInk.secondary).multilineTextAlignment(.center)
-                    .padding(.top, 8)
-            }
+            let folders = progress[.reading]?.completed ?? 0
+            let sources = progress[.recognizing]?.completed ?? 0
+            let steps = progress[.checking]?.completed ?? 0
+            Text("已读取 \(folders) 个目录 · 识别 \(sources) 项 · 核对 \(steps) 步")
+                .font(.caption).foregroundStyle(ScanInk.color(0x8A847E, 0x6B6560))
+                .multilineTextAlignment(.center).frame(minHeight: 18)
+                .padding(.top, 8)
             if clear {
                 if !report.covers.isEmpty {
                     ScanPosterReel(items: report.covers, open: open)
                         .padding(.top, 36)
                 }
             } else {
-                HStack(spacing: 10) {
-                    metric("已识别", report.recognized, ink: ScanInk.foreground, fill: ScanInk.surface)
-                    metric("可整理", gathering ? max(0, report.ready - report.arrivals.count) : report.ready,
-                           ink: ScanInk.green, fill: ScanInk.greenFill)
-                        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(ScanInk.green, lineWidth: gathering ? 2 : 0))
-                    metric("待确认", report.pending, ink: ScanInk.blue, fill: ScanInk.blueFill)
-                }
-                .padding(.top, compact ? 28 : 20)
-                if gathering {
-                    HStack(spacing: 8) {
-                        ForEach(report.arrivals.indices, id: \.self) { index in
-                            Label(report.arrivals[index], systemImage: "arrow.up")
-                                .lineLimit(1).font(.footnote).foregroundStyle(ScanInk.green)
-                                .padding(.horizontal, 12).padding(.vertical, 5)
-                                .overlay(Capsule().stroke(ScanInk.green, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
-                        }
-                    }
-                    .padding(.top, 12)
-                    .accessibilityHidden(true)
-                    .transition(.opacity.combined(with: .offset(y: -28)))
-                }
+                let layout = dynamicType.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+                    : AnyLayout(HStackLayout(spacing: 8))
+                ScanMetrics(recognized: report.recognized, ready: report.ready, pending: report.pending)
+                    .padding(.top, 28)
                 HStack {
                     Text("需要留意").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
                     Spacer()
                     Text("\(report.attention.count) 项").font(.footnote).foregroundStyle(ScanInk.secondary)
                 }
-                .padding(.horizontal, 2).padding(.top, compact ? 28 : 22)
+                .frame(minHeight: 20).padding(.horizontal, 2).padding(.top, 28)
                 LazyVStack(spacing: 0) {
                     ForEach(report.attention) { item in
                         if item.id != report.attention.first?.id { Rectangle().fill(ScanInk.divider).frame(height: 1) }
                         Button { open(item) } label: {
                             HStack(spacing: 12) {
-                                ScanCover(title: item.title, path: item.poster)
+                                ScanCover(title: item.title, attentionBadge: item.badge)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 8) {
-                                        Text(item.title).font(.callout.weight(.semibold)).lineLimit(1)
+                                    layout {
+                                        Text(item.title).font(.callout.weight(.semibold))
+                                            .lineLimit(dynamicType.isAccessibilitySize ? 2 : 1)
                                         ScanPill(text: item.badge, small: true)
                                     }
                                     Text(item.detail).font(.footnote).foregroundStyle(ScanInk.secondary)
-                                        .lineLimit(2).multilineTextAlignment(.leading)
+                                        .lineLimit(dynamicType.isAccessibilitySize ? nil : 2).multilineTextAlignment(.leading)
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
@@ -2582,47 +2587,31 @@ private struct ScanResultsBody: View {
                 }
                 .background(ScanInk.surface, in: RoundedRectangle(cornerRadius: 16))
                 .padding(.top, 8)
-
-                if !compact && !gathering {
-                    let rest = report.total - report.attention.count
-                    if rest > 0 {
-                        Text("其余 \(rest) 部无需额外确认。").font(.footnote).foregroundStyle(ScanInk.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 10).padding(.horizontal, 2)
-                    }
-                    VStack(spacing: 10) {
-                        ForEach(lines.indices, id: \.self) { index in
-                            HStack(spacing: 8) {
-                                Image(systemName: "checkmark").font(.caption.bold()).foregroundStyle(ScanInk.green)
-                                Text(lines[index].0)
-                                Spacer()
-                                Text(lines[index].1).monospacedDigit()
-                            }
-                            .font(.footnote).foregroundStyle(ScanInk.secondary)
-                            .accessibilityElement(children: .combine)
-                        }
-                    }
-                    .padding(.horizontal, 14).padding(.vertical, 12)
-                    .background(ScanInk.surface, in: RoundedRectangle(cornerRadius: 14))
-                    .padding(.top, 16)
-                }
             }
         }
-        .task(id: reduceMotion || voiceOver || phase != .active) {
-            guard !animated, !reduceMotion, !voiceOver, phase == .active, !clear, !report.arrivals.isEmpty else {
-                gathering = false
-                return
-            }
-            animated = true
-            gathering = true
-            do { try await Task.sleep(for: .milliseconds(440)) } catch { gathering = false; return }
-            withAnimation(.smooth(duration: 0.35)) { gathering = false }
+    }
+}
+
+private struct ScanMetrics: View {
+    let recognized: Int
+    let ready: Int
+    let pending: Int
+    @ReduceDecorativeMotion private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 10) {
+            metric("已识别", recognized, ink: ScanInk.foreground, fill: ScanInk.surface)
+            metric("可整理", ready, ink: ScanInk.green, fill: ScanInk.greenFill)
+            metric("待确认", pending, ink: ScanInk.blue, fill: ScanInk.blueFill)
         }
     }
 
     private func metric(_ label: String, _ value: Int, ink: Color, fill: Color) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Text("\(value)").font(.title.bold()).monospacedDigit().lineLimit(1).minimumScaleFactor(0.55)
-                .foregroundStyle(ink).contentTransition(.numericText())
+                .foregroundStyle(ink)
+                .contentTransition(reduceMotion ? .identity : .numericText())
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: value)
             Text(label).font(.footnote).foregroundStyle(label == "已识别" ? ScanInk.secondary : ink)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -2640,13 +2629,18 @@ private struct ScanSessionBody: View {
     let preview: () -> Void
     let open: (ScanCompletionReport.Item) -> Void
     @ReduceDecorativeMotion private var reduceMotion
-    @Environment(\.dynamicTypeSize) private var dynamicType
     @State private var expanded = false
 
     private var title: String {
         if session.isComplete { return "扫描完成" }
         if session.isCancelling || session.isDismissed { return "正在取消扫描" }
         return session.isPaused ? "扫描已暂停" : "正在扫描"
+    }
+
+    private var liveMetrics: some View {
+        let counts = session.liveCounts
+        return ScanMetrics(recognized: counts.recognized, ready: counts.ready, pending: counts.pending)
+            .padding(.top, 12)
     }
 
     private var progressLabel: String {
@@ -2661,11 +2655,9 @@ private struct ScanSessionBody: View {
     }
 
     var body: some View {
-        let compact = multiple || height < 620 || dynamicType > .large
         let clear = session.report?.attention.isEmpty == true
-        let center = session.isComplete && (clear || compact)
         let enabled = !session.isCancelling && !session.isDismissed
-        let capacity = multiple ? 1 : min(4, max(1, Int((height - 260) / 70)))
+        let capacity = multiple ? 1 : min(BackgroundScanSession.ScanArrival.limit, max(1, Int((height - 350) / 70)))
         VStack(spacing: 0) {
             Button {
                 if session.isComplete { preview() }
@@ -2681,10 +2673,11 @@ private struct ScanSessionBody: View {
             Text(title).font(.title.bold()).multilineTextAlignment(.center)
                 .accessibilityAddTraits(.isHeader).padding(.top, 22).padding(.bottom, 4)
             if let report = session.report {
-                ScanResultsBody(report: report, compact: compact, progress: session.progress, open: open)
+                ScanResultsBody(report: report, progress: session.progress, open: open)
                     .transition(reduceMotion ? .identity : .opacity)
             } else if session.isComplete {
                 Text(session.progressText).font(.subheadline).foregroundStyle(ScanInk.secondary)
+                liveMetrics
             } else if enabled {
                 Button {
                     withAnimation(reduceMotion ? nil : .smooth(duration: 0.24)) { expanded.toggle() }
@@ -2698,6 +2691,7 @@ private struct ScanSessionBody: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityHint("展开或收起目录与进度明细")
+                liveMetrics
                 if expanded {
                     VStack(spacing: 10) {
                         Text(session.source).font(.footnote).foregroundStyle(ScanInk.secondary).lineLimit(3)
@@ -2705,14 +2699,17 @@ private struct ScanSessionBody: View {
                     }
                     .padding(14)
                     .background(ScanInk.surface, in: RoundedRectangle(cornerRadius: 16))
+                    .padding(.top, 10)
                 } else {
                     Spacer(minLength: 0)
                 }
                 ScanWorkStream(session: session, capacity: expanded ? 1 : capacity).padding(.top, 10)
             }
         }
-        .padding(.top, 12).padding(.bottom, 14)
-        .frame(maxWidth: .infinity, minHeight: multiple ? 0 : height, alignment: center ? .center : .top)
+        // 完成内容在导航与预览按钮之间整体居中，留出光环和长列表滚动间距。
+        .padding(.vertical, 12)
+        .padding(.bottom, session.isComplete ? 14 : 2)
+        .frame(maxWidth: .infinity, minHeight: multiple ? 0 : height, alignment: session.isComplete ? .center : .top)
         .animation(reduceMotion ? nil : .smooth(duration: 0.32), value: session.report != nil)
         .task(id: session.isComplete) {
             if session.isComplete { await session.loadReport() }
@@ -2730,7 +2727,8 @@ private struct ScanStatusMark: View {
             if session.isComplete {
                 Circle().fill(ScanInk.green.opacity(0.1)).padding(-8)
                 Circle().fill(ScanInk.greenFill)
-                Image(systemName: "checkmark").font(.system(size: large ? 30 : 25, weight: .bold))
+                Image(systemName: "checkmark").resizable().scaledToFit().fontWeight(.bold)
+                    .frame(width: large ? 29 : 24, height: large ? 22 : 18)
                     .foregroundStyle(ScanInk.green)
             } else {
                 Circle().stroke(ScanInk.divider, lineWidth: 5).padding(6)
@@ -2794,13 +2792,19 @@ struct ScanProgressScreen: View {
     }
 
     var body: some View {
+        GeometryReader { bounds in
+            content(safeArea: bounds.safeAreaInsets)
+        }
+    }
+
+    private func content(safeArea: EdgeInsets) -> some View {
         // 重扫时跟随当前窗口的新会话，退场时保留原画面。
         let current = scan.progressSessions(in: window)
         let visible = (current.isEmpty ? snapshot : current).filter { !$0.isDismissed }
         let single = visible.count == 1 ? visible.first : nil
         let total = visible.reduce(0) { $0 + ($1.report?.total ?? 0) }
         let ready = total > 0
-        VStack(spacing: 0) {
+        return VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Button { scan.hideProgress(in: window) } label: {
                     Image(systemName: "chevron.backward").font(.system(size: 18, weight: .semibold))
@@ -2814,7 +2818,9 @@ struct ScanProgressScreen: View {
                 if let single { action(for: single) }
                 else { Color.clear.frame(width: 44, height: 44) }
             }
-            .padding(.vertical, 6)
+            // 扫描和完成共用定位，避免切换状态时返回和重扫按钮跳位。
+            .padding(.top, safeArea.top > 0 ? max(0, 52 - safeArea.top) : 6)
+            .padding(.bottom, 6)
             GeometryReader { bounds in
                 ScrollView {
                     VStack(spacing: 0) {
@@ -2852,7 +2858,8 @@ struct ScanProgressScreen: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("scanShowPreview")
                 .disabled(!ready)
-                .padding(.vertical, 8)
+                .padding(.top, 8)
+                .padding(.bottom, max(0, 28 - safeArea.bottom))
             }
         }
         .frame(maxWidth: 460)

@@ -348,8 +348,9 @@ public final class ExecutionEngine {
         let awaitingReview = Set(plan.groups.filter(\.needsManualMatchReview).map(\.id))
         var seen = Set<String>()
         let submitted = Set(plan.submittedActionIds ?? [])
+        let held = requested == nil ? plan.versionHeldActionIDs() : []
         let eligible = (requested ?? plan.actions.filter { $0.selected && !submitted.contains($0.id) }.map(\.id)).filter { id in
-            guard seen.insert(id).inserted, let action = byId[id] else { return false }
+            guard !held.contains(id), seen.insert(id).inserted, let action = byId[id] else { return false }
             return !awaitingReview.contains(action.groupId) && PlanSelection.executable(action) && execOps.contains(action.op)
         }
         guard eligible.contains(where: { byId[$0]?.isSurplusEpisode == true }) else { return eligible }
@@ -358,9 +359,13 @@ public final class ExecutionEngine {
         let files = Dictionary(grouping: plan.actions.filter { $0.kind == "file" }, by: \.groupId)
         return eligible.filter { id in
             guard let action = byId[id], action.isSurplusEpisode else { return true }
-            let seasons = Set(action.surplusMembers.map(\.season))
-            return !seasons.isEmpty && seasons.allSatisfy { number in
-                let season = files[action.groupId]?.filter { $0.season == number } ?? []
+            let local = files[action.groupId] ?? []
+            let seasons = Set(action.surplusMembers.filter { $0.evidence?.isDir != true }.map(\.season))
+            if seasons.isEmpty {
+                return plan.actions.contains { $0.groupId == action.groupId && $0.op == "move" && !$0.isSurplusEpisode && ids.contains($0.id) }
+            }
+            return seasons.allSatisfy { number in
+                let season = action.requiredVideos(in: local, season: number)
                 return season.allSatisfy {
                     $0.blocked == nil && ($0.op == "skip" || $0.done || !$0.enabled || ids.contains($0.id))
                 } && season.contains { $0.done || ids.contains($0.id) }
@@ -567,11 +572,15 @@ public final class ExecutionEngine {
                                               renameOnlyGroupIds: Set<String>? = nil, alreadyApprovedRenames: [PlanAction] = []) throws
         -> (plan: ScrapePlan, actionIds: [String], scopeIds: Set<String>, renameFolders: [String: RenameOnlyScope.Folder]) {
         var byId = Dictionary(plan.actions.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
-        let protected = Set(plan.actions.filter(\.isSurplusEpisode).map(\.groupId))
+        let protected = Set(plan.actions.filter(\.protectsSourceTree).map(\.groupId))
+        let heldByVersion = plan.versionHeldActionIDs()
         var visiting = Set<String>(), visited = Set<String>(), ordered: [String] = []
         func visit(_ id: String) throws {
             guard !visited.contains(id) else { return }
             guard var action = byId[id] else { throw DriveError.invalidInput("目录依赖已变化，请重新扫描确认") }
+            if heldByVersion.contains(id) {
+                throw DriveError.invalidInput("操作包含未选版本或会移动其目录，请重新核对版本选择")
+            }
             if protected.contains(action.groupId), action.affectsSourceFolder {
                 throw DriveError.invalidInput("互补后仍有文件占用源目录，请重新扫描后逐个归档")
             }
@@ -1897,8 +1906,8 @@ public final class ExecutionEngine {
                 case "move":
                     if act.isSurplusEpisode, let members = act.surplusFiles {
                         let files = updatedPlan.actions.filter { $0.groupId == act.groupId && $0.kind == "file" }
-                        for number in Set(members.map(\.season)) {
-                            let season = files.filter { $0.season == number }
+                        for number in Set(members.filter { $0.evidence?.isDir != true }.map(\.season)) {
+                            let season = act.requiredVideos(in: files, season: number)
                             guard !season.isEmpty, season.allSatisfy({
                                 $0.blocked == nil && ($0.op == "skip" || $0.done || !$0.enabled)
                             }) else { throw DriveError.invalidInput("该季尚未整理完成，多余文件已留在原地") }
@@ -2842,5 +2851,14 @@ struct ExecutionChangeSummary: Identifiable {
 private extension RollbackSummary {
     static func blocked(_ message: String) -> Self {
         Self(total: 0, undone: 0, failed: 1, errors: [message])
+    }
+}
+
+private extension PlanAction {
+    /// 仅所选互补版完整执行后才能清理其余片，同季未参与的版本不构成依赖。
+    func requiredVideos(in files: [PlanAction], season: Int?) -> [PlanAction] {
+        let local = files.filter { $0.season == season }
+        let required = Set(local.filter { $0.complemented == true }.compactMap(\.fileId))
+        return required.isEmpty ? local : local.filter { required.contains($0.fileId ?? "") }
     }
 }

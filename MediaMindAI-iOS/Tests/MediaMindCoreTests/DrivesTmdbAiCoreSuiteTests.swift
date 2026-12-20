@@ -730,17 +730,18 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
         XCTAssertEqual(TaskLogStatus(walState: "not_applied", walError: "核实确认远端未发生变化").note, "核实确认远端未发生变化")
     }
 
-    func testEpisodeVersionGroupingDefaultsOnAndPersists() throws {
-        let suite = "episode-version-preview-\(UUID().uuidString)"
+    func testSeriesMergeModePersistsAndReadsLegacyMasterSwitch() throws {
+        let suite = "series-mode-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = AppSettings(defaults: defaults)
-        XCTAssertTrue(settings.episodeVersionGrouping)
-        settings.episodeVersionGrouping = false
-        let reopened = AppSettings(defaults: defaults)
-        XCTAssertFalse(reopened.episodeVersionGrouping)
-        reopened.episodeVersionGrouping = true
-        XCTAssertTrue(AppSettings(defaults: defaults).episodeVersionGrouping)
+        XCTAssertEqual(settings.policies.seriesMergeMode, .both)
+        for mode in SeriesMergeMode.allCases {
+            settings.policies.seriesMergeMode = mode
+            XCTAssertEqual(AppSettings(defaults: defaults).policies.seriesMergeMode, mode)
+        }
+        let legacy = try JSONDecoder().decode(DefaultPolicies.self, from: Data(#"{"mergeSeries":false,"mergeMovieSeries":true,"mergeTvSeries":true}"#.utf8))
+        XCTAssertEqual(legacy.seriesMergeMode, .off)
     }
 
     func testHapticsDefaultOnAndPersistAcrossLaunches() throws {

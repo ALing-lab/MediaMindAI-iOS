@@ -114,8 +114,6 @@ public struct DefaultPolicyScreen: View {
                     // Form owns the row insertions and moves the footer and reset button with them.
                     .animation(reduceMotion ? nil : .smooth(duration: 0.28),
                                value: page == .organize ? namingRowVisibility : [])
-                    .animation(reduceMotion ? nil : .smooth(duration: 0.28),
-                               value: page == .episode && currentPolicies.mergeSeries)
                 }
             }
         }
@@ -497,31 +495,33 @@ public struct DefaultPolicyScreen: View {
         }
 
         Section {
-            Toggle("多版本分组", isOn: $settings.episodeVersionGrouping)
             Toggle("文件互补", isOn: policiesBinding.episodeFileComplement)
-            if currentPolicies.episodeFileComplement {
-                Picker("多余文件处理", selection: policiesBinding.surplusFileHandling) {
-                    Text("移入保留区").tag(SurplusFileHandling.retention)
-                    Text("留在原地").tag(SurplusFileHandling.leaveInPlace)
-                }
-            }
+            Toggle("多余文件移入保留区", isOn: .constant(true))
+                .disabled(true)
         } header: {
-            Text("版本预览")
+            Text("版本管理")
         } footer: {
-            Text("多版本分组控制预览和勾选方式。\n文件互补在扫描时生效。不同来源或版本的散集能补齐一季时，合为一个版本。完整版本分别保留。\n互补后多余的片源不在识别结果和预览中显示。整理时可移入保留区，或留在原目录，仅逐个归档选中的文件。")
+            Text("散集能补齐一季时合为一版。完整版本和其他文件夹中未参与互补的版本独立保留。供片文件夹中多出的重叠集和归并后腾空的目录经核验后移入保留区，可恢复。")
         }
 
         Section {
-            Toggle("合并同系列", isOn: policiesBinding.mergeSeries)
-            if currentPolicies.mergeSeries {
-                Toggle("归并电影合集", isOn: policiesBinding.mergeMovieSeries)
-                Toggle("归并同剧多季", isOn: policiesBinding.mergeTvSeries)
-            }
+            Toggle("归并电影合集", isOn: mergeBinding(\.mergeMovieSeries))
+            Toggle("归并同剧目录", isOn: mergeBinding(\.mergeTvSeries))
         } header: {
             Text("同系列归并")
         } footer: {
-            Text("同系列电影可归并到合集目录，分散在各目录的同剧多季可归并到主剧目录并保留季号。")
+            Text("电影按 TMDB 合集分组，光鸭归档时仍按单部电影整理。\n同一剧集始终合卡。开启归并后，各季统一整理到归档目录。未设置归档目录时，优先归并到第一季所在的作品目录。关闭后各来源分别整理。更改后请重新扫描。")
         }
+    }
+
+    private func mergeBinding(_ key: WritableKeyPath<DefaultPolicies, Bool>) -> Binding<Bool> {
+        Binding(get: { currentPolicies.mergeSeries && currentPolicies[keyPath: key] }, set: { value in
+            var policies = currentPolicies
+            if !policies.mergeSeries { policies.seriesMergeMode = .off }
+            policies[keyPath: key] = value
+            policies.mergeSeries = policies.mergeMovieSeries || policies.mergeTvSeries
+            settings.policies = policies
+        })
     }
 
     // MARK: - 辅助方法
@@ -563,13 +563,11 @@ public struct DefaultPolicyScreen: View {
         let initial = DefaultPolicies()
         switch category {
         case .episode:
-            settings.episodeVersionGrouping = true
-            settings.policies.episodeFileComplement = initial.episodeFileComplement
-            settings.policies.surplusFileHandling = initial.surplusFileHandling
-            settings.policies.episodeStrategy = initial.episodeStrategy
-            settings.policies.mergeSeries = initial.mergeSeries
-            settings.policies.mergeMovieSeries = initial.mergeMovieSeries
-            settings.policies.mergeTvSeries = initial.mergeTvSeries
+            var policies = settings.policies
+            policies.episodeFileComplement = initial.episodeFileComplement
+            policies.episodeStrategy = initial.episodeStrategy
+            policies.seriesMergeMode = initial.seriesMergeMode
+            settings.policies = policies
         case .organize:
             settings.policies.organizeEnabled = initial.organizeEnabled
             settings.policies.renameFiles = initial.renameFiles

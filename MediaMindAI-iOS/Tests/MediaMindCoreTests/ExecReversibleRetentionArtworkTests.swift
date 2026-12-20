@@ -1490,6 +1490,33 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
     }
 
     @MainActor
+    func testVacatedDirectoryRetentionChecksEmptinessAndRestores() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let wal = ReversibleWalStore(storageURL: tmp.appendingPathComponent("wal.json"))
+        let engine = RetentionZoneEngine(registryURL: tmp.appendingPathComponent("registry.json"), wal: wal)
+        let drive = InMemoryCloudDrive()
+        let id = drive.seedDir(id: "season", parentId: "0", name: "S1")
+        let row = try await drive.list(folderId: "0").first!
+        let item = SurplusFile(fileId: id, name: row.fileName, parent: "0", path: nil, season: nil, evidence: row)
+        let action = PlanAction.surplusSummary(groupId: "g", tmdbId: 12345, files: [item], retain: true)
+        let tx = ReversibleTransaction(taskId: "empty", drive: drive, wal: wal)
+        try await DuplicateRetentionPlanner.moveSurplusBatch(action: action, workTitle: "G剧", ops: tx, prior: [], engine: engine)
+        let record = try XCTUnwrap(engine.retainedRecords().first)
+        XCTAssertEqual(record.isDirectory, true)
+        XCTAssertNotEqual(drive.node(id: id)?.parentId, "0")
+        _ = try await engine.restoreRecord(recordId: record.recordId, drive: drive)
+        XCTAssertEqual(drive.node(id: id)?.parentId, "0")
+        _ = drive.seedFile(id: "new", parentId: id, name: "new.mkv", size: 200)
+        let retry = ReversibleTransaction(taskId: "nonempty", drive: drive, wal: wal)
+        try await DuplicateRetentionPlanner.moveSurplusBatch(action: action, workTitle: "G剧", ops: retry, prior: [], engine: engine)
+        XCTAssertEqual(drive.node(id: id)?.parentId, "0")
+        XCTAssertEqual(drive.node(id: "new")?.parentId, id)
+        XCTAssertTrue(engine.retainedRecords().isEmpty)
+        XCTAssertTrue(drive.trashedIds.isEmpty)
+    }
+
+    @MainActor
     func testRetentionZoneMoveRestoreProtectAndCleanup() async throws {
         let tmp = FileManager.default.temporaryDirectory
         let wal = ReversibleWalStore(storageURL: tmp.appendingPathComponent("ret_wal_\(UUID().uuidString).json"))

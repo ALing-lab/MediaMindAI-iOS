@@ -295,7 +295,7 @@ public enum LibraryDestination {
         guard let group = plan.groups.first(where: { $0.id == groupId }) else {
             throw DriveError.invalidInput("影片已不在当前计划中")
         }
-        guard !plan.actions.contains(where: { $0.groupId == groupId && $0.isSurplusEpisode }) else {
+        guard !plan.actions.contains(where: { $0.groupId == groupId && $0.protectsSourceTree }) else {
             throw DriveError.invalidInput("该作品含互补后多余的文件，请使用按文件归档，不能移动整个目录")
         }
         guard let folder = group.folderId, !folder.isEmpty else {

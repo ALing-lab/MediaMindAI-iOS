@@ -15,8 +15,22 @@ public enum SeriesMerger {
     ) -> ScrapePlan {
         let doMovies = enabled && (mergeMovies ?? true)
         let doTv = enabled && (mergeTv ?? true)
-        guard doMovies || doTv else { return plan }
         var out = plan
+        if !doTv {
+            let suffixes = separateSuffixes(in: plan)
+            for index in out.groups.indices {
+                let group = out.groups[index]
+                guard let suffix = suffixes[group.id], let folder = group.folderId,
+                      let row = out.actions.firstIndex(where: { $0.groupId == group.id && $0.fileId == folder &&
+                          $0.kind == "folder" && $0.op == "rename" && !$0.done && !(plan.submittedActionIds ?? []).contains($0.id) })
+                else { continue }
+                let base = group.folderNewName ?? group.folderName
+                let name = base.hasSuffix(suffix) ? base : base + suffix
+                out.groups[index].folderNewName = name
+                out.actions[row].newName = name
+            }
+        }
+        guard doMovies || doTv else { return out }
 
         // 1. 跨目录同剧多季归并：自动提级 Season XX 子目录 / 重定向缺失季 mkdir 至主剧集目录，避免多套一层外层目录
         // 独立季不能充当作品父目录。归档时各季共享同一个作品目录。
@@ -234,6 +248,7 @@ public enum SeriesMerger {
 
     private static func mergeCards(_ plan: ScrapePlan, mergeMovies: Bool, byShow: [Int: [PlanGroup]]) -> ScrapePlan {
         var remap: [String: String] = [:]
+        var secondaryRoots: [String: [PlanRoot]] = [:]
         var upgradedCollectionTitle: [String: String] = [:]
         var droppedDuplicateFolderRenameIds = Set<String>()
         var extraFlags: [String] = []
@@ -243,6 +258,11 @@ public enum SeriesMerger {
             let primary = bucket[0]
             for extra in bucket.dropFirst() {
                 remap[extra.id] = primary.id
+                if let id = extra.folderId {
+                    let parent = plan.actions.first { $0.groupId == extra.id && $0.fileId == id && $0.kind == "folder" }?.parentId
+                        ?? plan.roots.first { $0.folderId == id }?.parentId
+                    secondaryRoots[primary.id, default: []].append(PlanRoot(folderId: id, name: extra.folderName, parentId: parent))
+                }
                 // 避免副目录与主目录重命名为相同剧集目录名，并去重副目录重复的整剧级素材
                 let dupArtNames: Set<String> = ["tvshow.nfo", "poster.jpg", "fanart.jpg", "backdrop.jpg", "clearlogo.png"]
                 for act in plan.actions where act.groupId == extra.id {
@@ -276,21 +296,13 @@ public enum SeriesMerger {
         let newActions = plan.actions.compactMap { a -> PlanAction? in
             if droppedDuplicateFolderRenameIds.contains(a.id) { return nil }
             guard let targetGid = remap[a.groupId] else { return a }
-            return PlanAction(
-                id: a.id, op: a.op, groupId: targetGid, fileId: a.fileId, parentId: a.parentId,
-                oldName: a.oldName, newName: a.newName, destParentId: a.destParentId, destRef: a.destRef,
-                destLabel: a.destLabel, kind: a.kind, mediaKind: a.mediaKind, tmdbId: a.tmdbId,
-                season: a.season, episode: a.episode, artworkUrl: a.artworkUrl,
-                selected: a.selected, enabled: a.enabled, blocked: a.blocked,
-                done: a.done, error: a.error, note: a.note,
-                metadataSeason: a.metadataSeason, metadataEpisode: a.metadataEpisode,
-                replaceExisting: a.replaceExisting, folderPath: a.folderPath,
-                artworkUrlQuality: a.artworkUrlQuality, artworkRenderConfig: a.artworkRenderConfig,
-                artworkScanState: a.artworkScanState, archiveTargetAccountId: a.archiveTargetAccountId, surplusSource: a.surplusSource, surplusFiles: a.surplusFiles
-            )
+            var copy = a
+            copy.groupId = targetGid
+            return copy
         }
         let newGroups = plan.groups.filter { remap[$0.id] == nil }.map { g -> PlanGroup in
             var copy = g
+            if let roots = secondaryRoots[g.id] { copy.mergedTVRoots = (g.mergedTVRoots ?? []) + roots }
             if let colTitle = upgradedCollectionTitle[copy.id] {
                 copy.kind = "collection"
                 copy.title = colTitle
@@ -348,7 +360,45 @@ public enum SeriesMerger {
             return sharesOverrides(list, with: list[0]) && list.allSatisfy(eligible)
                 && Set(folders).count == folders.count
         }
-        return (verified, indices)
+        return (verified.mapValues { list in
+            let actions = list.flatMap { indices[$0.id] ?? [] }.map { plan.actions[$0] }
+            return orderedShows(list, videos: PreviewVersions.videoActions(actions))
+        }, indices)
+    }
+
+    /// 只按季和集号计数，不能让同一集的多个版本改变主目录。路径和稳定 ID 用于打破平局。
+    static func orderedShows(_ groups: [PlanGroup], videos: [PlanAction]) -> [PlanGroup] {
+        let grouped = Dictionary(grouping: videos, by: \.groupId)
+        let ranks = groups.map { group in
+            let seasons = Dictionary(grouping: grouped[group.id] ?? []) { $0.metadataSeason ?? $0.season ?? 0 }
+            let first = seasons.keys.filter { $0 > 0 }.min() ?? Int.max
+            let episodes = Set((seasons[first] ?? []).compactMap { $0.metadataEpisode ?? $0.episode })
+            return (group, (group.folderId == nil ? 1 : 0, first, episodes.contains(1) ? 0 : 1,
+                            -episodes.count, group.folderPath ?? group.folderName, group.folderId ?? ""))
+        }
+        return ranks.sorted { $0.1 < $1.1 }.map { $0.0 }
+    }
+
+    /// 分别归档时先区分季号，同一季的多个来源再按稳定顺序编号。
+    static func separateSuffixes(in plan: ScrapePlan) -> [String: String] {
+        let tv = plan.groups.filter { $0.kind == "tv" && ($0.tmdbId ?? 0) > 0 && $0.folderId != nil && $0.standaloneSeason == nil }
+        let groups = Dictionary(grouping: tv, by: \.tmdbId).values.filter { $0.count > 1 }
+        guard !groups.isEmpty else { return [:] }
+        let local = Dictionary(grouping: PreviewVersions.videoActions(plan.actions), by: \.groupId)
+        var names: [String: String] = [:]
+        for shows in groups {
+            let seasons = Dictionary(grouping: shows) { show in
+                Set((local[show.id] ?? []).compactMap(\.season)).sorted().map { String(format: "S%02d", $0) }.joined(separator: "-")
+            }
+            for (season, list) in seasons where !season.isEmpty {
+                let ordered = orderedShows(list, videos: list.flatMap { local[$0.id] ?? [] })
+                for (i, group) in ordered.enumerated() {
+                    let suffix = " - " + season + (list.count > 1 ? " - 来源 \(i + 1)" : "")
+                    names[group.id] = suffix
+                }
+            }
+        }
+        return names
     }
 
     private static func reparent(_ a: PlanAction, to group: PlanGroup) -> PlanAction {

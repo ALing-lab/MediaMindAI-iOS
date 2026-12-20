@@ -112,10 +112,20 @@ enum TVArchiveMerger {
         }
     }
 
-    /// 即使扫描后库内新增了另一种命名的同一集，移动前也不允许再写入。
+    /// 普通增量归档防止重复补集。用户明确选中的不同版本可共存，
+    /// 仍须核对目标季和文件名，不能覆盖已有文件。
     static func verifyMove(_ action: PlanAction, entries: [CloudEntry]) throws {
-        guard action.archiveVideoId != nil, action.kind == "file", let season = action.season,
-              let episode = action.episode else { return }
+        guard action.archiveVideoId != nil, action.kind == "file" else { return }
+        if action.isVersionArchive || action.id.hasPrefix("complement-version:") {
+            if entries.contains(where: { $0.fileName.caseInsensitiveCompare(action.newName) == .orderedSame }) {
+                throw DriveError.invalidInput("目标已有同名文件，未移动，请重新扫描")
+            }
+            if let season = action.season, Inventory(entries, season: season).uncertain {
+                throw DriveError.invalidInput("目标季存在集号不明或季号不符的视频，未移动，请重新扫描")
+            }
+            return
+        }
+        guard let season = action.season, let episode = action.episode else { return }
         let inventory = Inventory(entries, season: season)
         if let reason = inventory.reason(for: Episode(episode, name: action.oldName), name: action.newName) {
             throw DriveError.invalidInput("\(reason)，未移动，请重新扫描")
@@ -129,13 +139,24 @@ enum TVArchiveMerger {
         return { entries, pending in
             var inventory: Inventory?
             var checkedSeason: Int?
+            var names = Set(entries.map { $0.fileName.lowercased() })
             for file in videos where pending.contains(file.id) {
+                guard names.insert(file.newName.lowercased()).inserted else {
+                    throw DriveError.invalidInput("目标已有同名文件，未移动，请重新扫描")
+                }
+                if file.isVersionArchive && file.season == nil { continue }
                 guard let season = file.season, let ep = file.episode, checkedSeason == nil || checkedSeason == season else {
                     throw DriveError.invalidInput("批量移动包含不一致的季号，请重扫")
                 }
                 if inventory == nil {
                     inventory = Inventory(entries, season: season)
                     checkedSeason = season
+                }
+                if file.isVersionArchive || file.id.hasPrefix("complement-version:") {
+                    if inventory?.uncertain == true {
+                        throw DriveError.invalidInput("目标季存在集号不明或季号不符的视频，未移动，请重新扫描")
+                    }
+                    continue
                 }
                 let candidate = Episode(ep, name: file.oldName)
                 if let reason = inventory?.reason(for: candidate, name: file.newName) {
@@ -213,6 +234,9 @@ enum TVArchiveMerger {
                 $0.op == "mkdir" && $0.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir &&
                 $0.parentId == show?.fileId && $0.destRef == showRef && $0.season == season && $0.archiveTargetAccountId == drive.accountId
             }?.id
+            // 同批互补版与未参与的独立版本可以共存，仍拒绝覆盖库中已有集数、重名和不明文件。
+            let library = occupied
+            let versions = files.contains { $0.complemented == true } && files.contains { $0.complemented != true }
             for file in files {
                 guard let id = file.fileId, let parent = file.parentId, let number = file.episode,
                       number > 0, file.blocked == nil, !retained.contains(id) else {
@@ -222,7 +246,8 @@ enum TVArchiveMerger {
                 let episode = Episode(number, name: file.oldName)
                 let rename = file.op == "rename" && policy.renameFiles && file.enabled && file.selected
                 let name = rename ? file.newName : file.oldName
-                if let reason = occupied.reason(for: episode, name: name) {
+                let check = versions && !occupied.names.contains(name.lowercased()) ? library : occupied
+                if let reason = check.reason(for: episode, name: name) {
                     result.actions.append(skip(file, reason))
                     continue
                 }
@@ -260,7 +285,7 @@ enum TVArchiveMerger {
                 occupied.episodes.append(episode)
                 occupied.names.insert(name.lowercased())
                 func move(_ item: CloudEntry, _ target: String, _ kind: String) -> PlanAction {
-                    PlanAction(id: UUID().uuidString, op: "move", groupId: group.id, fileId: item.fileId, parentId: parent,
+                    PlanAction(id: (versions ? "complement-version:" : "") + UUID().uuidString, op: "move", groupId: group.id, fileId: item.fileId, parentId: parent,
                         oldName: item.fileName, newName: target, destParentId: existing?.fileId, destRef: ref,
                         destLabel: path, kind: kind, mediaKind: "tv", tmdbId: group.tmdbId, season: season, episode: number,
                         artworkUrl: nil, selected: !group.confirmRequired, done: false, error: nil,

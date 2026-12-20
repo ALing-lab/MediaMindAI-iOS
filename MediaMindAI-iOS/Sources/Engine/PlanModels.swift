@@ -87,6 +87,8 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
     var archiveScanStatus: ArchiveScanStatus? = nil
     var episodeResolution: EpisodeConflictReview.Resolution? = nil
     var versionSuspendedActions: [String]? = nil
+    var versionExcludedVideos: [String]? = nil
+    var mergedTVRoots: [PlanRoot]?
 
     /// 仅完整季名代表独立季目录。「剧名 第三季」仍是作品目录。
     var standaloneSeason: Int? {
@@ -158,7 +160,7 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
         case folderId, folderName, folderNewName, rating, confidence, note, warn, actionIds
         case policyOverride, sourceRootId, confirmRequired, confirmReasons
         case episodeStrategy, episodeGroupId, episodeGroupName, folderPath, genreIds, originalTitle, originalLanguage, titleTranslations
-        case archiveScanStatus, episodeResolution
+        case archiveScanStatus, episodeResolution, mergedTVRoots, versionExcludedVideos, versionSuspendedActions
     }
 
     public init(from decoder: Decoder) throws {
@@ -191,6 +193,9 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
         self.originalTitle = try c.decodeIfPresent(String.self, forKey: .originalTitle)
         self.originalLanguage = try c.decodeIfPresent(String.self, forKey: .originalLanguage)
         self.titleTranslations = try c.decodeIfPresent([String: String].self, forKey: .titleTranslations)
+        self.mergedTVRoots = try c.decodeIfPresent([PlanRoot].self, forKey: .mergedTVRoots)
+        self.versionExcludedVideos = try c.decodeIfPresent([String].self, forKey: .versionExcludedVideos)
+        self.versionSuspendedActions = try c.decodeIfPresent([String].self, forKey: .versionSuspendedActions)
         self.archiveScanStatus = try c.decodeIfPresent(ArchiveScanStatus.self, forKey: .archiveScanStatus)
         self.episodeResolution = try c.decodeIfPresent(EpisodeConflictReview.Resolution.self, forKey: .episodeResolution)
     }
@@ -215,7 +220,7 @@ public struct SurplusFile: Hashable, Codable, Sendable {
 public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
     public let id: String
     public let op: String // "mkdir" | "rename" | "move" | "artwork" | "trash" | "delete" | "skip" | "unmatched"
-    public let groupId: String
+    public internal(set) var groupId: String
     public let fileId: String?
     public let parentId: String?
     public let oldName: String
@@ -244,6 +249,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
     public var folderPath: String?
     public var archiveTargetAccountId: String?
     public var surplusSource: CloudEntry? // 兼容已提交的逐文件旧计划
+    var complemented: Bool?
     public var surplusFiles: [SurplusFile]?
     var surplusMembers: [SurplusFile] {
         guard isSurplusEpisode else { return [] }
@@ -270,6 +276,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
             selected: move, enabled: move, done: false, error: nil, note: "多余文件 · " + disposition, surplusFiles: items)
     }
     public var isSurplusEpisode: Bool { kind == "surplus_episode" }
+    var protectsSourceTree: Bool { isSurplusEpisode && surplusMembers.contains { $0.evidence?.isDir != true } }
     var affectsSourceFolder: Bool {
         op == "delete" || op == "trash" || kind == "cleanup" || (kind == "folder" && ["rename", "move"].contains(op)) ||
             kind == AdaptiveDirectoryPlanner.kindAdaptiveMove || kind == LibraryDestination.kind
@@ -354,7 +361,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         case id, op, groupId, fileId, parentId, oldName, newName, destParentId, destRef, destLabel
         case kind, mediaKind, tmdbId, season, episode, artworkUrl, selected, enabled, blocked, done, error, note
         case metadataSeason, metadataEpisode, replaceExisting, folderPath, artworkUrlQuality, artworkRenderConfig, artworkScanState, archiveTargetAccountId, surplusSource, surplusFiles
-        case duplicateEvidence, archiveVideoId
+        case duplicateEvidence, archiveVideoId, complemented
     }
 
     public init(from decoder: Decoder) throws {
@@ -378,6 +385,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         self.artworkUrlQuality = try c.decodeIfPresent(ImageQualityOption.self, forKey: .artworkUrlQuality)
         self.artworkScanState = try c.decodeIfPresent(ArtworkScanState.self, forKey: .artworkScanState)
         self.archiveVideoId = try c.decodeIfPresent(String.self, forKey: .archiveVideoId)
+        self.complemented = try c.decodeIfPresent(Bool.self, forKey: .complemented)
         self.surplusFiles = try c.decodeIfPresent([SurplusFile].self, forKey: .surplusFiles)
         self.surplusSource = try c.decodeIfPresent(CloudEntry.self, forKey: .surplusSource)
         self.archiveTargetAccountId = try c.decodeIfPresent(String.self, forKey: .archiveTargetAccountId)
@@ -1450,7 +1458,7 @@ extension PlanAction {
 
 public extension PlanAction {
     func withId(_ id: String) -> PlanAction {
-        PlanAction(id: id, op: op, groupId: groupId, fileId: fileId, parentId: parentId, oldName: oldName,
+        var copy = PlanAction(id: id, op: op, groupId: groupId, fileId: fileId, parentId: parentId, oldName: oldName,
             newName: newName, destParentId: destParentId, destRef: destRef, destLabel: destLabel, kind: kind,
             mediaKind: mediaKind, tmdbId: tmdbId, season: season, episode: episode, artworkUrl: artworkUrl,
             selected: selected, enabled: enabled, blocked: blocked, done: done, error: error, note: note,
@@ -1458,6 +1466,8 @@ public extension PlanAction {
             folderPath: folderPath, artworkUrlQuality: artworkUrlQuality, artworkRenderConfig: artworkRenderConfig,
             artworkScanState: artworkScanState, archiveTargetAccountId: archiveTargetAccountId, surplusSource: surplusSource, surplusFiles: surplusFiles,
             archiveVideoId: archiveVideoId, duplicateEvidence: duplicateEvidence)
+        copy.complemented = complemented
+        return copy
     }
 }
 
@@ -1587,48 +1597,9 @@ struct TaskResult {
 }
 
 extension ScrapePlan {
-    /// 仅修改当前预览。由当次扫描快照补回保留区移动所需的证据，不在这里操作云盘。
-    func changingSurplus(_ action: PlanAction, to mode: SurplusFileHandling) throws -> ScrapePlan {
-        guard action.isSurplusEpisode, let members = action.surplusFiles, !members.isEmpty,
-              let index = actions.firstIndex(of: action), !action.done, action.error == nil,
-              !(submittedActionIds ?? []).contains(action.id),
-              let group = groups.first(where: { $0.id == action.groupId }),
-              !renameOnlyGroupIds.contains(group.id), let defaults = policySnapshot?.defaults else {
-            throw DriveError.invalidInput("计划已变化或仅允许改名，请重新扫描确认")
-        }
-        let policy = PolicyResolver.resolve(isTv: true, global: defaults, task: taskPolicy, film: group.policyOverride)
-        let retain = mode == .retention
-        guard !retain || (policy.organizeEnabled && policy.seasonFolders) else {
-            throw DriveError.invalidInput("请先开启整理和季目录整理")
-        }
-        var files = members
-        if retain {
-            guard let kind = ProviderKind.ofOrNull(provider) else { throw DriveError.invalidInput("无法确认云盘类型") }
-            for i in files.indices where files[i].evidence == nil {
-                let file = files[i]
-                guard let parent = file.parent,
-                      let entries = scanListings?[parent]?.filter({ $0.fileId == file.fileId && $0.fileName == file.name }),
-                      entries.count == 1, let entry = entries.first, !entry.isDir, entry.size > 0,
-                      ScanPlanUpdater.sameSource(entry, entry, paths: kind.idsArePaths) else {
-                    throw DriveError.invalidInput("缺少可核实的扫描记录，已留在原地，请重新扫描")
-                }
-                files[i] = SurplusFile(fileId: file.fileId, name: file.name, parent: parent, path: file.path,
-                                       season: file.season, evidence: entry)
-            }
-        }
-        var copy = self
-        var replacement = PlanAction.surplusSummary(groupId: group.id, tmdbId: group.tmdbId, files: files,
-                                                    retain: retain, id: action.id)
-        replacement.selected = replacement.enabled && !group.needsManualMatchReview && actions.contains {
-            $0.groupId == group.id && $0.kind == "file" && $0.selected && PlanSelection.executable($0)
-        }
-        copy.actions[index] = replacement
-        return copy
-    }
-
     /// 保留区移动也可能失败，两种策略都不能先把原季目录、作品目录一起搬走。
     func protectingSurplusFolders() -> ScrapePlan {
-        let protected = Set(actions.filter(\.isSurplusEpisode).map(\.groupId))
+        let protected = Set(actions.filter(\.protectsSourceTree).map(\.groupId))
         guard !protected.isEmpty else { return self }
         let reserved = Set(submittedActionIds ?? [])
         var result = self

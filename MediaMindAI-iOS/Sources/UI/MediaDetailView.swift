@@ -8,15 +8,17 @@ import UIKit
 public struct MediaDetailView: View {
     public let planId: String
     public let groupId: String
-    public let onRematch: () -> Void
     public let onEditPolicy: () -> Void
     public let onEditEpisodeStrategy: (() -> Void)?
+
+    var additionalWorks: [PreviewWorkspaceScope.Work.ID] = []
 
     @State private var planStore = PlanAndTaskStore.shared
     @State private var settings = AppSettings.shared
     @ReduceDecorativeMotion private var reduceMotion
     @State private var detailAppeared = false
     @State private var reviewingNames = false
+    @State private var versionError: String?
     @State private var currentPageID: String?
     @State private var pageSlideForward: Bool = true
     @State private var seasonMetas: [Int: SeasonMeta] = [:]
@@ -30,13 +32,11 @@ public struct MediaDetailView: View {
     public init(
         planId: String,
         groupId: String,
-        onRematch: @escaping () -> Void,
         onEditPolicy: @escaping () -> Void,
         onEditEpisodeStrategy: (() -> Void)? = nil
     ) {
         self.planId = planId
         self.groupId = groupId
-        self.onRematch = onRematch
         self.onEditPolicy = onEditPolicy
         self.onEditEpisodeStrategy = onEditEpisodeStrategy
     }
@@ -45,8 +45,16 @@ public struct MediaDetailView: View {
     private var group: PlanGroup? { plan?.groups.first(where: { $0.id == groupId }) }
     private var allGroupActions: [PlanAction] {
         guard let plan else { return [] }
+        return actions(for: .init(plan: plan.id, group: groupId), in: plan)
+    }
+
+    private func actions(for work: PreviewWorkspaceScope.Work.ID, in plan: ScrapePlan) -> [PlanAction] {
         let submitted = Set(plan.submittedActionIds ?? [])
-        return plan.actions.filter { $0.groupId == groupId && !$0.isSurplusEpisode && !submitted.contains($0.id) }
+        return plan.actions.filter { $0.groupId == work.group && !$0.isSurplusEpisode && !submitted.contains($0.id) }
+    }
+
+    private var relatedDrafts: [(PreviewWorkspaceScope.Work.ID, ScrapePlan)] {
+        additionalWorks.compactMap { work in planStore.pendingPlan(id: work.plan).map { (work, $0) } }
     }
 
     private func effectivePolicy(for g: PlanGroup) -> EffectivePolicy {
@@ -63,7 +71,10 @@ public struct MediaDetailView: View {
             if let g = group {
                 let eff = effectivePolicy(for: g)
                 let actions = allGroupActions
-                let pageList = buildPages(for: g, actions: actions)
+                // The header and policy cards belong to the primary work. The season
+                // pages keep each underlying plan's operations and directory ownership.
+                let pagesFromOtherSources = relatedDrafts.flatMap { work, draft in self.actions(for: work, in: draft) }
+                let pageList = buildPages(for: g, actions: actions + pagesFromOtherSources)
                 let pageIDs = pageList.map(\.id)
                 let showManagedArchive = plan.map { !$0.archiveTargetWasCleared(settings.archiveTargets[$0.accountId]) } ?? false
                 let collectionArchive = g.kind == "collection" && pageList.count > 1
@@ -71,12 +82,24 @@ public struct MediaDetailView: View {
                         showManagedArchive: showManagedArchive, movieIDs: Set(pageList.compactMap(\.movieTmdbId)))
                     : nil
                 let safeIndex = CollectionDetailSequence.index(in: pageIDs, selectedID: currentPageID)
+                let page = pageList.indices.contains(safeIndex) ? pageList[safeIndex] : nil
+                let versions = versionOptions()
                 let mainPoster = mainArtworkPoster(in: actions)
                 let mainPosterKey = artworkPreviewKey(mainPoster, quality: eff.imageQuality)
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        headerCard(for: g, actions: actions)
+                        headerCard(for: g, actions: actions + pagesFromOtherSources)
+                        if let page {
+                            let pageVersions = versions.filter { $0.pageID == page.id }
+                            if pageVersions.count > 1 {
+                                DetailVersionCard(rows: pageVersions) { row in
+                                    chooseVersion(row, options: versions)
+                                }
+                                .id(page.id)
+                                .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: -6)))
+                            }
+                        }
                         quickActionsCard(for: g)
                         baseAssetsCard(for: g, eff: eff, actions: actions, pageList: pageList,
                                        showManagedArchive: showManagedArchive, collectionArchive: collectionArchive)
@@ -96,20 +119,6 @@ public struct MediaDetailView: View {
                 }
                 .background(Color(.systemGroupedBackground))
                 .softTopScrollEdge()
-                .navigationTitle(g.title.isEmpty ? "作品详情" : g.title)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button(action: onRematch) {
-                            HStack(spacing: 4) {
-                                Image(systemName: "magnifyingglass")
-                                Text("手动识别")
-                            }
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(MMTheme.accent)
-                        }
-                    }
-                }
                 .onChange(of: "\(g.id)|\(g.tmdbId ?? 0)") { _, _ in
                     seasonMetas.removeAll()
                     episodeMetas.removeAll()
@@ -135,10 +144,40 @@ public struct MediaDetailView: View {
                 ContentUnavailableView("未找到作品记录", systemImage: "film")
             }
         }
+        .alert("无法调整版本", isPresented: Binding(
+            get: { versionError != nil }, set: { if !$0 { versionError = nil } }
+        )) {
+            Button("知道了", role: .cancel) {}
+        } message: {
+            Text(versionError ?? "")
+        }
         .background {
             DetailAppearanceObserver(appeared: $detailAppeared)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
+        }
+    }
+
+    private func versionOptions() -> [PreviewWorkspaceScope.VersionOption] {
+        guard let plan else { return [] }
+        let pairs: [(PreviewWorkspaceScope.Work.ID, ScrapePlan)] = [(.init(plan: plan.id, group: groupId), plan)] + relatedDrafts
+        return pairs.flatMap { id, draft -> [PreviewWorkspaceScope.VersionOption] in
+            guard let group = draft.groups.first(where: { $0.id == id.group }), !group.needsManualMatchReview else { return [] }
+            let work = PreviewWorkspaceScope.Work(id: id, group: group, root: draft.roots.first?.name)
+            return PreviewWorkspaceScope.VersionOption.options(for: work, in: draft,
+                local: actions(for: id, in: draft).filter { !$0.done })
+        }
+    }
+
+    private func chooseVersion(_ row: PreviewWorkspaceScope.VersionOption,
+                               options: [PreviewWorkspaceScope.VersionOption]) {
+        guard let original = planStore.pendingPlan(id: row.work.plan),
+              let current = versionOptions().first(where: { $0.id == row.id }),
+              current.selected == row.selected, current.canSelect else { return }
+        do {
+            try planStore.saveEditedPlan(current.toggled(in: original, options: options), original: original)
+        } catch {
+            versionError = error.localizedDescription
         }
     }
 
@@ -157,8 +196,13 @@ public struct MediaDetailView: View {
             var didAppear: (() -> Void)?
             override func viewDidAppear(_ animated: Bool) {
                 super.viewDidAppear(animated)
-                didAppear?()
+                let complete = didAppear
                 didAppear = nil
+                // Let the navigation controller finish committing the visible layout.
+                DispatchQueue.main.async { [weak self] in
+                    guard self?.viewIfLoaded?.window != nil else { return }
+                    complete?()
+                }
             }
         }
     }
@@ -321,12 +365,6 @@ public struct MediaDetailView: View {
                     showManagedArchive: showManagedArchive,
                     existingArchivePath: plan.flatMap { LibraryDestination.existingArchivePath(for: g, actions: actions, plan: $0) },
                     collectionArchive: collectionArchive)
-
-                if let plan, let item = plan.actions.first(where: {
-                    $0.groupId == g.id && $0.surplusFiles != nil && !$0.done && !(plan.submittedActionIds ?? []).contains($0.id)
-                }) {
-                    SurplusDispositionRow(planID: plan.id, action: item)
-                }
 
                 // 真实海报 / 背景图 / Logo 横向展示
                 if !showImages.isEmpty {
@@ -1106,6 +1144,137 @@ private struct BaseArtworkItem: Identifiable {
     let placeholder: String
     let isWide: Bool
     var title: String? = nil
+}
+
+private struct DetailVersionCard: View {
+    typealias Option = PreviewWorkspaceScope.VersionOption
+    private enum Disclosure { case selected, preview, all }
+
+    let rows: [Option]
+    let toggle: (Option) -> Void
+    @ReduceDecorativeMotion private var reduceMotion
+    @State private var disclosure: Disclosure = .preview
+
+    private var recommended: Option? { Option.recommended(in: rows) }
+    private var labels: VersionDisplayLabels { VersionDisplayLabels(rows.map(\.label)) }
+    private var selected: [Option] { rows.filter(\.selected) }
+    private var ordered: [Option] {
+        guard let recommended else { return rows }
+        return [recommended] + rows.filter { $0.id != recommended.id }
+    }
+    private var folded: Bool { disclosure == .selected || selected.isEmpty && disclosure == .preview }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) {
+                    if folded {
+                        disclosure = .preview
+                        if selected.isEmpty, let recommended { toggle(recommended) }
+                        if recommended == nil { disclosure = .all }
+                    } else {
+                        disclosure = .selected
+                    }
+                }
+            } label: {
+                HStack {
+                    Text("整理哪些版本").font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if folded { Image(systemName: "chevron.down").font(.caption.weight(.semibold)) }
+                    else { Text("内容不同，可以都要").font(.caption).foregroundStyle(.purple) }
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(folded ? "已收起" : "已展开")
+
+            let current: [Option] = folded ? ordered.filter(\.selected) :
+                (disclosure == .preview ? ordered.filter(\.selected) + ordered.filter { !$0.selected } : ordered)
+            let visible = disclosure == .all ? current : Array(current.prefix(3))
+            if !folded && !labels.shared.isEmpty {
+                Text("各版本共有 · " + labels.shared.joined(separator: " · "))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.bottom, 5)
+            }
+            if !visible.isEmpty {
+                VStack(spacing: 6) {
+                    ForEach(visible) { option in versionRow(option) }
+                }
+                .transition(reduceMotion ? .identity : .opacity)
+            }
+
+            let hidden = current.count - visible.count
+            if hidden > 0 {
+                Button {
+                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) { disclosure = .all }
+                } label: {
+                    Label(folded ? "其余 \(hidden) 个要整理的版本" : "其余 \(hidden) 个版本",
+                          systemImage: "chevron.down")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .font(.subheadline.weight(.medium))
+                }
+                .buttonStyle(.plain).foregroundStyle(MMTheme.accent)
+            }
+            if !folded {
+                Button {
+                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) { disclosure = .selected }
+                } label: {
+                    Image(systemName: "chevron.up").font(.footnote.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).foregroundStyle(MMTheme.accent)
+                .accessibilityLabel("收起版本")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, folded && selected.isEmpty ? 0 : 5)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func versionRow(_ row: Option) -> some View {
+        Button {
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) {
+                if folded { disclosure = .preview }
+                toggle(row)
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: row.selected ? "checkmark.square.fill" : "square")
+                    .font(.title3).foregroundStyle(row.selected ? MMTheme.accent : .secondary)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(labels.differences(row.label)).font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 6) {
+                        Text("\(row.fileCount) 个文件").foregroundStyle(.secondary)
+                        if row.id == recommended?.id {
+                            Text("推荐").fontWeight(.medium).foregroundStyle(.green)
+                        }
+                    }
+                    .font(.caption)
+                    Text(row.path).font(.caption2).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 0)
+                if let size = row.sizeLabel {
+                    Text(size).font(.caption.weight(.semibold)).monospacedDigit()
+                }
+            }
+            .frame(minHeight: 44)
+            .padding(10)
+            .background(row.selected ? MMTheme.accent.opacity(0.10) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 10))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!row.canSelect)
+        .accessibilityAddTraits(row.selected ? .isSelected : [])
+    }
 }
 
 private struct DetailPage: Identifiable {

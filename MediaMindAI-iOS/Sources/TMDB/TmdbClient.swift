@@ -1182,3 +1182,33 @@ public actor TmdbClient {
         )
     }
 }
+
+/// 使用剧集详情中每季独立的首播日期、集数。缺项不以整剧首播年或来源值代替。
+struct ManualSeason: Identifiable, Sendable, Equatable {
+    let number: Int
+    let year: Int?
+    let count: Int?
+    var id: Int { number }
+    var label: String { number == 0 ? "特别篇" : "第 \(number) 季" }
+
+    static func decode(_ data: Data, showID: Int) -> [Self]? {
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              object["id"] as? Int == showID, let items = object["seasons"] as? [[String: Any]] else { return nil }
+        var seen = Set<Int>()
+        return items.compactMap { item -> Self? in
+            guard let number = item["season_number"] as? Int, (0...99).contains(number),
+                  seen.insert(number).inserted else { return nil }
+            let date = item["air_date"] as? String ?? ""
+            let year = date.count >= 4 ? Int(date.prefix(4)) : nil
+            let count = item["episode_count"] as? Int
+            return Self(number: number, year: year, count: count.flatMap { $0 > 0 ? $0 : nil })
+        }.sorted { $0.number < $1.number }
+    }
+}
+
+extension TmdbClient {
+    func manualSeasons(showID: Int) async -> [ManualSeason]? {
+        guard let data = await get(path: "/tv/\(showID)"), !Task.isCancelled else { return nil }
+        return ManualSeason.decode(data, showID: showID)
+    }
+}

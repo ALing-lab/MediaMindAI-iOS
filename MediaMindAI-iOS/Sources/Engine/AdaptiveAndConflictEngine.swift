@@ -189,7 +189,7 @@ public enum AdaptiveDirectoryPlanner {
         let submitted = Set(plan.submittedActionIds ?? [])
         let redirectedRefs = Set(plan.actions.filter { $0.op == "mkdir" && $0.kind == "folder" }.compactMap(\.destRef))
         let baseActions = plan.actions.filter { action in
-            let managed = autoKinds.contains(action.kind) || (action.archiveVideoId != nil && (action.op == "move" || action.op == "artwork")) || (action.op == "rename" && action.archiveTargetAccountId != nil)
+            let managed = action.isVersionArchive || autoKinds.contains(action.kind) || (action.archiveVideoId != nil && (action.op == "move" || action.op == "artwork")) || (action.op == "rename" && action.archiveTargetAccountId != nil)
             return !(managed && (replacingGroupId == nil || action.groupId == replacingGroupId)
                 && !action.done && !submitted.contains(action.id) && !redirectedRefs.contains(action.id))
         }
@@ -208,6 +208,7 @@ public enum AdaptiveDirectoryPlanner {
             }
         }
 
+        let separateSuffixes = SeriesMerger.separateSuffixes(in: plan)
         let targetRootId = policies.adaptiveTargetDirId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard plan.accountId == drive.accountId, policies.hasArchiveTarget(for: drive.accountId),
               !targetRootId.isEmpty || drive.rootId.isEmpty else {
@@ -483,7 +484,7 @@ public enum AdaptiveDirectoryPlanner {
             }
 
             guard (g.kind == "movie" || g.kind == "tv"), g.tmdbId != nil else { continue }
-            let separateFiles = g.kind == "tv" && actions.contains(where: \.isSurplusEpisode)
+            let separateFiles = g.kind == "tv" && actions.contains(where: \.protectsSourceTree)
             let folderId = g.folderId ?? drive.rootId
             guard separateFiles || folderId != drive.rootId else {
                 stripped.groups[groupIndex].archiveScanStatus = .skipped("缺少独立作品目录")
@@ -560,8 +561,14 @@ public enum AdaptiveDirectoryPlanner {
             if g.kind == "tv", let showId = g.tmdbId {
                 let effective = PolicyResolver.resolve(isTv: true, global: policies, task: plan.taskPolicy, film: g.policyOverride)
                 let title = StandardNaming.folderName(title: effective.naming.titles(for: g).folder, year: g.year, tmdbId: showId, prefs: effective.naming)
-                let candidates = showsByCategory[catKey]?.candidates(id: showId, title: title,
+                    + (effective.mergeTvSeries ? "" : separateSuffixes[g.id] ?? "")
+                let matches = showsByCategory[catKey]?.candidates(id: showId, title: title,
                     folder: g.standaloneSeason == nil ? folderFinalName : nil) ?? []
+                let candidates = effective.mergeTvSeries ? matches : matches.filter { $0.fileName.lowercased() == title.lowercased() }
+                if !effective.mergeTvSeries && !candidates.isEmpty {
+                    stripped.groups[groupIndex].archiveScanStatus = .skipped("归档目录已有同名作品，已关闭同剧归并")
+                    continue
+                }
                 if separateFiles && candidates.isEmpty {
                     guard effective.organizeEnabled, effective.seasonFolders, !title.isEmpty,
                           catChildrenCache[catKey]?.contains(title.lowercased()) == false else {
@@ -743,6 +750,171 @@ public enum AdaptiveDirectoryPlanner {
             stripped = EpisodeAssets.applyingPolicies(to: stripped, global: policies, groupIds: incrementalGroups)
             stripped.actions = PlanSelection.selectingReferencedCategories(in: stripped.actions, reserved: submitted)
         }
-        return stripped
+        return stripped.replanningSelectedVersionArchives(only: replacingGroupId)
+    }
+}
+
+extension PlanAction {
+    var isVersionArchive: Bool { id.hasPrefix("version-archive:") }
+    var isVersionArchiveFolderMove: Bool {
+        op == "move" && (kind == AdaptiveDirectoryPlanner.kindAdaptiveMove || kind == LibraryDestination.kind)
+    }
+}
+
+extension ScrapePlan {
+    /// A collection card can represent several independent directories. Resolve folder
+    /// membership from source ancestry, never from the display title or a shared TMDB ID.
+    func versionArchiveVideos(in folder: PlanAction, group groupID: String) -> [PlanAction] {
+        guard let root = folder.fileId else { return [] }
+        let parents = scanParents ?? [:]
+        let paths = ProviderKind.ofOrNull(provider)?.idsArePaths == true
+        let local = actions.filter { $0.groupId == groupID }
+        let sources = PreviewVersions.videoActions(local).filter { $0.kind == "file" && !$0.isVersionArchive }
+        return sources.filter { video in
+            guard let parent = video.parentId else { return false }
+            return ScanPlanUpdater.contains(parent, root: root, parents: parents, paths: paths)
+        }
+    }
+
+    /// Change a verified, whole-folder archive into a directory dependency and
+    /// individual moves for the chosen files. Only pending generated actions are rebuilt.
+    func planningVersionArchive(group groupID: String, folderMoves: [PlanAction],
+                                selectedVideos: Set<String>) -> ScrapePlan {
+        var result = self
+        let reserved = Set(submittedActionIds ?? [])
+        let local = actions.filter { $0.groupId == groupID && !$0.isVersionArchive }
+        let videos = PreviewVersions.videoActions(local)
+        let linked = PreviewWorkspaceScope.VersionOption.linked(videos, in: local)
+        let originals = Dictionary(grouping: local.filter { !$0.done && !reserved.contains($0.id) }, by: \.fileId)
+        let members = Dictionary(grouping: local.filter { linked[$0.id] != nil }, by: { linked[$0.id] ?? "" })
+        result.actions.removeAll { $0.groupId == groupID && $0.isVersionArchive && !$0.done && !reserved.contains($0.id) }
+        guard let index = groups.firstIndex(where: { $0.id == groupID }) else { return self }
+        var suspended = Set(groups[index].versionSuspendedActions ?? [])
+        var generated: [PlanAction] = []
+        var occupied = Set<String>()
+        let prior = result.actions.filter { $0.isVersionArchive && ($0.done || reserved.contains($0.id)) }
+        for archive in folderMoves {
+            guard (archive.archiveTargetAccountId == accountId || (archive.kind == LibraryDestination.kind && archive.archiveTargetAccountId == nil)),
+                  archive.blocked == nil, archive.enabled,
+                  archive.destParentId != nil || archive.destRef != nil,
+                  let destination = archive.destLabel, !archive.newName.isEmpty else { continue }
+            let prefix = "version-archive:\(archive.id.utf8.count):" + archive.id
+            let rootPath = DrivePaths.join(parent: destination, name: archive.newName)
+            var directories = Set<String>()
+            func directory(id: String, name: String, parent: String?, ref: String?, path: String, season: Int?) {
+                guard directories.insert(id).inserted, !prior.contains(where: { $0.id == id }) else { return }
+                generated.append(PlanAction(id: id, op: "mkdir", groupId: groupID, fileId: nil, parentId: parent,
+                    oldName: "", newName: name, destParentId: parent, destRef: ref, destLabel: path,
+                    kind: AdaptiveDirectoryPlanner.kindCategoryMkdir, mediaKind: archive.mediaKind,
+                    tmdbId: archive.tmdbId, season: season, episode: nil, artworkUrl: nil, selected: true,
+                    done: false, error: nil, note: nil, archiveTargetAccountId: accountId))
+            }
+            for file in versionArchiveVideos(in: archive, group: groupID) {
+                guard let id = file.fileId, selectedVideos.contains(id), !file.done, !reserved.contains(file.id),
+                      file.blocked == nil, let parent = file.parentId,
+                      !prior.contains(where: { $0.op == "move" && $0.kind == "file" && $0.fileId == id }) else { continue }
+                if let entries = scanListings?[parent],
+                   !entries.contains(where: { $0.fileId == id && $0.fileName == file.oldName && !$0.isDir }) { continue }
+                let season = archive.mediaKind == "tv" && archive.season == nil ? file.season : nil
+                let seasonName = season.map { StandardNaming.seasonDirName($0) }
+                let path = seasonName.map { DrivePaths.join(parent: rootPath, name: $0) } ?? rootPath
+                let ref = season.map { prefix + ":season-\($0)" } ?? prefix
+                let related = members[id] ?? []
+                func addFile(fileID: String, name: String, kind: String, archiveName: String, from: String) -> Bool {
+                    let moveID = prefix + ":file:" + fileID
+                    guard occupied.insert(path.lowercased() + "/" + archiveName.lowercased()).inserted,
+                          !prior.contains(where: { $0.id == moveID }) else { return false }
+                    directory(id: prefix, name: archive.newName, parent: archive.destParentId, ref: archive.destRef,
+                              path: destination, season: archive.season)
+                    if let seasonName { directory(id: ref, name: seasonName, parent: nil, ref: prefix, path: rootPath, season: season) }
+                    generated.append(PlanAction(id: moveID, op: "move", groupId: groupID, fileId: fileID, parentId: from,
+                        oldName: name, newName: archiveName, destParentId: nil, destRef: ref, destLabel: path,
+                        kind: kind, mediaKind: file.mediaKind, tmdbId: file.tmdbId, season: file.season, episode: file.episode,
+                        artworkUrl: nil, selected: true, done: false, error: nil, note: "所选版本逐文件归档",
+                        metadataSeason: file.metadataSeason, metadataEpisode: file.metadataEpisode,
+                        archiveTargetAccountId: accountId, archiveVideoId: id))
+                    suspended.formUnion((originals[fileID] ?? []).filter { $0.selected && $0.op == "move" }.map(\.id))
+                    return true
+                }
+                let renamed = file.op == "rename" && file.selected && PlanSelection.executable(file) ? file.newName : file.oldName
+                guard addFile(fileID: id, name: file.oldName, kind: file.kind, archiveName: renamed, from: parent) else { continue }
+                for sidecar in Set(related.compactMap { action in
+                    ["subtitle", "companion"].contains(action.kind) ? action.fileId : nil
+                }).sorted() {
+                    let actions = originals[sidecar] ?? []
+                    guard let source = actions.first(where: { $0.op == "rename" }) ?? actions.first,
+                          let from = source.parentId else { continue }
+                    let name = source.op == "rename" && source.selected && PlanSelection.executable(source) ? source.newName : source.oldName
+                    _ = addFile(fileID: sidecar, name: source.oldName, kind: source.kind, archiveName: name, from: from)
+                }
+                for var item in related where item.op == "artwork" && item.selected && !item.done && !reserved.contains(item.id) {
+                    suspended.insert(item.id)
+                    item.destRef = ref
+                    item.destParentId = nil
+                    item.destLabel = path
+                    item.archiveTargetAccountId = accountId
+                    item.archiveVideoId = id
+                    item.replaceExisting = false
+                    generated.append(item.withId(prefix + ":asset:" + item.id))
+                }
+            }
+        }
+        result = PlanSelection.set(plan: result, ids: Array(suspended.subtracting(reserved)), on: false)
+        result.actions.append(contentsOf: generated)
+        result.actions = PlanSelection.selectingReferencedCategories(in: result.actions, reserved: reserved)
+        result.groups[index].versionSuspendedActions = suspended.isEmpty ? nil : suspended.sorted()
+        result.groups[index].actionIds = result.actions.filter { $0.groupId == groupID }.map(\.id)
+        return result
+    }
+}
+
+extension ScrapePlan {
+    func replanningSelectedVersionArchives(only groupID: String?) -> ScrapePlan {
+        var result = self
+        for group in groups where groupID == nil || groupID == group.id {
+            let excluded = Set(group.versionExcludedVideos ?? [])
+            guard !excluded.isEmpty else { continue }
+            let folderMoves = result.actions.filter { action in
+                action.groupId == group.id && action.isVersionArchiveFolderMove && action.selected
+                    && PlanSelection.executable(action)
+                    && result.versionArchiveVideos(in: action, group: group.id).contains {
+                        $0.fileId.map(excluded.contains) == true
+                    }
+            }
+            guard !folderMoves.isEmpty else { continue }
+            let selected = Set(folderMoves.flatMap { result.versionArchiveVideos(in: $0, group: group.id).compactMap(\.fileId) })
+                .subtracting(excluded)
+            let held = Set(folderMoves.map(\.id)).union(group.versionSuspendedActions ?? [])
+            if let index = result.groups.firstIndex(where: { $0.id == group.id }) {
+                result.groups[index].versionSuspendedActions = held.sorted()
+            }
+            result = result.planningVersionArchive(group: group.id, folderMoves: folderMoves, selectedVideos: selected)
+        }
+        return result
+    }
+
+    func versionHeldActionIDs() -> Set<String> {
+        let filtered = groups.filter { $0.versionExcludedVideos?.isEmpty == false || $0.versionSuspendedActions?.isEmpty == false }
+        guard !filtered.isEmpty else { return [] }
+        let byGroup = Dictionary(grouping: actions, by: \.groupId)
+        var held = Set<String>()
+        for group in filtered {
+            let local = byGroup[group.id] ?? []
+            held.formUnion(group.versionSuspendedActions ?? [])
+            let excluded = Set(group.versionExcludedVideos ?? [])
+            guard !excluded.isEmpty else { continue }
+            let links = PreviewWorkspaceScope.VersionOption.linked(PreviewVersions.videoActions(local), in: local)
+            for action in local {
+                if links[action.id].map(excluded.contains) == true {
+                    held.insert(action.id)
+                } else if action.affectsSourceFolder, !action.isRetentionMove,
+                          versionArchiveVideos(in: action, group: group.id).contains(where: {
+                              $0.fileId.map(excluded.contains) == true
+                          }) {
+                    held.insert(action.id)
+                }
+            }
+        }
+        return held
     }
 }

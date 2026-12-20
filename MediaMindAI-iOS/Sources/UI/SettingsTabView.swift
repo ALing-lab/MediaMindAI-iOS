@@ -116,7 +116,7 @@ struct SettingsTabView: View {
                 .listRowInsets(EdgeInsets())
                 settingsRow(.organize, "整理与命名策略", value: settings.policies(for: AccountStore.shared.activeAccount?.id ?? "").organizeSummaryLabel)
                 settingsRow(.scrape, "刮削与素材策略", value: settings.policies.fullScrape ? "完整刮削" : "只补缺失")
-                settingsRow(.episode, "剧集与归并策略", value: settings.policies.mergeSeries ? "自动归并" : "不归并")
+                settingsRow(.episode, "剧集与归并策略", value: settings.policies.seriesMergeMode.rawValue)
             }
 
             Section("安全与数据") {

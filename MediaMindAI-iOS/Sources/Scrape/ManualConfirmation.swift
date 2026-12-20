@@ -117,7 +117,7 @@ extension PlanGroup {
 }
 
 extension ScrapePlan {
-    func manualMatchSource(for group: PlanGroup, restrictedTo ids: Set<String>? = nil, identity: String? = nil) -> ManualMatchSource {
+    func manualMatchSource(for group: PlanGroup, restrictedTo ids: Set<String>? = nil) -> ManualMatchSource {
         let eligible = manualMatchActions(groupId: group.id).filter { ids?.contains($0.id) ?? true }
         var sampleAction: PlanAction?
         var sampleName: String?
@@ -137,18 +137,22 @@ extension ScrapePlan {
                 break
             }
         }
+        let folder = manualSourceFolder(for: group, sample: sampleAction ?? eligible.first)
+        return ManualMatchSource(id: group.id, folderName: folder.name, folderPath: folder.path, sampleName: sampleName)
+    }
+
+    func manualSourceFolder(for group: PlanGroup, sample action: PlanAction?) -> (name: String, path: String) {
         if group.folderId == nil {
-            // Loose media groups can use the proposed destination as their group folder name.
-            let action = sampleAction ?? eligible.first
+            // 散片的作品目录名可能已经是计划目标，来源只能用扫描时的父目录。
             var path = roots.first { $0.folderId == action?.parentId }?.name ?? ""
             if let parentPath = action?.folderPath, !parentPath.isEmpty, parentPath != group.folderPath {
                 path = parentPath
             }
             let folderName = path.split(separator: "/").last.map(String.init) ?? ""
-            return ManualMatchSource(id: identity ?? group.id, folderName: folderName, folderPath: path, sampleName: sampleName)
+            return (folderName, path)
         }
-        return ManualMatchSource(id: identity ?? group.id, folderName: group.folderName,
-                                 folderPath: group.folderPath ?? group.folderName, sampleName: sampleName)
+        let path = group.folderPath ?? ""
+        return (group.folderName, path.isEmpty ? group.folderName : path)
     }
 }
 
@@ -263,6 +267,158 @@ public struct ManualMatchSource: Identifiable {
                 rows.append(.init(text: differs ? "来源含集号 \(number)，候选为电影" : "来源集号 · \(number)", differs: differs))
             }
             return rows + externalReferences
+        }
+    }
+}
+
+/// 原始片源线索和选中的数据库条目分开保存。改搜索框或换候选不会改变来源列。
+struct ManualMatchFacts: Sendable {
+    let title: String
+    let year: Int?
+    let kind: String?
+    let seasons: Set<Int>
+    let episodes: Set<Int>
+    let fileCount: Int
+    var season: Int? { seasons.count == 1 ? seasons.first : nil }
+    var mixed: Bool { seasons.count > 1 }
+
+    init(folder: String, files: [String], sourceKind: String?) {
+        let names = files.filter { !$0.isEmpty }
+        let directory = ManualConfirmation.removingIDTags(from: folder)
+        let sample = names.first.map { ManualConfirmation.removingIDTags(from: $0) } ?? ""
+        let parsed = MediaParser.parse(sample)
+        let folderSeason = MediaParser.seasonFromName(directory)
+        var foundSeasons = Set<Int>(), foundEpisodes = Set<Int>()
+        // 同集多版本只算一集，连集文件按实际覆盖的集号计算。
+        for name in names {
+            if Task.isCancelled { break }
+            if let range = EpisodeRangeParser.parse(name), range.airDate == nil {
+                if let number = range.season ?? folderSeason { foundSeasons.insert(number) }
+                foundEpisodes.formUnion(range.episodes)
+            } else {
+                let item = name == names.first ? parsed : MediaParser.parse(name)
+                if let number = item.season ?? folderSeason { foundSeasons.insert(number) }
+                if let episode = item.episode { foundEpisodes.insert(episode) }
+            }
+        }
+        if foundSeasons.isEmpty, let folderSeason { foundSeasons.insert(folderSeason) }
+        let tagged = ExternalIdExtractor.fromName(names.first ?? "").tmdbKind ?? ExternalIdExtractor.fromName(folder).tmdbKind
+        // 电影名中的 Special Edition 不能当作剧集特别篇。
+        if (tagged ?? sourceKind) == "movie", foundEpisodes.isEmpty, foundSeasons == [0] {
+            foundSeasons.removeAll()
+        }
+        let tv = !foundSeasons.isEmpty || !foundEpisodes.isEmpty
+        kind = tagged ?? (tv ? "tv" : (["tv", "movie"].contains(sourceKind ?? "") ? sourceKind : nil))
+        seasons = foundSeasons
+        episodes = foundEpisodes
+        fileCount = files.count
+        year = parsed.year ?? MediaParser.parse(directory).year
+        let season = foundSeasons.count == 1 ? foundSeasons.first : nil
+        let fileTitle = Self.cleanTitle(sample, season: season)
+        let folderTitle = Self.cleanTitle(directory, season: season)
+        let useFolder = !folderTitle.isEmpty && !ScannerTreeEngine.isCategoryDir(folder)
+            && (fileTitle.isEmpty || (tv && folderTitle.range(of: #"\p{Han}"#, options: .regularExpression) != nil
+                && fileTitle.range(of: #"\p{Han}"#, options: .regularExpression) == nil))
+        title = useFolder ? folderTitle : fileTitle
+    }
+
+    static func cleanTitle(_ raw: String, season: Int?) -> String {
+        let stripped = raw.replacingOccurrences(of: #"(?i)[【\[][^】\]]*(?:发布|www\.|\.com|\.net|\.org|全\s*\d+\s*集|杜比视界|国语音轨|繁英字幕|简繁字幕)[^】\]]*[】\]]"#,
+            with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)(?:第\s*[零一二两三四五六七八九十百\d]+\s*季|(?<![a-z0-9])(?:season|s)\s*\d{1,2}(?!\d)).*$"#,
+                with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stripped.isEmpty else { return "" }
+        var result = TitleDeobfuscator.bestQuery(stripped).title
+        if let season, season > 0 {
+            result = result.replacingOccurrences(of: #"(?:[ ._-]+|(?<=\p{Han}))0*"# + String(season) + "$", with: "", options: .regularExpression)
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var episodeLabel: String? {
+        guard !mixed else { return "多季" }
+        if let first = episodes.min() { return EpisodeNumberPreview.code(season: season, episodes: [first]) }
+        return season.map { String(format: "S%02d", $0) }
+    }
+
+    func preferredSeason(in available: [ManualSeason], suggested: Int?) -> Int? {
+        guard !mixed else { return nil }
+        if let hint = season ?? suggested {
+            return available.isEmpty || available.contains { $0.number == hint } ? hint : nil
+        }
+        let matching = available.filter { $0.year != nil && $0.year == year }
+        if matching.count == 1 { return matching.first?.number }
+        return available.count == 1 ? available.first?.number : nil
+    }
+
+    func rankedMovies(_ matches: [MatchInfo]) -> [MatchInfo] {
+        guard let year else { return matches }
+        return matches.filter { Int($0.year) == year } + matches.filter { Int($0.year) != year }
+    }
+}
+
+struct ManualMatchCheck {
+    struct Row: Identifiable {
+        let id: String
+        let source: String?
+        let remote: String?
+        let reason: String?
+        var typeConflict: Bool { id == "类型" && reason != nil }
+        var complete: Bool { source != nil && remote != nil }
+    }
+    let rows: [Row]
+    var differenceCount: Int { rows.filter { $0.reason != nil }.count }
+    var consistent: Bool { differenceCount == 0 && rows.allSatisfy(\.complete) }
+    var heading: String {
+        if differenceCount > 0 { return "有 \(differenceCount) 项不一致" }
+        return consistent ? "信息匹配一致" : "部分信息待核实"
+    }
+
+    static func typeConflict(source: ManualMatchFacts, candidate: MatchInfo) -> String? {
+        guard let kind = source.kind, kind != candidate.kind else { return nil }
+        return kind == "tv" ? "来源是剧集，当前选的是电影，请核对作品类型。"
+                            : "来源是电影，当前选的是剧集，请核对作品类型。"
+    }
+
+    init(source: ManualMatchFacts, candidate: MatchInfo, selectedSeason: ManualSeason? = nil) {
+        func compare(_ name: String, _ lhs: String?, _ rhs: String?,
+                     reason: (String, String) -> String) -> Row {
+            let message: String?
+            if let lhs, let rhs, lhs != rhs { message = reason(lhs, rhs) } else { message = nil }
+            return Row(id: name, source: lhs, remote: rhs, reason: message)
+        }
+        let sourceYear = source.year.map(String.init)
+        let type = Row(id: "类型", source: source.kind.map { $0 == "tv" ? "剧集" : "电影" },
+                       remote: candidate.kind == "tv" ? "剧集" : "电影",
+                       reason: Self.typeConflict(source: source, candidate: candidate))
+        if candidate.kind == "tv" {
+            let seasonCode = source.season.map { String(format: "S%02d", $0) }
+            let seasonReason: String?
+            if let seasonCode, let selectedSeason, source.season != selectedSeason.number {
+                seasonReason = "来源标注为 \(seasonCode)，当前选的是\(selectedSeason.label)，请核对季号。"
+            } else { seasonReason = nil }
+            let season = Row(id: "季", source: seasonCode, remote: selectedSeason?.label, reason: seasonReason)
+            let year = compare("年份", sourceYear, selectedSeason?.year.map(String.init)) {
+                "来源是 \($0)，TMDB 这一季是 \($1)，可能选错了季。"
+            }
+            let count = compare("集数", source.episodes.isEmpty || source.mixed ? nil : "\(source.episodes.count) 集",
+                                selectedSeason?.count.map { "\($0) 集" }) {
+                "来源识别到 \($0)，TMDB 这一季有 \($1)，请检查是否缺集或分集方式不同。"
+            }
+            rows = (type.reason == nil ? [] : [type]) + [season, year, count]
+        } else {
+            let local = source.title.isEmpty ? nil : source.title
+            let remote = candidate.title.isEmpty ? nil : candidate.title
+            let differs = local != nil && remote != nil && TitleScorer.normalizeTitle(source.title) != TitleScorer.normalizeTitle(candidate.title)
+            rows = [
+                type,
+                compare("年份", sourceYear, Int(candidate.year).map(String.init)) {
+                    "来源是 \($0)，TMDB 上映年份是 \($1)，请核对是否选错了系列作品或版本。"
+                },
+                Row(id: "片名", source: local, remote: remote,
+                    reason: differs ? "来源是《\(source.title)》，当前选的是《\(candidate.title)》，请核对别名或系列序号。" : nil)
+            ]
         }
     }
 }

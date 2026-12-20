@@ -702,7 +702,9 @@ public enum ScannerTvAndBdmv {
         }
 
         var conflictedIds = Set<String>()
-        for v in vids {
+        // 季目录优先占名。根目录的同名集先分配备用名，之后仅清除确实参与互补的重叠集。
+        let namingOrder = vids.filter { $0.node.id == $0.target?.dirId } + vids.filter { $0.node.id != $0.target?.dirId }
+        for v in namingOrder {
             try await ScanPauseGate.checkpoint()
             guard let t = v.target else { continue }
             ensureTaken(for: t)
@@ -718,8 +720,15 @@ public enum ScannerTvAndBdmv {
             ) + EpisodeConflictReview.suffix(v.entry.fileId)
             let curName = v.node.id == t.dirId ? v.entry.fileName : ""
             var set = takenBySeason[t.season] ?? []
-            let base = set.contains((standard + v.ext).lowercased()) ? PreviewVersions.distinctBase(
+            var base = set.contains((standard + v.ext).lowercased()) ? PreviewVersions.distinctBase(
                 standard, ext: v.ext, original: v.entry.fileName, folder: folder.fileName, media: show.id, actions: actions) : standard
+            if v.node === root, let target = t.dirId, target != root.id,
+               set.contains((base + v.ext).lowercased()), actions.contains(where: {
+                   $0.groupId == gid && $0.parentId == target && $0.kind == "file" && $0.season == v.season &&
+                   $0.episode == v.episode && $0.newName.lowercased() == (base + v.ext).lowercased()
+               }) {
+                base += " - 版本 2"
+            }
             guard let claimed = claimName(base + v.ext, currentName: curName, taken: &set) else {
                 actions.append(conflictingEpisode(
                     v.entry, parentId: v.node.id, groupId: gid, showId: show.id,

@@ -1,558 +1,565 @@
 import SwiftUI
 import UIKit
 
-/// 传给手动修正匹配页的一个待修正目标（单个文件或一个文件夹分组，1:1 复刻 Android `MatchTargetGroup`）。
-public struct MatchTargetGroup: Identifiable, Hashable, Sendable {
-    public struct FileItem: Identifiable, Hashable, Sendable {
-        public let id: String
-        public let name: String
+/// 文件按原计划的作用域传递，展示名称不作为重规划的标识。
+struct MatchTargetGroup: Identifiable, Sendable {
+    struct FileItem: Identifiable, Sendable {
+        let id: String
+        let name: String
+    }
 
-        public init(id: String, name: String) {
-            self.id = id
-            self.name = name
+    let id: String
+    let folderPath: String
+    let folderName: String
+    let files: [FileItem]
+    let kind: String
+    let fallbackTitle: String
+    let suggestedSeason: Int?
+    let multipleSeasons: Bool
+    let suggestedEpisode: Int?
+
+    static func readSources(_ groups: [Self]) async -> [String: ManualMatchFacts] {
+        var result: [String: ManualMatchFacts] = [:]
+        for group in groups {
+            if Task.isCancelled { break }
+            result[group.id] = ManualMatchFacts(folder: group.folderName, files: group.files.map(\.name),
+                                                sourceKind: group.kind)
         }
-    }
-
-    public let key: String
-    public let folderPath: String
-    public let actionIds: [String]
-    public let files: [FileItem]
-    public let sampleFileName: String
-    public let suggestedSeason: Int?
-    public let suggestedYear: String
-    public let suggestedEpisode: Int?
-    public let suggestedSeriesIndex: String
-
-    public var id: String { key }
-
-    public init(
-        key: String,
-        folderPath: String,
-        actionIds: [String],
-        files: [FileItem] = [],
-        sampleFileName: String = "",
-        suggestedSeason: Int? = nil,
-        suggestedYear: String = "",
-        suggestedEpisode: Int? = nil,
-        suggestedSeriesIndex: String = ""
-    ) {
-        self.key = key
-        self.folderPath = folderPath
-        self.actionIds = actionIds
-        self.files = files
-        self.sampleFileName = sampleFileName
-        self.suggestedSeason = suggestedSeason
-        self.suggestedYear = suggestedYear
-        self.suggestedEpisode = suggestedEpisode
-        self.suggestedSeriesIndex = suggestedSeriesIndex
+        return result
     }
 }
 
-private struct GroupInputState: Equatable {
-    var season: String = ""
-    var year: String = ""
-    var episode: String = ""
-    var seriesIndex: String = ""
+private struct GroupInputState {
+    var season = ""
+    var episode = ""
+    var seriesIndex = ""
+    var year = ""
 }
 
-/// 1:1 复刻自 Android `ManualMatchSheet.kt`（原生 SwiftUI 实现）：
-/// - 支持电影 / 剧集与综艺切换、片名 + 4 位年份或直接输入 TMDB ID 搜索
-/// - 单个剧集文件纠错：支持季号（0–99）与集号（留空按文件名 SxxExx）
-/// - 批量多文件 / 多文件夹联合纠错：按分组独立设置季号（剧集）或整组序号 + 年份 + 可展开逐文件「第几部」（电影）
-/// - 实时校验输入合法性，确认后回传 `(MatchInfo, [GroupMatchOverride])` 交由 `Scanner.replanTargetGroups` 重规划
-public struct ManualMatchSheet: View {
-    public let initialQuery: String
-    public let initialKind: String
-    public let initialYear: String
-    @Binding private var applying: Bool
-    @Binding private var applyError: String?
-    public let needsEpisode: Bool
-    public let initialSeason: Int?
-    public let initialEpisode: Int?
-    public let targetGroups: [MatchTargetGroup]
-    private let sources: [ManualMatchSource]
-    public let onEpisode: (Int?, Int?) -> Void
-    public let onApply: (MatchInfo) -> Void
-    public let onApplyGroups: ((MatchInfo, [GroupMatchOverride]) -> Void)?
+private enum MatchInk {
+    static let panel = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark
+        ? .secondarySystemBackground : UIColor(red: 0.957, green: 0.949, blue: 0.941, alpha: 1) })
+    static let green = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark
+        ? .systemGreen : UIColor(red: 0.10, green: 0.42, blue: 0.22, alpha: 1) })
+    static let orange = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark
+        ? .systemOrange : UIColor(red: 168/255, green: 84/255, blue: 16/255, alpha: 1) })
+    static let warningPanel = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark
+        ? UIColor(red: 0.20, green: 0.14, blue: 0.08, alpha: 1)
+        : UIColor(red: 253/255, green: 243/255, blue: 232/255, alpha: 1) })
+}
+
+struct ManualMatchSheet: View {
+    let targets: [MatchTargetGroup]
+    let scoped: Bool
+    @Binding var applying: Bool
+    @Binding var applyError: String?
+    let onApply: (MatchInfo, [GroupMatchOverride]) -> Void
 
     @Environment(\.dismiss) private var dismiss
-
-    @State private var query: String = ""
-    @State private var kind: String = "movie"
-    @State private var year: String = ""
-    @State private var busy: Bool = false
     @ReduceDecorativeMotion private var reduceMotion
+    @State private var facts: [String: ManualMatchFacts] = [:]
+    @State private var query = ""
+    @State private var kind = "movie"
+    @State private var year = ""
+    @State private var busy = false
     @State private var lookupMessage: String?
-    @State private var searched: Bool = false
+    @State private var searched = false
     @State private var results: [MatchInfo] = []
     @State private var selected: MatchInfo?
-    @State private var errorText: String?
-
-    @State private var legacySeason: String = ""
-    @State private var legacyEpisode: String = ""
     @State private var groupInputs: [String: GroupInputState] = [:]
     @State private var fileSeriesInputs: [String: String] = [:]
-    @State private var expandedMovieGroups: Set<String> = []
-    @State private var initialized: Bool = false
+    @State private var seasons: [ManualSeason] = []
+    @State private var loadingSeasons = false
+    @State private var seasonRequest = UUID()
+    @State private var inspecting: MatchTargetGroup?
+    @State private var confirmingTypeChange = false
+    private enum SearchField: Hashable { case title, year }
+    @FocusState private var editing: SearchField?
 
-    public init(
-        initialQuery: String,
-        initialKind: String,
-        initialYear: String = "",
-        applying: Binding<Bool> = .constant(false),
-        applyError: Binding<String?> = .constant(nil),
-        needsEpisode: Bool = false,
-        initialSeason: Int? = nil,
-        initialEpisode: Int? = nil,
-        targetGroups: [MatchTargetGroup] = [],
-        sources: [ManualMatchSource] = [],
-        onEpisode: @escaping (Int?, Int?) -> Void = { _, _ in },
-        onApply: @escaping (MatchInfo) -> Void = { _ in },
-        onApplyGroups: ((MatchInfo, [GroupMatchOverride]) -> Void)? = nil
-    ) {
-        self.initialQuery = initialQuery
-        self.initialKind = initialKind
-        self.initialYear = initialYear
-        self._applying = applying
-        self._applyError = applyError
-        self.needsEpisode = needsEpisode
-        self.initialSeason = initialSeason
-        self.initialEpisode = initialEpisode
-        self.targetGroups = targetGroups
-        self.sources = sources
-        self.onEpisode = onEpisode
+    init(targets: [MatchTargetGroup], scoped: Bool, applying: Binding<Bool>, applyError: Binding<String?>,
+         onApply: @escaping (MatchInfo, [GroupMatchOverride]) -> Void) {
+        self.targets = targets
+        self.scoped = scoped
+        _applying = applying
+        _applyError = applyError
         self.onApply = onApply
-        self.onApplyGroups = onApplyGroups
     }
 
-    private var useGroupMode: Bool {
-        !targetGroups.isEmpty && onApplyGroups != nil
+    private var typeConflict: String? {
+        guard let selected else { return nil }
+        for group in targets {
+            if let source = facts[group.id],
+               let reason = ManualMatchCheck.typeConflict(source: source, candidate: selected) {
+                return reason
+            }
+        }
+        return nil
     }
 
-    private var totalFiles: Int {
-        targetGroups.reduce(0) { $0 + $1.actionIds.count }
+    private var singleFile: Bool { targets.count == 1 && targets.first?.files.count == 1 }
+    private var firstFacts: ManualMatchFacts? { targets.first.flatMap { facts[$0.id] } }
+    private var isTV: Bool { kind == "tv" }
+    private var sourceYear: Int? { firstFacts?.year }
+    private var canSearch: Bool {
+        !busy && !applying && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (year.isEmpty || year.count == 4)
     }
 
-    private var isSingleFileMode: Bool {
-        useGroupMode && targetGroups.count == 1 && totalFiles == 1
+    private func usesSeason(_ group: MatchTargetGroup) -> Bool {
+        !group.files.isEmpty && !group.multipleSeasons && facts[group.id]?.mixed != true
     }
 
     private var validInputs: Bool {
-        if useGroupMode {
-            return targetGroups.allSatisfy { g in
-                let st = groupInputs[g.key] ?? GroupInputState()
-                let seasonOk = st.season.isEmpty || (Int(st.season).map { (0...99).contains($0) } ?? false)
-                let episodeOk = !isSingleFileMode || kind != "tv" || st.episode.isEmpty || ((Int(st.episode) ?? 0) > 0)
-                let indexOk = kind != "movie" || st.seriesIndex.isEmpty || ((Int(st.seriesIndex) ?? 0) > 0)
-                let yearOk = st.year.isEmpty || st.year.count == 4
-                return seasonOk && episodeOk && indexOk && yearOk
+        guard selected != nil, !busy, !loadingSeasons, !applying else { return false }
+        return targets.allSatisfy { group in
+            let input = groupInputs[group.id] ?? GroupInputState()
+            if isTV {
+                if usesSeason(group) {
+                    if !seasons.isEmpty && !seasons.contains(where: { $0.number == Int(input.season) }) { return false }
+                    if !input.season.isEmpty && !(0...99).contains(Int(input.season) ?? -1) { return false }
+                }
+                return !singleFile || input.episode.isEmpty || (Int(input.episode) ?? 0) > 0
             }
-        } else {
-            guard needsEpisode && kind == "tv" else { return true }
-            let sOk = legacySeason.isEmpty || (Int(legacySeason).map { (0...99).contains($0) } ?? false)
-            let eOk = legacyEpisode.isEmpty || ((Int(legacyEpisode) ?? 0) > 0)
-            return sOk && eOk
+            return (input.year.isEmpty || input.year.count == 4)
+                && (input.seriesIndex.isEmpty || (Int(input.seriesIndex) ?? 0) > 0)
+                && group.files.allSatisfy { file in
+                    let text = fileSeriesInputs[file.id] ?? ""
+                    return text.isEmpty || (Int(text) ?? 0) > 0
+                }
         }
     }
 
-    private var groupHeaderHint: String {
-        if isSingleFileMode && kind == "tv" {
-            return "单集参数设置（季号与集号均选填；集号留空则以文件名 S0XE0X 为准）"
-        }
-        if isSingleFileMode {
-            return "单文件参数设置（年份与系列序号均选填）"
-        }
-        if targetGroups.count > 1 && kind == "tv" {
-            return "各分组独立设置（共 \(targetGroups.count) 组，可为每组单独填季号，同剧将自动整理到一起）"
-        }
-        if targetGroups.count > 1 {
-            return "各分组独立设置（共 \(targetGroups.count) 组，可为每组单独填系列序号与年份）"
-        }
-        if kind == "tv" {
-            return "分组参数设置（批量多集不支持填集号，可填季号，留空按文件名）"
-        }
-        return "系列电影整夹匹配：留空则自动按合集/年份一次性匹配夹内全部电影"
-    }
-
-    public var body: some View {
+    var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                // 顶部类型切换 + 搜索栏
-                VStack(spacing: 10) {
-                    SettingSegments("类型", selection: $kind, values: ["tv", "movie"]) { $0 == "tv" ? "剧集 / 综艺" : "电影" }
-                    .disabled(busy || applying)
-                    .onChange(of: kind) { _, _ in clearSearchResults() }
-
-                    HStack(spacing: 8) {
-                        TextField("片名或作品编号", text: $query)
-                            .submitLabel(.search)
-                            .textFieldStyle(.roundedBorder)
-                            .disabled(busy || applying)
-                            .onSubmit { if canSearch { busy = true } }
-
-                        TextField("年份", text: Binding(
-                            get: { year },
-                            set: { year = String($0.filter(\.isNumber).prefix(4)) }
-                        ))
-                        .textFieldStyle(.roundedBorder)
-                        .keyboardType(.numberPad)
-                        .frame(width: 74)
-                        .disabled(busy || applying)
-
-                        Button {
-                            busy = true
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "magnifyingglass")
-                                Text(busy ? "搜索中" : "搜索")
-                            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    if facts.isEmpty {
+                        ProgressView("正在读取来源信息…").frame(maxWidth: .infinity)
+                    } else {
+                        ForEach(targets) { group in
+                            if let source = facts[group.id] { sourceCard(group, source) }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(MMTheme.actionOrange)
-                        .disabled(!canSearch)
-                    }
-
-                    if !useGroupMode && needsEpisode && kind == "tv" {
-                        HStack(spacing: 8) {
-                            TextField("季号（留空自动）", text: Binding(
-                                get: { legacySeason },
-                                set: { legacySeason = String($0.filter(\.isNumber).prefix(2)) }
-                            ))
-                            .textFieldStyle(.roundedBorder)
-                            .keyboardType(.numberPad)
-                            .disabled(applying)
-
-                            TextField("集号（留空按 SxxExx）", text: Binding(
-                                get: { legacyEpisode },
-                                set: { legacyEpisode = String($0.filter(\.isNumber).prefix(5)) }
-                            ))
-                            .textFieldStyle(.roundedBorder)
-                            .keyboardType(.numberPad)
-                            .disabled(applying)
-                        }
+                        searchControls
+                        searchResults
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-
-                Divider()
-
-                // 可滚动主体：分组独立参数 + TMDB 搜索结果
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        if useGroupMode {
-                            Text(groupHeaderHint)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .padding(.top, 4)
-
-                            ForEach(targetGroups) { grp in
-                                groupOverrideCard(grp)
-                            }
-                        }
-
-                        Text("搜索结果（TMDB 信息），请选择：")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.top, 4)
-
-                        if busy {
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                Text("正在搜索 TMDB…").font(.footnote).foregroundStyle(.secondary)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 16)
-                        } else if results.isEmpty {
-                            Text(lookupMessage ?? (searched ? "没有找到匹配结果，请核对片名、类型或编号。" : "可输入片名、TMDB 数字编号、IMDb 的 tt 编号或 tvdb-编号。"))
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                                .padding(.vertical, 8)
-                        } else {
-                            ForEach(results, id: \.id) { info in
-                                resultRow(info)
-                                if selected?.id == info.id, selected?.kind == info.kind {
-                                    ForEach(sources) { source in
-                                        ManualMatchSourceView(source: source, candidate: info)
-                                            .padding(.horizontal, 10)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                }
-
-                // 底部错误提示与确认按钮
-                VStack(spacing: 8) {
-                    if let err = applyError ?? errorText, !err.isEmpty {
-                        Text(err)
-                            .font(.footnote)
-                            .foregroundStyle(.red)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    HStack(spacing: 10) {
-                        if let selected {
-                            ZStack {
-                                TmdbImageView(url: selected.posterPath.flatMap { AppSettings.shared.imageUrl(path: $0, size: "w185") },
-                                              placeholderSystemName: selected.kind == "tv" ? "tv" : "film", allowRetry: false, fadeOnLoad: true)
-                                    .id(selected.posterPath ?? "\(selected.kind)-\(selected.id)")
-                                    .transition(reduceMotion ? .identity : .opacity)
-                            }
-                            .frame(width: 32, height: 46)
-                            .clipShape(RoundedRectangle(cornerRadius: 5))
-                            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: selected.id)
-                            .accessibilityHidden(true)
-                        }
-                        Button {
-                            confirmSelection()
-                        } label: {
-                            Text(applying ? "重新规划中…" : "确认修正匹配结果")
-                                .font(.headline)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(MMTheme.actionOrange)
-                        .disabled(selected == nil || applying || busy || !validInputs)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .background(.ultraThinMaterial)
+                .padding(.horizontal, 20).padding(.vertical, 12)
             }
-            .softTopScrollEdge()
-            .navigationTitle(useGroupMode && targetGroups.count > 1 ? "联合修正匹配（\(targetGroups.count) 个分组）" : "修正匹配信息")
+            .scrollDismissesKeyboard(.interactively)
+            .safeAreaInset(edge: .bottom, spacing: 0) { footer }
+            .background(Color(uiColor: .systemBackground))
+            .navigationTitle("修正匹配信息")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                        .disabled(applying)
+                    Button("关闭") { dismiss() }.foregroundStyle(MatchInk.orange).disabled(applying)
                 }
             }
-            .viewRequest($busy, perform: runSearch)
-            .onAppear { setupInitialState() }
             .onChange(of: query) { _, _ in clearSearchResults() }
             .onChange(of: year) { _, _ in clearSearchResults() }
+            .alert("来源与所选作品类型不同", isPresented: $confirmingTypeChange) {
+                Button("返回核对", role: .cancel) {}
+                Button("仍然匹配") { confirmSelection() }
+            } message: {
+                Text((typeConflict ?? "") + "确定要按当前选择重新规划吗？")
+            }
+            .task { await prepare() }
+            .viewRequest($busy, perform: runSearch)
+            .task(id: seasonRequest) { await loadSeasons() }
+            .sheet(item: $inspecting) { group in originalFiles(group) }
         }
     }
 
-    @ViewBuilder
-    private func groupOverrideCard(_ grp: MatchTargetGroup) -> some View {
-        let stateBinding = Binding<GroupInputState>(
-            get: { groupInputs[grp.key] ?? GroupInputState() },
-            set: { groupInputs[grp.key] = $0 }
-        )
+    private func sourceCard(_ group: MatchTargetGroup, _ source: ManualMatchFacts) -> some View {
+        let title = source.title.isEmpty ? "片名未知" : source.title
+        let sourceIsTV = source.kind.map { $0 == "tv" } ?? isTV
+        let amount = sourceIsTV && !source.episodes.isEmpty && !source.mixed
+            ? "共 \(source.episodes.count) 集" : "\(source.fileCount) 个文件"
+        return VStack(alignment: .leading, spacing: 4) {
+            Text("要匹配的文件").font(.caption).foregroundStyle(.secondary)
+            Text([title, source.episodeLabel].compactMap { $0 }.joined(separator: " · "))
+                .font(.callout.weight(.semibold)).lineLimit(2)
+            Text("来源年份 \(source.year.map(String.init) ?? "未知") · \(amount)")
+                .font(.footnote).foregroundStyle(.secondary)
+            Button { editing = nil; inspecting = group } label: {
+                HStack(spacing: 5) {
+                    Text(sourceIsTV ? "查看原目录" : "查看原文件名")
+                    Image(systemName: "chevron.right").font(.caption.bold())
+                }
+                .font(.footnote.weight(.medium)).foregroundStyle(MatchInk.orange)
+            }
+            .buttonStyle(.plain).disabled(applying)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14).background(MatchInk.panel, in: RoundedRectangle(cornerRadius: 16))
+    }
 
-        VStack(alignment: .leading, spacing: 8) {
+    private func originalFiles(_ group: MatchTargetGroup) -> some View {
+        NavigationStack {
+            List {
+                Section("原目录") {
+                    Text(verbatim: group.folderPath.isEmpty ? "未记录目录" : group.folderPath)
+                }
+                Section("原文件名 · \(group.files.count) 个文件") {
+                    ForEach(group.files) { file in
+                        Text(verbatim: file.name.isEmpty ? "未记录原文件名" : file.name)
+                    }
+                }
+            }
+            .textSelection(.enabled)
+            .navigationTitle("来源信息").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { inspecting = nil } }
+            }
+        }
+    }
+
+    private var searchControls: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            SettingSegments("类型", selection: Binding(get: { kind }, set: switchKind), values: ["tv", "movie"]) {
+                $0 == "tv" ? "剧集 / 综艺" : "电影"
+            }
+            .disabled(busy || applying)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    titleField.frame(minWidth: 100)
+                    yearField.frame(width: isTV ? 94 : 80)
+                    searchButton
+                }
+                VStack(spacing: 8) {
+                    titleField
+                    HStack(spacing: 8) { yearField; searchButton }
+                }
+            }
+            Text(searchHint).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private var searchHint: String {
+        if !year.isEmpty && year.count != 4 { return "请输入四位年份，或清空年份搜索" }
+        if isTV { return "已自动去掉季号和发布站点信息" }
+        return sourceYear == nil ? "已自动去掉发布站点信息" : "已自动去掉发布站点信息，年份取自来源文件"
+    }
+
+    private var titleField: some View {
+        TextField("片名或作品编号", text: $query)
+            .focused($editing, equals: .title).submitLabel(.search)
+            .onSubmit { startSearch() }
+            .modifier(MatchFieldStyle()).disabled(busy || applying)
+    }
+
+    private var yearField: some View {
+        TextField(isTV ? "首播年份" : "上映年份", text: numeric($year, limit: 4))
+            .accessibilityLabel(isTV ? "首播年份" : "上映年份")
+            .keyboardType(.numberPad).focused($editing, equals: .year)
+            .modifier(MatchFieldStyle()).disabled(busy || applying)
+    }
+
+    private var searchButton: some View {
+        Button(action: startSearch) {
             HStack(spacing: 6) {
-                Image(systemName: "folder.fill")
-                    .font(.caption)
-                    .foregroundStyle(MMTheme.accent)
-                Text(grp.folderPath.isEmpty ? "未记录目录" : grp.folderPath)
-                    .font(.footnote.weight(.medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer()
-                Text("\(grp.actionIds.count) 个文件")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if busy { ProgressView().tint(.black) }
+                else { Image(systemName: "magnifyingglass") }
+                Text("搜索")
             }
-
-            if isSingleFileMode && !grp.sampleFileName.isEmpty {
-                Text(grp.sampleFileName)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-
-            HStack(spacing: 8) {
-                if kind == "tv" {
-                    TextField("季号（自动）", text: Binding(
-                        get: { stateBinding.wrappedValue.season },
-                        set: { var s = stateBinding.wrappedValue; s.season = String($0.filter(\.isNumber).prefix(2)); stateBinding.wrappedValue = s }
-                    ))
-                    .textFieldStyle(.roundedBorder)
-                    .keyboardType(.numberPad)
-                    .disabled(applying)
-
-                    if isSingleFileMode {
-                        TextField("集号（SxxExx）", text: Binding(
-                            get: { stateBinding.wrappedValue.episode },
-                            set: { var s = stateBinding.wrappedValue; s.episode = String($0.filter(\.isNumber).prefix(5)); stateBinding.wrappedValue = s }
-                        ))
-                        .textFieldStyle(.roundedBorder)
-                        .keyboardType(.numberPad)
-                        .disabled(applying)
-                    }
-                } else {
-                    TextField("整组序号（自动）", text: Binding(
-                        get: { stateBinding.wrappedValue.seriesIndex },
-                        set: { var s = stateBinding.wrappedValue; s.seriesIndex = String($0.filter(\.isNumber).prefix(2)); stateBinding.wrappedValue = s }
-                    ))
-                    .textFieldStyle(.roundedBorder)
-                    .keyboardType(.numberPad)
-                    .disabled(applying)
-
-                    TextField("年份（选填）", text: Binding(
-                        get: { stateBinding.wrappedValue.year },
-                        set: { var s = stateBinding.wrappedValue; s.year = String($0.filter(\.isNumber).prefix(4)); stateBinding.wrappedValue = s }
-                    ))
-                    .textFieldStyle(.roundedBorder)
-                    .keyboardType(.numberPad)
-                    .disabled(applying)
-                }
-            }
-
-            if kind == "movie" && !grp.files.isEmpty {
-                let isExpanded = expandedMovieGroups.contains(grp.key)
-                Button {
-                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.2)) {
-                        if isExpanded {
-                            expandedMovieGroups.remove(grp.key)
-                        } else {
-                            expandedMovieGroups.insert(grp.key)
-                        }
-                    }
-                } label: {
-                    HStack {
-                        Text(isExpanded ? "收起文件分配列表（可按文件输入第几部，留空自动）" : "展开文件分配列表（\(grp.files.count) 个文件 · 可手动填第几部）")
-                            .font(.caption)
-                            .foregroundStyle(MMTheme.accent)
-                            .multilineTextAlignment(.leading)
-                        Spacer()
-                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .font(.caption)
-                            .foregroundStyle(MMTheme.accent)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color(uiColor: .secondarySystemGroupedBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
-                .buttonStyle(.plain)
-
-                if isExpanded {
-                    VStack(spacing: 6) {
-                        ForEach(grp.files) { file in
-                            HStack(spacing: 8) {
-                                Text(file.name)
-                                    .font(.caption)
-                                    .lineLimit(2)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                TextField("第几部", text: Binding(
-                                    get: { fileSeriesInputs[file.id] ?? "" },
-                                    set: { fileSeriesInputs[file.id] = String($0.filter(\.isNumber).prefix(2)) }
-                                ))
-                                .textFieldStyle(.roundedBorder)
-                                .keyboardType(.numberPad)
-                                .frame(width: 78)
-                                .disabled(applying)
-                            }
-                        }
-                    }
-                    .padding(.top, 4)
-                }
-            }
+            .font(.subheadline.bold()).fixedSize()
+            .padding(.horizontal, 15).frame(minHeight: 44)
+            .foregroundStyle(.black).background(MMTheme.actionOrange, in: Capsule())
         }
-        .padding(12)
-        .background(Color(uiColor: .systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(Color(uiColor: .separator).opacity(0.35), lineWidth: 0.5)
-        )
+        .buttonStyle(.plain).disabled(!canSearch).opacity(canSearch || busy ? 1 : 0.45)
     }
 
-    @ViewBuilder
-    private func resultRow(_ info: MatchInfo) -> some View {
-        let isSelected = selected?.id == info.id && selected?.kind == info.kind
-        Button {
-            guard !isSelected else { return }
-            AppHaptics.selectionChanged()
-            selected = info
-        } label: {
-            HStack(alignment: .top, spacing: 12) {
-                TmdbImageView(
-                    url: info.posterPath.flatMap { AppSettings.shared.imageUrl(path: $0, size: "w185") },
-                    placeholderSystemName: info.kind == "tv" ? "tv" : "film",
-                    allowRetry: false
-                )
-                .frame(width: 54, height: 80)
-                .background(Color(uiColor: .tertiarySystemFill))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(info.title)
-                        .font(.headline)
-                        .foregroundStyle(.primary)
-                        .multilineTextAlignment(.leading)
-                    Text("\(info.kind == "tv" ? "剧集" : "电影") · \(info.year.isEmpty ? "年份未知" : info.year) · TMDB \(String(info.id))")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    if !info.overview.isEmpty {
-                        Text(info.overview)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(3)
-                            .multilineTextAlignment(.leading)
-                    }
-                }
-
-                Spacer(minLength: 4)
-
-                SelectionCircleMark(selected: isSelected)
-                    .font(.title3)
-                    .padding(.top, 4)
+    @ViewBuilder private var searchResults: some View {
+        if !results.isEmpty {
+            Text("搜索结果（TMDB），请选择").font(.footnote.weight(.medium)).foregroundStyle(.secondary)
+                .padding(.top, 4)
+            ForEach(results, id: \.id) { hit in
+                resultRow(hit)
+                if (isTV || results.count > 2) && selected?.id == hit.id { correction(hit) }
             }
-            .padding(10)
-            .background(isSelected ? MMTheme.accent.opacity(0.08) : Color(uiColor: .systemBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke(isSelected ? MMTheme.accent : Color(uiColor: .separator).opacity(0.35), lineWidth: isSelected ? 1.2 : 0.5)
-            )
+            if !isTV, results.count <= 2, let selected { correction(selected) }
+        } else if busy {
+            ProgressView("正在搜索 TMDB…").frame(maxWidth: .infinity).padding(.vertical)
+        } else {
+            Text(lookupMessage ?? (searched ? "没有找到匹配结果，请核对片名、类型或编号。" : "支持片名、TMDB 数字编号、IMDb 的 tt 编号或 tvdb-编号。"))
+                .font(.footnote).foregroundStyle(.secondary)
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func resultRow(_ info: MatchInfo) -> some View {
+        let picked = selected?.id == info.id
+        let release = info.year.isEmpty ? "年份未知" : info.year
+        return Button {
+            guard !picked else { return }
+            AppHaptics.selectionChanged()
+            select(info)
+        } label: {
+            HStack(spacing: 12) {
+                poster(info, width: 52, height: 72)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(info.title).font(.callout.bold()).foregroundStyle(.primary)
+                    Text("\(isTV ? "剧集 · 首播" : "电影 · 上映") \(release) · TMDB \(String(info.id))")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if isTV {
+                        if !info.overview.isEmpty {
+                            Text(info.overview).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        }
+                    } else { movieYearBadge(info) }
+                }
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if isTV {
+                    SelectionCircleMark(selected: picked).font(.title3)
+                } else {
+                    Image(systemName: picked ? "circle.inset.filled" : "circle")
+                        .font(.title3).foregroundStyle(picked ? MMTheme.accent : .secondary)
+                }
+            }
+            .padding(12)
+            .background(picked ? MMTheme.accent.opacity(0.10) : Color(uiColor: .systemBackground),
+                        in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16)
+                .strokeBorder(picked ? MMTheme.accent : Color(uiColor: .separator).opacity(0.5), lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityAddTraits(picked ? .isSelected : [])
         .disabled(applying || busy)
     }
 
-    private func setupInitialState() {
-        guard !initialized else { return }
-        initialized = true
-        query = initialQuery
-        kind = (initialKind == "tv") ? "tv" : "movie"
-        year = String(initialYear.filter(\.isNumber).prefix(4))
-        legacySeason = initialSeason.map { "\($0)" } ?? ""
-        legacyEpisode = initialEpisode.map { "\($0)" } ?? ""
+    private func movieYearBadge(_ hit: MatchInfo) -> some View {
+        let known = sourceYear != nil && Int(hit.year) != nil
+        let same = known && Int(hit.year) == sourceYear
+        let color: Color = !known ? .secondary : (same ? MatchInk.green : MatchInk.orange)
+        let label = !known ? "年份待核实" : (same ? "年份一致" : "年份不符 · 来源 \(sourceYear.map(String.init) ?? "")")
+        return Text(label).font(.caption).foregroundStyle(color)
+            .padding(.horizontal, 8).padding(.vertical, 2).background(color.opacity(0.12), in: Capsule())
+    }
 
-        var initGroups: [String: GroupInputState] = [:]
-        for g in targetGroups {
-            initGroups[g.key] = GroupInputState(
-                season: g.suggestedSeason.map { "\($0)" } ?? "",
-                year: g.suggestedYear,
-                episode: isSingleFileMode ? (g.suggestedEpisode.map { "\($0)" } ?? "") : "",
-                seriesIndex: g.suggestedSeriesIndex
-            )
-        }
-        groupInputs = initGroups
-        if targetGroups.count == 1, let first = targetGroups.first, first.files.count > 1 {
-            expandedMovieGroups = [first.key]
+    private func poster(_ hit: MatchInfo, width: CGFloat, height: CGFloat) -> some View {
+        TmdbImageView(url: hit.posterPath.flatMap { AppSettings.shared.imageUrl(path: $0, size: "w185") },
+                      placeholderSystemName: hit.kind == "tv" ? "tv" : "film", allowRetry: false,
+                      fadeOnLoad: true, cardThumbnail: true)
+            .id(hit.posterPath ?? "\(hit.kind)-\(hit.id)")
+            .frame(width: width, height: height).clipShape(RoundedRectangle(cornerRadius: 8))
+            .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private func correction(_ hit: MatchInfo) -> some View {
+        if isTV && loadingSeasons {
+            ProgressView("正在读取 TMDB 分季信息…").frame(maxWidth: .infinity)
+        } else {
+            if isTV && seasons.isEmpty {
+                HStack {
+                    Text("暂未取得 TMDB 分季信息，可手动填写季号。")
+                    Spacer()
+                    Button("重试") { loadingSeasons = true; seasonRequest = UUID() }.disabled(applying)
+                }
+                .font(.footnote).foregroundStyle(.secondary)
+            }
+            ForEach(targets) { group in
+                if let source = facts[group.id] {
+                    if targets.count > 1 {
+                        Text(source.title + (source.episodeLabel.map { " · " + $0 } ?? ""))
+                            .font(.subheadline.bold()).padding(.top, 6)
+                    }
+                    if isTV {
+                        if usesSeason(group) {
+                            seasonPicker(group)
+                        } else if group.multipleSeasons || source.mixed {
+                            Text("包含多季，保留各文件的季号。如需改季，请从对应季进入手动识别。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                    MatchComparisonView(check: ManualMatchCheck(source: source, candidate: hit,
+                        selectedSeason: seasons.first { $0.number == Int(groupInputs[group.id]?.season ?? "") }))
+                    if isTV && singleFile {
+                        DisclosureGroup("修正集号") {
+                            TextField("集号留空时按原文件名识别", text: numeric(input(group, \.episode), limit: 5))
+                                .modifier(MatchFieldStyle()).keyboardType(.numberPad)
+                        }
+                        .font(.footnote)
+                    } else if !isTV && scoped {
+                        movieOptions(group)
+                    }
+                }
+            }
+            .disabled(applying)
         }
     }
 
-    private var canSearch: Bool {
-        !busy && !applying && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private func input(_ group: MatchTargetGroup, _ path: WritableKeyPath<GroupInputState, String>) -> Binding<String> {
+        Binding(get: { groupInputs[group.id]?[keyPath: path] ?? "" },
+                set: { groupInputs[group.id, default: GroupInputState()][keyPath: path] = $0; applyError = nil })
+    }
+
+    private func numeric(_ text: Binding<String>, limit: Int) -> Binding<String> {
+        Binding(get: { text.wrappedValue }, set: { text.wrappedValue = String($0.filter(\.isNumber).prefix(limit)) })
+    }
+
+    private func seasonPicker(_ group: MatchTargetGroup) -> some View {
+        let binding = input(group, \.season)
+        let current = Int(binding.wrappedValue)
+        return VStack(alignment: .leading, spacing: 9) {
+            Text("对应第几季").font(.footnote.weight(.medium)).foregroundStyle(.secondary)
+            if seasons.isEmpty {
+                TextField("季号（0 为特别篇）", text: numeric(binding, limit: 2))
+                    .keyboardType(.numberPad).modifier(MatchFieldStyle())
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(seasons) { season in
+                                let picked = current == season.number
+                                Button {
+                                    guard !picked else { return }
+                                    AppHaptics.selectionChanged()
+                                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                                        binding.wrappedValue = String(season.number)
+                                    }
+                                } label: {
+                                    Text(season.label).font(.subheadline.weight(.medium))
+                                        .padding(.horizontal, 16).frame(minHeight: 42)
+                                        .foregroundStyle(picked ? Color.black : Color.primary)
+                                        .background(picked ? MMTheme.actionOrange : MatchInk.panel, in: Capsule())
+                                }
+                                .buttonStyle(.plain).id(season.number)
+                                .accessibilityAddTraits(picked ? .isSelected : [])
+                            }
+                        }
+                    }
+                    .onAppear { if let current { proxy.scrollTo(current, anchor: .center) } }
+                }
+                if current == nil {
+                    Text("请从 TMDB 返回的季中选择。").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    private func movieOptions(_ group: MatchTargetGroup) -> some View {
+        DisclosureGroup("系列电影分配（选填）") {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    TextField("整组第几部", text: numeric(input(group, \.seriesIndex), limit: 2))
+                    TextField("指定年份", text: numeric(input(group, \.year), limit: 4))
+                }
+                if group.files.count > 1 {
+                    Text("留空自动匹配，或为每个文件指定系列序号。").foregroundStyle(.secondary)
+                    ForEach(group.files) { file in
+                        HStack {
+                            Text(verbatim: file.name).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                            TextField("第几部", text: numeric(Binding(
+                                get: { fileSeriesInputs[file.id] ?? "" },
+                                set: { fileSeriesInputs[file.id] = $0; applyError = nil }
+                            ), limit: 2))
+                                .frame(width: 82)
+                        }
+                    }
+                }
+            }
+            .textFieldStyle(.roundedBorder).keyboardType(.numberPad)
+        }
+        .font(.footnote)
+    }
+
+    private var confirmTitle: String {
+        if applying { return "重新规划中…" }
+        guard let selected else { return "请选择匹配结果" }
+        let prefix = "确认匹配：" + selected.title
+        if !isTV { return selected.year.isEmpty ? prefix : prefix + " (\(selected.year))" }
+        let picks = Set(targets.compactMap { Int(groupInputs[$0.id]?.season ?? "") })
+        if picks.count == 1, let number = picks.first, targets.allSatisfy({ usesSeason($0) }) {
+            return prefix + (number == 0 ? " · 特别篇" : " · 第 \(number) 季")
+        }
+        if targets.count > 1 { return prefix + " · \(targets.count) 组" }
+        return prefix
+    }
+
+    private var footer: some View {
+        VStack(spacing: 8) {
+            if let applyError, !applyError.isEmpty {
+                Text(applyError).font(.footnote).foregroundStyle(.red)
+            }
+            HStack(spacing: 12) {
+                if let selected { poster(selected, width: 40, height: 56) }
+                Button {
+                    editing = nil
+                    if typeConflict != nil { confirmingTypeChange = true }
+                    else { confirmSelection() }
+                } label: {
+                    Text(confirmTitle).font(.body.bold()).multilineTextAlignment(.center)
+                        .padding(.horizontal, 12).padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, minHeight: 54)
+                        .foregroundStyle(validInputs ? Color.black : .secondary)
+                        .background(validInputs ? MMTheme.actionOrange : MatchInk.panel, in: Capsule())
+                }
+                .buttonStyle(.plain).disabled(!validInputs)
+            }
+        }
+        .padding(.horizontal, 20).padding(.vertical, 10)
+        .background(Color(uiColor: .systemBackground))
+    }
+
+    private func prepare() async {
+        guard facts.isEmpty else { return }
+        let loaded = await MatchTargetGroup.readSources(targets)
+        guard !Task.isCancelled, let first = targets.first, let source = loaded[first.id] else { return }
+        facts = loaded
+        query = source.title.isEmpty ? ManualMatchFacts.cleanTitle(first.fallbackTitle, season: source.season) : source.title
+        kind = (source.kind ?? first.kind) == "tv" ? "tv" : "movie"
+        year = isTV ? "" : (source.year.map(String.init) ?? "")
+        for group in targets {
+            let episode = singleFile ? group.suggestedEpisode : nil
+            groupInputs[group.id] = GroupInputState(episode: episode.map(String.init) ?? "")
+        }
+    }
+
+    private func switchKind(_ newValue: String) {
+        guard kind != newValue else { return }
+        kind = newValue
+        year = isTV ? "" : (sourceYear.map(String.init) ?? "")
+        clearSearchResults()
     }
 
     private func clearSearchResults() {
         selected = nil
+        seasons = []
+        loadingSeasons = false
+        seasonRequest = UUID()
         results = []
         lookupMessage = nil
+        applyError = nil
         searched = false
+    }
+
+    private func startSearch() {
+        guard canSearch else { return }
+        editing = nil
+        clearSearchResults()
+        busy = true
+    }
+
+    private func select(_ hit: MatchInfo) {
+        selected = hit
+        seasons = []
+        applyError = nil
+        loadingSeasons = hit.kind == "tv"
+        seasonRequest = UUID()
+    }
+
+    private func loadSeasons() async {
+        guard let hit = selected, hit.kind == "tv", loadingSeasons else { return }
+        let request = seasonRequest
+        let response = await TmdbClient.shared.manualSeasons(showID: hit.id) ?? []
+        guard !Task.isCancelled, seasonRequest == request, selected?.id == hit.id, isTV else { return }
+        seasons = response
+        for group in targets {
+            let choice = usesSeason(group) ? facts[group.id]?.preferredSeason(in: response, suggested: group.suggestedSeason) : nil
+            groupInputs[group.id, default: GroupInputState()].season = choice.map(String.init) ?? ""
+        }
+        loadingSeasons = false
     }
 
     @MainActor
@@ -562,7 +569,6 @@ public struct ManualMatchSheet: View {
         lookupMessage = nil
         selected = nil
         results = []
-        errorText = nil
         defer { if !Task.isCancelled { searched = true } }
 
         if let externalID = ManualExternalID(query: trimmed) {
@@ -578,7 +584,7 @@ public struct ManualMatchSheet: View {
                 return
             }
             results = [hit]
-            selected = hit
+            select(hit)
             return
         }
 
@@ -598,7 +604,7 @@ public struct ManualMatchSheet: View {
             guard !Task.isCancelled else { return }
             if let hit {
                 results = [hit]
-                selected = hit
+                select(hit)
                 return
             }
         }
@@ -607,37 +613,95 @@ public struct ManualMatchSheet: View {
         let matches = (kind == "tv")
             ? await TmdbClient.shared.searchTv(query: trimmed, year: yearInt)
             : await TmdbClient.shared.searchMovie(query: trimmed, year: yearInt)
-        if !Task.isCancelled { results = matches }
+        guard !Task.isCancelled else { return }
+        results = isTV ? matches : (firstFacts?.rankedMovies(matches) ?? matches)
+        if results.count == 1, let only = results.first { select(only) }
     }
 
     private func confirmSelection() {
-        guard !busy, !applying, validInputs, let chosen = selected else { return }
-        if useGroupMode, let onApplyGroups {
-            let overrides = targetGroups.map { g -> GroupMatchOverride in
-                let st = groupInputs[g.key] ?? GroupInputState()
-                var fileMap: [String: Int] = [:]
-                if kind == "movie" {
-                    for f in g.files {
-                        if let idx = Int(fileSeriesInputs[f.id] ?? ""), idx > 0 {
-                            fileMap[f.id] = idx
-                        }
-                    }
-                }
-                return GroupMatchOverride(
-                    key: g.key,
-                    actionIds: g.actionIds,
-                    season: kind == "tv" ? Int(st.season) : nil,
-                    episode: (isSingleFileMode && kind == "tv") ? Int(st.episode) : nil,
-                    year: st.year.trimmingCharacters(in: .whitespacesAndNewlines),
-                    seriesIndex: kind == "movie" ? Int(st.seriesIndex) : nil,
-                    fileSeriesIndices: fileMap
-                )
+        guard validInputs, let chosen = selected else { return }
+        let overrides = targets.compactMap { group -> GroupMatchOverride? in
+            let input = groupInputs[group.id] ?? GroupInputState()
+            let season = isTV && usesSeason(group) ? Int(input.season) : nil
+            let episode = isTV && singleFile ? Int(input.episode) : nil
+            // 整部重识别保留目录、策略和归档，仅明确改季或改集时切到文件级重规划。
+            let changedSeason = season != nil && (season != group.suggestedSeason || season != facts[group.id]?.season)
+            let changedEpisode = episode != nil && episode != group.suggestedEpisode
+            guard scoped || changedSeason || changedEpisode else { return nil }
+            var fileMap: [String: Int] = [:]
+            if !isTV {
+                for file in group.files { fileMap[file.id] = Int(fileSeriesInputs[file.id] ?? "") }
             }
-            onApplyGroups(chosen, overrides)
-        } else {
-            onEpisode(kind == "tv" ? Int(legacySeason) : nil, kind == "tv" ? Int(legacyEpisode) : nil)
-            onApply(chosen)
+            return GroupMatchOverride(key: group.id, actionIds: group.files.map(\.id),
+                                      season: season, episode: episode, year: isTV ? "" : input.year,
+                                      seriesIndex: isTV ? nil : Int(input.seriesIndex), fileSeriesIndices: fileMap)
         }
+        onApply(chosen, overrides)
+    }
+}
+
+private struct MatchFieldStyle: ViewModifier {
+    func body(content: Content) -> some View {
+        content.font(.subheadline).padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color(uiColor: .separator).opacity(0.65)))
+    }
+}
+
+private struct MatchComparisonView: View {
+    let check: ManualMatchCheck
+    @Environment(\.dynamicTypeSize) private var dynamicType
+
+    private var typeConflict: Bool { check.rows.contains(where: \.typeConflict) }
+
+    private var panel: Color {
+        if typeConflict { return Color.red.opacity(0.09) }
+        if check.differenceCount > 0 { return MatchInk.warningPanel }
+        return check.consistent ? MatchInk.green.opacity(0.09) : MatchInk.panel
+    }
+
+    private var headingColor: Color {
+        if typeConflict { return .red }
+        if check.differenceCount > 0 { return MatchInk.orange }
+        return check.consistent ? MatchInk.green : .primary
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(check.heading, systemImage: check.consistent ? "checkmark" : "info.circle")
+                .font(.footnote.bold()).foregroundStyle(headingColor)
+            ForEach(check.rows) { row in
+                comparisonRow(row)
+            }
+        }
+        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+        .background(panel, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func comparisonRow(_ row: ManualMatchCheck.Row) -> some View {
+        let warning = row.reason != nil
+        let ink: Color = row.typeConflict ? .red : (warning ? MatchInk.orange : .primary)
+        let layout = dynamicType.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                layout {
+                    Text(row.id).fontWeight(.regular).frame(minWidth: 40, alignment: .leading)
+                    Text("来源 \(row.source ?? "未知")").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("TMDB \(row.remote ?? "未知")").frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if warning {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.caption).accessibilityHidden(true)
+                }
+            }
+            .font(.footnote.weight(warning ? .bold : .regular))
+            if let reason = row.reason {
+                Text(reason).font(.caption).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .foregroundStyle(ink)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -672,7 +736,7 @@ struct ManualMatchSourceView: View {
     }
 }
 
-/// 1:1 复刻自 Android `EpisodeStrategySheet.kt`：剧集集序策略与 TMDB 剧集组即点即用选择器。
+/// 剧集集序策略与 TMDB 剧集组选择器。
 public struct EpisodeStrategySheet: View {
     public let current: EpisodeStrategy
     public let applying: Bool
