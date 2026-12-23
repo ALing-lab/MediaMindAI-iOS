@@ -735,6 +735,61 @@ final class TabPageTransitionTests: XCTestCase {
     }
 }
 
+final class ScanSessionLayoutTests: XCTestCase {
+    func testScanHeaderMatchesFourRowReference() {
+        let layout = ScanSessionLayout(height: 728, summaryHeight: 48, multiple: false)
+        let circleTop = 102 + layout.topInset
+        XCTAssertEqual(circleTop + 36, 205)
+        let metricsTop = circleTop + CGFloat(72 + 22 + 34 + 4 + 48) + ScanSessionLayout.metricsGap
+        XCTAssertEqual(metricsTop, 377)
+        XCTAssertEqual(metricsTop + CGFloat(74 + 28 + 20 + 8), 507)
+        XCTAssertEqual(layout.streamRows, 4)
+    }
+
+    func testCompactScanAndConcurrentSessionsKeepRoomForContent() {
+        let compact = ScanSessionLayout(height: 646, summaryHeight: 48, multiple: false)
+        XCTAssertEqual(compact.topInset, 26)
+        XCTAssertEqual(compact.streamRows, 3)
+        let short = ScanSessionLayout(height: 430, summaryHeight: 96, multiple: false)
+        XCTAssertEqual(short.topInset, 12)
+        XCTAssertEqual(short.streamRows, 1)
+        let multiple = ScanSessionLayout(height: 728, summaryHeight: 48, multiple: true)
+        XCTAssertEqual(multiple.topInset, 12)
+        XCTAssertEqual(multiple.streamRows, 1)
+    }
+
+    func testScanPosterCanDisplayCachedPreviewBeforeUpgrade() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let loader = TmdbImageLoader(cacheDir: directory)
+        let preview = "https://image.tmdb.org/t/p/w92/scan.jpg"
+        let target = "https://image.tmdb.org/t/p/w342/scan.jpg"
+        let bytes = Data([0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 74, 70, 73, 70])
+        await loader.store(data: bytes, for: preview)
+        let first = await loader.initialCardPoster(target, previewURL: nil)
+        XCTAssertEqual(first?.data, bytes)
+        XCTAssertEqual(first?.sufficient, false)
+        await loader.store(data: bytes + Data([1]), for: target)
+        let full = await loader.initialCardPoster(target, previewURL: nil)
+        XCTAssertEqual(full?.data, bytes + Data([1]))
+        XCTAssertEqual(full?.sufficient, true)
+    }
+
+    func testScanPostersFitOneRowIncludingMoreButton() {
+        XCTAssertEqual(ScanSessionLayout.posterSize(available: 388, slots: 3), CGSize(width: 112, height: 168))
+        XCTAssertEqual(ScanSessionLayout.posterSize(available: 388, slots: 0), .zero)
+        for available: CGFloat in [280, 335, 350, 388, 460] {
+            for slots in 1...5 {
+                let size = ScanSessionLayout.posterSize(available: available, slots: slots)
+                XCTAssertEqual(size.height, size.width * 1.5)
+                XCTAssertGreaterThanOrEqual(size.width, 44)
+                let gaps = CGFloat(slots - 1) * ScanSessionLayout.posterGap
+                XCTAssertLessThanOrEqual(size.width * CGFloat(slots) + gaps, available + 0.001)
+            }
+        }
+    }
+}
+
 final class PreviewInteractionTests: XCTestCase {
     func testEpisodeRevealUsesVisibleTravelAndRetainsFullHeight() {
         let natural: CGFloat = 380

@@ -1301,6 +1301,14 @@ enum CardPosterSize: Int, CaseIterable {
 }
 
 extension TmdbImageLoader {
+    /// 先复用任一清晰度的缓存。扫描完成页在没有缓存时先取小图，再由视图补齐目标清晰度。
+    func initialCardPoster(_ target: String, previewURL: URL?) async -> (data: Data, sufficient: Bool)? {
+        if let hit = cachedCardPoster(target) { return hit }
+        guard let previewURL, previewURL.absoluteString != target, !Task.isCancelled,
+              let bytes = await load(urlString: previewURL.absoluteString) else { return nil }
+        return (bytes, false)
+    }
+
     func cachedCardPoster(_ target: String, sufficientOnly: Bool = false) -> (data: Data, sufficient: Bool)? {
         for candidate in CardPosterSize.candidates(for: target) where !sufficientOnly || candidate.sufficient {
             if let data = cachedData(for: candidate.url) { return (data, candidate.sufficient) }
@@ -1318,6 +1326,7 @@ public struct TmdbImageView: View {
     public var hidePlaceholderOnFailure: Bool
     public var fadeOnLoad: Bool
     private let cardThumbnail: Bool
+    private let previewURL: URL?
     @ReduceDecorativeMotion private var reduceMotion
 
     #if canImport(UIKit)
@@ -1333,7 +1342,8 @@ public struct TmdbImageView: View {
         allowRetry: Bool = true,
         hidePlaceholderOnFailure: Bool = false,
         fadeOnLoad: Bool = false,
-        cardThumbnail: Bool = false
+        cardThumbnail: Bool = false,
+        previewURL: URL? = nil
     ) {
         self.url = url
         self.placeholderSystemName = placeholderSystemName
@@ -1341,6 +1351,7 @@ public struct TmdbImageView: View {
         self.hidePlaceholderOnFailure = hidePlaceholderOnFailure
         self.fadeOnLoad = fadeOnLoad
         self.cardThumbnail = cardThumbnail
+        self.previewURL = previewURL
     }
 
     public var body: some View {
@@ -1414,7 +1425,7 @@ public struct TmdbImageView: View {
             failed = false
             #if canImport(UIKit)
             if cardThumbnail, attempt == 0,
-               let hit = await TmdbImageLoader.shared.cachedCardPoster(targetUrl),
+               let hit = await TmdbImageLoader.shared.initialCardPoster(targetUrl, previewURL: previewURL),
                let cached = UIImage(data: hit.data) {
                 guard !Task.isCancelled else { return }
                 decodedImage = cached
@@ -1422,10 +1433,13 @@ public struct TmdbImageView: View {
                 if hit.sufficient { return }
             }
             #endif
+            guard !Task.isCancelled else { return }
             let data = await TmdbImageLoader.shared.load(urlString: targetUrl, bypassCache: attempt > 0)
             guard !Task.isCancelled else { return }
             #if canImport(UIKit)
-            if let data, let img = UIImage(data: data) {
+            if let data, let raw = UIImage(data: data) {
+                let img = previewURL == nil ? raw : (await raw.byPreparingForDisplay() ?? raw)
+                guard !Task.isCancelled else { return }
                 if fadeOnLoad && !reduceMotion {
                     withAnimation(.easeOut(duration: 0.18)) { decodedImage = img }
                 } else {

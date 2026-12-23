@@ -2312,9 +2312,11 @@ private struct ScanCover: View {
     var path: String?
     var thumbnail: ScanPoster?
     var attentionBadge: String?
-    var large = false
+    var posterSize: CGSize?
+    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
+        let large = posterSize != nil
         let fills = [ScanInk.color(0x4A4416, 0xF1E7A8), ScanInk.color(0x24384A, 0xD6E6F5),
                      ScanInk.color(0x20393B, 0xD5E8E8), ScanInk.color(0x4A1B25, 0xF3C9CF)]
         let ink = [ScanInk.color(0xEBDD8A, 0x6B5E0A), ScanInk.color(0xBCD7F0, 0x1F4E79),
@@ -2327,14 +2329,17 @@ private struct ScanCover: View {
         Text(String(title.prefix(1))).font(large ? .headline : .subheadline.bold())
             .lineLimit(1).minimumScaleFactor(0.6)
             .foregroundStyle(ink[index])
-            .frame(width: large ? 44 : 32, height: large ? 60 : 44)
+            .frame(width: posterSize?.width ?? 32, height: posterSize?.height ?? 44)
             .background(fills[index])
             .overlay {
                 if let image = thumbnail?.image {
                     Image(uiImage: image).resizable().scaledToFill()
-                } else if let path, let url = AppSettings.shared.imageUrl(path: path, size: CardPosterSize.scan.token) {
+                } else if let path, !path.isEmpty, let posterSize,
+                          let url = AppSettings.shared.imageUrl(path: path,
+                              size: CardPosterSize.forGrid(pixels: posterSize.width * displayScale).token) {
                     TmdbImageView(url: url, allowRetry: false, hidePlaceholderOnFailure: true,
-                                  fadeOnLoad: true, cardThumbnail: true)
+                                  fadeOnLoad: true, cardThumbnail: true,
+                                  previewURL: AppSettings.shared.imageUrl(path: path, size: CardPosterSize.scan.token))
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: large ? 8 : 6))
@@ -2445,6 +2450,7 @@ private struct ScanPosterFloat: ViewModifier {
 /// 不在滚动时重建扫描计划。只加载当前窗口中的海报，手动滑动后重新计时。
 private struct ScanPosterReel: View {
     let items: [ScanCompletionReport.Item]
+    let width: CGFloat
     let open: (ScanCompletionReport.Item) -> Void
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
@@ -2470,13 +2476,16 @@ private struct ScanPosterReel: View {
         let motion = ScanPosterWindow.motion(count: items.count, enabled: phase == .active && !reduceMotion && !voiceOver)
         let playing = motion == .scrolling && !dragging
         // 只让海报在窗口内移动，右侧余数按钮固定。
-        let step: CGFloat = 44 + 10
-        HStack(spacing: 10) {
-            HStack(spacing: 10) {
+        let more = items.count > visible.count
+        let poster = ScanSessionLayout.posterSize(available: width, slots: visible.count + (more ? 1 : 0))
+        let gap = ScanSessionLayout.posterGap
+        let step = poster.width + gap
+        HStack(spacing: gap) {
+            HStack(spacing: gap) {
                 ForEach(visible, id: \.position) { slot in
                     let item = slot.item
                     Button { open(item) } label: {
-                        ScanCover(title: item.title, path: item.poster, large: true)
+                        ScanCover(title: item.title, path: item.poster, posterSize: poster)
                     }
                     .buttonStyle(.plain).accessibilityLabel(item.title)
                     .accessibilityHint("查看作品详情")
@@ -2485,13 +2494,13 @@ private struct ScanPosterReel: View {
                         removal: .offset(x: forward ? -step : step).combined(with: .opacity)))
                 }
             }
-            .frame(width: max(0, CGFloat(visible.count) * step - 10), height: 60)
+            .frame(width: max(0, CGFloat(visible.count) * step - gap), height: poster.height)
             .clipped()
-            if items.count > visible.count {
+            if more {
                 Button { advance(1) } label: {
                     Text("+\(items.count - visible.count)").font(.subheadline.weight(.semibold))
                         .minimumScaleFactor(0.65).lineLimit(1).foregroundStyle(ScanInk.secondary)
-                        .frame(width: 44, height: 60)
+                        .frame(width: poster.width, height: poster.height)
                         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ScanInk.color(0x3A3633, 0xD2CCC6),
                             style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
                 }
@@ -2527,6 +2536,7 @@ private struct ScanPosterReel: View {
 
 private struct ScanResultDetails: View {
     let report: ScanCompletionReport
+    let width: CGFloat
     let open: (ScanCompletionReport.Item) -> Void
     @Environment(\.dynamicTypeSize) private var dynamicType
 
@@ -2534,7 +2544,7 @@ private struct ScanResultDetails: View {
         VStack(spacing: 0) {
             if report.attention.isEmpty {
                 if !report.covers.isEmpty {
-                    ScanPosterReel(items: report.covers, open: open)
+                    ScanPosterReel(items: report.covers, width: width, open: open)
                         .padding(.top, 36)
                 }
             } else {
@@ -2609,9 +2619,35 @@ private struct ScanMetrics: View {
     }
 }
 
+struct ScanSessionLayout {
+    static let metricsGap: CGFloat = 28
+    static let posterGap: CGFloat = 10
+    let topInset: CGFloat
+    let streamRows: Int
+
+    init(height: CGFloat, summaryHeight: CGFloat, multiple: Bool) {
+        // 以四条留意项的完成页为基准，扫描中、暂停和完成共用同一个圆心。
+        let titleBlock = CGFloat(72 + 22 + 34 + 4)
+        let header = titleBlock + max(48, summaryHeight) + Self.metricsGap + 74
+        let attention = CGFloat(28 + 20 + 8 + 4 * 60 + 3)
+        let inset = ((height - header - attention - 14) / 2).rounded()
+        topInset = multiple ? 12 : min(67, max(12, inset))
+        // 给识别中占位行、间距和底部留白预留空间。
+        let remaining = height - topInset - header - 60 - 10 - 14
+        streamRows = multiple ? 1 : max(1, Int(remaining / 70))
+    }
+
+    static func posterSize(available: CGFloat, slots: Int) -> CGSize {
+        guard slots > 0 else { return .zero }
+        let gaps = CGFloat(slots - 1) * posterGap
+        let width = min(112, max(0, (available - gaps) / CGFloat(slots)))
+        return CGSize(width: width, height: width * 1.5)
+    }
+}
+
 private struct ScanSessionBody: View {
     let session: BackgroundScanSession
-    let height: CGFloat
+    let size: CGSize
     let multiple: Bool
     let preview: () -> Void
     let open: (ScanCompletionReport.Item) -> Void
@@ -2630,7 +2666,7 @@ private struct ScanSessionBody: View {
             (recognized: $0.recognized, ready: $0.ready, pending: $0.pending)
         } ?? session.liveCounts
         return ScanMetrics(recognized: counts.recognized, ready: counts.ready, pending: counts.pending)
-            .padding(.top, 16)
+            .padding(.top, ScanSessionLayout.metricsGap)
     }
 
     private var progressLabel: String {
@@ -2649,12 +2685,12 @@ private struct ScanSessionBody: View {
         if session.isComplete {
             VStack(spacing: 8) {
                 Text(session.report?.summary ?? session.progressText)
-                    .font(.subheadline).foregroundStyle(ScanInk.secondary)
+                    .font(.subheadline).foregroundStyle(ScanInk.secondary).frame(minHeight: 22)
                 let folders = session.progress[.reading]?.completed ?? 0
                 let sources = session.progress[.recognizing]?.completed ?? 0
                 let steps = session.progress[.checking]?.completed ?? 0
                 Text("已读取 \(folders) 个目录 · 识别 \(sources) 项 · 核对 \(steps) 步")
-                    .font(.caption).foregroundStyle(ScanInk.color(0x8A847E, 0x6B6560))
+                    .font(.caption).foregroundStyle(ScanInk.color(0x8A847E, 0x6B6560)).frame(minHeight: 18)
             }
             .multilineTextAlignment(.center)
         } else {
@@ -2675,7 +2711,8 @@ private struct ScanSessionBody: View {
 
     var body: some View {
         let enabled = !session.isCancelling && !session.isDismissed
-        let capacity = multiple ? 1 : min(BackgroundScanSession.ScanArrival.limit, max(1, Int((height - 350) / 70)))
+        let layout = ScanSessionLayout(height: size.height, summaryHeight: summaryHeight, multiple: multiple)
+        let capacity = min(BackgroundScanSession.ScanArrival.limit, layout.streamRows)
         VStack(spacing: 0) {
             Button {
                 if session.isComplete { preview() }
@@ -2692,11 +2729,11 @@ private struct ScanSessionBody: View {
                 .accessibilityAddTraits(.isHeader).padding(.top, 22).padding(.bottom, 4)
             // 进度、报告加载和最终结果共用顶部布局，列表长度不参与定位。
             if enabled {
-                summary.frame(minHeight: max(44, summaryHeight))
+                summary.frame(minHeight: max(48, summaryHeight))
                 if session.report?.attention.isEmpty != true { metrics }
             }
             if let report = session.report {
-                ScanResultDetails(report: report, open: open)
+                ScanResultDetails(report: report, width: size.width, open: open)
                     .transition(reduceMotion ? .identity : .opacity)
             } else if enabled && !session.isComplete {
                 if expanded {
@@ -2713,9 +2750,9 @@ private struct ScanSessionBody: View {
                 ScanWorkStream(session: session, capacity: expanded ? 1 : capacity).padding(.top, 10)
             }
         }
-        .padding(.top, 12)
+        .padding(.top, layout.topInset)
         .padding(.bottom, 14)
-        .frame(maxWidth: .infinity, minHeight: multiple ? 0 : height, alignment: .top)
+        .frame(maxWidth: .infinity, minHeight: multiple ? 0 : size.height, alignment: .top)
         .animation(reduceMotion ? nil : .smooth(duration: 0.32), value: session.report != nil)
         .task(id: session.isComplete) {
             if session.isComplete { await session.loadReport() }
@@ -2846,7 +2883,7 @@ struct ScanProgressScreen: View {
                                     action(for: session)
                                 }.padding(.top, 12)
                             }
-                            ScanSessionBody(session: session, height: bounds.size.height, multiple: visible.count > 1,
+                            ScanSessionBody(session: session, size: bounds.size, multiple: visible.count > 1,
                                             preview: { showPreview(nil) }, open: { open($0, for: session) })
                         }
                     }
