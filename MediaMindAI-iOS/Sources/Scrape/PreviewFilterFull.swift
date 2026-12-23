@@ -509,12 +509,14 @@ enum PreviewWorkspaceScope {
         let canSelect: Bool
         var selected: Bool
 
-        static func options(for work: Work, in plan: ScrapePlan, local: [PlanAction]) -> [Self] {
+        static func options(for work: Work, in plan: ScrapePlan, local: [PlanAction],
+                            requireMultiple: Bool = false) -> [Self] {
             var sizes: [String: Int64] = [:]
             for entries in plan.scanListings?.values ?? [:].values {
                 for entry in entries where !entry.isDir && entry.size > 0 { sizes[entry.fileId] = entry.size }
             }
-            return options(for: work, local: local, sizes: sizes, complement: plan.policySnapshot?.defaults.episodeFileComplement ?? true)
+            return options(for: work, local: local, sizes: sizes,
+                           complement: plan.policySnapshot?.defaults.episodeFileComplement ?? true, requireMultiple: requireMultiple)
         }
 
         static func recommended(in rows: [Self]) -> Self? {
@@ -552,8 +554,9 @@ enum PreviewWorkspaceScope {
             return linked
         }
 
-        static func options(for work: Work, local: [PlanAction], sizes: [String: Int64], complement: Bool) -> [Self] {
-            let videos = PreviewVersions.videoActions(local)
+        static func options(for work: Work, local: [PlanAction], sizes: [String: Int64], complement: Bool,
+                            requireMultiple: Bool = false) -> [Self] {
+            let videos: [PlanAction]
             let folder = work.group.folderName
             typealias Release = (label: String, page: String, files: [PreviewVersions.File])
             func movieReleases(_ files: [PlanAction], page: String) -> [Release] {
@@ -565,7 +568,11 @@ enum PreviewWorkspaceScope {
             let groups: [Release]
             switch work.group.kind {
             case "tv":
-                groups = PreviewVersions.seasonBuckets(local, folder: folder, grouped: true, complement: complement).flatMap { season -> [Release] in
+                let seasons = PreviewVersions.seasonBuckets(local, folder: folder, grouped: true, complement: complement)
+                // 同一来源只在一个页面确有多个版本时才需要勾选行。跨来源时仍要保留单个版本。
+                if requireMultiple, !seasons.contains(where: { $0.hasMultiVersion && $0.versions.count > 1 }) { return [] }
+                videos = PreviewVersions.videoActions(local)
+                groups = seasons.flatMap { season -> [Release] in
                     let page = "season-\(season.season)"
                     if season.versions.count > 1, season.hasMultiVersion {
                         return season.versions.map { ($0.label, page, $0.items) }
@@ -575,22 +582,26 @@ enum PreviewWorkspaceScope {
                     return [(label, page, items)]
                 }
             case "movie":
+                videos = PreviewVersions.videoActions(local)
+                if requireMultiple && videos.count < 2 { return [] }
                 let page = work.group.collectionId != nil ? work.group.tmdbId.map { "movie-tmdb-\($0)" } : nil
                 groups = movieReleases(videos, page: page ?? "movie-single")
             case "collection":
+                videos = PreviewVersions.videoActions(local)
                 groups = CollectionDetailSequence.films(in: work.group, files: videos).flatMap {
                     movieReleases($0.files, page: $0.id)
                 }
             default: return []
             }
+            if requireMultiple, Set(groups.map(\.page)).count == groups.count { return [] }
             let links = linked(videos, in: local)
+            let directoryMoves = local.filter { $0.isVersionArchiveFolderMove && PlanSelection.executable($0) }
             return groups.compactMap { label, page, files in
                 guard let first = files.first else { return nil }
                 let ids = Set(files.map(\.fileId))
                 let relevant = local.filter { links[$0.id].map(ids.contains) == true }
                 let scope = groups.count == 1 ? local : relevant
                 let direct = scope.filter { PlanSelection.executable($0) && $0.op != "delete" && $0.kind != "cleanup" }
-                let directoryMoves = local.filter { $0.isVersionArchiveFolderMove && PlanSelection.executable($0) }
                 let wholeSelected = directoryMoves.contains { move in
                     move.selected && videos.contains { video in
                         ids.contains(video.fileId ?? "") && (video.parentId == move.fileId ||
@@ -1412,8 +1423,289 @@ public enum PreviewGrouping {
     }
 }
 
+/// 只随计划内容变化。海报、TMDB 回填和滚动都不参与版本分组。
+struct WorkDetailInput: Equatable, Sendable {
+    struct Source: Equatable, Sendable {
+        let id: PreviewWorkspaceScope.Work.ID
+        let plan: ScrapePlan
+
+        var actions: [PlanAction] {
+            let submitted = Set(plan.submittedActionIds ?? [])
+            return plan.actions.filter { $0.groupId == id.group && !$0.isSurplusEpisode && !submitted.contains($0.id) }
+        }
+    }
+
+    let primary: Source
+    let related: [Source]
+    let group: PlanGroup
+    let imageQuality: ImageQualityOption
+    let posterURL: String?
+
+    struct Snapshot: Sendable {
+        let input: WorkDetailInput
+        let actions: [PlanAction]
+        let fileCount: Int
+        let pages: [DetailPage]
+        let versions: [PreviewWorkspaceScope.VersionOption]
+    }
+
+    // 从 SwiftUI .task 调用，非隔离异步函数在通用执行器处理值类型快照。
+    nonisolated func prepare() async -> Snapshot? {
+        var display: [PlanAction] = []
+        var versions: [PreviewWorkspaceScope.VersionOption] = []
+        var primaryCount = 0
+        for source in [primary] + related {
+            guard !Task.isCancelled else { return nil }
+            let local = source.actions
+            if source.id == primary.id {
+                display = local
+                primaryCount = local.count
+            } else if group.kind == "collection" {
+                for var action in local {
+                    action.groupId = group.id
+                    display.append(action)
+                }
+            } else {
+                display += local
+            }
+            let plan = source.plan
+            guard let g = plan.groups.first(where: { $0.id == source.id.group }), !g.needsManualMatchReview else { continue }
+            let work = PreviewWorkspaceScope.Work(id: source.id, group: g, root: plan.roots.first?.name)
+            let pending = local.contains(where: \.done) ? local.filter { !$0.done } : local
+            versions += PreviewWorkspaceScope.VersionOption.options(for: work, in: plan, local: pending,
+                                                                     requireMultiple: related.isEmpty)
+        }
+        guard !Task.isCancelled else { return nil }
+        let pages = buildPages(for: group, actions: display)
+        let count = Set(display.lazy.filter { $0.kind == "file" }.map { $0.fileId ?? $0.id }).count
+        let actions = group.kind == "collection" || related.isEmpty ? display : Array(display.prefix(primaryCount))
+        return Snapshot(input: self, actions: actions, fileCount: count, pages: pages, versions: versions)
+    }
+
+    private func buildPages(for g: PlanGroup, actions: [PlanAction]) -> [DetailPage] {
+        let assets = EpisodeAssets(actions)
+        if g.kind == "unmatched" {
+            let files = actions.filter { $0.kind == "file" && $0.op == "unmatched" }
+            return [DetailPage(id: "unmatched", tabTitle: "待识别文件", headerTitle: g.title,
+                seasonNumber: nil, movieTmdbId: nil, folderName: nil, posterFileName: nil, posterUrl: nil,
+                nfoFileName: nil, episodes: files.map { makeEpisodeItem(from: $0, assets: assets) })]
+        }
+        // 按 fileId 去重合并 rename + move，优先保留 rename 的新旧文件名
+        var mergedFiles: [String: PlanAction] = [:]
+        var fileOrder: [String] = []
+        for a in actions where a.kind == "file" && (a.op == "rename" || a.op == "move" || a.op == "skip") {
+            let key = a.fileId ?? a.id
+            if let existing = mergedFiles[key] {
+                if (existing.op != "rename" && a.op == "rename") || (existing.op == "move" && a.op == "skip") {
+                    mergedFiles[key] = a
+                }
+            } else {
+                mergedFiles[key] = a
+                fileOrder.append(key)
+            }
+        }
+        let uniqueFiles = fileOrder.compactMap { mergedFiles[$0] }
+
+        if g.kind == "tv" {
+            var seasonSet = Set<Int>()
+            for a in actions {
+                if let s = a.season { seasonSet.insert(s) }
+            }
+            let sortedSeasons = seasonSet.sorted()
+            if sortedSeasons.isEmpty {
+                let eps = uniqueFiles.map { makeEpisodeItem(from: $0, assets: assets) }
+                return [DetailPage(
+                    id: "tv-all",
+                    tabTitle: "全部文件",
+                    headerTitle: g.title.isEmpty ? g.folderName : g.title,
+                    seasonNumber: nil,
+                    movieTmdbId: nil,
+                    folderName: g.folderNewName ?? g.folderName,
+                    posterFileName: "poster.jpg",
+                    posterUrl: posterURL,
+                    nfoFileName: "tvshow.nfo",
+                    episodes: eps
+                )]
+            }
+
+            let bySeason = Dictionary(grouping: uniqueFiles.indices) { uniqueFiles[$0].season ?? 1 }
+            let incremental = actions.contains { $0.archiveVideoId != nil }
+            return sortedSeasons.map { s in
+                let tabTitle = s == 0 ? "特别篇" : "第 \(s) 季"
+                let incrementalPath = actions.first { $0.archiveVideoId != nil && $0.kind == "file" && $0.op == "move" && $0.season == s }?.destLabel
+                let folderName = incrementalPath.map { DrivePaths.nameOf($0) } ?? (g.standaloneSeason == s
+                    ? (LibraryDestination.selectedFolderRename(for: g, actions: actions)?.newName ?? g.folderName)
+                    : StandardNaming.seasonDirName(s))
+                let seasonPosterAct = actions.first {
+                    $0.op == "artwork" && $0.kind == "image" && $0.season == s && $0.episode == nil
+                    && $0.newName.lowercased().contains("poster")
+                }
+                let seasonFiles = (bySeason[s] ?? [])
+                    .sorted { (uniqueFiles[$0].episode ?? 0) < (uniqueFiles[$1].episode ?? 0) }
+                let eps = seasonFiles.map { makeEpisodeItem(from: uniqueFiles[$0], assets: assets) }
+                let posterFile = seasonPosterAct?.newName ?? (s == 0 ? "season-specials-poster.jpg" : String(format: "season%02d-poster.jpg", s))
+                return DetailPage(
+                    id: "season-\(s)",
+                    tabTitle: tabTitle,
+                    headerTitle: s == 0 ? "特别篇（\(folderName)）" : "第 \(s) 季（\(folderName)）",
+                    seasonNumber: s,
+                    movieTmdbId: nil,
+                    folderName: folderName,
+                    posterFileName: g.standaloneSeason == nil && !incremental ? posterFile : seasonPosterAct?.newName,
+                    posterUrl: seasonPosterAct?.pendingArtworkURL(quality: imageQuality),
+                    nfoFileName: nil,
+                    episodes: eps
+                )
+            }
+        }
+
+        // 同一组显示用影片身份同时喂给海报、选择条和左右滑动；不影响计划动作顺序。
+        if g.kind == "collection" {
+            let films = CollectionDetailSequence.films(in: g, files: uniqueFiles)
+            if !films.isEmpty {
+                return films.enumerated().map { idx, film in
+                    let first = film.files.first
+                    let mid = film.tmdbId
+                    let posterAct = mid.flatMap { id in
+                        actions.first {
+                            $0.op == "artwork" && $0.kind == "image" && $0.tmdbId == id
+                                && $0.newName.lowercased().contains("poster")
+                        }
+                    }
+                    let nfoAct = mid.flatMap { id in
+                        actions.first { $0.op == "artwork" && $0.kind == "movie_nfo" && $0.tmdbId == id }
+                    }
+                    let tabTitle = film.tabTitle(at: idx)
+                    let title = film.title ?? first?.destLabel ?? tabTitle
+                    return DetailPage(
+                        id: film.id,
+                        tabTitle: tabTitle,
+                        headerTitle: title,
+                        seasonNumber: nil,
+                        movieTmdbId: mid,
+                        folderName: actions.first { $0.kind == "folder" && $0.mediaKind == "movie" && $0.tmdbId == mid
+                            && ["mkdir", "rename", "skip"].contains($0.op) && $0.enabled }?.newName
+                            ?? first?.destLabel ?? g.folderNewName ?? g.folderName,
+                        posterFileName: posterAct?.newName ?? "poster.jpg",
+                        posterUrl: posterAct?.pendingArtworkURL(quality: imageQuality),
+                        nfoFileName: nfoAct?.newName ?? "movie.nfo",
+                        episodes: film.files.map { makeEpisodeItem(from: $0, assets: assets) }
+                    )
+                }
+            }
+        }
+
+        // 单部电影
+        let eps = uniqueFiles.map { makeEpisodeItem(from: $0, assets: assets) }
+        return [DetailPage(
+            id: g.collectionId != nil ? (g.tmdbId.map { "movie-tmdb-\($0)" } ?? "movie-single") : "movie-single",
+            tabTitle: "电影详情",
+            headerTitle: g.title.isEmpty ? g.folderName : g.title,
+            seasonNumber: nil,
+            movieTmdbId: g.tmdbId,
+            folderName: g.folderNewName ?? g.folderName,
+            posterFileName: "poster.jpg",
+            posterUrl: posterURL,
+            nfoFileName: "movie.nfo",
+            episodes: eps
+        )]
+    }
+
+    // 保持原先 first 的匹配顺序，多版本共用季集号时不让后面的素材覆盖前面的。
+    private struct EpisodeAssets {
+        struct Slot: Hashable {
+            let season: Int?
+            let episode: Int?
+            init(_ action: PlanAction) {
+                season = action.season
+                episode = action.episode
+            }
+        }
+        var nfo: [Slot: String] = [:]
+        var thumbs: [Slot: PlanAction] = [:]
+        init(_ actions: [PlanAction]) {
+            for action in actions where action.op == "artwork" {
+                let key = Slot(action)
+                if action.kind == "episode_nfo", nfo[key] == nil { nfo[key] = action.newName }
+                if action.kind == "image", thumbs[key] == nil { thumbs[key] = action }
+            }
+        }
+    }
+
+    private func makeEpisodeItem(from fileAct: PlanAction, assets: EpisodeAssets) -> DetailEpisodeItem {
+        var sourceName = fileAct.oldName
+        if fileAct.op == "move", fileAct.episode != nil {
+            // 移动动作的 oldName 可能已是改名后的名称。
+            sourceName = fileAct.parentId.flatMap { parent in
+                primary.plan.scanListings?[parent]?.first(where: { $0.fileId == fileAct.fileId })?.fileName
+            } ?? ""
+        }
+        let keepsOriginal = fileAct.episode != nil && fileAct.op == "rename" && !fileAct.done
+            && (!fileAct.selected || !PlanSelection.executable(fileAct))
+        let newName = fileAct.newName.isEmpty || keepsOriginal ? fileAct.oldName : fileAct.newName
+        let stem = MediaParser.splitNameExt(newName).0
+        let slot = EpisodeAssets.Slot(fileAct)
+        let epThumbAct = assets.thumbs[slot]
+        return DetailEpisodeItem(
+            id: fileAct.id,
+            archiveSkipReason: fileAct.archiveVideoId != nil ? fileAct.blocked : nil,
+            season: fileAct.season,
+            episode: fileAct.episode,
+            metadataSeason: fileAct.metadataSeason ?? fileAct.season,
+            metadataEpisode: fileAct.metadataEpisode ?? fileAct.episode,
+            newFileName: newName,
+            oldFileName: sourceName,
+            episodeNfoFileName: assets.nfo[slot] ?? "\(stem).nfo",
+            episodeThumbFileName: epThumbAct?.newName ?? "\(stem)-thumb.jpg",
+            thumbUrl: epThumbAct?.artworkUrl
+        )
+    }
+
+}
+
+struct DetailPage: Identifiable, Sendable {
+    let id: String
+    let tabTitle: String
+    let headerTitle: String
+    let seasonNumber: Int?
+    let movieTmdbId: Int?
+    let folderName: String?
+    let posterFileName: String?
+    let posterUrl: String?
+    let nfoFileName: String?
+    let episodes: [DetailEpisodeItem]
+
+    var metadataRequests: [Int: Set<Int>] {
+        var requests: [Int: Set<Int>] = [:]
+        if let seasonNumber { requests[seasonNumber] = [] }
+        for row in episodes {
+            if let key = row.metaLookupKey { requests[key.season, default: []].insert(key.episode) }
+        }
+        return requests
+    }
+}
+
+struct DetailEpisodeItem: Identifiable, Sendable {
+    let id: String
+    let archiveSkipReason: String?
+    let season: Int?
+    let episode: Int?
+    let metadataSeason: Int?
+    let metadataEpisode: Int?
+    let newFileName: String
+    let oldFileName: String
+    let episodeNfoFileName: String?
+    let episodeThumbFileName: String?
+    let thumbUrl: String?
+
+    var metaLookupKey: EpisodeMapping.EpisodeKey? {
+        guard let s = metadataSeason, let e = metadataEpisode else { return nil }
+        return .init(season: s, episode: e)
+    }
+}
+
 /// 详情页按源文件名展示原编号，目标编号取自当前计划。
-struct EpisodeNumberPreview: Equatable {
+struct EpisodeNumberPreview: Equatable, Sendable {
     let sourceName: String
     let targetName: String
     let season: Int?
@@ -1772,9 +2064,28 @@ enum PreviewVersions {
         return rows
     }
 
+    private final class ParsedRange {
+        let value: EpisodeRangeParser.ParsedEpisodes?
+        init(_ name: String) { value = EpisodeRangeParser.parse(name) }
+    }
+    private static let recentRanges: NSCache<NSString, ParsedRange> = {
+        let cache = NSCache<NSString, ParsedRange>()
+        cache.countLimit = 1024
+        return cache
+    }()
+
     static func coveredEpisodes(source: String, target: String, primary: Int, season: Int?) -> [Int] {
         func matching(_ name: String) -> [Int]? {
-            guard !name.isEmpty, let range = EpisodeRangeParser.parse(name), range.primaryEpisode == primary,
+            guard !name.isEmpty else { return nil }
+            let key = name as NSString
+            let parsed: ParsedRange
+            if let hit = recentRanges.object(forKey: key) {
+                parsed = hit
+            } else {
+                parsed = ParsedRange(name)
+                recentRanges.setObject(parsed, forKey: key)
+            }
+            guard let range = parsed.value, range.primaryEpisode == primary,
                   range.season == nil || season == nil || range.season == season else { return nil }
             return range.episodes
         }
@@ -2079,12 +2390,41 @@ enum PreviewVersions {
         return na.localizedStandardCompare(nb) == .orderedAscending
     }
 
+    /// 账号预览、识别结果和详情常连续请求同一组视频。目录名仅用于定位，
+    /// 必须逐项核对操作（含勾选、重命名、顺序）和互补策略。已有 TMDB 范围时单独计算。
+    private final class SeasonIndex {
+        let videos: [PlanAction]
+        let complement: Bool
+        let buckets: [SeasonBucket]
+
+        init(videos: [PlanAction], complement: Bool, buckets: [SeasonBucket]) {
+            self.videos = videos
+            self.complement = complement
+            self.buckets = buckets
+        }
+    }
+
+    private static let recentSeasons: NSCache<NSString, SeasonIndex> = {
+        let cache = NSCache<NSString, SeasonIndex>()
+        cache.countLimit = 16
+        cache.totalCostLimit = 1024
+        return cache
+    }()
+
     static func seasonBuckets(_ actions: [PlanAction], folder: String, grouped: Bool, complement: Bool = true,
                               expectedEpisodeRange: (Int) -> ClosedRange<Int>? = { _ in nil }) -> [SeasonBucket] {
+        let videos = videoActions(actions)
+        let cacheKey = folder as NSString
+        let reusable = grouped && videos.count > 1 && videos.count <= 512
+        if reusable, let entry = recentSeasons.object(forKey: cacheKey),
+           entry.complement == complement, entry.videos == videos,
+           entry.buckets.allSatisfy({ $0.items.count < 2 || expectedEpisodeRange($0.season) == nil }) {
+            return entry.buckets
+        }
         // Resolve missing numbers once per file, never inside the sort comparator.
         var seasons: [Int: [PlanAction]] = [:]
         var keys: [String: (episode: Int, label: String)] = [:]
-        for action in PreviewVersions.videoActions(actions) {
+        for action in videos {
             let pending = action.op == "unmatched" && action.blocked != nil
             let name = action.oldName.isEmpty ? action.newName : action.oldName
             let parsed = !pending && (action.season == nil || action.episode == nil)
@@ -2099,9 +2439,11 @@ enum PreviewVersions {
             let id = action.fileId ?? action.id
             return keys[id]?.label ?? id
         }
-        return seasons.keys.sorted().map { season in
+        var usedExpectedRange = false
+        let buckets = seasons.keys.sorted().map { season in
             var items = (seasons[season] ?? []).sorted(by: fileOrder)
             let range = items.count > 1 ? expectedEpisodeRange(season) : nil
+            if range != nil { usedExpectedRange = true }
             if complement, let range, !items.contains(where: { $0.complemented == true }),
                let match = complementPlan(items, folder: folder, expected: range) {
                 items = applying(match, to: items)
@@ -2131,6 +2473,11 @@ enum PreviewVersions {
                                 inlineVariety: variety, hasMultiVersion: multi, mixedFormats: mixed,
                                 expected: expected, versions: versions)
         }
+        if reusable, !usedExpectedRange {
+            recentSeasons.setObject(SeasonIndex(videos: videos, complement: complement, buckets: buckets),
+                                    forKey: cacheKey, cost: videos.count)
+        }
+        return buckets
     }
 
     static func moviePreviews(plan: ScrapePlan, actionsByGroup: [String: [PlanAction]]) -> [String: MoviePreview] {

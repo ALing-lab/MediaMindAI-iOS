@@ -5483,6 +5483,50 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
                    metadataSeason: metadataSeason)
     }
 
+    func testDetailSnapshotReusesSeasonButInvalidatesEditedFiles() async throws {
+        var plan = sourceDraft("same", season: 1, episode: 1)
+        var first = previewVideo("Fish.S02E01.HDR.mkv", file: "a", season: 1, episode: 1, metadataSeason: 2)
+        first.newName = "Fish.S01E01.mkv"
+        let other = previewVideo("Fish.S02E01.SDR.mp4", file: "b", season: 1, episode: 1, metadataSeason: 2)
+        let move = previewVideo("move", file: "a", season: 1, episode: 1, op: "move")
+        plan.actions = [move, first, other]
+        func input(_ draft: ScrapePlan) -> WorkDetailInput {
+            WorkDetailInput(primary: .init(id: .init(plan: draft.id, group: "g1"), plan: draft), related: [],
+                            group: draft.groups[0], imageQuality: .standard, posterURL: nil)
+        }
+        let before = await input(plan).prepare()
+        let page = try XCTUnwrap(before?.pages.first)
+        XCTAssertEqual(before?.fileCount, 2)
+        XCTAssertEqual(page.episodes.map(\.newFileName), [first.newName, other.newName])
+        XCTAssertEqual(page.metadataRequests, [1: [], 2: [1]])
+        XCTAssertEqual(before?.versions.count, 2)
+        plan.actions[1].newName = "Corrected.S01E01.mkv"
+        let changed = await input(plan).prepare()
+        XCTAssertNotEqual(before?.input, changed?.input)
+        XCTAssertEqual(changed?.pages.first?.episodes.first?.newFileName, plan.actions[1].newName)
+        plan.actions[1].selected = false
+        plan.actions[0].selected = false
+        let unselected = await input(plan).prepare()
+        XCTAssertEqual(unselected?.pages.first?.episodes.first?.newFileName, first.oldName)
+        XCTAssertEqual(unselected?.versions.filter(\.selected).count, 1)
+        plan.submittedActionIds = [other.id]
+        let remaining = await input(plan).prepare()
+        XCTAssertEqual(remaining?.fileCount, 1)
+        XCTAssertEqual(remaining?.pages.first?.episodes.map(\.id), [first.id])
+    }
+
+    func testSeasonPreviewIndexesOnlyRequestedEpisodesAndKeepsFirstMatch() {
+        let json = #"{"name":"天路篇","poster_path":"/season.jpg","episodes":[{"episode_number":1,"name":"第一集","still_path":"/1.jpg"},{"episode_number":1,"name":"重复"},{"episode_number":2,"name":"第二集"}]}"#
+        let preview = TmdbClient.decodeSeasonPreview(Data(json.utf8), season: 6, requested: [1, 3])
+        XCTAssertEqual(preview.info?.posterPath, "/season.jpg")
+        XCTAssertEqual(preview.episodes.count, 1)
+        XCTAssertEqual(preview.episodes[1]?.seasonNumber, 6)
+        XCTAssertEqual(preview.episodes[1]?.name, "第一集")
+        XCTAssertEqual(preview.episodes[1]?.stillPath, "/1.jpg")
+        XCTAssertNil(preview.episodes[3])
+        XCTAssertTrue(TmdbClient.decodeSeasonPreview(nil, season: 6, requested: [1]).episodes.isEmpty)
+    }
+
     func test123PreviewInventoryUsesAttributedSnapshotFilesNotSharedFolderTotals() async throws {
         let sample = makeSamplePlan()
         let first = sample.groups[0]
@@ -6425,6 +6469,14 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertFalse(plan.groups.contains(where: \.needsManualMatchReview))
         XCTAssertTrue(ConflictDetector.detect(in: plan.actions).isEmpty)
         XCTAssertTrue(plan.actions.contains { $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove && $0.selected })
+        let work = try XCTUnwrap(PreviewWorkspaceScope.works(in: [plan]).first)
+        let input = WorkDetailInput(primary: .init(id: work.id, plan: plan), related: [], group: work.group,
+                                    imageQuality: .standard, posterURL: nil)
+        let detail = await input.prepare()
+        XCTAssertEqual(detail?.fileCount, 63)
+        XCTAssertEqual(detail?.pages.first?.episodes.count, 63)
+        XCTAssertEqual(detail?.pages.first?.metadataRequests, [1: Set(1...22)])
+        XCTAssertEqual(detail?.versions.reduce(0) { $0 + $1.fileCount }, 63)
         var pending = previewVideo("Unknown.S01E08.mkv", season: 1, episode: 8, op: "unmatched")
         pending.blocked = "命名冲突：目标名已被占用"
         for grouped in [true, false] {

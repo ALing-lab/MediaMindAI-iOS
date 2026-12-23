@@ -1096,6 +1096,40 @@ struct PreviewTabView: View {
         }
     }
 
+    // 导航、搜索焦点和布局变化都沿用上一次结果。原始计划或归档目标变化才重建。
+    private struct ResultIndex {
+        let drafts: [ScrapePlan]
+        let target: ArchiveTargetDirectory?
+        let raw: Results
+        let inputs: [PreviewWorkspaceScope.CardSource]
+        let inventory: [PreviewWorkspaceScope.CardSource]
+        let cards: [String: CardSource]
+
+        init(_ drafts: [ScrapePlan], target: ArchiveTargetDirectory?) {
+            self.drafts = drafts
+            self.target = target
+            let raw = Results(drafts)
+            self.raw = raw
+            let combined = Set(raw.checks.flatMap { $0.sources.map(\.id.plan) })
+            inputs = drafts.filter { combined.contains($0.id) }.map { .init(plan: $0, grouped: true) }
+            inventory = inputs.map { $0.ignoringSelection() }
+            cards = raw.sources.mapValues { CardSource(plan: $0, target: target) }
+        }
+    }
+
+    private final class ResultCache {
+        private var last: ResultIndex?
+
+        func index(_ drafts: [ScrapePlan], target: ArchiveTargetDirectory?) -> ResultIndex {
+            if let last, last.target == target, last.drafts == drafts { return last }
+            let next = ResultIndex(drafts, target: target)
+            last = next
+            return next
+        }
+    }
+
+    @State private var resultCache = ResultCache()
+
     private var compactCapsuleHeight: CGFloat { max(27, expandedCapsuleHeight - 5) }
     private var topBarHeight: CGFloat { max(52, compactCapsuleHeight + 12) }
 
@@ -1103,15 +1137,12 @@ struct PreviewTabView: View {
         Group {
             let drafts = self.drafts
             if let first = drafts.first {
-                let raw = Results(drafts)
                 let settings = AppSettings.shared
-                let target = settings.archiveTargets[first.accountId]
+                let index = resultCache.index(drafts, target: settings.archiveTargets[first.accountId])
+                let raw = index.raw
                 let combined = raw.checks
-                let combinedPlans = Set(combined.flatMap { $0.sources.map(\.id.plan) })
-                let inputs = drafts.filter { combinedPlans.contains($0.id) }.map {
-                    PreviewWorkspaceScope.CardSource(plan: $0, grouped: true)
-                }
-                let inventory = inputs.map { $0.ignoringSelection() }
+                let inputs = index.inputs
+                let inventory = index.inventory
                 let checking = reviewedInputs != inventory
                 let details = checking ? [:] : mergedInfo
                 let results = raw.reviewing(details)
@@ -1119,7 +1150,7 @@ struct PreviewTabView: View {
                 let manualSections = results.sections(manual: true, category: nil, query: searchQuery)
                 let categories = manualTab ? [] : results.filters
                 let visibleReadyIds = Set(readySections.flatMap(\.sourceIDs))
-                let cards = results.sources.mapValues { CardSource(plan: $0, target: target) }
+                let cards = index.cards
                 let archiveConfigured = settings.policies(for: first.accountId).hasArchiveTarget(for: first.accountId)
                 let bar = previewTopBar()
                 let backdrop = previewBarBackground

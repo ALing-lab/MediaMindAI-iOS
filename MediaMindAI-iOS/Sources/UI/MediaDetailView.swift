@@ -22,8 +22,8 @@ public struct MediaDetailView: View {
     @State private var versionError: String?
     @State private var currentPageID: String?
     @State private var pageSlideForward: Bool = true
-    @State private var seasonMetas: [Int: SeasonMeta] = [:]
-    @State private var episodeMetas: [String: EpisodeMeta] = [:]
+    @State private var prepared: WorkDetailInput.Snapshot?
+    @State private var seasons: [Int: TmdbClient.SeasonPreview] = [:]
     @State private var movieMetas: [Int: MatchInfo] = [:]
     @State private var fetchedClearlogoPath: String? = nil
     @State private var fetchedBackdropPath: String? = nil
@@ -51,18 +51,13 @@ public struct MediaDetailView: View {
         }
         return current
     }
-    private var allGroupActions: [PlanAction] {
-        guard let plan else { return [] }
-        return actions(for: .init(plan: plan.id, group: groupId), in: plan)
-    }
-
-    private func actions(for work: PreviewWorkspaceScope.Work.ID, in plan: ScrapePlan) -> [PlanAction] {
-        let submitted = Set(plan.submittedActionIds ?? [])
-        return plan.actions.filter { $0.groupId == work.group && !$0.isSurplusEpisode && !submitted.contains($0.id) }
-    }
-
-    private var relatedDrafts: [(PreviewWorkspaceScope.Work.ID, ScrapePlan)] {
-        additionalWorks.compactMap { work in planStore.pendingPlan(id: work.plan).map { (work, $0) } }
+    private func input(for g: PlanGroup, plan: ScrapePlan, quality: ImageQualityOption) -> WorkDetailInput {
+        let primary = WorkDetailInput.Source(id: .init(plan: plan.id, group: groupId), plan: plan)
+        let related = additionalWorks.compactMap { id in
+            planStore.pendingPlan(id: id.plan).map { WorkDetailInput.Source(id: id, plan: $0) }
+        }
+        return WorkDetailInput(primary: primary, related: related, group: g, imageQuality: quality,
+                               posterURL: g.posterPath.flatMap { settings.imageUrl(path: $0, size: "w342")?.absoluteString })
     }
 
     private func effectivePolicy(for g: PlanGroup) -> EffectivePolicy {
@@ -76,47 +71,50 @@ public struct MediaDetailView: View {
 
     public var body: some View {
         Group {
-            if let g = group {
+            if let g = group, let plan {
                 let eff = effectivePolicy(for: g)
-                let actions = allGroupActions
-                // The header and policy cards belong to the primary work. The season
-                // pages keep each underlying plan's operations and directory ownership.
-                let pagesFromOtherSources = relatedDrafts.flatMap { work, draft in self.actions(for: work, in: draft) }
-                let displayActions = actions + pagesFromOtherSources.map { row in
-                    var copy = row
-                    if g.kind == "collection" { copy.groupId = g.id }
-                    return copy
+                let input = self.input(for: g, plan: plan, quality: eff.imageQuality)
+                // 同一作品改勾选时保留滚动位置，旧按钮在新快照就绪前不能提交。
+                let snapshot = prepared.flatMap { previous in
+                    let old = previous.input
+                    return old.primary.id == input.primary.id && old.group.kind == g.kind
+                        && old.group.tmdbId == g.tmdbId && old.related.map(\.id) == input.related.map(\.id)
+                        ? previous : nil
                 }
-                let pageList = buildPages(for: g, actions: displayActions)
+                let actions = snapshot?.actions ?? []
+                let pageList = snapshot?.pages ?? []
                 let pageIDs = pageList.map(\.id)
-                let showManagedArchive = plan.map { !$0.archiveTargetWasCleared(settings.archiveTargets[$0.accountId]) } ?? false
+                let showManagedArchive = !plan.archiveTargetWasCleared(settings.archiveTargets[plan.accountId])
                 let collectionArchive = g.kind == "collection" && pageList.count > 1
-                    ? LibraryDestination.collectionArchivePreview(for: g, actions: displayActions, accountId: plan?.accountId,
+                    ? LibraryDestination.collectionArchivePreview(for: g, actions: actions, accountId: plan.accountId,
                         showManagedArchive: showManagedArchive, movieIDs: Set(pageList.compactMap(\.movieTmdbId)))
                     : nil
                 let safeIndex = CollectionDetailSequence.index(in: pageIDs, selectedID: currentPageID)
                 let page = pageList.indices.contains(safeIndex) ? pageList[safeIndex] : nil
-                let versions = versionOptions()
                 let mainPoster = mainArtworkPoster(in: actions)
                 let mainPosterKey = artworkPreviewKey(mainPoster, quality: eff.imageQuality)
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        headerCard(for: g, actions: actions + pagesFromOtherSources)
-                        if let page {
-                            let pageVersions = versions.filter { $0.pageID == page.id }
+                        headerCard(for: g, fileCount: snapshot?.fileCount ?? 0)
+                        if let page, let snapshot {
+                            let pageVersions = snapshot.versions.filter { $0.pageID == page.id }
                             if pageVersions.count > 1 {
                                 DetailVersionCard(rows: pageVersions) { row in
-                                    chooseVersion(row, options: versions)
+                                    chooseVersion(row, snapshot: snapshot)
                                 }
+                                .disabled(snapshot.input != input)
                                 .id(page.id)
                                 .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: -6)))
                             }
                         }
-                        quickActionsCard(for: g)
-                        baseAssetsCard(for: g, eff: eff, actions: g.kind == "collection" ? displayActions : actions, pageList: pageList,
-                                       showManagedArchive: showManagedArchive, collectionArchive: collectionArchive)
-
+                        if snapshot != nil {
+                            quickActionsCard(for: g, actions: actions)
+                            baseAssetsCard(for: g, eff: eff, actions: actions, pageList: pageList,
+                                           showManagedArchive: showManagedArchive, collectionArchive: collectionArchive)
+                        } else {
+                            ProgressView().frame(maxWidth: .infinity).padding()
+                        }
                         if !pageList.isEmpty {
                             pagedContentSection(
                                 group: g,
@@ -132,21 +130,28 @@ public struct MediaDetailView: View {
                 }
                 .background(Color(.systemGroupedBackground))
                 .softTopScrollEdge()
-                .onChange(of: "\(g.id)|\(g.tmdbId ?? 0)") { _, _ in
-                    seasonMetas.removeAll()
-                    episodeMetas.removeAll()
+                .onChange(of: "\(planId)|\(g.id)|\(g.kind)|\(g.tmdbId ?? 0)") { _, _ in
+                    seasons.removeAll()
                     movieMetas.removeAll()
+                    resolvedMainPoster = nil
                     fetchedClearlogoPath = nil
                     fetchedBackdropPath = nil
                     currentPageID = nil
                 }
-                // 推进期间先显示本地计划，避免缓存命中后连续刷新整页。
+                .task(id: input) {
+                    guard prepared?.input != input, let result = await input.prepare(), !Task.isCancelled else { return }
+                    prepared = result
+                }
+                .task(id: detailAppeared && g.kind == "tv" ? SeasonRequest(tvID: g.tmdbId, page: page) : nil) {
+                    guard detailAppeared, g.kind == "tv", let tid = g.tmdbId, tid > 0, let page else { return }
+                    await loadSeason(tvID: tid, page: page)
+                }
                 .task(id: detailAppeared ? "\(planId)-\(g.id)-\(g.kind)-\(g.tmdbId ?? 0)-\(pageIDs.joined(separator: ","))-\(eff.scrapeEnabled)-\(eff.downloadFanart)-\(eff.downloadClearlogo)-\(eff.downloadEpisodeThumb)-\(eff.episodeNfo)" : nil) {
-                    guard detailAppeared else { return }
+                    guard detailAppeared, snapshot != nil else { return }
                     await loadMetadata(for: g, pageList: pageList, eff: eff)
                 }
                 .task(id: detailAppeared ? mainPosterKey : nil) {
-                    guard detailAppeared, g.kind != "collection", let plan, let mainPoster else { return }
+                    guard detailAppeared, g.kind != "collection", let mainPoster else { return }
                     let snapshot = plan.policySnapshot ?? .capture(accountId: plan.accountId)
                     let config = plan.artworkConfig(for: mainPoster, group: g, snapshot: snapshot)
                     guard let url = await ArtworkFetcher.shared.previewImageUrl(action: mainPoster, config: config),
@@ -171,24 +176,12 @@ public struct MediaDetailView: View {
         }
     }
 
-    private func versionOptions() -> [PreviewWorkspaceScope.VersionOption] {
-        guard let plan else { return [] }
-        let pairs: [(PreviewWorkspaceScope.Work.ID, ScrapePlan)] = [(.init(plan: plan.id, group: groupId), plan)] + relatedDrafts
-        return pairs.flatMap { id, draft -> [PreviewWorkspaceScope.VersionOption] in
-            guard let group = draft.groups.first(where: { $0.id == id.group }), !group.needsManualMatchReview else { return [] }
-            let work = PreviewWorkspaceScope.Work(id: id, group: group, root: draft.roots.first?.name)
-            return PreviewWorkspaceScope.VersionOption.options(for: work, in: draft,
-                local: actions(for: id, in: draft).filter { !$0.done })
-        }
-    }
-
-    private func chooseVersion(_ row: PreviewWorkspaceScope.VersionOption,
-                               options: [PreviewWorkspaceScope.VersionOption]) {
-        guard let original = planStore.pendingPlan(id: row.work.plan),
-              let current = versionOptions().first(where: { $0.id == row.id }),
-              current.selected == row.selected, current.canSelect else { return }
+    private func chooseVersion(_ row: PreviewWorkspaceScope.VersionOption, snapshot: WorkDetailInput.Snapshot) {
+        guard row.canSelect, let plan, let group,
+              input(for: group, plan: plan, quality: effectivePolicy(for: group).imageQuality) == snapshot.input,
+              let original = planStore.pendingPlan(id: row.work.plan) else { return }
         do {
-            try planStore.saveEditedPlan(current.toggled(in: original, options: options), original: original)
+            try planStore.saveEditedPlan(row.toggled(in: original, options: snapshot.versions), original: original)
         } catch {
             versionError = error.localizedDescription
         }
@@ -222,8 +215,7 @@ public struct MediaDetailView: View {
 
     // MARK: - 1. 顶部作品头卡
 
-    private func headerCard(for g: PlanGroup, actions: [PlanAction]) -> some View {
-        let fileCount = Set(actions.filter { $0.kind == "file" }.map { $0.fileId ?? $0.id }).count
+    private func headerCard(for g: PlanGroup, fileCount: Int) -> some View {
         let source = DetailProductionSource(planID: planId, group: g)
         let countries = productionRegions.flatMap { $0.source == source ? $0.names : nil } ?? []
         let metadata = WorkDetailIdentification(year: g.year, countries: countries, tmdbID: g.tmdbId)
@@ -233,7 +225,8 @@ public struct MediaDetailView: View {
                     .fill(Color.secondary.opacity(0.15))
                 TmdbImageView(
                     url: g.posterPath.flatMap { settings.imageUrl(path: $0, size: "w342") },
-                    placeholderSystemName: g.kind == "tv" ? "tv" : "film"
+                    placeholderSystemName: g.kind == "tv" ? "tv" : "film", cardThumbnail: true,
+                    thumbnailSize: CGSize(width: 82, height: 120)
                 )
             }
             .frame(width: 82, height: 120)
@@ -278,7 +271,7 @@ public struct MediaDetailView: View {
 
     // MARK: - 2. 快捷调整
 
-    private func quickActionsCard(for g: PlanGroup) -> some View {
+    private func quickActionsCard(for g: PlanGroup, actions: [PlanAction]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Text("快捷调整")
                 .font(.caption.weight(.semibold))
@@ -287,7 +280,7 @@ public struct MediaDetailView: View {
                 .padding(.bottom, 6)
 
             VStack(spacing: 0) {
-                let count = allGroupActions.filter { $0.op == "unmatched" && $0.blocked?.hasPrefix("命名冲突：") == true }.count
+                let count = actions.filter { $0.op == "unmatched" && $0.blocked?.hasPrefix("命名冲突：") == true }.count
                 if count > 0, let draft = planStore.pendingPlan(id: planId) {
                     quickActionRow(icon: "exclamationmark.triangle.fill", title: "解决命名冲突（\(count) 项）") {
                         reviewingNames = true
@@ -384,7 +377,7 @@ public struct MediaDetailView: View {
                 // 真实海报 / 背景图 / Logo 横向展示
                 if !showImages.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 10) {
+                        LazyHStack(spacing: 10) {
                             ForEach(showImages) { item in
                                 VStack(spacing: 5) {
                                     ZStack {
@@ -392,7 +385,8 @@ public struct MediaDetailView: View {
                                             .fill(Color.black.opacity(0.25))
                                         TmdbImageView(
                                             url: item.url,
-                                            placeholderSystemName: item.placeholder
+                                            placeholderSystemName: item.placeholder,
+                                            thumbnailSize: CGSize(width: item.isWide ? 128 : 78, height: 108)
                                         )
                                     }
                                     .frame(width: item.isWide ? 128 : 78, height: 108)
@@ -513,23 +507,25 @@ public struct MediaDetailView: View {
                             }
 
                             if g.kind == "tv", eff.scrapeEnabled, eff.downloadEpisodeThumb {
-                                let loadedMetas = page.episodes.compactMap { $0.metaLookupKey.flatMap { episodeMetas[$0] } }
+                                let hasMetadata = page.episodes.contains { episodeMeta($0) != nil }
                                 let anyThumb = page.episodes.contains { ep in
                                     if let raw = ep.thumbUrl, !raw.isEmpty { return true }
-                                    if let sp = ep.metaLookupKey.flatMap({ episodeMetas[$0]?.stillPath }), !sp.isEmpty { return true }
+                                    if let sp = episodeMeta(ep)?.stillPath, !sp.isEmpty { return true }
                                     return false
                                 }
-                                if !loadedMetas.isEmpty && !anyThumb {
+                                if hasMetadata && !anyThumb {
                                     Label("当前剧集在 TMDB 暂无单集缩略图", systemImage: "info.circle")
                                         .font(.caption2)
                                         .foregroundStyle(.orange)
                                 }
                             }
 
-                            ForEach(Array(page.episodes.enumerated()), id: \.element.id) { idx, ep in
-                                episodeDetailRow(group: g, page: page, ep: ep, eff: eff)
-                                if idx + 1 < page.episodes.count {
-                                    Divider()
+                            LazyVStack(alignment: .leading, spacing: 12) {
+                                ForEach(page.episodes) { ep in
+                                    VStack(alignment: .leading, spacing: 12) {
+                                        episodeDetailRow(group: g, page: page, ep: ep, eff: eff)
+                                        if ep.id != page.episodes.last?.id { Divider() }
+                                    }
                                 }
                             }
                         }
@@ -583,7 +579,8 @@ public struct MediaDetailView: View {
                         .fill(Color.secondary.opacity(0.16))
                     TmdbImageView(
                         url: posterURL,
-                        placeholderSystemName: g.kind == "tv" ? "tv" : "film"
+                        placeholderSystemName: g.kind == "tv" ? "tv" : "film", cardThumbnail: true,
+                        thumbnailSize: CGSize(width: 72, height: 106)
                     )
                     .transaction { $0.animation = nil }
                 }
@@ -592,7 +589,7 @@ public struct MediaDetailView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text(page.headerTitle)
+                Text(pageTitle(page, group: g))
                     .font(.headline)
 
                 if let folderName = page.folderName, !folderName.isEmpty {
@@ -640,8 +637,7 @@ public struct MediaDetailView: View {
         ep: DetailEpisodeItem,
         eff: EffectivePolicy
     ) -> some View {
-        let metaKey = ep.metaLookupKey
-        let meta = metaKey.flatMap { episodeMetas[$0] }
+        let meta = episodeMeta(ep)
         let showEpNfo = g.kind == "tv" && eff.scrapeEnabled && eff.episodeNfo
         let showEpThumb = g.kind == "tv" && eff.scrapeEnabled && eff.downloadEpisodeThumb
         let thumbURL: URL? = {
@@ -681,7 +677,8 @@ public struct MediaDetailView: View {
                         if thumbURL != nil {
                             TmdbImageView(
                                 url: thumbURL,
-                                placeholderSystemName: "photo.tv"
+                                placeholderSystemName: "photo.tv",
+                                thumbnailSize: CGSize(width: 96, height: 54)
                             )
                         } else {
                             VStack(spacing: 3) {
@@ -768,7 +765,7 @@ public struct MediaDetailView: View {
                     url: resolvedPagePosterURL(group: g, page: page),
                     placeholder: "film",
                     isWide: false,
-                    title: page.headerTitle
+                    title: pageTitle(page, group: g)
                 ))
             }
         } else if eff.downloadPoster {
@@ -839,174 +836,15 @@ public struct MediaDetailView: View {
         return items
     }
 
-    private func buildPages(for g: PlanGroup, actions: [PlanAction]) -> [DetailPage] {
-        if g.kind == "unmatched" {
-            let files = actions.filter { $0.kind == "file" && $0.op == "unmatched" }
-            return [DetailPage(id: "unmatched", tabTitle: "待识别文件", headerTitle: g.title,
-                seasonNumber: nil, movieTmdbId: nil, folderName: nil, posterFileName: nil, posterUrl: nil,
-                nfoFileName: nil, episodes: files.map { makeEpisodeItem(from: $0, actions: actions) })]
-        }
-        let imageQuality = effectivePolicy(for: g).imageQuality
-        let fileActions = actions.filter { $0.kind == "file" && ($0.op == "rename" || $0.op == "move" || $0.op == "skip") }
-        // 按 fileId 去重合并 rename + move，优先保留 rename 的新旧文件名
-        var mergedFiles: [String: PlanAction] = [:]
-        var fileOrder: [String] = []
-        for a in fileActions {
-            let key = a.fileId ?? a.id
-            if let existing = mergedFiles[key] {
-                if (existing.op != "rename" && a.op == "rename") || (existing.op == "move" && a.op == "skip") {
-                    mergedFiles[key] = a
-                }
-            } else {
-                mergedFiles[key] = a
-                fileOrder.append(key)
-            }
-        }
-        let uniqueFiles = fileOrder.compactMap { mergedFiles[$0] }
-
-        if g.kind == "tv" {
-            var seasonSet = Set<Int>()
-            for a in actions {
-                if let s = a.season { seasonSet.insert(s) }
-            }
-            let sortedSeasons = seasonSet.sorted()
-            if sortedSeasons.isEmpty {
-                let eps = uniqueFiles.map { makeEpisodeItem(from: $0, actions: actions) }
-                return [DetailPage(
-                    id: "tv-all",
-                    tabTitle: "全部文件",
-                    headerTitle: g.title.isEmpty ? g.folderName : g.title,
-                    seasonNumber: nil,
-                    movieTmdbId: nil,
-                    folderName: g.folderNewName ?? g.folderName,
-                    posterFileName: "poster.jpg",
-                    posterUrl: g.posterPath.flatMap { settings.imageUrl(path: $0, size: "w342")?.absoluteString },
-                    nfoFileName: "tvshow.nfo",
-                    episodes: eps
-                )]
-            }
-
-            return sortedSeasons.map { s in
-                let tabTitle = s == 0 ? "特别篇" : "第 \(s) 季"
-                let incrementalPath = actions.first { $0.archiveVideoId != nil && $0.kind == "file" && $0.op == "move" && $0.season == s }?.destLabel
-                let folderName = incrementalPath.map { DrivePaths.nameOf($0) } ?? (g.standaloneSeason == s
-                    ? (LibraryDestination.selectedFolderRename(for: g, actions: actions)?.newName ?? g.folderName)
-                    : StandardNaming.seasonDirName(s))
-                let seasonPosterAct = actions.first {
-                    $0.op == "artwork" && $0.kind == "image" && $0.season == s && $0.episode == nil
-                    && $0.newName.lowercased().contains("poster")
-                }
-                let seasonFiles = uniqueFiles
-                    .filter { ($0.season ?? 1) == s }
-                    .sorted { ($0.episode ?? 0) < ($1.episode ?? 0) }
-                let eps = seasonFiles.map { makeEpisodeItem(from: $0, actions: actions) }
-                let posterFile = seasonPosterAct?.newName ?? (s == 0 ? "season-specials-poster.jpg" : String(format: "season%02d-poster.jpg", s))
-                return DetailPage(
-                    id: "season-\(s)",
-                    tabTitle: tabTitle,
-                    headerTitle: s == 0 ? "特别篇（\(folderName)）" : "第 \(s) 季（\(folderName)）",
-                    seasonNumber: s,
-                    movieTmdbId: nil,
-                    folderName: folderName,
-                    posterFileName: g.standaloneSeason == nil && !actions.contains(where: { $0.archiveVideoId != nil }) ? posterFile : seasonPosterAct?.newName,
-                    posterUrl: seasonPosterAct?.pendingArtworkURL(quality: imageQuality),
-                    nfoFileName: nil,
-                    episodes: eps
-                )
-            }
-        }
-
-        // 同一组显示用影片身份同时喂给海报、选择条和左右滑动；不影响计划动作顺序。
-        if g.kind == "collection" {
-            let films = CollectionDetailSequence.films(in: g, files: uniqueFiles)
-            if !films.isEmpty {
-                return films.enumerated().map { idx, film in
-                    let first = film.files.first
-                    let mid = film.tmdbId
-                    let posterAct = mid.flatMap { id in
-                        actions.first {
-                            $0.op == "artwork" && $0.kind == "image" && $0.tmdbId == id
-                                && $0.newName.lowercased().contains("poster")
-                        }
-                    }
-                    let nfoAct = mid.flatMap { id in
-                        actions.first { $0.op == "artwork" && $0.kind == "movie_nfo" && $0.tmdbId == id }
-                    }
-                    let tabTitle = film.tabTitle(at: idx)
-                    let title = mid.flatMap { movieMetas[$0]?.title } ?? film.title ?? first?.destLabel ?? tabTitle
-                    return DetailPage(
-                        id: film.id,
-                        tabTitle: tabTitle,
-                        headerTitle: title,
-                        seasonNumber: nil,
-                        movieTmdbId: mid,
-                        folderName: actions.first { $0.kind == "folder" && $0.mediaKind == "movie" && $0.tmdbId == mid
-                            && ["mkdir", "rename", "skip"].contains($0.op) && $0.enabled }?.newName
-                            ?? first?.destLabel ?? g.folderNewName ?? g.folderName,
-                        posterFileName: posterAct?.newName ?? "poster.jpg",
-                        posterUrl: posterAct?.pendingArtworkURL(quality: imageQuality),
-                        nfoFileName: nfoAct?.newName ?? "movie.nfo",
-                        episodes: film.files.map { makeEpisodeItem(from: $0, actions: actions) }
-                    )
-                }
-            }
-        }
-
-        // 单部电影
-        let eps = uniqueFiles.map { makeEpisodeItem(from: $0, actions: actions) }
-        return [DetailPage(
-            id: g.collectionId != nil ? (g.tmdbId.map { "movie-tmdb-\($0)" } ?? "movie-single") : "movie-single",
-            tabTitle: "电影详情",
-            headerTitle: g.title.isEmpty ? g.folderName : g.title,
-            seasonNumber: nil,
-            movieTmdbId: g.tmdbId,
-            folderName: g.folderNewName ?? g.folderName,
-            posterFileName: "poster.jpg",
-            posterUrl: g.posterPath.flatMap { settings.imageUrl(path: $0, size: "w342")?.absoluteString },
-            nfoFileName: "movie.nfo",
-            episodes: eps
-        )]
-    }
-
-    private func makeEpisodeItem(from fileAct: PlanAction, actions: [PlanAction]) -> DetailEpisodeItem {
-        var sourceName = fileAct.oldName
-        if fileAct.op == "move", fileAct.episode != nil {
-            // 移动动作的 oldName 可能已是改名后的名称。
-            sourceName = fileAct.parentId.flatMap { parent in
-                plan?.scanListings?[parent]?.first(where: { $0.fileId == fileAct.fileId })?.fileName
-            } ?? ""
-        }
-        let keepsOriginal = fileAct.episode != nil && fileAct.op == "rename" && !fileAct.done
-            && (!fileAct.selected || !PlanSelection.executable(fileAct))
-        let newName = fileAct.newName.isEmpty || keepsOriginal ? fileAct.oldName : fileAct.newName
-        let stem = MediaParser.splitNameExt(newName).0
-        let epNfoAct = actions.first {
-            $0.op == "artwork" && $0.kind == "episode_nfo"
-            && $0.season == fileAct.season && $0.episode == fileAct.episode
-        }
-        let epThumbAct = actions.first {
-            $0.op == "artwork" && $0.kind == "image"
-            && $0.season == fileAct.season && $0.episode == fileAct.episode
-        }
-        return DetailEpisodeItem(
-            id: fileAct.id,
-            archiveSkipReason: fileAct.archiveVideoId != nil ? fileAct.blocked : nil,
-            season: fileAct.season,
-            episode: fileAct.episode,
-            metadataSeason: fileAct.metadataSeason ?? fileAct.season,
-            metadataEpisode: fileAct.metadataEpisode ?? fileAct.episode,
-            newFileName: newName,
-            oldFileName: sourceName,
-            episodeNfoFileName: epNfoAct?.newName ?? "\(stem).nfo",
-            episodeThumbFileName: epThumbAct?.newName ?? "\(stem)-thumb.jpg",
-            thumbUrl: epThumbAct?.artworkUrl
-        )
+    private func pageTitle(_ page: DetailPage, group: PlanGroup) -> String {
+        guard group.kind == "collection", let id = page.movieTmdbId else { return page.headerTitle }
+        return movieMetas[id]?.title ?? page.headerTitle
     }
 
     private func resolvedPagePosterURL(group g: PlanGroup, page: DetailPage) -> URL? {
         let posterSize = effectivePolicy(for: g).imageQuality.posterSize
         if let raw = page.posterUrl, !raw.isEmpty, let u = URL(string: raw) { return u }
-        if let s = page.seasonNumber, let sp = seasonMetas[s]?.posterPath, !sp.isEmpty {
+        if let s = page.seasonNumber, let sp = seasons[s]?.info?.posterPath, !sp.isEmpty {
             return settings.imageUrl(path: sp, size: posterSize)
         }
         if let mid = page.movieTmdbId, let mp = movieMetas[mid]?.posterPath, !mp.isEmpty {
@@ -1063,35 +901,36 @@ public struct MediaDetailView: View {
                 }
             }
         }
+    }
 
-        if g.kind == "tv" {
-            // 先批量拉取所有季的专属元数据与季海报，避免第 2/3 季海报被第 1 季分集请求阻塞
-            for page in pageList {
-                guard !Task.isCancelled else { return }
-                guard let s = page.seasonNumber else { continue }
-                if seasonMetas[s] == nil {
-                    if let sm = await TmdbClient.shared.seasonMeta(tvId: tid, season: s) {
-                        guard !Task.isCancelled else { return }
-                        seasonMetas[s] = sm
-                    }
-                }
-            }
-            for page in pageList {
-                for ep in page.episodes {
-                    guard !Task.isCancelled else { return }
-                    guard let ms = ep.metadataSeason, let me = ep.metadataEpisode, let key = ep.metaLookupKey else { continue }
-                    if episodeMetas[key] == nil {
-                        if let em = await TmdbClient.shared.episodeFromSeasonBatch(tvId: tid, season: ms, episode: me) {
-                            guard !Task.isCancelled else { return }
-                            episodeMetas[key] = em
-                        }
-                    }
-                }
-            }
+    private struct SeasonRequest: Equatable {
+        let tvID: Int?
+        let episodes: [Int: Set<Int>]
+
+        init(tvID: Int?, page: DetailPage?) {
+            self.tvID = tvID
+            episodes = page?.metadataRequests ?? [:]
         }
     }
 
+    private func episodeMeta(_ row: DetailEpisodeItem) -> EpisodeMeta? {
+        guard let key = row.metaLookupKey else { return nil }
+        return seasons[key.season]?.episodes[key.episode]
+    }
 
+    private func loadSeason(tvID: Int, page: DetailPage) async {
+        let requests = page.metadataRequests
+        for season in requests.keys.sorted() {
+            guard !Task.isCancelled else { return }
+            let existing = seasons[season]
+            let missing = (requests[season] ?? []).filter { existing?.episodes[$0] == nil }
+            guard !missing.isEmpty || existing?.info == nil else { continue }
+            let result = await TmdbClient.shared.seasonPreview(tvId: tvID, season: season, requested: missing)
+            guard !Task.isCancelled else { return }
+            seasons[season] = .init(info: result.info ?? existing?.info,
+                                    episodes: (existing?.episodes ?? [:]).merging(result.episodes) { _, new in new })
+        }
+    }
 }
 
 // MARK: - 内部视图模型
@@ -1179,7 +1018,6 @@ private struct DetailVersionCard: View {
     @State private var disclosure: Disclosure = .preview
 
     private var recommended: Option? { Option.recommended(in: rows) }
-    private var labels: VersionDisplayLabels { VersionDisplayLabels(rows.map(\.label)) }
     private var selected: [Option] { rows.filter(\.selected) }
     private var ordered: [Option] {
         guard let recommended else { return rows }
@@ -1212,6 +1050,7 @@ private struct DetailVersionCard: View {
             .buttonStyle(.plain)
             .accessibilityValue(folded ? "已收起" : "已展开")
 
+            let labels = VersionDisplayLabels(rows.map(\.label))
             let current: [Option] = folded ? ordered.filter(\.selected) :
                 (disclosure == .preview ? ordered.filter(\.selected) + ordered.filter { !$0.selected } : ordered)
             let visible = disclosure == .all ? current : Array(current.prefix(3))
@@ -1226,7 +1065,7 @@ private struct DetailVersionCard: View {
             }
             if !visible.isEmpty {
                 VStack(spacing: 6) {
-                    ForEach(visible) { option in versionRow(option) }
+                    ForEach(visible) { option in versionRow(option, labels: labels) }
                 }
                 .transition(reduceMotion ? .identity : .opacity)
             }
@@ -1260,7 +1099,7 @@ private struct DetailVersionCard: View {
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
     }
 
-    private func versionRow(_ row: Option) -> some View {
+    private func versionRow(_ row: Option, labels: VersionDisplayLabels) -> some View {
         Button {
             withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) {
                 if folded { disclosure = .preview }
@@ -1300,41 +1139,23 @@ private struct DetailVersionCard: View {
     }
 }
 
-private struct DetailPage: Identifiable {
-    let id: String
-    let tabTitle: String
-    let headerTitle: String
-    let seasonNumber: Int?
-    let movieTmdbId: Int?
-    let folderName: String?
-    let posterFileName: String?
-    let posterUrl: String?
-    let nfoFileName: String?
-    let episodes: [DetailEpisodeItem]
-}
-
 private struct EpisodeNumberLabel: View, Equatable {
     let preview: EpisodeNumberPreview
+    @State private var resolved: (input: EpisodeNumberPreview, label: String)?
 
-    var body: some View { Text(verbatim: preview.label) }
-}
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.preview == rhs.preview }
 
-private struct DetailEpisodeItem: Identifiable {
-    let id: String
-    let archiveSkipReason: String?
-    let season: Int?
-    let episode: Int?
-    let metadataSeason: Int?
-    let metadataEpisode: Int?
-    let newFileName: String
-    let oldFileName: String
-    let episodeNfoFileName: String?
-    let episodeThumbFileName: String?
-    let thumbUrl: String?
+    var body: some View {
+        Text(verbatim: resolved?.input == preview ? (resolved?.label ?? " ") : " ")
+            .task(id: preview) {
+                guard resolved?.input != preview, !Task.isCancelled else { return }
+                let label = await Self.resolve(preview)
+                if !Task.isCancelled { resolved = (preview, label) }
+            }
+    }
 
-    var metaLookupKey: String? {
-        guard let s = metadataSeason, let e = metadataEpisode else { return nil }
-        return "\(s)-\(e)"
+    nonisolated private static func resolve(_ preview: EpisodeNumberPreview) async -> String {
+        preview.label
     }
 }
 

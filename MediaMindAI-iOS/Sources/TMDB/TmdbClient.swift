@@ -987,6 +987,10 @@ public actor TmdbClient {
     public func seasonMeta(tvId: Int, season: Int) async -> SeasonMeta? {
         guard let data = await get(path: "/tv/\(tvId)/season/\(season)"),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        return Self.seasonInfo(obj, season: season)
+    }
+
+    private static func seasonInfo(_ obj: [String: Any], season: Int) -> SeasonMeta {
         return SeasonMeta(
             seasonNumber: season,
             name: obj["name"] as? String ?? "第 \(season) 季",
@@ -1009,33 +1013,48 @@ public actor TmdbClient {
         }
     }
 
-    /// 整季批量拉取单集元数据（剧集 NFO 与剧照共享同一次请求，失败回退单集接口）。
+    struct SeasonPreview: Sendable {
+        let info: SeasonMeta?
+        var episodes: [Int: EpisodeMeta]
+    }
+
+    /// 同一季只解码一次，多版本只保留请求的集号。条目缺失时仍可回退单集接口。
+    static func decodeSeasonPreview(_ data: Data?, season: Int, requested: Set<Int>) -> SeasonPreview {
+        guard let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return SeasonPreview(info: nil, episodes: [:])
+        }
+        var episodes: [Int: EpisodeMeta] = [:]
+        for row in obj["episodes"] as? [[String: Any]] ?? [] {
+            guard let number = row["episode_number"] as? Int, requested.contains(number), episodes[number] == nil else { continue }
+            episodes[number] = episodeInfo(row, season: season, episode: number)
+            if episodes.count == requested.count { break }
+        }
+        return SeasonPreview(info: seasonInfo(obj, season: season), episodes: episodes)
+    }
+
+    func seasonPreview(tvId: Int, season: Int, requested: Set<Int>) async -> SeasonPreview {
+        let path = "/tv/\(tvId)/season/\(season)"
+        let data = await get(path: path)
+        var result = Self.decodeSeasonPreview(data, season: season, requested: requested)
+        for episode in requested.sorted() where result.episodes[episode] == nil {
+            guard !Task.isCancelled else { break }
+            if let data = await get(path: "\(path)/episode/\(episode)"),
+               let row = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                result.episodes[episode] = Self.episodeInfo(row, season: season, episode: episode)
+            }
+        }
+        return result
+    }
+
+    private static func episodeInfo(_ row: [String: Any], season: Int, episode: Int) -> EpisodeMeta {
+        EpisodeMeta(seasonNumber: season, episodeNumber: episode,
+                    name: row["name"] as? String ?? "第 \(episode) 集",
+                    airDate: row["air_date"] as? String ?? "", overview: row["overview"] as? String ?? "",
+                    stillPath: row["still_path"] as? String)
+    }
+
     public func episodeFromSeasonBatch(tvId: Int, season: Int, episode: Int) async -> EpisodeMeta? {
-        if let data = await get(path: "/tv/\(tvId)/season/\(season)"),
-           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-           let eps = obj["episodes"] as? [[String: Any]],
-           let hit = eps.first(where: { ($0["episode_number"] as? Int) == episode }) {
-            return EpisodeMeta(
-                seasonNumber: season,
-                episodeNumber: episode,
-                name: hit["name"] as? String ?? "第 \(episode) 集",
-                airDate: hit["air_date"] as? String ?? "",
-                overview: hit["overview"] as? String ?? "",
-                stillPath: hit["still_path"] as? String
-            )
-        }
-        if let data = await get(path: "/tv/\(tvId)/season/\(season)/episode/\(episode)"),
-           let hit = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-            return EpisodeMeta(
-                seasonNumber: season,
-                episodeNumber: episode,
-                name: hit["name"] as? String ?? "第 \(episode) 集",
-                airDate: hit["air_date"] as? String ?? "",
-                overview: hit["overview"] as? String ?? "",
-                stillPath: hit["still_path"] as? String
-            )
-        }
-        return nil
+        await seasonPreview(tvId: tvId, season: season, requested: [episode]).episodes[episode]
     }
 
     /// 拉取电影或剧集官方 ClearLogo 路径（优先中文，其次英文/无语言，按评分降序）。

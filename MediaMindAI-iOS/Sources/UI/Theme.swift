@@ -1327,6 +1327,8 @@ public struct TmdbImageView: View {
     public var fadeOnLoad: Bool
     private let cardThumbnail: Bool
     private let previewURL: URL?
+    private let thumbnailSize: CGSize?
+    @Environment(\.displayScale) private var displayScale
     @ReduceDecorativeMotion private var reduceMotion
 
     #if canImport(UIKit)
@@ -1343,7 +1345,8 @@ public struct TmdbImageView: View {
         hidePlaceholderOnFailure: Bool = false,
         fadeOnLoad: Bool = false,
         cardThumbnail: Bool = false,
-        previewURL: URL? = nil
+        previewURL: URL? = nil,
+        thumbnailSize: CGSize? = nil
     ) {
         self.url = url
         self.placeholderSystemName = placeholderSystemName
@@ -1352,7 +1355,23 @@ public struct TmdbImageView: View {
         self.fadeOnLoad = fadeOnLoad
         self.cardThumbnail = cardThumbnail
         self.previewURL = previewURL
+        self.thumbnailSize = thumbnailSize
     }
+
+    #if canImport(UIKit)
+    /// 仅缩小界面解码副本。按 scaledToFill 的裁切比例计算，下载和归档仍使用原始数据。
+    private func preparedImage(_ raw: UIImage) async -> UIImage {
+        if let bounds = thumbnailSize, raw.size.width > 0, raw.size.height > 0 {
+            let scale = displayScale * max(bounds.width / raw.size.width, bounds.height / raw.size.height)
+            if scale < 1 {
+                let target = CGSize(width: ceil(raw.size.width * scale), height: ceil(raw.size.height * scale))
+                if let small = await raw.byPreparingThumbnail(ofSize: target) { return small }
+            }
+            return await raw.byPreparingForDisplay() ?? raw
+        }
+        return previewURL == nil ? raw : (await raw.byPreparingForDisplay() ?? raw)
+    }
+    #endif
 
     public var body: some View {
         ZStack {
@@ -1428,7 +1447,9 @@ public struct TmdbImageView: View {
                let hit = await TmdbImageLoader.shared.initialCardPoster(targetUrl, previewURL: previewURL),
                let cached = UIImage(data: hit.data) {
                 guard !Task.isCancelled else { return }
-                decodedImage = cached
+                let image = thumbnailSize == nil ? cached : await preparedImage(cached)
+                guard !Task.isCancelled else { return }
+                decodedImage = image
                 loadedUrl = targetUrl
                 if hit.sufficient { return }
             }
@@ -1438,7 +1459,7 @@ public struct TmdbImageView: View {
             guard !Task.isCancelled else { return }
             #if canImport(UIKit)
             if let data, let raw = UIImage(data: data) {
-                let img = previewURL == nil ? raw : (await raw.byPreparingForDisplay() ?? raw)
+                let img = await preparedImage(raw)
                 guard !Task.isCancelled else { return }
                 if fadeOnLoad && !reduceMotion {
                     withAnimation(.easeOut(duration: 0.18)) { decodedImage = img }
