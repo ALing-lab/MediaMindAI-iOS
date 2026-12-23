@@ -39,8 +39,13 @@ public enum ManualConfirmation {
                 guard let r = Range(m.range(at: 1), in: title) else { return nil }
                 return Int(title[r])
             })).sorted()
-            if !sourceYears.isEmpty && !sourceYears.contains(where: { abs($0 - matchedYear) <= 1 }) {
-                let yText = sourceYears.map(String.init).joined(separator: "/")
+            let yText = sourceYears.map(String.init).joined(separator: "/")
+            if group.kind == "tv", let season = group.matchedSeason {
+                // 来源允许使用整剧首播年或所选季的年份。季表缺日期时不拿首季年份误判。
+                if let year = season.year, !sourceYears.isEmpty, !sourceYears.contains(year), !sourceYears.contains(matchedYear) {
+                    reasons.append("原名称年份（\(yText)）与 TMDB 第 \(season.number) 季年份（\(year)）不符")
+                }
+            } else if !sourceYears.isEmpty && !sourceYears.contains(where: { abs($0 - matchedYear) <= 1 }) {
                 reasons.append("原名称年份（\(yText)）与 TMDB 年份（\(matchedYear)）不符")
             }
         }
@@ -287,6 +292,7 @@ struct ManualMatchFacts: Sendable {
     let episodes: Set<Int>
     let fileCount: Int
     let inferredFromNumbers: Bool
+    let chapter: SeasonChapter?
     var season: Int? { seasons.count == 1 ? seasons.first : nil }
     var mixed: Bool { seasons.count > 1 }
 
@@ -295,17 +301,21 @@ struct ManualMatchFacts: Sendable {
         let directory = ManualConfirmation.removingIDTags(from: folder)
         let sample = names.first.map { ManualConfirmation.removingIDTags(from: $0) } ?? ""
         let parsed = MediaParser.parse(sample)
-        let folderSeason = MediaParser.seasonFromName(directory)
+        let folderHint = InstallmentHint(MediaParser.parse(directory))
+        chapter = folderHint.chapter ?? SeasonChapter(parsed)
+        let tvContext = sourceKind == "tv" || parsed.episode != nil
+        let folderSeason = tvContext ? folderHint.number : MediaParser.seasonFromName(directory)
         var foundSeasons = Set<Int>(), foundEpisodes = Set<Int>()
         // 同集多版本只算一集，连集文件按实际覆盖的集号计算。
         for name in names {
             if Task.isCancelled { break }
             if let range = EpisodeRangeParser.parse(name), range.airDate == nil {
-                if let number = range.season ?? folderSeason { foundSeasons.insert(number) }
+                let number = range.season ?? InstallmentHint(MediaParser.parse(name)).number ?? folderSeason
+                if let number { foundSeasons.insert(number) }
                 foundEpisodes.formUnion(range.episodes)
             } else {
                 let item = name == names.first ? parsed : MediaParser.parse(name)
-                if let number = item.season ?? folderSeason { foundSeasons.insert(number) }
+                if let number = item.season ?? (tvContext ? InstallmentHint(item).number : nil) ?? folderSeason { foundSeasons.insert(number) }
                 if let episode = item.episode { foundEpisodes.insert(episode) }
             }
         }
@@ -342,7 +352,9 @@ struct ManualMatchFacts: Sendable {
         guard !stripped.isEmpty else { return "" }
         var result = TitleDeobfuscator.bestQuery(stripped).title
         if let season, season > 0 {
-            result = result.replacingOccurrences(of: #"(?:[ ._-]+|(?<=\p{Han}))0*"# + String(season) + "$", with: "", options: .regularExpression)
+            let hint = InstallmentHint(MediaParser.parse(result))
+            if hint.number == season { result = hint.base }
+            else { result = result.replacingOccurrences(of: #"(?:[ ._-]+|(?<=\p{Han}))0*"# + String(season) + "$", with: "", options: .regularExpression) }
         }
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -353,8 +365,15 @@ struct ManualMatchFacts: Sendable {
         return season.map { String(format: "S%02d", $0) }
     }
 
-    func preferredSeason(in available: [ManualSeason], suggested: Int?) -> Int? {
+    func preferredSeason(in available: [ManualSeason], suggested: Int?, show: MatchInfo? = nil) -> Int? {
         guard !mixed else { return nil }
+        if let show, let chapter, season == nil || season == 1,
+           let mapped = chapter.season(in: available, show: show, year: year, count: episodes.count) { return mapped }
+        if season == nil {
+            let key = InstallmentHint.key(title)
+            let named = available.filter { $0.name.count >= 2 && key.hasSuffix(InstallmentHint.key($0.name)) }
+            if named.count == 1 { return named.first?.number }
+        }
         if let hint = season ?? suggested {
             return available.isEmpty || available.contains { $0.number == hint } ? hint : nil
         }
@@ -410,7 +429,9 @@ struct ManualMatchCheck {
                 seasonReason = "来源标注为 \(seasonCode)，当前选的是\(selectedSeason.label)，请核对季号。"
             } else { seasonReason = nil }
             let season = Row(id: "季", source: seasonCode, remote: selectedSeason?.label, reason: seasonReason)
-            let year = compare("年份", sourceYear, selectedSeason?.year.map(String.init)) {
+            let usesShowYear = sourceYear == candidate.year && selectedSeason?.number == source.season && (source.season ?? 0) > 1
+            let year = usesShowYear ? Row(id: "年份", source: sourceYear, remote: selectedSeason?.year.map(String.init), reason: nil)
+                : compare("年份", sourceYear, selectedSeason?.year.map(String.init)) {
                 "来源是 \($0)，TMDB 这一季是 \($1)，可能选错了季。"
             }
             let count = compare("集数", source.episodes.isEmpty || source.mixed ? nil : "\(source.episodes.count) 集",

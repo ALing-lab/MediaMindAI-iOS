@@ -1205,11 +1205,12 @@ public actor TmdbClient {
 }
 
 /// 使用剧集详情中每季独立的首播日期、集数。缺项不以整剧首播年或来源值代替。
-struct ManualSeason: Identifiable, Sendable, Equatable {
+public struct ManualSeason: Identifiable, Sendable, Codable, Hashable {
     let number: Int
     let year: Int?
     let count: Int?
-    var id: Int { number }
+    var name: String = ""
+    public var id: Int { number }
     var label: String { number == 0 ? "特别篇" : "第 \(number) 季" }
 
     static func decode(_ data: Data, showID: Int) -> [Self]? {
@@ -1222,7 +1223,8 @@ struct ManualSeason: Identifiable, Sendable, Equatable {
             let date = item["air_date"] as? String ?? ""
             let year = date.count >= 4 ? Int(date.prefix(4)) : nil
             let count = item["episode_count"] as? Int
-            return Self(number: number, year: year, count: count.flatMap { $0 > 0 ? $0 : nil })
+            return Self(number: number, year: year, count: count.flatMap { $0 > 0 ? $0 : nil },
+                        name: item["name"] as? String ?? "")
         }.sorted { $0.number < $1.number }
     }
 }

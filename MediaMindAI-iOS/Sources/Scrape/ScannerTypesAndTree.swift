@@ -20,6 +20,8 @@ public protocol ScannerTmdbProvider: Sendable {
     func collectionOf(movieId: Int) async -> (Int, String)?
     func collectionPosterOf(movieId: Int, collectionId: Int) async -> String?
     func seasonCounts(showId: Int) async -> [Int: Int]
+    func seasons(showId: Int) async -> [ManualSeason]
+    func collectionParts(collectionId: Int) async -> [MatchInfo]
     func varietyEpisodes(showId: Int, season: Int) async -> [EpisodeMeta]
     func episodeGroupMap(groupId: String) async -> [EpisodeMapping.Episode: EpisodeMapping.Episode]
 }
@@ -29,6 +31,8 @@ public extension ScannerTmdbProvider {
     func titleTranslations(kind: String, id: Int) async -> [String: String] { [:] }
     func collectionPosterOf(movieId: Int, collectionId: Int) async -> String? { nil }
     func seasonCounts(showId: Int) async -> [Int: Int] { [:] }
+    func seasons(showId: Int) async -> [ManualSeason] { [] }
+    func collectionParts(collectionId: Int) async -> [MatchInfo] { [] }
     func varietyEpisodes(showId: Int, season: Int) async -> [EpisodeMeta] { [] }
     func episodeGroupMap(groupId: String) async -> [EpisodeMapping.Episode: EpisodeMapping.Episode] { [:] }
 }
@@ -572,5 +576,87 @@ public enum ScannerTreeEngine {
             error: nil,
             note: note
         )
+    }
+}
+
+/// 同一部剧的季表只读一次。目录提供默认季，单集的明确季号及手动选择优先。
+struct ScanSeasonIndex {
+    let show: MatchInfo
+    let seasons: [ManualSeason]
+
+    func resolve(_ parsed: ParsedMedia, folder: Int? = nil) -> Int? {
+        if let season = parsed.season, season != 1 || !parsed.cleanTitle.contains("篇") { return season }
+        let hint = InstallmentHint(parsed)
+        return hint.season(in: seasons, show: show, inferYear: folder == nil) ?? folder
+    }
+
+    func attach(to group: inout PlanGroup, numbers: Set<Int>, years: Set<Int> = [], manual: Bool = false) {
+        guard !seasons.isEmpty else { return }
+        let regular = numbers.filter { $0 > 0 }
+        let single = regular.count == 1 ? regular.first : nil
+        group.matchedSeason = seasons.first { $0.number == single }
+        guard !manual else { return }
+        let folder = InstallmentHint(MediaParser.parse(group.folderName))
+        let reason: String?
+        if let missing = regular.subtracting(seasons.map(\.number)).min() {
+            reason = "来源为第 \(missing) 季，TMDB 季表中未找到这一季，请核对剧名和季号"
+        } else if let declared = group.standaloneSeason, regular.contains(where: { $0 != declared }) {
+            reason = "目录为第 \(declared) 季，文件中含其他季号，请核对所属季"
+        } else if let number = single, let indicated = folder.season(in: seasons, show: show, inferYear: false),
+                  indicated > 0, indicated != number {
+            reason = "目录标注第 \(indicated) 季，文件指向第 \(number) 季，请核对季号"
+        } else if let number = single, let year = group.matchedSeason?.year,
+                  let other = years.sorted().first(where: { $0 != year && $0 != Int(show.year) }) {
+            reason = "原名称年份（\(other)）与 TMDB 第 \(number) 季年份（\(year)）不符"
+        } else { reason = nil }
+        if let reason {
+            group.confirmRequired = true
+            group.confirmReasons.append(reason)
+            if group.warn == nil { group.warn = reason }
+        }
+    }
+}
+
+extension ScannerTmdbProvider {
+    /// 只在同一 TMDB 合集中消歧。明确 ID 优先，年份或部号矛盾时留给用户确认。
+    func matchedMovie(stem: String, fallbackNames: [String], fallbackId: Int?) async -> MatchInfo? {
+        let parsed = MediaParser.parse(stem)
+        let hint = InstallmentHint(parsed)
+        let fallback = fallbackNames.first.map { InstallmentHint(MediaParser.parse($0)) }
+        var names = fallbackNames
+        if let number = hint.number, !hint.base.isEmpty, hint.base != hint.title {
+            names.insert(hint.base + " " + String(number), at: 0)
+            names.append(hint.base)
+        }
+        guard let hit = await movie(stem: stem, fallbackNames: names, fallbackId: fallbackId) else { return nil }
+        guard fallbackId == nil, parsed.tmdbId == nil, parsed.imdbId == nil,
+              let collection = hit.collectionId, collection > 0 else { return hit }
+        let related = fallback.flatMap { InstallmentHint.key($0.base) == InstallmentHint.key(hint.base) ? $0 : nil }
+        if let left = hint.number, let right = related?.number, left != right { return nil }
+        let year = hint.year ?? related?.year
+        let number = (hint.number ?? related?.number).flatMap { $0 > 0 ? $0 : nil }
+        let yearMatches = year == nil || year == Int(hit.year)
+        if yearMatches && (number == nil || number == SequelDisambiguator.extractSequelNumber(hit.title)) { return hit }
+        guard await ScanPauseGate.canContinue() else { return nil }
+        let parts = await collectionParts(collectionId: collection)
+        guard parts.contains(where: { $0.id == hit.id && $0.collectionId == collection }),
+              parts.contains(where: { $0.collectionId == collection && hint.matches($0) }) else { return hit }
+        var candidates = parts.filter { $0.collectionId == collection && (year == nil || Int($0.year) == year) }
+        if let number {
+            // TMDB 没有部号，优先使用片名明示序号，否则核对完整上映日期的顺序。
+            let numbered = candidates.filter { SequelDisambiguator.extractSequelNumber($0.title) == number }
+            if !numbered.isEmpty { candidates = numbered }
+            else {
+                var selected: [MatchInfo] = []
+                for part in candidates where SequelDisambiguator.extractSequelNumber(part.title) == nil {
+                    if await collectionPosition(movieId: part.id, collectionId: collection) == number { selected.append(part) }
+                }
+                candidates = selected
+            }
+        }
+        guard candidates.count == 1, let selected = candidates.first else { return nil }
+        if selected.id == hit.id { return hit }
+        if let detail = await movieInfo(id: selected.id), detail.collectionId == collection { return detail }
+        return selected
     }
 }

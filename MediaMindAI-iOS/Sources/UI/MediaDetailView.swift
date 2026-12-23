@@ -343,7 +343,7 @@ public struct MediaDetailView: View {
             $0.op == "artwork" && ($0.kind == "tvshow_nfo" || $0.kind == "movie_nfo") && $0.enabled
         }
         let incremental = actions.contains { $0.archiveVideoId != nil }
-        let showMainNfo = eff.scrapeEnabled && eff.writeNfo && (mainNfo != nil || (g.tmdbId != nil && g.standaloneSeason == nil && !incremental))
+        let showMainNfo = g.kind != "unmatched" && eff.scrapeEnabled && eff.writeNfo && (mainNfo != nil || (g.tmdbId != nil && g.standaloneSeason == nil && !incremental))
         let collectionName = actions.first { $0.op == "mkdir" && $0.mediaKind == "collection" && $0.selected && $0.enabled }?.newName
         let folderRename = g.kind == "collection" ? (collectionName ?? "各部独立整理")
             : g.standaloneSeason == nil ? (g.folderNewName ?? g.folderName)
@@ -573,7 +573,7 @@ public struct MediaDetailView: View {
         let posterURL = resolvedPagePosterURL(group: g, page: page)
         let showSeasonPoster = g.kind == "tv"
             ? (eff.scrapeEnabled && eff.seasonPoster)
-            : (eff.scrapeEnabled && eff.downloadPoster)
+            : (g.kind != "unmatched" && eff.scrapeEnabled && eff.downloadPoster)
         let showSeasonNfo = g.kind != "tv" && eff.scrapeEnabled && eff.writeNfo
 
         HStack(alignment: .top, spacing: 12) {
@@ -754,7 +754,7 @@ public struct MediaDetailView: View {
     }
 
     private func buildBaseArtworkItems(for g: PlanGroup, eff: EffectivePolicy, actions: [PlanAction], pageList: [DetailPage]) -> [BaseArtworkItem] {
-        guard eff.scrapeEnabled else { return [] }
+        guard g.kind != "unmatched", eff.scrapeEnabled else { return [] }
         if (g.standaloneSeason != nil || actions.contains(where: { $0.archiveVideoId != nil }))
             && !actions.contains(where: { $0.op == "artwork" && $0.season == nil }) { return [] }
         var items: [BaseArtworkItem] = []
@@ -840,6 +840,12 @@ public struct MediaDetailView: View {
     }
 
     private func buildPages(for g: PlanGroup, actions: [PlanAction]) -> [DetailPage] {
+        if g.kind == "unmatched" {
+            let files = actions.filter { $0.kind == "file" && $0.op == "unmatched" }
+            return [DetailPage(id: "unmatched", tabTitle: "待识别文件", headerTitle: g.title,
+                seasonNumber: nil, movieTmdbId: nil, folderName: nil, posterFileName: nil, posterUrl: nil,
+                nfoFileName: nil, episodes: files.map { makeEpisodeItem(from: $0, actions: actions) })]
+        }
         let imageQuality = effectivePolicy(for: g).imageQuality
         let fileActions = actions.filter { $0.kind == "file" && ($0.op == "rename" || $0.op == "move" || $0.op == "skip") }
         // 按 fileId 去重合并 rename + move，优先保留 rename 的新旧文件名

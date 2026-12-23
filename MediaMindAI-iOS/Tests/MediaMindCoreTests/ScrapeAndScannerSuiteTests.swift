@@ -3552,6 +3552,172 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertTrue(ExecutionEngine.executableActionIds(plan: changed).isEmpty)
     }
 
+    @MainActor
+    func testSeasonIdentityDrivesEpisodePlanAndYearGate() async throws {
+        let hit = MatchInfo(kind: "tv", id: 139797, title: "猎罪图鉴", year: "2022")
+        let choices = [ManualSeason(number: 1, year: 2022, count: 20),
+                       ManualSeason(number: 2, year: 2024, count: 28, name: "追影篇")]
+        let provider = MockScannerTmdb(movies: [:], shows: [hit.title: hit], seasonCounts: [:], seasonRows: choices)
+        for (folder, file) in [("猎罪图鉴 2 (2024)", "第01集"), ("猎罪图鉴二", "猎罪图鉴.E01.2024"),
+                               ("猎罪图鉴 第二季", "猎罪图鉴.E01.2022"), ("猎罪图鉴 第二部", "E01"),
+                               ("猎罪图鉴.S02", "E01"), ("猎罪图鉴.S2", "E01"),
+                               ("猎罪图鉴·追影篇", "E01"), ("猎罪图鉴", "猎罪图鉴.2024.E01"),
+                               ("猎罪图鉴", "猎罪图鉴第二部.第01集"), ("猎罪图鉴", "追影篇.第01集")] {
+            let drive = MockScrapeDrive(tree: ["f": [CloudEntry(fileId: "v", fileName: file + ".mkv", isDir: false, parentFileId: "f")]],
+                                        accountId: UUID().uuidString)
+            let plan = try await Scanner.scan(roots: [PlanRoot(folderId: "f", name: folder, parentId: "parent")],
+                drive: drive, tmdbProvider: provider, globalPolicies: DefaultPolicies(), persistResult: false)
+            let group = try XCTUnwrap(plan.groups.first, folder)
+            XCTAssertEqual(group.year, "2022", folder)
+            XCTAssertEqual(group.matchedSeason?.number, 2, folder + file)
+            XCTAssertFalse(group.confirmRequired, "\(folder) \(group.confirmReasons)")
+            let video = try XCTUnwrap(plan.actions.first { $0.op == "rename" && $0.kind == "file" }, folder)
+            XCTAssertTrue(video.newName.contains("S02E01"), video.newName)
+            XCTAssertEqual(video.tmdbId, hit.id)
+            XCTAssertEqual(video.metadataSeason ?? video.season, 2)
+        }
+    }
+
+    @MainActor
+    func testSeasonDirectoryRequiresParentAndSeasonMetadata() async throws {
+        let hit = MatchInfo(kind: "tv", id: 101, title: "测试剧", year: "2022")
+        let provider = MockScannerTmdb(movies: [:], shows: [hit.title: hit], seasonCounts: [:],
+            seasonRows: [.init(number: 2, year: 2024, count: 12, name: "追影篇")])
+        for label in ["追影篇", "二", "2", "第二部", "无关目录"] {
+            let drive = MockScrapeDrive(tree: ["f": [CloudEntry(fileId: "v", fileName: "第01集.mkv", isDir: false, parentFileId: "f")]],
+                                        accountId: UUID().uuidString)
+            let root = PlanRoot(folderId: "f", name: "/测试剧/" + label, parentId: "p")
+            let plan = try await Scanner.scan(roots: [root], drive: drive, tmdbProvider: provider,
+                globalPolicies: DefaultPolicies(), persistResult: false)
+            let group = try XCTUnwrap(plan.groups.first, label)
+            if label == "无关目录" {
+                XCTAssertEqual(group.kind, "unmatched")
+                XCTAssertFalse(plan.actions.contains { $0.selected })
+            } else {
+                XCTAssertEqual(group.matchedSeason?.number, 2, label)
+                XCTAssertEqual(group.standaloneSeason, 2, label)
+                XCTAssertTrue(plan.actions.contains { $0.selected && $0.newName.contains("S02E01") }, label)
+            }
+        }
+    }
+
+    @MainActor
+    func testNamedChapterMapsLocalSeasonOneOnlyWithVerifiedMetadata() async throws {
+        let folder = "【高清剧集网发布 www.TTHDTT.com】奔跑吧·天路篇[全8集][国语配音+中文字幕].Keep.Running.Tian.Lu.Pian.S01.2025.2160p.WEB-DL.H265.AAC-ColorTV"
+        let files = (1...8).map { ep in
+            CloudEntry(fileId: "v\(ep)", fileName: "奔跑吧·天路篇.Keep.Running.Tian.Lu.Pian.S01E0\(ep).2025.2160p.WEB-DL.H265.AAC-ColorTV.mp4",
+                       isDir: false, parentFileId: "f")
+        }
+        let show = MatchInfo(kind: "tv", id: 239870, title: "奔跑吧·特别篇", year: "2020", genreIds: [10764])
+        let hint = InstallmentHint(MediaParser.parse(folder))
+        let source = ManualMatchFacts(folder: folder, files: files.map(\.fileName), sourceKind: "tv")
+        let search: (String) async -> [MatchInfo] = { $0 == show.title ? [show] : [] }
+        let first = ManualSeason(number: 1, year: 2020, count: 8, name: "黄河篇")
+        for name in ["天路篇", "奔跑吧·天路篇", "第 6 季"] {
+            let season = ManualSeason(number: 6, year: 2025, count: 8, name: name)
+            var provider = MockScannerTmdb(movies: [:], shows: [:], seasonCounts: [:], seasonRows: [first, season])
+            let candidate = await hint.verifiedShow(provider: provider, search: search)
+            provider.shows = ["天路篇": try XCTUnwrap(candidate, name)]
+            let drive = MockScrapeDrive(tree: ["f": files], accountId: UUID().uuidString)
+            let plan = try await Scanner.scan(roots: [PlanRoot(folderId: "f", name: folder, parentId: "p")],
+                drive: drive, tmdbProvider: provider, globalPolicies: DefaultPolicies(), persistResult: false)
+            let group = try XCTUnwrap(plan.groups.first)
+            XCTAssertFalse(group.confirmRequired, group.confirmReasons.joined())
+            XCTAssertEqual(group.matchedSeason?.number, 6, name)
+            XCTAssertEqual(source.preferredSeason(in: provider.seasonRows, suggested: 1, show: show), 6)
+            let renames = plan.actions.filter { $0.selected && $0.kind == "file" && $0.op == "rename" }
+            XCTAssertEqual(Set(renames.compactMap(\.episode)), Set(1...8))
+            XCTAssertTrue(renames.allSatisfy { ($0.metadataSeason ?? $0.season) == 6 && $0.newName.contains("S06E") })
+        }
+        let unnamed = ManualSeason(number: 6, year: 2025, count: 8)
+        for rows in [[first], [unnamed, .init(number: 7, year: 2025, count: 8)],
+                     [.init(number: 6, year: 2025, count: 8, name: "其他篇")], [.init(number: 6, year: 2025, count: 7)]] {
+            let provider = MockScannerTmdb(movies: [:], shows: [:], seasonCounts: [:], seasonRows: rows)
+            let rejected = await hint.verifiedShow(provider: provider, search: search)
+            XCTAssertNil(rejected)
+        }
+    }
+
+    @MainActor
+    func testBilingualSeasonAliasUsesOfficialTranslationAndShowYear() async throws {
+        let folder = "【高清剧集网发布 www.PTHDTV.com】伍六七之记忆碎片[全10集][国语配音+中文字幕].Scissor.Seven.S05.2018.2160p.WEB-DL.H265.EDR.AAC-ColorTV"
+        let hit = MatchInfo(kind: "tv", id: 79141, title: "刺客伍六七", year: "2018")
+        let hint = InstallmentHint(MediaParser.parse(folder))
+        XCTAssertEqual(hint.number, 5)
+        XCTAssertTrue(hint.showQueries.contains("Scissor Seven"))
+        let rows = [ManualSeason(number: 1, year: 2018, count: 14), ManualSeason(number: 5, year: 2024, count: 10, name: "伍六七之记忆碎片")]
+        var provider = MockScannerTmdb(movies: [:], shows: [:], seasonCounts: [:], seasonRows: rows)
+        let search: (String) async -> [MatchInfo] = { $0 == "Scissor Seven" ? [hit] : [] }
+        let unrelated = await hint.verifiedShow(provider: provider, search: search)
+        XCTAssertNil(unrelated)
+        provider.translations = ["en": "Scissor Seven"]
+        let candidate = await hint.verifiedShow(provider: provider, search: search)
+        provider.shows = ["Scissor.Seven": try XCTUnwrap(candidate)]
+        let files = (1...10).map { ep in
+            CloudEntry(fileId: "v\(ep)", fileName: String(format: "伍六七之记忆碎片.Scissor.Seven.S05E%02d.2018.2160p.WEB-DL.H265.EDR.AAC-ColorTV.mkv", ep),
+                       isDir: false, parentFileId: "f")
+        }
+        let drive = MockScrapeDrive(tree: ["f": files], accountId: UUID().uuidString)
+        let plan = try await Scanner.scan(roots: [PlanRoot(folderId: "f", name: folder, parentId: "parent")],
+            drive: drive, tmdbProvider: provider, globalPolicies: DefaultPolicies(), persistResult: false)
+        let group = try XCTUnwrap(plan.groups.first)
+        XCTAssertFalse(group.confirmRequired)
+        XCTAssertEqual(group.matchedSeason?.number, 5)
+        XCTAssertEqual(plan.actions.filter { $0.op == "rename" && $0.kind == "file" && $0.newName.contains("S05E") }.count, 10)
+    }
+
+    @MainActor
+    func testNumberedFilesNeedConfirmedSeasonAndEpisodeCount() async throws {
+        let hit = MatchInfo(kind: "tv", id: 101, title: "测试剧", year: "2020")
+        let files = ["01", "02", "03"].map { CloudEntry(fileId: $0, fileName: $0 + ".mkv", isDir: false, parentFileId: "f") }
+        for count in [3, 8] {
+            let provider = MockScannerTmdb(movies: [:], shows: [hit.title: hit], seasonCounts: [:],
+                seasonRows: [.init(number: 2, year: 2024, count: count)])
+            let drive = MockScrapeDrive(tree: ["f": files], accountId: UUID().uuidString)
+            let plan = try await Scanner.scan(roots: [PlanRoot(folderId: "f", name: "测试剧 第二季 (2024)", parentId: "p")],
+                drive: drive, tmdbProvider: provider, globalPolicies: DefaultPolicies(), persistResult: false)
+            let selected = plan.actions.filter { $0.op == "rename" && $0.selected && $0.kind == "file" }
+            XCTAssertEqual(selected.count, count == 3 ? 3 : 0)
+            XCTAssertTrue(selected.allSatisfy { $0.season == 2 })
+        }
+    }
+
+    func testSeasonYearMustBelongToMatchedSeason() {
+        let hit = MatchInfo(kind: "tv", id: 123, title: "测试剧", year: "2018")
+        let rows = [ManualSeason(number: 1, year: 2018, count: 12), ManualSeason(number: 2, year: 2024, count: 12),
+                    ManualSeason(number: 3, year: 2024, count: 8)]
+        let index = ScanSeasonIndex(show: hit, seasons: rows)
+        XCTAssertNil(index.resolve(MediaParser.parse("测试剧.2024.E01")))
+        XCTAssertEqual(index.resolve(MediaParser.parse("测试剧.S03E02.2024"), folder: 2), 3)
+        XCTAssertNil(InstallmentHint(MediaParser.parse("2046.2004")).number)
+        XCTAssertNil(InstallmentHint(MediaParser.parse("三体.2023")).number)
+        XCTAssertNil(InstallmentHint(MediaParser.parse("刺客伍六七.2018")).number)
+        XCTAssertNil(InstallmentHint(MediaParser.parse("一九四二")).number)
+        XCTAssertEqual(InstallmentHint(MediaParser.parse("刺客伍六七.S05E01")).base, "刺客伍六七")
+        var group = PlanGroup(id: "g", kind: "tv", tmdbId: 123, title: hit.title, year: hit.year, posterPath: nil,
+            folderId: "f", folderName: "测试剧 S02 2021", folderNewName: nil, rating: nil, confidence: nil, note: nil, warn: nil, actionIds: [])
+        index.attach(to: &group, numbers: [2])
+        XCTAssertTrue(ManualConfirmation.evaluateGroup(group, actions: []).first?.contains("第 2 季年份（2024）") == true)
+        group.folderName = "测试剧 S02 2024 {tmdb-456}"
+        XCTAssertTrue(ManualConfirmation.evaluateGroup(group, actions: []).first?.contains("456") == true)
+        index.attach(to: &group, numbers: [4])
+        XCTAssertTrue(group.confirmRequired)
+    }
+
+    func testSeriesMovieUsesOnlyVerifiedMemberAndReleaseYear() async {
+        let one = MatchInfo(kind: "movie", id: 101, title: "流浪地球", year: "2019", collectionId: 7)
+        let two = MatchInfo(kind: "movie", id: 102, title: "流浪地球 2", year: "2023", collectionId: 7)
+        let provider = MockScannerTmdb(movies: ["流浪地球": one], shows: [:], seasonCounts: [:], parts: [one, two])
+        for stem in ["流浪地球二", "流浪地球 2", "流浪地球第二部.2023", "流浪地球.2023"] {
+            let selected = await provider.matchedMovie(stem: stem, fallbackNames: [], fallbackId: nil)
+            XCTAssertEqual(selected?.id, two.id, stem)
+        }
+        let forced = await provider.matchedMovie(stem: "流浪地球第二部.2023", fallbackNames: [], fallbackId: 101)
+        XCTAssertEqual(forced?.id, one.id)
+        let conflict = await provider.matchedMovie(stem: "流浪地球第二部.2019", fallbackNames: [], fallbackId: nil)
+        XCTAssertNil(conflict)
+    }
+
     func testManualMatchSeasonFactsFromOriginalReleaseNames() throws {
         let folder = "【高清剧集网发布 www.BPHDTV.com】猎罪图鉴 2[全28集][国语音轨] (2024)"
         let names = (1...28).map { String(format:"猎罪图鉴.S02E%02d.2024.2160p.mkv", $0) }
@@ -3727,6 +3893,14 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
                 try? FileManager.default.removeItem(at: dir)
             }
             let plan = try await ScanPlanUpdater.scan(roots: roots, drive: drive, store: store, tmdbProvider: provider, preflightTmdb: false)
+            var verified = provider
+            verified.seasonRows = [.init(number: 1, year: 2022, count: 20), .init(number: 2, year: 2024, count: 28)]
+            let automatic = try await Scanner.scan(roots: roots, drive: drive, tmdbProvider: verified, persistResult: false)
+            XCTAssertEqual(automatic.groups.count, 1)
+            XCTAssertFalse(automatic.groups.contains { $0.confirmRequired })
+            XCTAssertEqual(automatic.actions.filter { $0.kind == "file" && $0.op == "rename" && $0.selected && $0.season == 2 }.count, 28)
+            XCTAssertTrue(ConflictDetector.detect(in: automatic.actions).isEmpty)
+            // 未获得季表时仍可手动核实，原有保护和重扫行为必须保留。
             let second = try XCTUnwrap(plan.groups.first { $0.folderId == "s2" })
             XCTAssertTrue(second.awaitingSeasonYearConfirmation)
             func check(_ result: ScrapePlan) {
@@ -4621,8 +4795,12 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
 
     private struct MockScannerTmdb: ScannerTmdbProvider {
         let movies: [String: MatchInfo]
-        let shows: [String: MatchInfo]
+        var shows: [String: MatchInfo]
         let seasonCounts: [Int: [Int: Int]]
+        var seasonRows: [ManualSeason] = []
+        var parts: [MatchInfo] = []
+        func seasons(showId: Int) async -> [ManualSeason] { seasonRows }
+        func collectionParts(collectionId: Int) async -> [MatchInfo] { parts }
 
         var airings: [EpisodeMeta] = []
         var translations: [String: String] = [:]

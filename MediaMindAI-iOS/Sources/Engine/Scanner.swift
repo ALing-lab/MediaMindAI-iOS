@@ -167,6 +167,16 @@ public struct RealScannerTmdbProvider: ScannerTmdbProvider {
         return await tmdb.titleTranslations(kind: kind, id: id)
     }
 
+    public func seasons(showId: Int) async -> [ManualSeason] {
+        guard await ScanPauseGate.canContinue() else { return [] }
+        return await tmdb.manualSeasons(showID: showId) ?? []
+    }
+
+    public func collectionParts(collectionId: Int) async -> [MatchInfo] {
+        guard await ScanPauseGate.canContinue() else { return [] }
+        return await tmdb.collectionParts(collectionId: collectionId)
+    }
+
     public func seasonCounts(showId: Int) async -> [Int: Int] {
         guard await ScanPauseGate.canContinue() else { return [:] }
         return await tmdb.tvSeasonCounts(id: showId)

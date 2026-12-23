@@ -168,3 +168,176 @@ public enum FolderContextResolver {
         )
     }
 }
+
+/// 有些发行版把每一篇都从 S01 编起。仅在同名节目、篇名和季表相互印证时换算。
+struct SeasonChapter: Sendable {
+    private static let pattern = try! NSRegularExpression(pattern: #"^([\p{Han}0-9]{2,})\s*[·：:]\s*([\p{Han}0-9]{2,}篇)(?:\s|$)"#)
+    private static let countPattern = try! NSRegularExpression(pattern: #"全\s*(\d{1,3})\s*[集期]"#)
+    let series: String
+    let label: String
+    let total: Int?
+    var specialTitle: String { series + "·特别篇" }
+
+    init?(_ parsed: ParsedMedia) {
+        let text = parsed.cleanTitle as NSString
+        guard let m = Self.pattern.firstMatch(in: parsed.cleanTitle, range: NSRange(location: 0, length: text.length)) else { return nil }
+        series = text.substring(with: m.range(at: 1))
+        label = text.substring(with: m.range(at: 2))
+        guard label != "特别篇" else { return nil }
+        let raw = parsed.rawName as NSString
+        total = Self.countPattern.firstMatch(in: parsed.rawName, range: NSRange(location: 0, length: raw.length))
+            .flatMap { Int(raw.substring(with: $0.range(at: 1))) }
+    }
+
+    func season(in rows: [ManualSeason], show: MatchInfo, year: Int?, count: Int? = nil) -> Int? {
+        let names = [show.title, show.originalTitle ?? ""].map(InstallmentHint.key)
+        let special = names.contains(InstallmentHint.key(specialTitle))
+        guard special || names.contains(series) else { return nil }
+        let candidates = rows.filter { $0.number > 0 && (year == nil || $0.year == year) }
+        let named = candidates.filter {
+            let key = InstallmentHint.key($0.name)
+            return key == label || key == series + label
+        }
+        if named.count == 1 { return named[0].number }
+        // 通用季名没有篇名信息，须核实特别篇标题、唯一播出年份和整季集数。
+        guard special, year != nil, candidates.count == 1, let row = candidates.first,
+              let expected = total ?? count, expected > 1, row.count == expected else { return nil }
+        let generic = row.name.isEmpty || ScannerTreeEngine.seasonOfDir(row.name) == row.number
+        return generic ? row.number : nil
+    }
+}
+
+/// 只在已知媒体类型的匹配路径中解释尾号，避免把片名里的数字当作集号。
+struct InstallmentHint {
+    private static let suffix = try! NSRegularExpression(
+        pattern: #"(?:第\s*([0-9一二两三四五六七八九十]{1,3})\s*[季部]|(?<=[\p{Han}\s._-])([1-9]\d?|[二两三四五六七八九十]|十[一二三四五六七八九]))\s*$"#)
+    private static let punctuation = CharacterSet.alphanumerics.inverted
+
+    let title: String
+    let base: String
+    let number: Int?
+    let year: Int?
+    let explicit: Bool
+    let chapter: SeasonChapter?
+
+    static func key(_ text: String) -> String {
+        text.lowercased().components(separatedBy: punctuation).joined()
+    }
+
+    init(_ parsed: ParsedMedia) {
+        let text = parsed.cleanTitle
+        chapter = text.contains("篇") ? SeasonChapter(parsed) : nil
+        title = text
+        year = parsed.year
+        let season = parsed.season ?? MediaParser.seasonFromName(parsed.rawName)
+        var root = text
+        var ordinal: Int?
+        var marked = false
+        if let m = Self.suffix.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+           let range = Range(m.range, in: text) {
+            marked = m.range(at: 1).location != NSNotFound
+            let token = (text as NSString).substring(with: m.range(at: marked ? 1 : 2))
+            let prefix = text[..<range.lowerBound].trimmingCharacters(in: Self.punctuation)
+            let value = Int(token) ?? MediaParser.parseChineseCardinal(token)
+            // 「伍六七」和「一九四二」等连续数字是片名的一部分。
+            let followsNumber = text[..<range.lowerBound].last?.isNumber == true
+            if marked || (prefix.count >= 2 && !followsNumber && (season == nil || season == value)) {
+                ordinal = value
+                root = prefix
+            }
+        }
+        explicit = marked || season != nil
+        number = season ?? ordinal
+        base = root
+    }
+
+    func matches(_ hit: MatchInfo) -> Bool {
+        let key = Self.key(base)
+        let names = [hit.title, hit.originalTitle ?? "", hit.titleTranslations?["en"] ?? "", hit.titleTranslations?["zh"] ?? ""]
+        return !key.isEmpty && names.contains { Self.key($0) == key }
+    }
+
+    // 单独的季名必须与 TMDB 完整季名或「整剧名 + 季名」相同。
+    func namedSeason(in seasons: [ManualSeason], show: MatchInfo) -> Int? {
+        let keys = TmdbClient.splitQuery(title).map(Self.key)
+        let names = [show.title, show.originalTitle ?? ""].map(Self.key)
+        guard let key = keys.first, !key.isEmpty, !names.contains(key) else { return nil }
+        let hits = seasons.filter { item in
+            guard item.number > 0, item.name.count >= 2 else { return false }
+            let label = Self.key(item.name)
+            return !label.isEmpty && (keys.contains(label) || names.contains { $0 + label == key || $0 + "之" + label == key })
+        }
+        return hits.count == 1 ? hits[0].number : nil
+    }
+
+    /// 剧名只出现在上一级目录时，子目录的序号必须在该剧季表中存在。
+    func seasonDirectory(in seasons: [ManualSeason], show: MatchInfo) -> Int? {
+        if let named = namedSeason(in: seasons, show: show) { return named }
+        let token = title.trimmingCharacters(in: .whitespaces)
+        let ordinal = base.isEmpty ? number : (Int(token) ?? MediaParser.parseChineseCardinal(token))
+        guard let ordinal, (1...99).contains(ordinal), seasons.contains(where: { $0.number == ordinal }) else { return nil }
+        return ordinal
+    }
+
+    func season(in seasons: [ManualSeason], show: MatchInfo, inferYear: Bool = true) -> Int? {
+        if let chapter, number == nil || number == 1,
+           let mapped = chapter.season(in: seasons, show: show, year: year) { return mapped }
+        if explicit { return number }
+        if let number, matches(show) { return number }
+        if let named = namedSeason(in: seasons, show: show) { return named }
+        guard inferYear, let year, year != Int(show.year) else { return nil }
+        let hits = seasons.filter { $0.number > 0 && $0.year == year }
+        return hits.count == 1 ? hits[0].number : nil
+    }
+}
+
+extension InstallmentHint {
+    /// 用整剧名或中英别名检索，不能把分季年份当成整剧首播年的硬筛选。
+    var showQueries: [String] {
+        if let chapter { return [chapter.series + "·" + chapter.label, chapter.specialTitle, chapter.series] }
+        let parts = TmdbClient.splitQuery(base)
+        var queries = parts.count > 1 ? Array(parts.dropFirst().reversed()) : parts
+        if let separator = base.firstIndex(where: { "·：:之".contains($0) }) {
+            queries.append(String(base[..<separator]))
+        }
+        var seen = Set<String>()
+        return queries.filter {
+            $0.count >= 2 && seen.insert($0).inserted && !FolderContextResolver.isGenericContainer($0)
+                && $0.range(of: #"(?i)^(?:s\d{1,2})?(?:ep?\d{1,4})?$"#, options: .regularExpression) == nil
+        }
+    }
+
+    func verifiedShow(provider: any ScannerTmdbProvider, search: (String) async -> [MatchInfo]) async -> MatchInfo? {
+        guard number != nil || year != nil || base.contains(where: { "·：:之".contains($0) }) else { return nil }
+        for query in showQueries.prefix(3) {
+            guard await ScanPauseGate.canContinue() else { return nil }
+            let candidates = await search(query)
+            let key = Self.key(query)
+            for var hit in candidates.prefix(3) {
+                guard await ScanPauseGate.canContinue() else { return nil }
+                let titles = [hit.title, hit.originalTitle ?? ""]
+                if !titles.contains(where: { Self.key($0) == key }) {
+                    guard !TmdbClient.hasCjk(query), TmdbClient.hasCjk(hit.title) else { continue }
+                    let translations = await provider.titleTranslations(kind: "tv", id: hit.id)
+                    guard let english = translations["en"], Self.key(english) == key else { continue }
+                    hit.titleTranslations = translations
+                }
+                let seasons = await provider.seasons(showId: hit.id)
+                if let chapter, query == chapter.specialTitle || query == chapter.series {
+                    guard let mapped = chapter.season(in: seasons, show: hit, year: year),
+                          number == nil || number == 1 || number == mapped else { continue }
+                    return hit
+                }
+                let selected = season(in: seasons, show: hit, inferYear: false)
+                if number != nil && selected == nil { continue }
+                if let selected {
+                    guard let row = seasons.first(where: { $0.number == selected }) else { continue }
+                    if let year, year != Int(hit.year), let aired = row.year, year != aired { continue }
+                    return hit
+                }
+                if let year, seasons.contains(where: { $0.number > 0 && $0.year == year }) { return hit }
+            }
+        }
+        return nil
+    }
+}

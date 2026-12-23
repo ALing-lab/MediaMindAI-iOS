@@ -93,11 +93,14 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
     var manuallyMatchedTVFolders: [String]?
     // 仅限外层目录，不能改变作品标题或分集文件名。
     var folderInstallment: Int?
+    // 整剧年份用于命名，来源季的 TMDB 数据独立用于识别校验。
+    var matchedSeason: ManualSeason?
+    var verifiedSeasonDirectory: Int?
 
     /// 仅完整季名代表独立季目录。「剧名 第三季」仍是作品目录。
     var standaloneSeason: Int? {
         guard kind == "tv", folderId != nil else { return nil }
-        return ScannerTreeEngine.seasonOfDir(folderName)
+        return verifiedSeasonDirectory ?? ScannerTreeEngine.seasonOfDir(folderName)
     }
 
     public init(

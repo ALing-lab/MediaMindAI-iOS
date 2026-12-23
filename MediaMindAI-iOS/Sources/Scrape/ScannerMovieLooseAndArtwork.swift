@@ -172,9 +172,9 @@ public enum ScannerMovieLooseAndArtwork {
                 } else if let remembered {
                     candidate = remembered
                 } else if folderFirst {
-                    candidate = await tmdb.movie(stem: folder.fileName, fallbackNames: [stem], fallbackId: fbId)
+                    candidate = await tmdb.matchedMovie(stem: folder.fileName, fallbackNames: [stem], fallbackId: fbId)
                 } else {
-                    candidate = await tmdb.movie(stem: stem, fallbackNames: fbNames, fallbackId: fbId)
+                    candidate = await tmdb.matchedMovie(stem: stem, fallbackNames: fbNames, fallbackId: fbId)
                 }
 
                 guard let candidate else {
@@ -538,6 +538,7 @@ public enum ScannerMovieLooseAndArtwork {
         await Scanner.didRecognize(show, folder: folder)
         guard await ScanPauseGate.canContinue() else { return 0 }
         let gid = "tv-\(show.id)-\(folder.fileId)"
+        let index = ScanSeasonIndex(show: show, seasons: await tmdb.seasons(showId: show.id))
         var hints: [String: Int] = [:]
         for file in videos { hints[file.fileId] = defaultSeason }
         let variety = await VarietyEpisodes.resolve(videos, hints: hints, show: show.id, tmdb: tmdb)
@@ -550,6 +551,9 @@ public enum ScannerMovieLooseAndArtwork {
             originalTitle: show.originalTitle, originalLanguage: show.originalLanguage,
             titleTranslations: show.titleTranslations
         ))
+        let numbers = Set(actions.suffix(ids.count).compactMap { $0.kind == "file" ? $0.season : nil })
+        index.attach(to: &groups[groups.count - 1], numbers: numbers,
+                     years: Set(videos.compactMap { MediaParser.parse($0.fileName).year }))
         return videos.count
     }
 
@@ -736,19 +740,19 @@ public enum ScannerMovieLooseAndArtwork {
             } else if effectiveHint?.kind == "tv" {
                 info = await tmdb.show(names: tvCandidateNames, fixedId: effectiveHint?.id).0
             } else if effectiveHint?.kind == "movie" {
-                info = await tmdb.movie(stem: stemHasTitle ? stem : dir.fileName, fallbackNames: movieFallbacks, fallbackId: effectiveHint?.id)
+                info = await tmdb.matchedMovie(stem: stemHasTitle ? stem : dir.fileName, fallbackNames: movieFallbacks, fallbackId: effectiveHint?.id)
             } else if epPair != nil || VarietyTag.suggestsTV(stem)
                         || (PreviewFilter.isVariety(name: dir.fileName) && VarietyTag.date(stem) != nil) {
                 info = await tmdb.show(names: tvCandidateNames, fixedId: effectiveHint?.id).0
             } else if let sh = effectiveHint {
-                if let m = await tmdb.movie(stem: stemHasTitle ? stem : dir.fileName, fallbackNames: movieFallbacks, fallbackId: sh.id) {
+                if let m = await tmdb.matchedMovie(stem: stemHasTitle ? stem : dir.fileName, fallbackNames: movieFallbacks, fallbackId: sh.id) {
                     info = m
                 } else {
                     guard await ScanPauseGate.canContinue() else { return seen }
                     info = await tmdb.show(names: tvCandidateNames, fixedId: sh.id).0
                 }
             } else {
-                info = await tmdb.movie(stem: stemHasTitle ? stem : dir.fileName, fallbackNames: movieFallbacks, fallbackId: nil)
+                info = await tmdb.matchedMovie(stem: stemHasTitle ? stem : dir.fileName, fallbackNames: movieFallbacks, fallbackId: nil)
             }
             guard await ScanPauseGate.canContinue() else { return seen }
             preResolved[item.fileId] = (info, epPair)
@@ -793,10 +797,22 @@ public enum ScannerMovieLooseAndArtwork {
             byShow[info.id, default: []].append(item)
         }
         var variety: [String: VarietyEpisodes.Decision] = [:]
+        var seasonIndices: [Int: ScanSeasonIndex] = [:]
         for (show, files) in byShow {
             guard await ScanPauseGate.canContinue() else { return seen }
             var hints: [String: Int] = [:]
-            if let s = MediaParser.seasonFromName(dir.fileName) { for file in files { hints[file.fileId] = s } }
+            if let first = files.first, let match = preResolved[first.fileId]?.info {
+                let index = ScanSeasonIndex(show: match, seasons: await tmdb.seasons(showId: show))
+                seasonIndices[show] = index
+                let folder = index.resolve(MediaParser.parse(dir.fileName))
+                for file in files {
+                    let season = index.resolve(MediaParser.parse(file.fileName), folder: folder)
+                    hints[file.fileId] = season
+                    if let pair = preResolved[file.fileId]?.epPair, let season, pair.0 != season {
+                        preResolved[file.fileId]?.epPair = (season, pair.1)
+                    }
+                }
+            }
             variety.merge(await VarietyEpisodes.resolve(files, hints: hints, show: show, tmdb: tmdb), uniquingKeysWith: { a, _ in a })
         }
         for item in looseVideos {
@@ -901,6 +917,8 @@ public enum ScannerMovieLooseAndArtwork {
                     originalTitle: info.originalTitle, originalLanguage: info.originalLanguage,
                     titleTranslations: info.titleTranslations
                 ))
+                seasonIndices[info.id]?.attach(to: &groups[groups.count - 1], numbers: [season],
+                    years: Set([parsedRange.year].compactMap { $0 }), manual: forced != nil)
                 continue
             }
 

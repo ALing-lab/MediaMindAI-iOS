@@ -563,7 +563,7 @@ struct ManualMatchSheet: View {
         guard !Task.isCancelled, seasonRequest == request, selected?.id == hit.id, isTV else { return }
         seasons = response
         for group in targets {
-            let choice = usesSeason(group) ? facts[group.id]?.preferredSeason(in: response, suggested: group.suggestedSeason) : nil
+            let choice = usesSeason(group) ? facts[group.id]?.preferredSeason(in: response, suggested: group.suggestedSeason, show: hit) : nil
             groupInputs[group.id, default: GroupInputState()].season = choice.map(String.init) ?? ""
         }
         loadingSeasons = false
@@ -621,7 +621,16 @@ struct ManualMatchSheet: View {
             ? await TmdbClient.shared.searchTv(query: trimmed, year: yearInt)
             : await TmdbClient.shared.searchMovie(query: trimmed, year: yearInt)
         guard !Task.isCancelled else { return }
-        results = isTV ? matches : (firstFacts?.rankedMovies(matches) ?? matches)
+        if isTV, let source = firstFacts, let chapter = source.chapter, trimmed == source.title,
+           !matches.contains(where: { InstallmentHint.key($0.title) == InstallmentHint.key(chapter.specialTitle) }) {
+            let extra = await TmdbClient.shared.searchTv(query: chapter.specialTitle, year: yearInt)
+            guard !Task.isCancelled else { return }
+            results = matches + extra.filter { hit in
+                InstallmentHint.key(hit.title) == InstallmentHint.key(chapter.specialTitle) && !matches.contains { $0.id == hit.id }
+            }
+        } else {
+            results = isTV ? matches : (firstFacts?.rankedMovies(matches) ?? matches)
+        }
         if results.count == 1, let only = results.first { select(only) }
     }
 

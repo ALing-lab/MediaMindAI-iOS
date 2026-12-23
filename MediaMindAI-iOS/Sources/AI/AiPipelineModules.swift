@@ -585,6 +585,12 @@ public enum HybridRecognitionOrchestrator {
             return hit
         }
 
+        if searchAsTv, let verified = await InstallmentHint(parsed).verifiedShow(
+            provider: RealScannerTmdbProvider(tmdb: tmdb, ai: ai), search: { await tmdb.searchTv(query: $0) }
+        ) {
+            return verified
+        }
+
         // 3. 多候选词检索（中文/英文/去副标题）+ 续集消歧重排
         let queries = TitleDeobfuscator.queryCandidates(for: parsed)
         for q in queries {
