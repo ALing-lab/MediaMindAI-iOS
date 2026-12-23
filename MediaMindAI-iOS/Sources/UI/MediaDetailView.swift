@@ -96,17 +96,14 @@ public struct MediaDetailView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        headerCard(for: g, fileCount: snapshot?.fileCount ?? 0)
-                        if let page, let snapshot {
-                            let pageVersions = snapshot.versions.filter { $0.pageID == page.id }
-                            if pageVersions.count > 1 {
-                                DetailVersionCard(rows: pageVersions) { row in
-                                    chooseVersion(row, snapshot: snapshot)
-                                }
+                        headerCard(for: g, snapshot: snapshot)
+                        if let page, let snapshot, let review = snapshot.reviews[page.id] {
+                            DetailVersionCard(review: review, confirmed: g.confirmedVersionPages?[page.id] == review.stamp,
+                                toggle: { chooseVersion($0, snapshot: snapshot) },
+                                setConfirmed: { setConfirmation($0, pageID: page.id, snapshot: snapshot) })
                                 .disabled(snapshot.input != input)
                                 .id(page.id)
                                 .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: -6)))
-                            }
                         }
                         if snapshot != nil {
                             quickActionsCard(for: g, actions: actions)
@@ -187,6 +184,27 @@ public struct MediaDetailView: View {
         }
     }
 
+    private func setConfirmation(_ confirmed: Bool, pageID: String, snapshot: WorkDetailInput.Snapshot) -> Bool {
+        guard let plan, let group, let review = snapshot.reviews[pageID], review.canConfirm,
+              input(for: group, plan: plan, quality: effectivePolicy(for: group).imageQuality) == snapshot.input,
+              let original = planStore.pendingPlan(id: planId),
+              let index = original.groups.firstIndex(where: { $0.id == groupId }) else {
+            versionError = "整理计划已变化，请重新核对版本。"
+            return false
+        }
+        var updated = original
+        var stamps = original.groups[index].confirmedVersionPages ?? [:]
+        stamps[pageID] = confirmed ? review.stamp : nil
+        updated.groups[index].confirmedVersionPages = stamps.isEmpty ? nil : stamps
+        do {
+            try planStore.saveEditedPlan(updated, original: original)
+            return true
+        } catch {
+            versionError = error.localizedDescription
+            return false
+        }
+    }
+
     private struct DetailAppearanceObserver: UIViewControllerRepresentable {
         @Binding var appeared: Bool
 
@@ -215,7 +233,7 @@ public struct MediaDetailView: View {
 
     // MARK: - 1. 顶部作品头卡
 
-    private func headerCard(for g: PlanGroup, fileCount: Int) -> some View {
+    private func headerCard(for g: PlanGroup, snapshot: WorkDetailInput.Snapshot?) -> some View {
         let source = DetailProductionSource(planID: planId, group: g)
         let countries = productionRegions.flatMap { $0.source == source ? $0.names : nil } ?? []
         let metadata = WorkDetailIdentification(year: g.year, countries: countries, tmdbID: g.tmdbId)
@@ -239,16 +257,14 @@ public struct MediaDetailView: View {
 
                 WorkDetailIdentificationRow(metadata: metadata, spacing: 8)
 
-                if fileCount > 0 {
-                    Text("\(fileCount) 个视频文件")
-                        .font(.caption)
+                if let snapshot, snapshot.fileCount > 0 {
+                    Text("已选 \(snapshot.selectedFileCount) / \(snapshot.fileCount) 个视频文件")
+                        .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
 
-                if let conf = g.confidence {
-                    Text("识别置信度：\(conf)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    WorkRecognitionBadges(confidence: g.confidence, multipleVersions: snapshot?.reviews.isEmpty == false)
                 }
 
                 if let badge = g.filmPolicyBadge {
@@ -1009,133 +1025,170 @@ private struct BaseArtworkItem: Identifiable {
 }
 
 private struct DetailVersionCard: View {
-    typealias Option = PreviewWorkspaceScope.VersionOption
-    private enum Disclosure { case selected, preview, all }
-
-    let rows: [Option]
-    let toggle: (Option) -> Void
+    let review: DetailVersionReview
+    let confirmed: Bool
+    let toggle: (PreviewWorkspaceScope.VersionOption) -> Void
+    let setConfirmed: (Bool) -> Bool
     @ReduceDecorativeMotion private var reduceMotion
-    @State private var disclosure: Disclosure = .preview
-
-    private var recommended: Option? { Option.recommended(in: rows) }
-    private var selected: [Option] { rows.filter(\.selected) }
-    private var ordered: [Option] {
-        guard let recommended else { return rows }
-        return [recommended] + rows.filter { $0.id != recommended.id }
-    }
-    private var folded: Bool { disclosure == .selected || selected.isEmpty && disclosure == .preview }
+    @State private var expanded = false
+    @State private var showingConfirmation = false
 
     var body: some View {
+        let showAll = expanded && !confirmed
+        let remaining = review.rows.count - review.selected.count
         VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) {
-                    if folded {
-                        disclosure = .preview
-                        if selected.isEmpty, let recommended { toggle(recommended) }
-                        if recommended == nil { disclosure = .all }
+            HStack {
+                Text("整理哪些版本").font(.subheadline.weight(.semibold))
+                Spacer()
+                Button(confirmed ? "重选" : "确认版本") {
+                    if confirmed {
+                        if setConfirmed(false) { expanded = true }
                     } else {
-                        disclosure = .selected
+                        showingConfirmation = true
                     }
                 }
-            } label: {
-                HStack {
-                    Text("整理哪些版本").font(.subheadline.weight(.semibold))
-                    Spacer()
-                    if folded { Image(systemName: "chevron.down").font(.caption.weight(.semibold)) }
-                    else { Text("内容不同，可以都要").font(.caption).foregroundStyle(.purple) }
-                }
+                .font(.subheadline.weight(.medium))
+                .buttonStyle(.borderless)
+                .tint(review.canConfirm ? MMTheme.accent : Color.secondary)
+                .disabled(!review.canConfirm)
                 .frame(minHeight: 44)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityValue(folded ? "已收起" : "已展开")
-
-            let labels = VersionDisplayLabels(rows.map(\.label))
-            let current: [Option] = folded ? ordered.filter(\.selected) :
-                (disclosure == .preview ? ordered.filter(\.selected) + ordered.filter { !$0.selected } : ordered)
-            let visible = disclosure == .all ? current : Array(current.prefix(3))
-            if !folded && !labels.shared.isEmpty {
-                Text("各版本共有 · " + labels.shared.joined(separator: " · "))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                    .padding(.bottom, 5)
-            }
-            if !visible.isEmpty {
-                VStack(spacing: 6) {
-                    ForEach(visible) { option in versionRow(option, labels: labels) }
+            Text(confirmed ? review.summary : (review.canConfirm ? "内容不同，可以多选" : "请至少选择 1 个版本"))
+                .font(.caption)
+                .foregroundStyle(review.canConfirm ? Color.secondary : MMTheme.redErr)
+                .padding(.bottom, 10)
+            Text(review.shared)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            VStack(spacing: 6) {
+                ForEach(review.visibleRows(expanded: expanded, confirmed: confirmed)) { row in
+                    if confirmed {
+                        versionRow(row)
+                            .accessibilityElement(children: .combine)
+                    } else {
+                        Button { toggle(row.option) } label: { versionRow(row) }
+                            .buttonStyle(.plain)
+                            .disabled(!row.option.canSelect)
+                            .accessibilityAddTraits(row.option.selected ? .isSelected : [])
+                    }
                 }
-                .transition(reduceMotion ? .identity : .opacity)
             }
-
-            let hidden = current.count - visible.count
-            if hidden > 0 {
+            .padding(.top, 6)
+            if !confirmed && (showAll || remaining > 0) {
                 Button {
-                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) { disclosure = .all }
+                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.25)) { expanded.toggle() }
                 } label: {
-                    Label(folded ? "其余 \(hidden) 个要整理的版本" : "其余 \(hidden) 个版本",
-                          systemImage: "chevron.down")
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .font(.subheadline.weight(.medium))
+                    HStack(spacing: 6) {
+                        Text(showAll ? "收起" : "其余 \(remaining) 个版本")
+                        Image(systemName: showAll ? "chevron.up" : "chevron.down").font(.caption.bold())
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .font(.subheadline.weight(.medium))
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).foregroundStyle(MMTheme.accent)
-            }
-            if !folded {
-                Button {
-                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) { disclosure = .selected }
-                } label: {
-                    Image(systemName: "chevron.up").font(.footnote.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).foregroundStyle(MMTheme.accent)
-                .accessibilityLabel("收起版本")
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, folded && selected.isEmpty ? 0 : 5)
+        .padding(.top, 5)
+        .padding(.bottom, 10)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+        .onChange(of: review.stamp) { _, _ in showingConfirmation = false }
+        .sheet(isPresented: $showingConfirmation) {
+            VersionConfirmationSheet(review: review) {
+                if setConfirmed(true) { expanded = false }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
     }
 
-    private func versionRow(_ row: Option, labels: VersionDisplayLabels) -> some View {
-        Button {
-            withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) {
-                if folded { disclosure = .preview }
-                toggle(row)
-            }
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: row.selected ? "checkmark.square.fill" : "square")
-                    .font(.title3).foregroundStyle(row.selected ? MMTheme.accent : .secondary)
+    private func versionRow(_ row: DetailVersionReview.Row) -> some View {
+        let option = row.option
+        return HStack(spacing: 10) {
+            if !confirmed {
+                Image(systemName: option.selected ? "checkmark.square.fill" : "square")
+                    .font(.title3).foregroundStyle(option.selected ? MMTheme.accent : .secondary)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(labels.differences(row.label)).font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: 6) {
-                        Text("\(row.fileCount) 个文件").foregroundStyle(.secondary)
-                        if row.id == recommended?.id {
-                            Text("推荐").fontWeight(.medium).foregroundStyle(.green)
-                        }
-                    }
-                    .font(.caption)
-                    Text(row.path).font(.caption2).foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.middle)
-                }
-                Spacer(minLength: 0)
-                if let size = row.sizeLabel {
-                    Text(size).font(.caption.weight(.semibold)).monospacedDigit()
-                }
             }
-            .frame(minHeight: 44)
-            .padding(10)
-            .background(row.selected ? MMTheme.accent.opacity(0.10) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 10))
-            .contentShape(Rectangle())
+            VStack(alignment: .leading, spacing: 3) {
+                Text(row.title).font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 5) {
+                    Text("\(option.fileCount) 个文件")
+                    if let range = row.episodeRange { Text(range) }
+                    if option.id == review.recommendation {
+                        Text("推荐").fontWeight(.medium).foregroundStyle(.green)
+                    }
+                }
+                .foregroundStyle(.secondary)
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+                Text(option.path).font(.caption2).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            Spacer(minLength: 0)
+            Text(option.sizeLabel ?? "大小未知")
+                .font(.caption.weight(.semibold)).monospacedDigit()
+                .layoutPriority(1)
         }
-        .buttonStyle(.plain)
-        .disabled(!row.canSelect)
-        .accessibilityAddTraits(row.selected ? .isSelected : [])
+        .frame(minHeight: 44)
+        .padding(10)
+        .background(option.selected ? MMTheme.accent.opacity(0.10) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 10))
+        .contentShape(Rectangle())
+    }
+}
+
+private struct VersionConfirmationSheet: View {
+    let review: DetailVersionReview
+    let confirm: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Text("确认整理版本").font(.headline).accessibilityAddTraits(.isHeader)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("此影片将整理以下版本，共 \(review.fileCount) 个文件（\(review.size)）")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                    ForEach(review.selected) { row in
+                        HStack {
+                            Text(row.title).fontWeight(.medium)
+                            Spacer()
+                            Text("\(row.option.fileCount) 个文件").foregroundStyle(.secondary)
+                        }
+                        .font(.subheadline)
+                        .accessibilityElement(children: .combine)
+                    }
+                    if review.hasOverlap {
+                        Text("重复的剧集会按多版本分别保留。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack(spacing: 12) {
+                Button(role: .cancel) { dismiss() } label: {
+                    Text("取消").frame(maxWidth: .infinity, minHeight: 32)
+                }
+                .buttonStyle(.bordered)
+                Button {
+                    confirm()
+                    dismiss()
+                } label: {
+                    Text("确认").frame(maxWidth: .infinity, minHeight: 32)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!review.canConfirm)
+            }
+            .buttonBorderShape(.capsule)
+            .tint(MMTheme.accent)
+        }
+        .padding(20)
+        .padding(.top, 8)
     }
 }
 

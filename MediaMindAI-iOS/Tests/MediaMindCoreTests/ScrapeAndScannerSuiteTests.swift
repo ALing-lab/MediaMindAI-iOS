@@ -5483,6 +5483,117 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
                    metadataSeason: metadataSeason)
     }
 
+    func testVersionCardCountsBytesAndTrueOverlap() {
+        typealias Option = PreviewWorkspaceScope.VersionOption
+        func option(_ id: String, _ label: String, _ episodes: Set<Int>, _ bytes: Int64?, directory: String = "",
+                    season: Int? = 1) -> Option {
+            let files = Set(episodes.map { "\(id)-\($0)" })
+            return Option(work: .init(plan: "show", group: "g1"), id: id,
+                label: "4K · WEB-DL · 60fps · H.265 10bit · " + label, path: "/人鱼/" + directory,
+                summary: "", actions: files, pageID: "season-1", videoIDs: files, episodes: episodes,
+                season: season, bytes: bytes, fileCount: files.count, canSelect: true, selected: true)
+        }
+        var options = [
+            option("a", "DDP / FLAC · MP4", Set(1...22), 118_240_000_000, directory: "Season 1 高码"),
+            option("b", "DDP5.1 · MKV · 副本 1", Set(1...22), 29_850_000_000, directory: "Season 1 普码"),
+            option("c", "DDP5.1 · MP4 · 副本 2", Set(1...12), 12_430_000_000),
+            option("d", "FLAC · MP4", [1, 3, 4, 5, 6, 7], 10_170_000_000),
+            option("e", "DDP5.1 4音轨 · MKV", [8], 1_190_000_000, directory: "高码.mkv")
+        ]
+        for index in 2...4 { options[index].selected = false }
+        let initial = DetailVersionReview(options)
+        XCTAssertEqual(initial.visibleRows(expanded: false, confirmed: false).count, 2)
+        XCTAssertEqual(initial.visibleRows(expanded: true, confirmed: false).count, 5)
+        XCTAssertEqual(initial.visibleRows(expanded: true, confirmed: true).count, 2)
+        XCTAssertEqual(initial.rows.count - initial.selected.count, 3)
+        XCTAssertEqual(initial.summary, "已选 2 个版本 · 44 个文件 · 148.09 GB")
+        XCTAssertEqual(initial.shared, "各版本共有 · 4K · WEB-DL · 60fps · H.265 10bit")
+        XCTAssertEqual(initial.rows.map(\.title), ["DDP / FLAC · MP4 · 高码", "DDP5.1 · MKV · 普码",
+                                                 "DDP5.1 · MP4", "FLAC · MP4", "DDP5.1 4音轨 · MKV"])
+        XCTAssertEqual(initial.rows[0].episodeRange, "第 1–22 集")
+        XCTAssertEqual(initial.rows[3].episodeRange, "第 1、3–7 集")
+        XCTAssertTrue(initial.hasOverlap)
+        options[2].selected = true
+        let three = DetailVersionReview(options)
+        XCTAssertEqual(three.fileCount, 56)
+        XCTAssertEqual(three.size, "160.52 GB")
+        XCTAssertNotEqual(three.stamp, initial.stamp)
+        options[3].selected = true
+        options[4].selected = true
+        let all = DetailVersionReview(options)
+        XCTAssertEqual(all.fileCount, 63)
+        XCTAssertEqual(all.size, "171.88 GB")
+        XCTAssertEqual(all.rows.map(\.id), initial.rows.map(\.id))
+        XCTAssertEqual(all.selected.count, all.rows.count)
+        let fraction = [option("x", "HDR", [2], 1_004_000_000), option("y", "SDR", [3], 1_004_000_000)]
+        XCTAssertEqual(DetailVersionReview(fraction).size, "2.01 GB")
+        XCTAssertFalse(DetailVersionReview(fraction).hasOverlap)
+        let unknown = DetailVersionReview(fraction + [option("z", "DV", [3], nil, season: 2)])
+        XCTAssertEqual(unknown.size, "大小未知")
+        XCTAssertFalse(unknown.hasOverlap)
+    }
+
+    func testClearedVersionSelectionSurvivesReentryAndUnchangedReplan() async throws {
+        var draft = sourceDraft("show", season: 1, episode: 1)
+        draft.actions = (1...22).flatMap { episode in
+            ["HDR.mkv", "SDR.mp4", "DV.mkv"].prefix(episode <= 19 ? 3 : 2).map { spec in
+                previewVideo("Fish.S01E\(episode).\(spec)", season: 1, episode: episode)
+            }
+        }
+        let id = PreviewWorkspaceScope.Work.ID(plan: draft.id, group: "g1")
+        func detail(_ plan: ScrapePlan) async throws -> WorkDetailInput.Snapshot {
+            let input = WorkDetailInput(primary: .init(id: id, plan: plan), related: [], group: plan.groups[0],
+                                        imageQuality: .standard, posterURL: nil)
+            let snapshot = await input.prepare()
+            return try XCTUnwrap(snapshot)
+        }
+        let initial = try await detail(draft)
+        let page = "season-1"
+        let stamp = try XCTUnwrap(initial.reviews[page]?.stamp)
+        XCTAssertEqual(initial.fileCount, 63)
+        XCTAssertEqual(initial.selectedFileCount, 63)
+        draft.groups[0].confirmedVersionPages = [page: stamp]
+        let saved = try JSONDecoder().decode(ScrapePlan.self, from: JSONEncoder().encode(draft))
+        let restored = VersionSelectionReplay(saved).restoring(in: saved)
+        let confirmed = try await detail(restored)
+        XCTAssertEqual(confirmed.reviews[page]?.stamp, restored.groups[0].confirmedVersionPages?[page])
+        var cleared = restored
+        for _ in initial.versions {
+            let before = try await detail(cleared)
+            let row = try XCTUnwrap(before.versions.first(where: \.selected))
+            cleared = row.toggled(in: cleared, options: before.versions)
+        }
+        XCTAssertNil(cleared.groups[0].confirmedVersionPages?[page])
+        let reloaded = try JSONDecoder().decode(ScrapePlan.self, from: JSONEncoder().encode(cleared))
+        let replay = VersionSelectionReplay(reloaded)
+        for candidate in [cleared, reloaded, replay.restoring(in: replay.baseline)] {
+            let snapshot = try await detail(candidate)
+            XCTAssertEqual(snapshot.fileCount, 63)
+            XCTAssertEqual(snapshot.selectedFileCount, 0)
+            let review = try XCTUnwrap(snapshot.reviews[page])
+            XCTAssertFalse(review.canConfirm)
+            XCTAssertTrue(review.visibleRows(expanded: false, confirmed: false).isEmpty)
+            XCTAssertEqual(review.visibleRows(expanded: true, confirmed: false).count, initial.versions.count)
+            XCTAssertTrue(review.visibleRows(expanded: false, confirmed: false).isEmpty)
+            XCTAssertEqual(review.rows.map(\.id), initial.reviews[page]?.rows.map(\.id))
+            XCTAssertNotNil(PreviewWorkspaceScope.emptyVersionSelection(in: [candidate], included: [id]))
+            XCTAssertNil(PreviewWorkspaceScope.emptyVersionSelection(in: [candidate], included: []))
+            XCTAssertTrue(ExecutionEngine.executableActionIds(plan: candidate).isEmpty)
+        }
+        var changed = replay.baseline
+        changed.actions.append(previewVideo("Fish.S01E20.DV.mkv", season: 1, episode: 20))
+        let updated = try await detail(replay.restoring(in: changed))
+        XCTAssertEqual(updated.selectedFileCount, 64)
+        XCTAssertNil(VersionSelectionReplay(saved).restoring(in: changed).groups[0].confirmedVersionPages?[page])
+        let empty = try await detail(reloaded)
+        let first = try XCTUnwrap(empty.versions.first)
+        let chosen = first.toggled(in: reloaded, options: empty.versions)
+        let newDetail = try await detail(chosen)
+        XCTAssertEqual(newDetail.selectedFileCount, first.fileCount)
+        XCTAssertNil(PreviewWorkspaceScope.emptyVersionSelection(in: [chosen], included: [id]))
+        XCTAssertEqual(Set(ExecutionEngine.executableActionIds(plan: chosen)), first.actions)
+    }
+
     func testDetailSnapshotReusesSeasonButInvalidatesEditedFiles() async throws {
         var plan = sourceDraft("same", season: 1, episode: 1)
         var first = previewVideo("Fish.S02E01.HDR.mkv", file: "a", season: 1, episode: 1, metadataSeason: 2)
@@ -6487,6 +6598,61 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             XCTAssertEqual(labels.count, 63)
             XCTAssertFalse(labels.values.contains("规格未识别"))
         }
+    }
+
+    @MainActor
+    func testVersionSelectionOnRescanRestoresEmptyUntilInventoryChanges() async throws {
+        let fixture = GuangyaArchiveFixture()
+        let account = UUID().uuidString
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(account)
+        let settings = AppSettings.shared
+        let previous = settings.policies
+        defer {
+            settings.policies = previous
+            try? FileManager.default.removeItem(at: dir)
+        }
+        settings.policies = DefaultPolicies()
+        let show = MatchInfo(kind: "tv", id: 273119, title: "人鱼", year: "2026")
+        let root = PlanRoot(folderId: "show", name: "人鱼 (2026) {tv tmdb-273119}", parentId: "test")
+        let tmdb = MockScannerTmdb(movies: [:], shows: [show.title: show], seasonCounts: [show.id: [1: 2]])
+        let store = PlanAndTaskStore(storageURL: dir)
+        func scan(_ specs: [String]) async throws -> ScrapePlan {
+            var tree = fixture.tree()
+            tree["test"] = [fixture.dir("show", root.name, "test")]
+            tree["show"] = []
+            for spec in specs {
+                for episode in 1...2 {
+                    let name = "人鱼.S01E0\(episode).2026.\(spec).WEB-DL.mkv"
+                    tree["show"]?.append(CloudEntry(fileId: name, fileName: name, isDir: false, size: 1234,
+                                                    parentFileId: "show", etag: name))
+                }
+            }
+            _ = try await ScanPlanUpdater.scan(roots: [root], drive: fixture.drive(tree, accountId: account),
+                store: store, tmdbProvider: tmdb, preflightTmdb: false)
+            return try XCTUnwrap(store.pendingPlans.first)
+        }
+        func rows(_ plan: ScrapePlan) throws -> [PreviewWorkspaceScope.VersionOption] {
+            let work = try XCTUnwrap(PreviewWorkspaceScope.works(in: [plan]).first)
+            return PreviewWorkspaceScope.VersionOption.options(for: work, in: plan, local: plan.actions)
+        }
+        let specs = ["2160p.HDR", "1080p.SDR"]
+        let draft = try await scan(specs)
+        XCTAssertEqual(try rows(draft).count, 2)
+        var cleared = draft
+        for _ in specs {
+            let options = try rows(cleared)
+            cleared = try XCTUnwrap(options.first(where: \.selected)).toggled(in: cleared, options: options)
+        }
+        try store.saveEditedPlan(cleared, original: draft)
+        let unchanged = try await scan(specs)
+        XCTAssertEqual(try rows(unchanged).count, 2)
+        XCTAssertFalse(try rows(unchanged).contains(where: \.selected))
+        let engine = ExecutionEngine.shared
+        XCTAssertFalse(engine.submitSelection(from: [unchanged], drive: fixture.drive(fixture.tree(), accountId: account)))
+        XCTAssertTrue(engine.lastStartError?.contains("请至少选择 1 个版本") == true)
+        let changed = try await scan(specs + ["720p.SDR"])
+        XCTAssertEqual(try rows(changed).count, 3)
+        XCTAssertTrue(try rows(changed).allSatisfy(\.selected))
     }
 
     @MainActor

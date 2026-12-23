@@ -902,6 +902,10 @@ public final class ExecutionEngine {
 
     func submitSelection(from drafts: [ScrapePlan], drive: any CloudDrive,
                          included: Set<PreviewWorkspaceScope.Work.ID>? = nil) -> Bool {
+        if let message = PreviewWorkspaceScope.emptyVersionSelection(in: drafts, included: included) {
+            lastStartError = message
+            return false
+        }
         let selected = drafts.compactMap { draft -> (ScrapePlan, [String])? in
             let ids = included.map { Self.reviewedActionIds(plan: draft, included: $0) } ?? Self.executableActionIds(plan: draft)
             return ids.isEmpty ? nil : (draft, ids)

@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 enum PreviewAccountFilter: Hashable {
     case all
@@ -504,7 +505,8 @@ enum PreviewWorkspaceScope {
         let videoIDs: Set<String>
         let episodes: Set<Int>
         let season: Int?
-        let sizeLabel: String?
+        let bytes: Int64?
+        var sizeLabel: String? { VersionDisplayLabels.fileSize(bytes) }
         let fileCount: Int
         let canSelect: Bool
         var selected: Bool
@@ -517,6 +519,10 @@ enum PreviewWorkspaceScope {
             }
             return options(for: work, local: local, sizes: sizes,
                            complement: plan.policySnapshot?.defaults.episodeFileComplement ?? true, requireMultiple: requireMultiple)
+        }
+
+        static func selectedVideos(in rows: [Self]) -> Set<String> {
+            Set(rows.lazy.filter(\.selected).flatMap(\.videoIDs))
         }
 
         static func recommended(in rows: [Self]) -> Self? {
@@ -595,6 +601,7 @@ enum PreviewWorkspaceScope {
             }
             if requireMultiple, Set(groups.map(\.page)).count == groups.count { return [] }
             let links = linked(videos, in: local)
+            let excluded = Set(work.group.versionExcludedVideos ?? [])
             let directoryMoves = local.filter { $0.isVersionArchiveFolderMove && PlanSelection.executable($0) }
             return groups.compactMap { label, page, files in
                 guard let first = files.first else { return nil }
@@ -626,27 +633,42 @@ enum PreviewWorkspaceScope {
                                 guard let episode = file.episode else { return [Int]() }
                                 return PreviewVersions.coveredEpisodes(source: file.oldName, target: file.newName,
                                     primary: episode, season: file.season)
-                            }), season: videos.first(where: { ids.contains($0.fileId ?? $0.id) })?.season, sizeLabel: VersionDisplayLabels.fileSize(videoStats.bytes), fileCount: ids.count, canSelect: !direct.isEmpty || !directoryMoves.isEmpty,
-                            selected: direct.contains(where: \.selected) || wholeSelected)
+                            }), season: videos.first(where: { ids.contains($0.fileId ?? $0.id) })?.season, bytes: videoStats.bytes, fileCount: ids.count, canSelect: !direct.isEmpty || !directoryMoves.isEmpty,
+                            selected: ids.isDisjoint(with: excluded) && (direct.contains(where: \.selected) || wholeSelected))
             }
         }
 
         func toggled(in plan: ScrapePlan, options: [Self]) -> ScrapePlan {
-            let peers = options.filter { $0.work == work }
-            guard plan.id == work.plan, let index = plan.groups.firstIndex(where: { $0.id == work.group }),
-                  peers.contains(where: { $0.id == id }) else { return plan }
+            guard canSelect, options.contains(where: { $0.id == id }) else { return plan }
+            return Self.applying(in: plan, peers: options.filter { $0.work == work }) {
+                $0.id == id ? !selected : $0.selected
+            }
+        }
+
+        fileprivate static func applying(in plan: ScrapePlan, peers: [Self], choose: (Self) -> Bool) -> ScrapePlan {
+            guard let work = peers.first?.work, plan.id == work.plan,
+                  let index = plan.groups.firstIndex(where: { $0.id == work.group }) else { return plan }
             let reserved = Set(plan.submittedActionIds ?? [])
-            let enabled = peers.filter { $0.id == id ? !selected : $0.selected }
+            let enabled = peers.filter { $0.canSelect ? choose($0) : $0.selected }
+            let added = enabled.filter { !$0.selected }
+            let removed = peers.filter { $0.selected && $0.canSelect && !choose($0) }
+            guard !added.isEmpty || !removed.isEmpty else { return plan }
             let moved = Set(plan.actions.filter { $0.groupId == work.group && $0.isVersionArchive && $0.op == "move"
                 && ($0.done || reserved.contains($0.id)) }.compactMap(\.archiveVideoId))
             let old = Set(plan.groups[index].versionSuspendedActions ?? [])
             let selectedVideos = Set(enabled.flatMap(\.videoIDs))
             let excluded = Set(peers.flatMap(\.videoIDs)).subtracting(selectedVideos)
-            var result = PlanSelection.set(plan: plan, ids: Array(actions.subtracting(reserved)), on: !selected)
+            var result = plan
+            if !removed.isEmpty {
+                result = PlanSelection.set(plan: result, ids: Array(Set(removed.flatMap(\.actions)).subtracting(reserved)), on: false)
+            }
+            if !added.isEmpty {
+                result = PlanSelection.set(plan: result, ids: Array(Set(added.flatMap(\.actions)).subtracting(reserved)), on: true)
+            }
             let blocked = result.actions.filter {
                 $0.groupId == work.group && !$0.done && !reserved.contains($0.id) && !$0.isVersionArchive
                     && ($0.selected || old.contains($0.id) || ($0.isVersionArchiveFolderMove
-                        && PlanSelection.executable($0) && enabled.contains(where: { $0.id == id })))
+                        && PlanSelection.executable($0) && !added.isEmpty))
             }
             let whole = blocked.filter {
                 $0.isVersionArchiveFolderMove
@@ -675,10 +697,38 @@ enum PreviewWorkspaceScope {
             }
             result = PlanSelection.set(plan: result, ids: Array(suspend), on: false)
             result.groups[index].versionSuspendedActions = suspend.isEmpty ? nil : suspend.sorted()
+            for row in added + removed { result.groups[index].confirmedVersionPages?[row.pageID] = nil }
             result.groups[index].versionExcludedVideos = excluded.isEmpty ? nil : excluded.sorted()
             return result.planningVersionArchive(group: work.group, folderMoves: whole, selectedVideos: selectedVideos)
         }
 
+    }
+
+    // 与详情使用同一套版本归属和勾选规则。合卡中的另一来源可以提供已选版本，
+    // 但不能用另一季或另一部电影代替当前页的选择。
+    static func emptyVersionSelection(in plans: [ScrapePlan], included: Set<Work.ID>?) -> String? {
+        let drafts = Dictionary(plans.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        guard drafts.count == plans.count else { return "整理计划重复，请重新核对" }
+        let pending = drafts.mapValues { PreviewVersions.pendingActionsByGroup(in: $0) }
+        for card in cards(in: plans) where !card.primary.group.needsManualMatchReview {
+            guard card.sources.contains(where: { included?.contains($0.id) ?? true }) else { continue }
+            var rows: [VersionOption] = []
+            for work in card.sources {
+                guard let draft = drafts[work.id.plan] else { continue }
+                let local = (pending[work.id.plan]?[work.id.group] ?? []).filter { !$0.done }
+                if card.sources.count == 1, !local.contains(where: { $0.kind == "file" && (!$0.selected || !PlanSelection.executable($0)) }) { continue }
+                rows += VersionOption.options(for: work, local: local, sizes: [:],
+                    complement: draft.policySnapshot?.defaults.episodeFileComplement ?? true,
+                    requireMultiple: card.sources.count == 1)
+            }
+            for page in Dictionary(grouping: rows, by: \.pageID).values where page.count > 1 {
+                let applicable = page.filter { included?.contains($0.work) ?? true }
+                if !applicable.isEmpty, !applicable.contains(where: \.selected) {
+                    return "《\(card.primary.group.title)》请至少选择 1 个版本"
+                }
+            }
+        }
+        return nil
     }
 
     struct VersionCoverage {
@@ -1423,6 +1473,161 @@ public enum PreviewGrouping {
     }
 }
 
+/// 重建计划时，先还原由版本选择暂停的操作。只有版本清单相同才回放选择，
+/// 包括显式全不选。操作 ID 会随重规划改变，比较的是视频归属、参数和季集。
+struct VersionSelectionReplay {
+    private typealias Option = PreviewWorkspaceScope.VersionOption
+    private struct Membership: Hashable {
+        let page: String
+        let label: String
+        let files: Set<String>
+        let episodes: Set<Int>
+
+        init(_ row: Option) {
+            page = row.pageID
+            label = row.label
+            files = row.videoIDs
+            episodes = row.episodes
+        }
+    }
+    private struct Choice {
+        let members: Set<Membership>
+        let selected: Set<Membership>
+        let stamps: [String: String]?
+    }
+
+    private var choices: [Set<String>: Choice] = [:]
+    private(set) var baseline: ScrapePlan
+
+    init(_ plan: ScrapePlan, groups: Set<String>? = nil) {
+        baseline = plan
+        for group in plan.groups where groups?.contains(group.id) ?? true {
+            guard group.versionExcludedVideos?.isEmpty == false || group.confirmedVersionPages?.isEmpty == false,
+                  !group.needsManualMatchReview else { continue }
+            let options = Self.options(in: plan, group: group)
+            let files = Set(options.flatMap(\.videoIDs))
+            guard !files.isEmpty else { continue }
+            choices[files] = Choice(members: Set(options.map(Membership.init)),
+                                    selected: Set(options.filter(\.selected).map(Membership.init)),
+                                    stamps: group.confirmedVersionPages)
+            let excluded = Set(group.versionExcludedVideos ?? [])
+            baseline = Option.applying(in: baseline, peers: options) {
+                $0.selected || $0.videoIDs.isSubset(of: excluded)
+            }
+            if let i = baseline.groups.firstIndex(where: { $0.id == group.id }) {
+                baseline.groups[i].confirmedVersionPages = nil
+            }
+        }
+    }
+
+    func restoring(in fresh: ScrapePlan) -> ScrapePlan {
+        guard !choices.isEmpty else { return fresh }
+        var result = fresh
+        let pending = PreviewVersions.pendingActionsByGroup(in: fresh)
+        for (index, group) in fresh.groups.enumerated() where !group.needsManualMatchReview {
+            let files = Set((pending[group.id] ?? []).filter { $0.kind == "file" && !$0.done }.compactMap(\.fileId))
+            guard let choice = choices[files] else { continue }
+            let rows = Self.options(in: result, group: group)
+            guard Set(rows.map(Membership.init)) == choice.members else { continue }
+            result = Option.applying(in: result, peers: rows) { choice.selected.contains(Membership($0)) }
+            result.groups[index].confirmedVersionPages = choice.stamps
+        }
+        return result
+    }
+
+    private static func options(in plan: ScrapePlan, group: PlanGroup) -> [Option] {
+        let id = PreviewWorkspaceScope.Work.ID(plan: plan.id, group: group.id)
+        let work = PreviewWorkspaceScope.Work(id: id, group: group, root: plan.roots.first?.name)
+        let pending = WorkDetailInput.Source(id: id, plan: plan).actions.filter { !$0.done }
+        return Option.options(for: work, local: pending, sizes: [:],
+                              complement: plan.policySnapshot?.defaults.episodeFileComplement ?? true)
+    }
+}
+
+/// 从当前页的计划操作生成只读展示数据。确认只保存摘要，不保存另一份勾选列表。
+struct DetailVersionReview: Sendable {
+    typealias Option = PreviewWorkspaceScope.VersionOption
+    struct Row: Identifiable, Sendable {
+        let option: Option
+        let title: String
+        let episodeRange: String?
+        var id: String { option.id }
+    }
+
+    let rows: [Row]
+    let shared: String
+    let recommendation: String?
+    let fileCount: Int
+    let size: String
+    let hasOverlap: Bool
+    let stamp: String
+    var selected: [Row] { rows.filter { $0.option.selected } }
+    func visibleRows(expanded: Bool, confirmed: Bool) -> [Row] {
+        expanded && !confirmed ? rows : selected
+    }
+    var canConfirm: Bool { fileCount > 0 }
+    var summary: String { "已选 \(selected.count) 个版本 · \(fileCount) 个文件 · \(size)" }
+
+    init(_ options: [Option]) {
+        let recommended = Option.recommended(in: options)?.id
+        recommendation = recommended
+        let ordered = options.filter { $0.id == recommended } + options.filter { $0.id != recommended }
+        let labels = ordered.map { row in
+            row.label.components(separatedBy: " · ").filter {
+                !($0.hasPrefix("副本 ") && Int($0.dropFirst(3)) != nil)
+            }.joined(separator: " · ")
+        }
+        let display = VersionDisplayLabels(labels)
+        shared = display.shared.isEmpty ? "未识别到共有参数" : "各版本共有 · " + display.shared.joined(separator: " · ")
+        rows = zip(ordered, labels).map { option, label in
+            let directory = option.fileCount == 1 ? (option.path as NSString).deletingLastPathComponent : option.path
+            let rates = ["高码", "普码"].filter { directory.contains($0) }
+            var title = display.differences(label)
+            if rates.count == 1, !title.contains(rates[0]) { title += " · " + rates[0] }
+            return Row(option: option, title: title, episodeRange: Self.range(option.episodes))
+        }
+        var seen: [Int: Set<Int>] = [:]
+        var overlap = false
+        var stats = PreviewWorkspaceScope.ScannedFiles()
+        var data = Data()
+        for row in ordered {
+            // 长度分隔，避免路径或 ID 中的分隔符导致确认状态串用。
+            let fields = [row.pageID, row.label, row.path, row.selected ? "1" : "0",
+                          String(row.bytes ?? -1), String(row.videoIDs.count)] + row.videoIDs.sorted()
+                + row.episodes.sorted().map(String.init)
+            for field in fields {
+                data.append(contentsOf: "\(field.utf8.count):\(field)".utf8)
+            }
+            guard row.selected else { continue }
+            stats.record(row.bytes)
+            if let season = row.season {
+                if !seen[season, default: []].isDisjoint(with: row.episodes) { overlap = true }
+                seen[season, default: []].formUnion(row.episodes)
+            }
+        }
+        fileCount = Option.selectedVideos(in: ordered).count
+        size = VersionDisplayLabels.fileSize(stats.bytes) ?? "大小未知"
+        hasOverlap = overlap
+        stamp = Data(SHA256.hash(data: data)).base64EncodedString()
+    }
+
+    private static func range(_ episodes: Set<Int>) -> String? {
+        let sorted = episodes.sorted()
+        guard let first = sorted.first else { return nil }
+        var start = first, end = first
+        var parts: [String] = []
+        for value in sorted.dropFirst() {
+            if value - 1 != end {
+                parts.append(start == end ? "\(start)" : "\(start)–\(end)")
+                start = value
+            }
+            end = value
+        }
+        parts.append(start == end ? "\(start)" : "\(start)–\(end)")
+        return "第 " + parts.joined(separator: "、") + " 集"
+    }
+}
+
 /// 只随计划内容变化。海报、TMDB 回填和滚动都不参与版本分组。
 struct WorkDetailInput: Equatable, Sendable {
     struct Source: Equatable, Sendable {
@@ -1447,6 +1652,8 @@ struct WorkDetailInput: Equatable, Sendable {
         let fileCount: Int
         let pages: [DetailPage]
         let versions: [PreviewWorkspaceScope.VersionOption]
+        let reviews: [String: DetailVersionReview]
+        let selectedFileCount: Int
     }
 
     // 从 SwiftUI .task 调用，非隔离异步函数在通用执行器处理值类型快照。
@@ -1479,7 +1686,17 @@ struct WorkDetailInput: Equatable, Sendable {
         let pages = buildPages(for: group, actions: display)
         let count = Set(display.lazy.filter { $0.kind == "file" }.map { $0.fileId ?? $0.id }).count
         let actions = group.kind == "collection" || related.isEmpty ? display : Array(display.prefix(primaryCount))
-        return Snapshot(input: self, actions: actions, fileCount: count, pages: pages, versions: versions)
+        let reviews = Dictionary(grouping: versions, by: \.pageID).compactMapValues {
+            $0.count > 1 ? DetailVersionReview($0) : nil
+        }
+        let selectedCount: Int
+        if versions.isEmpty {
+            selectedCount = display.contains { $0.selected && PlanSelection.executable($0) } ? count : 0
+        } else {
+            selectedCount = PreviewWorkspaceScope.VersionOption.selectedVideos(in: versions).count
+        }
+        return Snapshot(input: self, actions: actions, fileCount: count, pages: pages, versions: versions,
+                        reviews: reviews, selectedFileCount: selectedCount)
     }
 
     private func buildPages(for g: PlanGroup, actions: [PlanAction]) -> [DetailPage] {

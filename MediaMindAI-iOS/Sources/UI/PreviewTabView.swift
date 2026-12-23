@@ -549,6 +549,28 @@ private struct ResultBadge: View {
     }
 }
 
+struct WorkRecognitionBadges: View {
+    let confidence: String?
+    let multipleVersions: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        if let conf = confidence, !conf.isEmpty {
+            let confColor: Color = switch conf {
+            case "高": MMTheme.greenOk
+            case "手动": MMTheme.accent
+            case "中": .orange
+            default: MMTheme.redErr
+            }
+            ResultBadge(title: "置信度：\(conf)", tint: confColor)
+        }
+
+        if multipleVersions {
+            ResultBadge(title: "多版本", tint: WorkBadge.versionTint(colorScheme))
+        }
+    }
+}
+
 struct WorkBadge: View {
     enum Kind {
         case quantity(Int, String)
@@ -1899,6 +1921,8 @@ struct PreviewTabView: View {
         }
         let selectedFiles = Set(options.flatMap { option -> [String] in
             guard let source = sources[option.work.plan] else { return [] }
+            if let group = source.plan.groups.first(where: { $0.id == option.work.group }),
+               let excluded = group.versionExcludedVideos, !option.videoIDs.isDisjoint(with: excluded) { return [] }
             let local = source.actions[option.work.group] ?? []
             if local.contains(where: { option.actions.contains($0.id) && $0.selected && PlanSelection.executable($0) }) {
                 return Array(option.videoIDs)
@@ -2467,7 +2491,11 @@ struct PreviewTabView: View {
                 var edits: [(ScrapePlan, ScrapePlan)] = []
                 for original in request.drafts {
                     guard let works = bySource[original.id] else { continue }
-                    var cur = original
+                    let targetsToEdit = works.filter { work in
+                        !request.scoped || overrides.contains { $0.key == work.id.key }
+                    }
+                    let selection = VersionSelectionReplay(original, groups: Set(targetsToEdit.map(\.id.group)))
+                    var cur = selection.baseline
                     if let drive {
                         guard original.provider == drive.kind.rawValue,
                               original.scanBinding?.isEmpty != false || original.scanBinding == drive.approvalBinding else {
@@ -2486,12 +2514,12 @@ struct PreviewTabView: View {
                             }
                         }
                     } else {
-                        cur = await applyManualMatchLocalFallback(original, groups: works.map(\.group), match: match)
+                        cur = await applyManualMatchLocalFallback(cur, groups: works.map(\.group), match: match)
                     }
                     if let failure = cur.flags.first(where: { !original.flags.contains($0) && $0.contains("批量识别未完成") }) {
                         throw DriveError.invalidInput(failure)
                     }
-                    edits.append((original, cur))
+                    edits.append((original, selection.restoring(in: cur)))
                 }
                 try planStore.saveEdits(edits)
                 batchSelectedManualIds.removeAll()
@@ -3532,19 +3560,7 @@ private struct MediaGroupCardRow: View {
                                     .foregroundStyle(.secondary)
                                 }
 
-                                if let conf = group.confidence, !conf.isEmpty {
-                                    let confColor: Color = switch conf {
-                                    case "高": MMTheme.greenOk
-                                    case "手动": MMTheme.accent
-                                    case "中": .orange
-                                    default: MMTheme.redErr
-                                    }
-                                    ResultBadge(title: "置信度：\(conf)", tint: confColor)
-                                }
-
-                                if hasMultiVersion {
-                                    ResultBadge(title: "多版本", tint: WorkBadge.versionTint(colorScheme))
-                                }
+                                WorkRecognitionBadges(confidence: group.confidence, multipleVersions: hasMultiVersion)
                             }
 
                             if let badge = group.filmPolicyBadge {

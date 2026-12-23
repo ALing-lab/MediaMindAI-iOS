@@ -88,6 +88,8 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
     var episodeResolution: EpisodeConflictReview.Resolution? = nil
     var versionSuspendedActions: [String]? = nil
     var versionExcludedVideos: [String]? = nil
+    // 仅记录确认时的版本摘要，实际选择仍由整理操作决定。
+    var confirmedVersionPages: [String: String]?
     var mergedTVRoots: [PlanRoot]?
     // 主卡的置信度属于主目录，重扫时仅向已确认的副目录回放手动匹配。
     var manuallyMatchedTVFolders: [String]?
@@ -167,7 +169,7 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
         case folderId, folderName, folderNewName, rating, confidence, note, warn, actionIds
         case policyOverride, sourceRootId, confirmRequired, confirmReasons
         case episodeStrategy, episodeGroupId, episodeGroupName, folderPath, genreIds, originalTitle, originalLanguage, titleTranslations
-        case archiveScanStatus, episodeResolution, mergedTVRoots, manuallyMatchedTVFolders, folderInstallment, versionExcludedVideos, versionSuspendedActions
+        case archiveScanStatus, episodeResolution, mergedTVRoots, manuallyMatchedTVFolders, folderInstallment, versionExcludedVideos, versionSuspendedActions, confirmedVersionPages
     }
 
     public init(from decoder: Decoder) throws {
@@ -203,6 +205,7 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
         self.folderInstallment = try c.decodeIfPresent(Int.self, forKey: .folderInstallment)
         self.manuallyMatchedTVFolders = try c.decodeIfPresent([String].self, forKey: .manuallyMatchedTVFolders)
         self.mergedTVRoots = try c.decodeIfPresent([PlanRoot].self, forKey: .mergedTVRoots)
+        self.confirmedVersionPages = try c.decodeIfPresent([String: String].self, forKey: .confirmedVersionPages)
         self.versionExcludedVideos = try c.decodeIfPresent([String].self, forKey: .versionExcludedVideos)
         self.versionSuspendedActions = try c.decodeIfPresent([String].self, forKey: .versionSuspendedActions)
         self.archiveScanStatus = try c.decodeIfPresent(ArchiveScanStatus.self, forKey: .archiveScanStatus)

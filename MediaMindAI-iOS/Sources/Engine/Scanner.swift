@@ -1859,7 +1859,9 @@ public enum ScanPlanUpdater {
         try await checking(1) // 核对新旧文件身份
         var deselectedArchiveGroups = Set<String>()
         var deselectedArchiveFolders = Set<String>()
-        let previousGroups = affected.flatMap { old in
+        let versionSelections = affected.map { VersionSelectionReplay($0) }
+        let previousGroups = versionSelections.flatMap { selection in
+            let old = selection.baseline
             let obsolete = Set(old.groups.compactMap { ScannerReplan.obsoleteMovieGroup(in: old, for: $0) })
             return old.groups.filter { !obsolete.contains($0.id) }.map { (old, $0) }
         }
@@ -2106,6 +2108,7 @@ public enum ScanPlanUpdater {
         committed.submittedActionIds = priorIds.sorted()
         committed.executionRunIds = Array(Set(affected.flatMap { $0.executionRunIds ?? [] }))
         committed.scanPriorRunIds = committed.executionRunIds
+        for selection in versionSelections { committed = selection.restoring(in: committed) }
         if selected.snapshot.defaults.autoMoveConfirmedDuplicates {
             let skip = Set(affected.map(\.id)).union(active.map(\.id))
             committed = DuplicateRetentionPlanner.checkingCopies(in: committed, against: oldPlans.filter { !skip.contains($0.id) })
