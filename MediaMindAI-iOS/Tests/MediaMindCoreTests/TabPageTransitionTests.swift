@@ -987,7 +987,7 @@ final class SwipeLandingTests: XCTestCase {
         }
     }
 
-    func testMultiSegmentNativeSelectionAndOutsideCancellation() throws {
+    func testMultiSegmentNativeSelectionOnlyAppliesInsideTrack() throws {
         for count in [2, 3, 4, 6] {
             let last = count - 1
             // Starting on an unselected label still honors UIKit's selection.
@@ -996,11 +996,27 @@ final class SwipeLandingTests: XCTestCase {
             XCTAssertEqual(drag.move(to: CGPoint(x: 20, y: 16), time: 1), 0)
             XCTAssertEqual(drag.target(at: 20, time: 2, native: last), last)
             XCTAssertEqual(drag.target(at: 340, time: 2, native: count), last)
-            XCTAssertEqual(drag.target(at: 340, time: 2, native: last, releasedInside: false), 0)
+            XCTAssertEqual(drag.target(at: 20, time: 2, native: last, releasedInside: false), 0)
+            XCTAssertEqual(drag.target(at: 340, time: 2, native: 0, releasedInside: false), last)
         }
         for (index, count, width) in [(-1, 2, 320), (2, 2, 320), (0, 1, 320), (0, 2, 0)] {
             XCTAssertNil(SegmentDrag(origin: index, count: count, width: CGFloat(width),
                                      rightToLeft: false, start: .zero, time: 0))
+        }
+    }
+
+    func testHorizontalDragKeepsTrackingOutsideAndClampsAtBothEnds() throws {
+        for rtl in [false, true] {
+            let sign: CGFloat = rtl ? -1 : 1
+            var drag = try XCTUnwrap(SegmentDrag(origin: 1, count: 3, width: 300, rightToLeft: rtl,
+                                                 start: CGPoint(x: 150, y: 16), time: 0))
+            XCTAssertEqual(drag.move(to: CGPoint(x: 150 + sign * 12, y: 17), time: 0.1), 1)
+            for (step, y) in [(1, -80), (0, 90), (-1, 120)] {
+                let x = 150 + sign * CGFloat(step) * 200
+                let time = Double(2 - step)
+                XCTAssertEqual(drag.move(to: CGPoint(x: x, y: CGFloat(y)), time: time), 1 + step)
+                XCTAssertEqual(drag.target(at: x, time: time, releasedInside: false), 1 + step)
+            }
         }
     }
 
@@ -1073,7 +1089,8 @@ final class SwipeLandingTests: XCTestCase {
                 XCTAssertNil(drag.move(to: start, time: 1.5))
                 XCTAssertEqual(drag.move(to: end, time: 2), 1 - origin)
                 XCTAssertEqual(drag.target(at: end.x, time: 2.2, native: origin), 1 - origin)
-                XCTAssertEqual(drag.target(at: end.x, time: 2.2, native: 1 - origin, releasedInside: false), origin)
+                XCTAssertEqual(drag.move(to: CGPoint(x: end.x, y: -60), time: 2.3), 1 - origin)
+                XCTAssertEqual(drag.target(at: end.x, time: 2.4, native: origin, releasedInside: false), 1 - origin)
                 XCTAssertEqual(drag.move(to: start, time: 3), origin)
                 XCTAssertEqual(drag.target(at: start.x, time: 3.2, native: 1 - origin), origin)
             }

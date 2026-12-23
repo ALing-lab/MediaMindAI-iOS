@@ -49,10 +49,10 @@ struct SegmentDrag {
     }
 
     func target(at x: CGFloat, time: TimeInterval, native: Int? = nil, releasedInside: Bool = true) -> Int {
-        guard direction == .horizontal, releasedInside else { return origin }
-        // UIKit may report the original segment after a held thumb has already crossed
-        // the divider. Use the same grip and travel as the preview, including drag-back.
-        if let native, (0..<count).contains(native),
+        guard direction == .horizontal else { return origin }
+        // UIKit can revert to the original selection outside the track. Keep using
+        // horizontal travel there, just as for a drag that started on the thumb.
+        if releasedInside, let native, (0..<count).contains(native),
            !PageTrackGeometry.hitsThumb(at: start.x, position: CGFloat(origin), width: width,
                                         count: count, rightToLeft: rightToLeft) {
             return native
