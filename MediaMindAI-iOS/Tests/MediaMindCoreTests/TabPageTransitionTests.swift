@@ -740,9 +740,9 @@ final class ScanSessionLayoutTests: XCTestCase {
         let layout = ScanSessionLayout(height: 728, summaryHeight: 48, multiple: false)
         let circleTop = 102 + layout.topInset
         XCTAssertEqual(circleTop + 36, 205)
-        let metricsTop = circleTop + CGFloat(72 + 22 + 34 + 4 + 48) + ScanSessionLayout.metricsGap
+        let metricsTop = circleTop + 180 + ScanSessionLayout.metricsGap
         XCTAssertEqual(metricsTop, 377)
-        XCTAssertEqual(metricsTop + CGFloat(74 + 28 + 20 + 8), 507)
+        XCTAssertEqual(metricsTop + 130, 507)
         XCTAssertEqual(layout.streamRows, 4)
     }
 

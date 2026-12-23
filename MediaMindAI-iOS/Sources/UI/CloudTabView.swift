@@ -2627,13 +2627,13 @@ struct ScanSessionLayout {
 
     init(height: CGFloat, summaryHeight: CGFloat, multiple: Bool) {
         // 以四条留意项的完成页为基准，扫描中、暂停和完成共用同一个圆心。
-        let titleBlock = CGFloat(72 + 22 + 34 + 4)
+        let titleBlock: CGFloat = 132  // 圆标和标题含间距
         let header = titleBlock + max(48, summaryHeight) + Self.metricsGap + 74
-        let attention = CGFloat(28 + 20 + 8 + 4 * 60 + 3)
+        let attention: CGFloat = 299  // 标题区 56、四行 240、分隔线 3
         let inset = ((height - header - attention - 14) / 2).rounded()
         topInset = multiple ? 12 : min(67, max(12, inset))
         // 给识别中占位行、间距和底部留白预留空间。
-        let remaining = height - topInset - header - 60 - 10 - 14
+        let remaining = height - topInset - header - 84
         streamRows = multiple ? 1 : max(1, Int(remaining / 70))
     }
 
