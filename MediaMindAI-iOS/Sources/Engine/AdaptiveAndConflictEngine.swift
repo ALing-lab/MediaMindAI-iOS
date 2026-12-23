@@ -49,7 +49,7 @@ public enum ConflictPolicy {
         while !queue.isEmpty {
             let cur = queue.removeFirst()
             for a in allActions where a.id != conflictAction.id && !out.contains(a.id) && !a.done {
-                let dependsOnRef = (a.destRef == cur)
+                let dependsOnRef = a.destRef == cur || a.sourceDirectoryRef == cur
                 let sameFileMove = (conflictAction.op == "rename" && a.op == "move" && conflictAction.fileId != nil && a.fileId == conflictAction.fileId)
                 let deleteDepends = (a.op == "delete" || a.op == "trash") && PlanSelection.deleteNeeds(a, all: allActions).contains { $0.id == cur }
                 let episodeDependency = conflictAction.archiveVideoId != nil && conflictAction.kind == "file"
@@ -209,6 +209,15 @@ public enum AdaptiveDirectoryPlanner {
         }
 
         let separateSuffixes = SeriesMerger.separateSuffixes(in: plan)
+        // 预览可能追加另一季，独立季目录必须共用同一个作品父目录。
+        let standalone = Dictionary(grouping: plan.groups.filter { $0.standaloneSeason != nil }, by: \.tmdbId)
+            .mapValues { Set($0.compactMap(\.standaloneSeason)) }
+        for i in stripped.groups.indices where stripped.groups[i].standaloneSeason != nil {
+            let group = stripped.groups[i]
+            if let id = group.tmdbId, let seasons = standalone[id], seasons.count > 1 {
+                stripped.groups[i].folderInstallment = nil
+            }
+        }
         let targetRootId = policies.adaptiveTargetDirId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard plan.accountId == drive.accountId, policies.hasArchiveTarget(for: drive.accountId),
               !targetRootId.isEmpty || drive.rootId.isEmpty else {
@@ -329,6 +338,42 @@ public enum AdaptiveDirectoryPlanner {
             }
             let actions = newActions.filter { $0.groupId == g.id }
             guard !actions.contains(where: { $0.kind == kindManualDestination || $0.done || submitted.contains($0.id) }) else { continue }
+            if let mk = actions.first(where: { $0.op == "mkdir" && $0.mediaKind == "collection" }),
+               let parent = mk.parentId {
+                // 保持原地建目录和单片移动不变，最后仅移动新建的合集。
+                let category = "电影"
+                let dest = existingCatDirs[category]?.fileId
+                let name = mk.newName
+                let members = baseActions.filter { $0.op == "move" && $0.kind == "folder" && $0.destRef == mk.id }
+                guard mk.enabled, mk.selected, !g.needsManualMatchReview, plan.provider == drive.kind.rawValue,
+                      plan.scanBinding?.isEmpty != false || plan.scanBinding == drive.approvalBinding,
+                      members.count >= 2, members.allSatisfy({ $0.enabled && $0.selected && $0.blocked == nil }),
+                      !members.contains(where: { row in
+                          guard let id = row.fileId else { return false }
+                          return id == dest || ScanPlanUpdater.contains(targetRootId, root: id, parents: stripped.scanParents ?? [:], paths: drive.kind.idsArePaths)
+                      }) else {
+                    stripped.groups[groupIndex].archiveScanStatus = .skipped("合集来源未核实或未完整选择")
+                    continue
+                }
+                if parent == dest {
+                    stripped.groups[groupIndex].archiveScanStatus = .alreadyInLibrary(parentPath: categoryPath(category) + "/" + name)
+                    continue
+                }
+                guard await canArchive(in: category), catChildrenCache[category]?.contains(name.lowercased()) != true else {
+                    stripped.groups[groupIndex].archiveScanStatus = .skipped("电影归档目录不可用或已有同名合集")
+                    continue
+                }
+                catChildrenCache[category, default: []].insert(name.lowercased())
+                var archive = PlanAction(id: "adaptive-collection-\(g.id)", op: "move", groupId: g.id,
+                    fileId: nil, parentId: parent, oldName: name, newName: name, destParentId: dest,
+                    destRef: categoryRef(category), destLabel: categoryPath(category), kind: kindAdaptiveMove,
+                    mediaKind: "collection", tmdbId: mk.tmdbId, season: nil, episode: nil, artworkUrl: nil,
+                    selected: true, done: false, error: nil, note: "归档整套电影合集", archiveTargetAccountId: drive.accountId)
+                archive.sourceDirectoryRef = mk.id
+                newActions.append(archive)
+                continue
+            }
+            if actions.contains(where: { $0.isMovieCollectionMemberMove }) { continue }
             // Collections and loose movies already plan their own folders. Redirect those
             // mkdirs without moving a source folder that can contain unrelated videos.
             let splitMovies = g.kind == "collection" || (g.kind == "movie" && g.tmdbId == nil)
@@ -492,8 +537,9 @@ public enum AdaptiveDirectoryPlanner {
             }
             let sourceName = PreviewSectionGrouping.source(plan: plan, group: g)?.name ?? ""
             var catName = categoryDir(for: g, sourceName: sourceName)
+            // 已符合命名规则的目录可能来自旧计划，不能用跳过改名时保存的父目录覆盖本次扫描位置。
             var sourceParent = actions.first {
-                $0.fileId == folderId && $0.kind == "folder"
+                $0.fileId == folderId && $0.kind == "folder" && $0.op != "skip"
                     && ($0.parentId?.isEmpty == false || (emptySourceRoot && $0.parentId != nil))
             }?.parentId ?? stripped.scanParents?[folderId]
                 ?? stripped.roots.first(where: { $0.folderId == folderId })?.parentId
@@ -560,7 +606,7 @@ public enum AdaptiveDirectoryPlanner {
             var existingShow: CloudEntry?
             if g.kind == "tv", let showId = g.tmdbId {
                 let effective = PolicyResolver.resolve(isTv: true, global: policies, task: plan.taskPolicy, film: g.policyOverride)
-                let title = StandardNaming.folderName(title: effective.naming.titles(for: g).folder, year: g.year, tmdbId: showId, prefs: effective.naming)
+                let title = StandardNaming.folderName(title: effective.naming.titles(for: g).folder, year: g.year, tmdbId: showId, prefs: effective.naming, installment: g.folderInstallment)
                     + (effective.mergeTvSeries ? "" : separateSuffixes[g.id] ?? "")
                 let matches = showsByCategory[catKey]?.candidates(id: showId, title: title,
                     folder: g.standaloneSeason == nil ? folderFinalName : nil) ?? []
@@ -642,7 +688,7 @@ public enum AdaptiveDirectoryPlanner {
             // 单独扫描的是季目录。分类 → 作品 → 季，禁止把源作品目录或其他季一起移走。
             if let season = g.standaloneSeason {
                 let effective = PolicyResolver.resolve(isTv: true, global: policies, task: plan.taskPolicy, film: g.policyOverride)
-                let title = StandardNaming.folderName(title: effective.naming.titles(for: g).folder, year: g.year, tmdbId: g.tmdbId, prefs: effective.naming)
+                let title = StandardNaming.folderName(title: effective.naming.titles(for: g).folder, year: g.year, tmdbId: g.tmdbId, prefs: effective.naming, installment: g.folderInstallment)
                 func skip(_ reason: String) {
                     stripped.groups[groupIndex].archiveScanStatus = .skipped(reason)
                     newFlags.append("自适应目录：「\(title) / \(g.folderName)」\(reason)，已留在原地")
@@ -755,6 +801,9 @@ public enum AdaptiveDirectoryPlanner {
 }
 
 extension PlanAction {
+    var isMovieCollectionMemberMove: Bool {
+        op == "move" && kind == "folder" && mediaKind == "movie" && destRef != nil
+    }
     var isVersionArchive: Bool { id.hasPrefix("version-archive:") }
     var isVersionArchiveFolderMove: Bool {
         op == "move" && (kind == AdaptiveDirectoryPlanner.kindAdaptiveMove || kind == LibraryDestination.kind)

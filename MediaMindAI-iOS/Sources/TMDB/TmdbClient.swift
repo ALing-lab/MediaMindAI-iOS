@@ -1067,6 +1067,27 @@ public actor TmdbClient {
         return sorted.compactMap { $0["poster_path"] as? String }.first(where: { !$0.isEmpty })
     }
 
+    /// 合集没有部号字段。用完整上映日排序，缺日期、重复 ID 或同日无法确定顺序时保留原名。
+    func collectionPosition(movieId: Int, collectionId: Int) async -> Int? {
+        guard let data = await get(path: "/collection/\(collectionId)", query: [:]),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let parts = obj["parts"] as? [[String: Any]] else { return nil }
+        return Self.releasePosition(movieId: movieId, parts: parts)
+    }
+
+    static func releasePosition(movieId: Int, parts: [[String: Any]]) -> Int? {
+        var dates: [Int: String] = [:]
+        for part in parts {
+            guard let id = part["id"] as? Int, id > 0, dates[id] == nil,
+                  let date = part["release_date"] as? String,
+                  date.range(of: #"^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"#,
+                             options: .regularExpression) != nil else { return nil }
+            dates[id] = date
+        }
+        guard let date = dates[movieId], dates.values.filter({ $0 == date }).count == 1 else { return nil }
+        return 1 + dates.values.filter { $0 < date }.count
+    }
+
     public func collectionParts(collectionId: Int) async -> [MatchInfo] {
         guard let data = await get(path: "/collection/\(collectionId)", query: [:]),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],

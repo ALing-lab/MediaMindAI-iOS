@@ -285,6 +285,173 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
 
     // MARK: - 1. ExecPhases & ExecutionEngine 排序 / 并发判定 / 目标解析 / 有界视频扫描
 
+    @MainActor
+    func testMovieSeriesOrdersLocalWorkBeforeCollectionAndArchiveWithRollback() async throws {
+        let engine = ExecutionEngine.shared
+        guard !engine.isRunning && !engine.isRollingBack else { throw XCTSkip("another engine test is active") }
+        let resolver = engine.driveResolver
+        engine.driveResolver = nil
+        defer { engine.driveResolver = resolver }
+        for merge in [false, true] {
+            for archive in [false, true] {
+                let drive = InMemoryCloudDrive(accountId: UUID().uuidString)
+                let library = drive.seedDir(parentId: drive.rootId, name: "媒体库")
+                let target = archive ? ArchiveTargetDirectory(folderId: library, displayPath: "/媒体库") : nil
+                AppSettings.shared.setArchiveTarget(target, for: drive.accountId)
+                defer { AppSettings.shared.setArchiveTarget(nil, for: drive.accountId) }
+                var policy = DefaultPolicies().withArchiveTarget(target, accountId: drive.accountId)
+                policy.mergeMovieSeries = merge
+                var groups: [PlanGroup] = []
+                var actions: [PlanAction] = []
+                for n in [2,1] {
+                    let parent = drive.seedDir(id: "p\(n)", parentId: drive.rootId, name: "来源\(n)")
+                    let folder = drive.seedDir(id: "m\(n)", parentId: parent, name: "原目录\(n)")
+                    let video = drive.seedFile(id: "v\(n)", parentId: folder, name: "片源.mkv")
+                    let name = "电影\(n)"
+                    let rename = makeAction(id: "rename\(n)", op: "rename", groupId: folder, fileId: folder, parentId: parent,
+                        oldName: "原目录\(n)", newName: name, kind: "folder", tmdbId: n)
+                    let file = makeAction(id: "file\(n)", op: "rename", groupId: folder, fileId: video, parentId: folder,
+                        oldName: "片源.mkv", newName: name + ".mkv", kind: "file", tmdbId: n)
+                    groups.append(PlanGroup(id: folder, kind: "movie", tmdbId: n, collectionId: 50, collectionName: "电影系列",
+                        title: name, year: "202\(n)", posterPath: nil, folderId: folder, folderName: "原目录\(n)",
+                        folderNewName: name, rating: nil, confidence: "高", note: nil, warn: nil, actionIds: [rename.id,file.id]))
+                    actions += [rename,file]
+                }
+                let input = ScrapePlan(id: UUID().uuidString, accountId: drive.accountId, provider: drive.kind.rawValue,
+                                       createdAt: Date(), roots: [], groups: groups, actions: actions, flags: [])
+                let merged = SeriesMerger.mergeIfEnabled(input, enabled: true, appendTag: false, mergeMovies: merge)
+                let plan = await AdaptiveDirectoryPlanner.apply(plan: merged, policies: policy, drive: drive)
+                XCTAssertEqual(PreviewWorkspaceScope.cards(in: [plan]).count, 1)
+                XCTAssertEqual(plan.actions.filter { $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove }.count,
+                               archive ? (merge ? 1 : 2) : 0)
+                let store = PlanAndTaskStore.shared
+                store.savePlan(plan)
+                defer {
+                    for run in store.tasks where run.planId == plan.id {
+                        ReversibleWalStore.shared.clear(taskId: run.id)
+                        store.deleteTask(id: run.id, allowPaused: true)
+                    }
+                    store.deletePlan(id: plan.id)
+                }
+                guard engine.start(plan: plan, drive: drive, skipDelaysForTest: true) else { return XCTFail("未启动") }
+                let runID = try XCTUnwrap(engine.currentRun?.id)
+                await engine.waitForAttemptToFinish(runID)
+                let run = try XCTUnwrap(store.tasks.first { $0.id == runID })
+                XCTAssertEqual(run.failed, 0, run.errors.joined())
+                let category = try await drive.list(folderId: library).first { $0.fileName == "电影" }
+                XCTAssertEqual(category != nil, archive)
+                var series: String?
+                if merge {
+                    let mk = try XCTUnwrap(plan.actions.first { $0.mediaKind == "collection" && $0.op == "mkdir" })
+                    XCTAssertEqual(mk.parentId, "p1")
+                    let children = try await drive.list(folderId: category?.fileId ?? "p1")
+                    series = try XCTUnwrap(children.first { $0.fileName == "电影系列" }?.fileId)
+                    let moves = ReversibleWalStore.shared.rows(taskId: runID).filter { $0.operation == "move" }.sorted { $0.sequence < $1.sequence }
+                    if archive { XCTAssertEqual(moves.last?.before?.id, series) }
+                } else {
+                    XCTAssertFalse(plan.actions.contains { $0.mediaKind == "collection" || $0.isMovieCollectionMemberMove })
+                }
+                for n in 1...2 {
+                    XCTAssertEqual(drive.node(id: "v\(n)")?.name, "电影\(n).mkv")
+                    XCTAssertEqual(drive.node(id: "m\(n)")?.name, "电影\(n)")
+                    XCTAssertEqual(drive.node(id: "m\(n)")?.parentId, series ?? category?.fileId ?? "p\(n)")
+                }
+                let rollback = await engine.rollback(runId: runID, drive: drive)
+                XCTAssertEqual(rollback.failed, 0, rollback.errors.joined())
+                for n in 1...2 {
+                    XCTAssertEqual(drive.node(id: "m\(n)")?.parentId, "p\(n)")
+                    XCTAssertEqual(drive.node(id: "m\(n)")?.name, "原目录\(n)")
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testSeasonFolderMoveUsesCreatedDirectoryThenArchivesAndUndoes() async throws {
+        let engine = ExecutionEngine.shared
+        guard !engine.isRunning && !engine.isRollingBack else { throw XCTSkip("another engine test is active") }
+        let resolver = engine.driveResolver
+        engine.driveResolver = nil
+        defer { engine.driveResolver = resolver }
+        for seasons in [[3], [3, 2]] {
+            let drive = InMemoryCloudDrive(accountId: UUID().uuidString)
+            let library = drive.seedDir(parentId: drive.rootId, name: "媒体库")
+            AppSettings.shared.setArchiveTarget(.init(folderId: library, displayPath: "/媒体库"), for: drive.accountId)
+            defer { AppSettings.shared.setArchiveTarget(nil, for: drive.accountId) }
+            var groups: [PlanGroup] = []
+            var actions: [PlanAction] = []
+            for number in seasons {
+                let root = drive.seedDir(id: "s\(number)", parentId: drive.rootId, name: "剧名 第\(number)季")
+                let label = StandardNaming.seasonDirName(number)
+                let name = "S0\(number)E01.mkv"
+                let video = drive.seedFile(id: "v\(number)", parentId: root, name: name)
+                let mk = makeAction(id: "mk\(number)", op: "mkdir", groupId: root, parentId: root,
+                                    newName: label, kind: "folder", mediaKind: "tv", season: number)
+                let move = makeAction(id: "move\(number)", op: "move", groupId: root, fileId: video, parentId: root,
+                                      oldName: name, newName: name, destRef: mk.id, destLabel: label, kind: "file",
+                                      mediaKind: "tv", tmdbId: 42, season: number, episode: 1)
+                groups.append(PlanGroup(id: root, kind: "tv", tmdbId: 42, title: "剧名", year: "2022", posterPath: nil,
+                    folderId: root, folderName: "剧名 第\(number)季", folderNewName: nil, rating: nil,
+                    confidence: "高", note: nil, warn: nil, actionIds: [mk.id, move.id]))
+                actions += [mk, move]
+            }
+            let main = seasons.count == 1 ? "s3" : "s2"
+            let roots = groups.map { PlanRoot(folderId: $0.id, name: $0.folderName, parentId: drive.rootId) }
+            let input = ScrapePlan(id: UUID().uuidString, accountId: drive.accountId, provider: drive.kind.rawValue,
+                                   createdAt: Date(), roots: roots, groups: groups, actions: actions, flags: [])
+            var plan = SeriesMerger.mergeIfEnabled(input, enabled: true, appendTag: false)
+            XCTAssertEqual(plan.groups.count, 1)
+            XCTAssertEqual(plan.groups.first?.folderId, main)
+            let seasonMoves = plan.actions.filter { $0.sourceDirectoryRef != nil }
+            XCTAssertEqual(seasonMoves.count, seasons.count - 1)
+            if let transfer = seasonMoves.first {
+                XCTAssertEqual(transfer.sourceDirectoryRef, "mk3")
+                XCTAssertEqual(transfer.destParentId, "s2")
+                let off = PlanSelection.set(plan: plan, ids: ["mk3"], on: false)
+                XCTAssertEqual(off.actions.first { $0.id == transfer.id }?.selected, false)
+                var missing = plan
+                missing.actions.removeAll { $0.id == "mk3" }
+                XCTAssertThrowsError(try ExecutionEngine.preparedExecution(plan: missing, actionIds: [transfer.id], appliedDirectoryIds: []))
+            }
+            var archive = makeAction(id: "archive", op: "move", groupId: main, fileId: main, parentId: drive.rootId,
+                                     oldName: plan.groups[0].folderName, newName: plan.groups[0].folderName,
+                                     destParentId: library, kind: AdaptiveDirectoryPlanner.kindAdaptiveMove, mediaKind: "tv", tmdbId: 42)
+            archive.archiveTargetAccountId = drive.accountId
+            plan.actions.insert(archive, at: 0)
+            plan.groups[0].actionIds.append(archive.id)
+            let store = PlanAndTaskStore.shared
+            store.savePlan(plan)
+            defer {
+                for run in store.tasks where run.planId == plan.id {
+                    ReversibleWalStore.shared.clear(taskId: run.id)
+                    store.deleteTask(id: run.id, allowPaused: true)
+                }
+                store.deletePlan(id: plan.id)
+            }
+            guard engine.start(plan: plan, drive: drive, skipDelaysForTest: true) else { return XCTFail("未启动") }
+            let runID = try XCTUnwrap(engine.currentRun?.id)
+            await engine.waitForAttemptToFinish(runID)
+            let run = try XCTUnwrap(store.tasks.first { $0.id == runID })
+            XCTAssertEqual(run.failed, 0, run.errors.joined())
+            XCTAssertEqual(drive.node(id: main)?.parentId, library)
+            let dirs = try await drive.list(folderId: main)
+            XCTAssertEqual(Set(dirs.map(\.fileName)), Set(seasons.map { StandardNaming.seasonDirName($0) }))
+            for number in seasons {
+                let folder = try XCTUnwrap(dirs.first { $0.fileName == StandardNaming.seasonDirName(number) })
+                XCTAssertEqual(drive.node(id: "v\(number)")?.parentId, folder.fileId)
+            }
+            let moved = ReversibleWalStore.shared.rows(taskId: runID).filter { $0.operation == "move" }.sorted { $0.sequence < $1.sequence }
+            XCTAssertEqual(moved.last?.actionId, archive.id)
+            if let transfer = seasonMoves.first { XCTAssertEqual(moved.dropLast().last?.actionId, transfer.id) }
+            let rollback = await engine.rollback(runId: runID, drive: drive)
+            XCTAssertEqual(rollback.failed, 0, rollback.errors.joined())
+            for number in seasons {
+                XCTAssertEqual(drive.node(id: "v\(number)")?.parentId, "s\(number)")
+                XCTAssertEqual(drive.node(id: "s\(number)")?.parentId, drive.rootId)
+            }
+        }
+    }
+
     func testExecPhasesAndExecutionOrder() {
         XCTAssertEqual(ExecPhases.of("rename"), ExecPhases.rename)
         XCTAssertEqual(ExecPhases.of("mkdir"), ExecPhases.mkdir)

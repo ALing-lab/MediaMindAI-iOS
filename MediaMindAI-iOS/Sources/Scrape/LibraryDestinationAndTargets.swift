@@ -263,7 +263,7 @@ public enum LibraryDestination {
             }
             let name: String
             if action.op == "move" && (action.kind == kind || action.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove) {
-                name = action.fileId == group.folderId
+                name = action.fileId != nil && action.fileId == group.folderId
                     ? (folderRename?.newName ?? (group.folderName.isEmpty ? action.newName : group.folderName))
                     : action.newName
             } else if action.op == "mkdir", action.kind == "folder", action.mediaKind == "movie",

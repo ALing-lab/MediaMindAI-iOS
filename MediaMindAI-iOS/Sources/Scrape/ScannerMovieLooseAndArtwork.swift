@@ -179,7 +179,7 @@ public enum ScannerMovieLooseAndArtwork {
 
                 guard let candidate else {
                     unmatched += 1
-                    let ugid = "unmatched-\(folder.fileId)"
+                    let ugid = single ? "unmatched-\(folder.fileId)" : "unmatched-dir-\(folder.fileId)"
                     if !groups.contains(where: { $0.id == ugid }) {
                         groups.append(PlanGroup(
                             id: ugid, kind: "unmatched", tmdbId: nil, title: folder.fileName, year: "",
@@ -298,74 +298,15 @@ public enum ScannerMovieLooseAndArtwork {
             }
         }
 
-        // 单部电影 vs 合集 / 多部电影目录判定
-        var distinctIds: [Int] = []
-        var seenIds = Set<Int>()
-        for m in matched {
-            if let id = m.info?.id, seenIds.insert(id).inserted { distinctIds.append(id) }
-        }
-
-        var folderTarget: String? = nil
-        var groupKind = "movie"
-        var groupTitle = folder.fileName
-        var groupYear = ""
-        var groupTmdb: Int? = nil
-        var poster: String? = nil
-        var perMovie = false
-
-        if distinctIds.count == 1 && unmatched == 0, let info = matched.first?.info {
-            folderTarget = StandardNaming.folderName(title: info.folderTitle, year: info.year, tmdbId: info.id)
-            groupTitle = info.title
-            groupYear = info.year
-            groupTmdb = info.id
-            poster = info.posterPath
-        } else if distinctIds.count == 1 {
-            flags.append("文件夹「\(folder.fileName)」有 \(unmatched) 个视频没匹配上 TMDB，文件夹名保持不变")
-        } else if distinctIds.count >= 2 {
-            perMovie = true
-            var cols: [Int: String] = [:]
-            var missing: [String] = []
-            for mid in distinctIds {
-                guard await ScanPauseGate.canContinue() else { return 0 }
-                if let (cid, cname) = await tmdb.collectionOf(movieId: mid) {
-                    cols[cid] = cname
-                } else {
-                    missing.append("tmdb-\(mid)")
-                }
-            }
-            let memberPoster = matched
-                .compactMap { $0.info }
-                .sorted { (Int($0.year) ?? 9999) < (Int($1.year) ?? 9999) }
-                .first(where: { !($0.posterPath ?? "").isEmpty })?.posterPath
-
-            if unmatched == 0 && missing.isEmpty && cols.count == 1, let (cid, cname) = cols.first {
-                folderTarget = buildCollectionName(title: cname, collectionId: cid)
-                groupKind = "collection"
-                groupTitle = cname
-                groupTmdb = cid
-                var colPoster: String? = nil
-                for mid in distinctIds {
-                    guard await ScanPauseGate.canContinue() else { return 0 }
-                    if let p = await tmdb.collectionPosterOf(movieId: mid, collectionId: cid), !p.isEmpty {
-                        colPoster = p
-                        break
-                    }
-                }
-                poster = colPoster ?? memberPoster
-            } else {
-                poster = memberPoster
-                let why: String
-                if unmatched > 0 { why = "有 \(unmatched) 个视频没匹配上 TMDB" }
-                else if !missing.isEmpty { why = "这些电影不属于任何 TMDB 合集：\(missing.joined(separator: ", "))" }
-                else { why = "电影分属不同合集" }
-                flags.append("文件夹「\(folder.fileName)」\(why)，文件夹名保持不变；已为每部电影单独建文件夹")
-            }
-        } else if unmatched > 0 {
-            flags.append("文件夹「\(folder.fileName)」有 \(unmatched) 个视频没匹配上 TMDB，文件夹名保持不变")
-        }
+        // 混放目录只提供来源。每部电影单独持有文件、素材和归档，系列由预览层按合集 ID 合卡。
+        let byMovie = Dictionary(grouping: matched, by: { $0.info?.id })
+        let sharedFolder = byMovie.count > 1 || unmatched > 0
+        let matchedInfo = sharedFolder ? nil : matched.first?.info
+        let folderTarget = matchedInfo.map { StandardNaming.folderName(title: $0.folderTitle, year: $0.year, tmdbId: $0.id) }
+        let groupTitle = matchedInfo?.title ?? folder.fileName
+        let groupTmdb = matchedInfo?.id
 
         var moved = Set<String>()
-        var keep = Set<String>()
         func companionsOf(_ v: ScannerMovieVideo) -> [CloudEntry] {
             let ls0 = v.stem.lowercased()
             return v.node.items.filter { c in
@@ -375,41 +316,56 @@ public enum ScannerMovieLooseAndArtwork {
             }
         }
 
-        if perMovie {
-            for mid in distinctIds {
-                let group = matched.filter { $0.info?.id == mid }
-                guard let info = group.first?.info else { continue }
-                let name = StandardNaming.folderName(title: info.folderTitle, year: info.year, tmdbId: info.id, isTv: info.kind == "tv")
+        if sharedFolder {
+            // 先前已按最长文件名前缀配好字幕，在此按来源 ID 分派，避免改配时带走其他电影的字幕。
+            var rowByFile: [String: Int] = [:]
+            for i in start..<actions.count where actions[i].groupId == gidBase {
+                if let id = actions[i].fileId { rowByFile[id] = i }
+            }
+            var emitted = Set<Int>()
+            var claimedCompanions = Set<String>()
+            for video in matched {
+                guard let info = video.info, emitted.insert(info.id).inserted,
+                      let group = byMovie[info.id] else { continue }
+                guard await ScanPauseGate.canContinue() else { return 0 }
+                let gid = "movie-\(info.id)-loose-\(video.entry.fileId)"
+                let name = StandardNaming.folderName(title: info.folderTitle, year: info.year, tmdbId: info.id)
+                var ids: [String] = []
+                for v in group {
+                    let files = [v.entry.fileId] + (subsOf[v.entry.fileId] ?? []).map { $0.0.fileId }
+                    for file in files {
+                        guard let i = rowByFile[file] else { continue }
+                        actions[i].groupId = gid
+                        ids.append(actions[i].id)
+                    }
+                }
+                let firstNew = actions.count
                 let existing = tree.first(where: { $0.parent === root && $0.entry.fileName.caseInsensitiveCompare(name) == .orderedSame })
                 let mk: String? = existing == nil ? aid() : nil
                 if let mk {
                     actions.append(PlanAction(
-                        id: mk, op: "mkdir", groupId: gidBase, fileId: nil, parentId: folder.fileId,
+                        id: mk, op: "mkdir", groupId: gid, fileId: nil, parentId: folder.fileId,
                         oldName: "", newName: name, destParentId: nil, destRef: nil, destLabel: nil,
                         kind: "folder", mediaKind: "movie", tmdbId: info.id,
                         season: nil, episode: nil, artworkUrl: nil,
                         selected: true, enabled: true, blocked: nil, done: false, error: nil, note: "每部电影单独一个文件夹"
                     ))
-                } else if let ex = existing {
-                    keep.insert(ex.id)
                 }
 
                 var companions: [CloudEntry] = []
                 for v in group {
                     if let ex = existing, v.node === ex { continue }
                     actions.append(ScannerTreeEngine.makeMoveAction(
-                        gid: gidBase, entry: v.entry, fromId: v.node.id, name: v.newName,
+                        gid: gid, entry: v.entry, fromId: v.node.id, name: v.newName,
                         destId: existing?.id, destLabel: name, destRef: mk, kind: "file", note: "移进电影文件夹 \(name)"
                     ))
-                    moved.insert(v.entry.fileId)
                     for (s, sn) in subsOf[v.entry.fileId] ?? [] {
                         actions.append(ScannerTreeEngine.makeMoveAction(
-                            gid: gidBase, entry: s, fromId: v.node.id, name: sn,
+                            gid: gid, entry: s, fromId: v.node.id, name: sn,
                             destId: existing?.id, destLabel: name, destRef: mk, kind: "subtitle", note: "字幕跟随电影移动"
                         ))
-                        moved.insert(s.fileId)
                     }
-                    for c in companionsOf(v) {
+                    for c in companionsOf(v) where claimedCompanions.insert(c.fileId).inserted {
                         let (cStem, cExt) = MediaParser.splitNameExt(c.fileName)
                         let rest = String(cStem.dropFirst(v.stem.count))
                         let claimed = ScannerTvAndBdmv.claimName(v.newBase + rest + cExt, currentName: c.fileName, taken: &taken)
@@ -419,26 +375,42 @@ public enum ScannerMovieLooseAndArtwork {
                         let cn = claimed ?? c.fileName
                         if cn != c.fileName {
                             actions.append(PlanAction(
-                                id: aid(), op: "rename", groupId: gidBase, fileId: c.fileId, parentId: v.node.id,
+                                id: aid(), op: "rename", groupId: gid, fileId: c.fileId, parentId: v.node.id,
                                 oldName: c.fileName, newName: cn, destParentId: nil, destRef: nil, destLabel: nil,
                                 kind: "companion", mediaKind: nil, tmdbId: nil, season: nil, episode: nil, artworkUrl: nil,
                                 selected: true, enabled: true, blocked: nil, done: false, error: nil, note: nil
                             ))
                         }
                         actions.append(ScannerTreeEngine.makeMoveAction(
-                            gid: gidBase, entry: c, fromId: v.node.id, name: cn,
+                            gid: gid, entry: c, fromId: v.node.id, name: cn,
                             destId: existing?.id, destLabel: name, destRef: mk, kind: "companion", note: "同名图片 / NFO 跟随电影移动"
                         ))
-                        moved.insert(c.fileId)
                         companions.append(CloudEntry(fileId: c.fileId, fileName: cn, isDir: false, size: c.size, parentFileId: c.parentFileId))
                     }
                 }
                 planMovieArtwork(
-                    folderId: existing?.id, tmdbId: info.id, posterPath: info.posterPath, gid: gidBase,
+                    folderId: existing?.id, tmdbId: info.id, posterPath: info.posterPath, gid: gid,
                     actions: &actions, items: companions + (existing?.items ?? []),
                     destRef: mk, destLabel: name, full: fullScrape
                 )
+                ids.append(contentsOf: actions[firstNew...].map(\.id))
+                let collection: (Int, String)?
+                if let cid = info.collectionId, let title = info.collectionName {
+                    collection = (cid, title)
+                } else {
+                    collection = await tmdb.collectionOf(movieId: info.id)
+                }
+                groups.append(PlanGroup(
+                    id: gid, kind: "movie", tmdbId: info.id,
+                    collectionId: collection?.0 ?? info.collectionId, collectionName: collection?.1 ?? info.collectionName,
+                    title: info.title, year: info.year, posterPath: info.posterPath, folderId: nil, folderName: name,
+                    folderNewName: nil, rating: info.rating, confidence: "中", note: "混放目录内单独整理",
+                    warn: nil, actionIds: ids, genreIds: info.genreIds ?? [], originalTitle: info.originalTitle,
+                    originalLanguage: info.originalLanguage, titleTranslations: info.titleTranslations
+                ))
             }
+            // 任何一部电影都无权清理或搬走共用的来源目录。
+            return allVideos.count
         } else if !matched.isEmpty {
             for v in matched where v.node !== root {
                 actions.append(ScannerTreeEngine.makeMoveAction(
@@ -465,7 +437,7 @@ public enum ScannerMovieLooseAndArtwork {
         }
 
         ScannerTreeEngine.planLeftovers(
-            root: root, tree: tree, keepIds: keep, movedIds: moved, gid: gidBase,
+            root: root, tree: tree, keepIds: [], movedIds: moved, gid: gidBase,
             trashSupportLabel: drive.trashSupport.rawValue,
             trashBlockedHint: drive.trashSupport == .none ? TrashSupport.none.rawValue : nil,
             actions: &actions
@@ -478,7 +450,7 @@ public enum ScannerMovieLooseAndArtwork {
                 actions.append(PlanAction(
                     id: aid(), op: "rename", groupId: gidBase, fileId: folder.fileId, parentId: folder.parentFileId,
                     oldName: folder.fileName, newName: folderTarget, destParentId: nil, destRef: nil, destLabel: nil,
-                    kind: "folder", mediaKind: groupKind, tmdbId: groupTmdb,
+                    kind: "folder", mediaKind: "movie", tmdbId: groupTmdb,
                     season: nil, episode: nil, artworkUrl: nil,
                     selected: true, enabled: true, blocked: nil, done: false, error: nil, note: nil
                 ))
@@ -487,16 +459,15 @@ public enum ScannerMovieLooseAndArtwork {
             }
         }
 
-        if groupKind == "movie", let groupTmdb, unmatched == 0 {
+        if let groupTmdb {
             let movedIn = tree.dropFirst().flatMap { n in n.items.filter { moved.contains($0.fileId) } }
             planMovieArtwork(
-                folderId: folder.fileId, tmdbId: groupTmdb, posterPath: poster, gid: gidBase,
+                folderId: folder.fileId, tmdbId: groupTmdb, posterPath: matchedInfo?.posterPath, gid: gidBase,
                 actions: &actions, items: root.items + movedIn, full: fullScrape
             )
         }
 
-        let matchedInfo = mv.compactMap { $0.info }.first(where: { $0.id == groupTmdb })
-        let mismatch = forced == nil && remembered == nil && groupKind == "movie" && groupTmdb != nil
+        let mismatch = forced == nil && remembered == nil && groupTmdb != nil
             && ScannerHeuristics.folderTitleMismatch(folderName: folder.fileName, matchedTitle: groupTitle, matchedOriginal: matchedInfo?.originalTitle)
         let conf: String?
         if forced != nil { conf = "手动" }
@@ -509,17 +480,24 @@ public enum ScannerMovieLooseAndArtwork {
         let warn = mismatch ? "文件夹名与文件名不一致：匹配到《\(groupTitle)》" : nil
         if let warn { flags.append("「\(folder.fileName)」\(warn)，请确认或点分组重新匹配") }
 
+        // 当前目录已是标准片名时仍保留父目录信息，等所有同系列影片识别后再决定是否补部号。
+        if matchedInfo?.collectionId != nil, folderTarget == folder.fileName {
+            actions.append(PlanAction(id: aid(), op: "skip", groupId: gidBase, fileId: folder.fileId,
+                parentId: folder.parentFileId, oldName: folder.fileName, newName: folder.fileName,
+                destParentId: nil, destRef: nil, kind: "folder", mediaKind: "movie", tmdbId: groupTmdb,
+                season: nil, episode: nil, artworkUrl: nil, selected: true, done: false, error: nil, note: "文件夹已是目标名"))
+        }
         let ids = actions[start..<actions.count].filter { $0.groupId == gidBase }.map { $0.id }
         let renamedFolder = actions.contains(where: { $0.groupId == gidBase && $0.op == "rename" && $0.fileId == folder.fileId })
         groups.append(PlanGroup(
-            id: gidBase, kind: groupKind, tmdbId: groupTmdb,
+            id: gidBase, kind: "movie", tmdbId: groupTmdb,
             collectionId: matchedInfo?.collectionId,
             collectionName: matchedInfo?.collectionName,
-            title: groupTitle, year: groupYear, posterPath: poster,
+            title: groupTitle, year: matchedInfo?.year ?? "", posterPath: matchedInfo?.posterPath,
             folderId: folder.fileId, folderName: folder.fileName,
             folderNewName: renamedFolder ? folderTarget : nil,
             rating: matchedInfo?.rating, confidence: conf,
-            note: perMovie ? "\(distinctIds.count) 部电影，各自单独建文件夹" : nil,
+            note: nil,
             warn: warn, actionIds: ids,
             genreIds: matchedInfo?.genreIds ?? [],
             originalTitle: matchedInfo?.originalTitle, originalLanguage: matchedInfo?.originalLanguage,
@@ -1150,7 +1128,8 @@ public enum ScannerMovieLooseAndArtwork {
     public static func makeReplanHooks(
         drive: any CloudDrive,
         tmdb: any ScannerTmdbProvider,
-        fullScrape: Bool
+        fullScrape: Bool,
+        manualSeason: Int? = nil
     ) -> ScannerReplanHooks {
         let tvHooks = makeTvAndBdmvHooks(drive: drive, tmdb: tmdb, fullScrape: fullScrape)
         return ScannerReplanHooks(
@@ -1163,7 +1142,7 @@ public enum ScannerMovieLooseAndArtwork {
                     visited: &visited, dirPathMap: &dirPathMap,
                     actions: &actions, groups: &groups, flags: &flags, rootTaken: &rootTaken,
                     forced: forced, remembered: nil, strategy: strategy,
-                    episodeGroupId: episodeGroupId, episodeGroupName: episodeGroupName, hooks: tvHooks
+                    episodeGroupId: episodeGroupId, episodeGroupName: episodeGroupName, manualSeason: manualSeason, hooks: tvHooks
                 )
             },
             planLooseFile: { dir, items, sourceFileId, info, existingMkdirs, episodeOverride, actions, groups, flags in

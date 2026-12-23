@@ -89,6 +89,10 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
     var versionSuspendedActions: [String]? = nil
     var versionExcludedVideos: [String]? = nil
     var mergedTVRoots: [PlanRoot]?
+    // 主卡的置信度属于主目录，重扫时仅向已确认的副目录回放手动匹配。
+    var manuallyMatchedTVFolders: [String]?
+    // 仅限外层目录，不能改变作品标题或分集文件名。
+    var folderInstallment: Int?
 
     /// 仅完整季名代表独立季目录。「剧名 第三季」仍是作品目录。
     var standaloneSeason: Int? {
@@ -160,7 +164,7 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
         case folderId, folderName, folderNewName, rating, confidence, note, warn, actionIds
         case policyOverride, sourceRootId, confirmRequired, confirmReasons
         case episodeStrategy, episodeGroupId, episodeGroupName, folderPath, genreIds, originalTitle, originalLanguage, titleTranslations
-        case archiveScanStatus, episodeResolution, mergedTVRoots, versionExcludedVideos, versionSuspendedActions
+        case archiveScanStatus, episodeResolution, mergedTVRoots, manuallyMatchedTVFolders, folderInstallment, versionExcludedVideos, versionSuspendedActions
     }
 
     public init(from decoder: Decoder) throws {
@@ -193,6 +197,8 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
         self.originalTitle = try c.decodeIfPresent(String.self, forKey: .originalTitle)
         self.originalLanguage = try c.decodeIfPresent(String.self, forKey: .originalLanguage)
         self.titleTranslations = try c.decodeIfPresent([String: String].self, forKey: .titleTranslations)
+        self.folderInstallment = try c.decodeIfPresent(Int.self, forKey: .folderInstallment)
+        self.manuallyMatchedTVFolders = try c.decodeIfPresent([String].self, forKey: .manuallyMatchedTVFolders)
         self.mergedTVRoots = try c.decodeIfPresent([PlanRoot].self, forKey: .mergedTVRoots)
         self.versionExcludedVideos = try c.decodeIfPresent([String].self, forKey: .versionExcludedVideos)
         self.versionSuspendedActions = try c.decodeIfPresent([String].self, forKey: .versionSuspendedActions)
@@ -226,6 +232,8 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
     public let oldName: String
     public var newName: String
     public var destParentId: String?
+    /// 来源目录在本次任务中新建，移动时必须用该 mkdir 的真实回执。
+    var sourceDirectoryRef: String?
     public var destRef: String?
     public var destLabel: String?
     public let kind: String // "file" | "folder" | "subtitle" | "image" | "clearlogo" | "movie_nfo" | "tvshow_nfo" | "season_nfo" | "episode_nfo" | "cleanup" | ...
@@ -361,7 +369,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         case id, op, groupId, fileId, parentId, oldName, newName, destParentId, destRef, destLabel
         case kind, mediaKind, tmdbId, season, episode, artworkUrl, selected, enabled, blocked, done, error, note
         case metadataSeason, metadataEpisode, replaceExisting, folderPath, artworkUrlQuality, artworkRenderConfig, artworkScanState, archiveTargetAccountId, surplusSource, surplusFiles
-        case duplicateEvidence, archiveVideoId, complemented
+        case duplicateEvidence, archiveVideoId, complemented, sourceDirectoryRef
     }
 
     public init(from decoder: Decoder) throws {
@@ -374,6 +382,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         self.oldName = try c.decodeIfPresent(String.self, forKey: .oldName) ?? ""
         self.newName = try c.decodeIfPresent(String.self, forKey: .newName) ?? ""
         self.destParentId = try c.decodeIfPresent(String.self, forKey: .destParentId)
+        self.sourceDirectoryRef = try c.decodeIfPresent(String.self, forKey: .sourceDirectoryRef)
         self.destRef = try c.decodeIfPresent(String.self, forKey: .destRef)
         self.destLabel = try c.decodeIfPresent(String.self, forKey: .destLabel)
         self.kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "file"
@@ -1383,17 +1392,13 @@ public final class PlanAndTaskStore {
 /// 勾选失败的 move/artwork 时自动连带勾选未完成的上游 mkdir；取消勾选 mkdir 时自动连带取消依赖它的下游项。
 public enum FailedRetry {
     private static func deps(id: String, plan: ScrapePlan) -> [String] {
-        guard let a = plan.actions.first(where: { $0.id == id }),
-              let d = PlanSelection.dependencyOf(a, all: plan.actions),
-              !d.done else {
-            return []
-        }
-        return [d.id]
+        guard let a = plan.actions.first(where: { $0.id == id }) else { return [] }
+        return PlanSelection.dependencies(a, all: plan.actions).filter { !$0.done }.map(\.id)
     }
 
     private static func dependents(id: String, plan: ScrapePlan) -> [String] {
         plan.actions
-            .filter { PlanSelection.dependencyOf($0, all: plan.actions)?.id == id }
+            .filter { PlanSelection.dependencies($0, all: plan.actions).contains { $0.id == id } }
             .map(\.id)
     }
 
@@ -1466,6 +1471,7 @@ public extension PlanAction {
             folderPath: folderPath, artworkUrlQuality: artworkUrlQuality, artworkRenderConfig: artworkRenderConfig,
             artworkScanState: artworkScanState, archiveTargetAccountId: archiveTargetAccountId, surplusSource: surplusSource, surplusFiles: surplusFiles,
             archiveVideoId: archiveVideoId, duplicateEvidence: duplicateEvidence)
+        copy.sourceDirectoryRef = sourceDirectoryRef
         copy.complemented = complemented
         return copy
     }

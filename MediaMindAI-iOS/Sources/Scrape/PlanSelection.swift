@@ -68,6 +68,23 @@ public enum PlanSelection {
 
     /// 明确的建目录引用允许跨作品共享。仅有目录名的旧计划必须在本作品、本父目录中唯一匹配。
     public static func dependencyOf(_ move: PlanAction, all: [PlanAction]) -> PlanAction? {
+        if let ref = move.sourceDirectoryRef {
+            guard move.op == "move", move.fileId == nil, let parent = move.parentId, !ref.isEmpty else { return nil }
+            let matches = all.filter { $0.id == ref }
+            guard matches.count == 1, let source = matches.first, source.op == "mkdir", source.kind == "folder",
+                  source.groupId == move.groupId, source.season == move.season, source.newName == move.newName,
+                  source.parentId == parent, source.destParentId == nil || source.destParentId == parent,
+                  source.destRef == nil, parent != move.destParentId else { return nil }
+            if move.season != nil {
+                guard move.kind == "folder", move.destRef == nil, move.destParentId != nil else { return nil }
+            } else {
+                guard move.mediaKind == source.mediaKind, move.tmdbId == source.tmdbId,
+                      (move.kind == "folder" && move.mediaKind == "movie" && move.destRef != nil) ||
+                      (move.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove && move.mediaKind == "collection")
+                else { return nil }
+            }
+            return source
+        }
         if let ref = move.destRef {
             guard !ref.isEmpty else { return nil }
             let matches = all.filter { $0.id == ref }
@@ -86,6 +103,22 @@ public enum PlanSelection {
         guard matches.count == 1, let target = matches.first, target.newName == label,
               !target.id.isEmpty, all.filter({ $0.id == target.id }).count == 1 else { return nil }
         return target
+    }
+
+    // 新建的单片目录和合集目录均可再被移动，来源与目标各自有独立的建目录回执。
+    static func dependencies(_ action: PlanAction, all: [PlanAction]) -> [PlanAction] {
+        guard let first = dependencyOf(action, all: all) else { return [] }
+        guard action.sourceDirectoryRef != nil, let ref = action.destRef else { return [first] }
+        let matches = all.filter { $0.id == ref }
+        guard matches.count == 1, let dest = matches.first, dest.op == "mkdir", dest.id != first.id,
+              action.destParentId == nil else { return [] }
+        if action.mediaKind == "collection" {
+            guard dest.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir, dest.newName == "电影",
+                  dest.archiveTargetAccountId == action.archiveTargetAccountId else { return [] }
+        } else {
+            guard dest.mediaKind == "collection", dest.kind == "folder", dest.newName == action.destLabel else { return [] }
+        }
+        return [first, dest]
     }
 
     /// 不动点依赖传播勾选/取消勾选（1:1 复刻 Android `PlanSelection.set`）。
@@ -109,12 +142,12 @@ public enum PlanSelection {
             if on {
                 for id in Array(target) {
                     guard let a = byId[id] else { continue }
-                    if let dep = dependencyOf(a, all: plan.actions) {
+                    for dep in dependencies(a, all: plan.actions) {
                         target.insert(dep.id)
                     }
                     for m in deleteNeeds(a, all: plan.actions) {
                         target.insert(m.id)
-                        if let dep = dependencyOf(m, all: plan.actions) {
+                        for dep in dependencies(m, all: plan.actions) {
                             target.insert(dep.id)
                         }
                     }
@@ -123,7 +156,7 @@ public enum PlanSelection {
                 let mkdirIds = Set(target.compactMap { byId[$0] }.filter { $0.op == "mkdir" }.map(\.id))
                 if !mkdirIds.isEmpty {
                     for m in plan.actions where m.op == "move" || m.op == "mkdir" {
-                        if let dep = dependencyOf(m, all: plan.actions), mkdirIds.contains(dep.id) {
+                        if dependencies(m, all: plan.actions).contains(where: { mkdirIds.contains($0.id) }) {
                             target.insert(m.id)
                         }
                     }
@@ -212,12 +245,12 @@ public enum PlanSelection {
         while sel.count != prevCount {
             prevCount = sel.count
             for a in plan.actions where sel.contains(a.id) {
-                if let dep = dependencyOf(a, all: plan.actions), executable(dep) {
+                for dep in dependencies(a, all: plan.actions) where executable(dep) {
                     sel.insert(dep.id)
                 }
                 for m in deleteNeeds(a, all: plan.actions) where executable(m) {
                     sel.insert(m.id)
-                    if let dep = dependencyOf(m, all: plan.actions), executable(dep) {
+                    for dep in dependencies(m, all: plan.actions) where executable(dep) {
                         sel.insert(dep.id)
                     }
                 }

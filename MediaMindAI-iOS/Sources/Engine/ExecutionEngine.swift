@@ -442,7 +442,7 @@ public final class ExecutionEngine {
                 continue
             }
             guard action.op == "rename" || action.op == "move", row.state == "applied",
-                  let id = action.fileId, !id.isEmpty, let after = row.after, after.name == action.newName,
+                  let id = resolveSource(action: action, refs: refs), !id.isEmpty, let after = row.after, after.name == action.newName,
                   let source = try? remap.resolve(id) else { continue }
             let parent = action.parentId ?? plan.scanParents?[id] ?? plan.roots.first { $0.folderId == id }?.parentId
             let origin = try? remap.resolve(parent)
@@ -595,14 +595,15 @@ public final class ExecutionEngine {
             if action.op == "mkdir" && appliedDirectoryIds.contains(id) { visited.insert(id); return }
             guard visiting.insert(id).inserted else { throw DriveError.invalidInput("目录依赖循环，请重新扫描确认") }
             guard action.enabled && action.blocked == nil else { throw DriveError.invalidInput("所选操作依赖的目录已禁用或待确认，请检查策略") }
-            if let dependency = PlanSelection.dependencyOf(action, all: plan.actions) {
-                try visit(dependency.id)
+            let dependencies = PlanSelection.dependencies(action, all: plan.actions)
+            if let dependency = dependencies.first {
+                for directory in dependencies { try visit(directory.id) }
                 // 旧计划的唯一同组目录在执行前固定成引用。后续批处理、回放和重试都只认这个目录。
-                if action.destRef == nil {
+                if action.destRef == nil && action.sourceDirectoryRef == nil {
                     action.destRef = dependency.id
                     byId[id] = action
                 }
-            } else if action.destRef != nil && action.destParentId == nil {
+            } else if action.sourceDirectoryRef != nil || (action.destRef != nil && action.destParentId == nil) {
                 throw DriveError.invalidInput("缺少目录依赖，请重新扫描确认")
             }
             visiting.remove(id)
@@ -661,9 +662,9 @@ public final class ExecutionEngine {
             while let id = todo.popLast() {
                 guard seen.insert(id).inserted, let action = byId[id] else { continue }
                 if action.op == "mkdir" { dependencyIds.insert(id) }
-                if let parent = PlanSelection.dependencyOf(action, all: plan.actions) {
+                for parent in PlanSelection.dependencies(action, all: plan.actions) {
                     todo.append(parent.id)
-                    if let i = approvedPlan.actions.firstIndex(where: { $0.id == id }) {
+                    if action.sourceDirectoryRef == nil, let i = approvedPlan.actions.firstIndex(where: { $0.id == id }) {
                         approvedPlan.actions[i].destRef = parent.id
                     }
                 }
@@ -1419,7 +1420,15 @@ public final class ExecutionEngine {
         func rank(_ id: String) -> Int {
             guard let a = actions[id] else { return 99 }
             let p = ExecPhases.of(a.op)
-            return p * 2 + (a.isSurplusEpisode || (a.op == "rename" && a.kind != "folder") ? 1 : 0)
+            // 先移动分集与字幕，再归并季目录，最后移动整剧。不能依赖用户勾选顺序。
+            let base = p * 5
+            if a.op == "mkdir", a.mediaKind == "collection" { return ExecPhases.move * 5 + 1 }
+            if a.op == "move", a.kind == "folder", a.mediaKind == "movie" { return base + 2 }
+            if a.isVersionArchiveFolderMove, a.mediaKind == "collection" { return base + 3 }
+            if a.isSurplusEpisode { return base + 4 }
+            if a.isVersionArchiveFolderMove, a.mediaKind == "tv", a.season == nil { return base + 2 }
+            if a.op == "move", a.kind == "folder", a.season != nil { return base + 1 }
+            return base + (a.op == "rename" && a.kind != "folder" ? 1 : 0)
         }
         func depth(_ id: String) -> Int {
             guard let a = actions[id], a.op == "rename", a.kind == "folder" else { return 0 }
@@ -1452,6 +1461,11 @@ public final class ExecutionEngine {
         }
     }
 
+    nonisolated static func resolveSource(action: PlanAction, refs: [String: String]) -> String? {
+        guard let ref = action.sourceDirectoryRef else { return action.fileId }
+        return refs["action:\(ref)"]
+    }
+
     nonisolated public static func resolveDest(action: PlanAction, refs: [String: String]) -> String? {
         if let dp = action.destParentId, !dp.isEmpty { return dp }
         guard let ref = action.destRef, !ref.isEmpty, let hit = refs["action:\(ref)"], !hit.isEmpty else { return nil }
@@ -1462,7 +1476,8 @@ public final class ExecutionEngine {
         Set(actions.compactMap { action in
             guard action.op == "move", !action.done, action.enabled,
                   !action.isRetentionMove,
-                  resolveDest(action: action, refs: refs) == nil else { return nil }
+                  resolveDest(action: action, refs: refs) == nil ||
+                    (action.sourceDirectoryRef != nil && resolveSource(action: action, refs: refs) == nil) else { return nil }
             return action.id
         })
     }
@@ -1739,6 +1754,8 @@ public final class ExecutionEngine {
                     }
                 }
             }
+            let movingDirectories = Set(ordered.compactMap { planActions[$0]?.sourceDirectoryRef })
+                .union(ordered.filter { planActions[$0]?.op == "mkdir" && planActions[$0]?.mediaKind == "collection" })
             var mkdirRefs: [String: String] = [:]
             let priorApplied = prepared.priorRecords
             let (idRemap, priorDirectories) = Self.priorLocations(priorApplied, paths: drive.kind.idsArePaths)
@@ -1749,6 +1766,8 @@ public final class ExecutionEngine {
                 if let known = mkdirRefs[reference] { return known }
                 guard checkedDependencies.insert(id).inserted, !Task.isCancelled, !lane.stopRequested,
                       let directory = priorDirectories[id], let action = planActions[id] else { return nil }
+                if movingDirectories.contains(id),
+                   priorApplied.last(where: { $0.actionId == id && $0.operation == "mkdir" })?.state != "applied" { return nil }
                 let parent = idRemap.resolveOrSelf(directory.parent)
                 if let ancestor = action.destRef, !ancestor.isEmpty {
                     guard await verifyReusedDirectory(ancestor) == parent else { return nil }
@@ -1899,7 +1918,8 @@ public final class ExecutionEngine {
                     }
                     let resolvedParent = Self.resolveDest(action: act, refs: mkdirRefs) ?? act.parentId ?? drive.rootId
                     let parent = idRemap.resolveOrSelf(resolvedParent)
-                    let createdId = try await tx.mkdir(action: act.id, parent: parent, name: act.newName)
+                    let createdId = try await tx.mkdir(action: act.id, parent: parent, name: act.newName,
+                                                       requireNew: movingDirectories.contains(act.id) || act.mediaKind == "collection")
                     mkdirRefs["action:\(act.id)"] = createdId
                     return (createdId, nil)
 
@@ -1920,7 +1940,50 @@ public final class ExecutionEngine {
                             })
                         return (nil, "多余文件已移入保留区")
                     }
-                    guard let rawFid = act.fileId else { throw DriveError.invalidInput("缺少 fileId") }
+                    guard let rawFid = Self.resolveSource(action: act, refs: mkdirRefs) else {
+                        throw DriveError.invalidInput("缺少移动源或季目录创建回执")
+                    }
+                    if act.isMovieCollectionMemberMove, act.sourceDirectoryRef == nil {
+                        // 不把中途加入的影片、未选版本或整理失败的目录一并移入合集。
+                        let rows = updatedPlan.actions.filter { $0.groupId == act.groupId }
+                        let files = rows.filter { $0.kind == "file" && $0.parentId == rawFid }
+                        let expected = Set(files.compactMap(\.fileId).map(idRemap.resolveOrSelf))
+                        let contents = try await drive.list(folderId: idRemap.resolveOrSelf(rawFid))
+                        guard !expected.isEmpty, !contents.contains(where: \.isDir),
+                              Set(contents.filter(ScannerTreeEngine.isVideo).map(\.fileId)) == expected,
+                              files.allSatisfy({ $0.op == "skip" || !$0.enabled || $0.done }),
+                              !rows.contains(where: { $0.op == "rename" && $0.enabled && $0.selected && !$0.done }) else {
+                            throw DriveError.invalidInput("电影目录内容已变化或尚未整理完成，请核对后重新扫描")
+                        }
+                    }
+                    if let ref = act.sourceDirectoryRef {
+                        let collection = act.mediaKind == "collection"
+                        let members = updatedPlan.actions.filter {
+                            $0.op == "move" && $0.destRef == ref && (collection ? $0.isMovieCollectionMemberMove : $0.groupId == act.groupId)
+                        }
+                        let required = collection ? "folder" : "file"
+                        guard members.contains(where: { $0.kind == required && $0.done }),
+                              members.allSatisfy({ $0.done || (!collection && (!$0.enabled || !$0.selected)) }) else {
+                            throw DriveError.invalidInput("目录内的文件或电影尚未全部移入，已暂停移动目录")
+                        }
+                        // 只允许搬运本次任务写入的内容，避免将其他客户端的文件带走。
+                        let completed = members.filter(\.done)
+                        let expected = Set(completed.compactMap {
+                            Self.resolveSource(action: $0, refs: mkdirRefs).map(idRemap.resolveOrSelf)
+                        })
+                        let contents = try await drive.list(folderId: rawFid)
+                        guard !expected.isEmpty, expected.count == completed.count,
+                              expected == Set(contents.map(\.fileId)) else {
+                            throw DriveError.invalidInput("目录内容已变化，未移动，请重新扫描")
+                        }
+                    }
+                    if act.isVersionArchiveFolderMove, act.season == nil, planGroups[act.groupId]?.mergedTVRoots != nil,
+                       updatedPlan.actions.contains(where: {
+                           $0.groupId == act.groupId && $0.op == "move" && $0.season != nil &&
+                           $0.enabled && $0.selected && !$0.done && !$0.isRetentionMove
+                       }) {
+                        throw DriveError.invalidInput("分集或季目录尚未归并完成，暂停整剧归档")
+                    }
                     let fid = ((try? idRemap.resolve(rawFid)) ?? rawFid)
                     let parent = act.parentId.map { idRemap.resolveOrSelf($0) }
                     let resolvedMoveParent: String?
@@ -2136,7 +2199,7 @@ public final class ExecutionEngine {
                 // 汇总项没有单一文件或目标目录。真实移动由每个原件的可逆日志跟踪。
                 let row = act.surplusFiles != nil ? nil : journal.prepare(
                     runId: runId, actionId: act.id, op: act.op, kind: act.kind,
-                    fileId: act.fileId.map { idRemap.resolveOrSelf($0) },
+                    fileId: Self.resolveSource(action: act, refs: mkdirRefs).map { idRemap.resolveOrSelf($0) },
                     parentId: act.parentId.map { idRemap.resolveOrSelf($0) },
                     destParentId: resolvedDest,
                     oldName: act.oldName, newName: act.newName
@@ -2255,7 +2318,12 @@ public final class ExecutionEngine {
                     if nextPhase == ExecPhases.move {
                         // 建目录阶段已结束。串行、并发和批量入口共用挂起清单。
                         let actions = ordered.compactMap { planActions[$0] }
-                        let missing = Self.unresolvedMoves(actions, refs: mkdirRefs)
+                        // 合集在各部原地整理后才创建。首轮仅核对不依赖后续建目录的移动。
+                        let later = Set(ordered[cursor...].filter { planActions[$0]?.op == "mkdir" })
+                        let ready = actions.filter {
+                            !later.contains($0.destRef ?? "") && !later.contains($0.sourceDirectoryRef ?? "")
+                        }
+                        let missing = Self.unresolvedMoves(ready, refs: mkdirRefs)
                         for moveId in missing where deferredByDep[moveId] == nil {
                             deferredByDep[moveId] = "目标目录未确认或存在歧义，文件保留在原处，请核实后重试"
                         }

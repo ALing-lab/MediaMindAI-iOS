@@ -11,6 +11,7 @@ public struct MediaDetailView: View {
     public let onEditPolicy: () -> Void
     public let onEditEpisodeStrategy: (() -> Void)?
 
+    var seriesTitle: String?
     var additionalWorks: [PreviewWorkspaceScope.Work.ID] = []
 
     @State private var planStore = PlanAndTaskStore.shared
@@ -42,7 +43,14 @@ public struct MediaDetailView: View {
     }
 
     private var plan: ScrapePlan? { planStore.plans.first(where: { $0.id == planId }) }
-    private var group: PlanGroup? { plan?.groups.first(where: { $0.id == groupId }) }
+    private var group: PlanGroup? {
+        guard var current = plan?.groups.first(where: { $0.id == groupId }) else { return nil }
+        if let seriesTitle, current.kind == "movie", !additionalWorks.isEmpty {
+            current.kind = "collection"
+            current.title = seriesTitle
+        }
+        return current
+    }
     private var allGroupActions: [PlanAction] {
         guard let plan else { return [] }
         return actions(for: .init(plan: plan.id, group: groupId), in: plan)
@@ -74,11 +82,16 @@ public struct MediaDetailView: View {
                 // The header and policy cards belong to the primary work. The season
                 // pages keep each underlying plan's operations and directory ownership.
                 let pagesFromOtherSources = relatedDrafts.flatMap { work, draft in self.actions(for: work, in: draft) }
-                let pageList = buildPages(for: g, actions: actions + pagesFromOtherSources)
+                let displayActions = actions + pagesFromOtherSources.map { row in
+                    var copy = row
+                    if g.kind == "collection" { copy.groupId = g.id }
+                    return copy
+                }
+                let pageList = buildPages(for: g, actions: displayActions)
                 let pageIDs = pageList.map(\.id)
                 let showManagedArchive = plan.map { !$0.archiveTargetWasCleared(settings.archiveTargets[$0.accountId]) } ?? false
                 let collectionArchive = g.kind == "collection" && pageList.count > 1
-                    ? LibraryDestination.collectionArchivePreview(for: g, actions: actions, accountId: plan?.accountId,
+                    ? LibraryDestination.collectionArchivePreview(for: g, actions: displayActions, accountId: plan?.accountId,
                         showManagedArchive: showManagedArchive, movieIDs: Set(pageList.compactMap(\.movieTmdbId)))
                     : nil
                 let safeIndex = CollectionDetailSequence.index(in: pageIDs, selectedID: currentPageID)
@@ -101,7 +114,7 @@ public struct MediaDetailView: View {
                             }
                         }
                         quickActionsCard(for: g)
-                        baseAssetsCard(for: g, eff: eff, actions: actions, pageList: pageList,
+                        baseAssetsCard(for: g, eff: eff, actions: g.kind == "collection" ? displayActions : actions, pageList: pageList,
                                        showManagedArchive: showManagedArchive, collectionArchive: collectionArchive)
 
                         if !pageList.isEmpty {
@@ -331,7 +344,9 @@ public struct MediaDetailView: View {
         }
         let incremental = actions.contains { $0.archiveVideoId != nil }
         let showMainNfo = eff.scrapeEnabled && eff.writeNfo && (mainNfo != nil || (g.tmdbId != nil && g.standaloneSeason == nil && !incremental))
-        let folderRename = g.standaloneSeason == nil ? (g.folderNewName ?? g.folderName)
+        let collectionName = actions.first { $0.op == "mkdir" && $0.mediaKind == "collection" && $0.selected && $0.enabled }?.newName
+        let folderRename = g.kind == "collection" ? (collectionName ?? "各部独立整理")
+            : g.standaloneSeason == nil ? (g.folderNewName ?? g.folderName)
             : (LibraryDestination.selectedFolderRename(for: g, actions: actions)?.newName ?? g.folderName)
 
         return VStack(alignment: .leading, spacing: 10) {
@@ -350,7 +365,7 @@ public struct MediaDetailView: View {
                         Text(folderRename)
                             .font(.subheadline.weight(.medium))
                             .lineLimit(2)
-                        if folderRename != g.folderName {
+                        if g.kind != "collection", folderRename != g.folderName {
                             Text("原目录：\(g.folderName)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -919,7 +934,9 @@ public struct MediaDetailView: View {
                         headerTitle: title,
                         seasonNumber: nil,
                         movieTmdbId: mid,
-                        folderName: first?.destLabel ?? g.folderNewName ?? g.folderName,
+                        folderName: actions.first { $0.kind == "folder" && $0.mediaKind == "movie" && $0.tmdbId == mid
+                            && ["mkdir", "rename", "skip"].contains($0.op) && $0.enabled }?.newName
+                            ?? first?.destLabel ?? g.folderNewName ?? g.folderName,
                         posterFileName: posterAct?.newName ?? "poster.jpg",
                         posterUrl: posterAct?.pendingArtworkURL(quality: imageQuality),
                         nfoFileName: nfoAct?.newName ?? "movie.nfo",
@@ -932,7 +949,7 @@ public struct MediaDetailView: View {
         // 单部电影
         let eps = uniqueFiles.map { makeEpisodeItem(from: $0, actions: actions) }
         return [DetailPage(
-            id: "movie-single",
+            id: g.collectionId != nil ? (g.tmdbId.map { "movie-tmdb-\($0)" } ?? "movie-single") : "movie-single",
             tabTitle: "电影详情",
             headerTitle: g.title.isEmpty ? g.folderName : g.title,
             seasonNumber: nil,

@@ -901,14 +901,29 @@ final class SwipeLandingTests: XCTestCase {
         let pan = try XCTUnwrap(coordinator.pan)
         let form = UIScrollView()
         let page = UIScrollView()
+        let row = UIView()
         page.addSubview(form)
-        form.addSubview(control)
+        form.addSubview(row)
+        row.addSubview(control)
         for scroll in [page, form] {
             XCTAssertTrue(coordinator.gestureRecognizer(pan, shouldBeRequiredToFailBy: scroll.panGestureRecognizer))
             XCTAssertFalse(coordinator.gestureRecognizer(pan, shouldRecognizeSimultaneouslyWith: scroll.panGestureRecognizer))
         }
         let other = UIScrollView()
         XCTAssertFalse(coordinator.gestureRecognizer(pan, shouldBeRequiredToFailBy: other.panGestureRecognizer))
+        let hold = UILongPressGestureRecognizer()
+        row.addGestureRecognizer(hold)
+        let drag = UIPanGestureRecognizer()
+        page.addGestureRecognizer(drag)
+        let edge = UIScreenEdgePanGestureRecognizer()
+        page.addGestureRecognizer(edge)
+        XCTAssertTrue(coordinator.gestureRecognizer(pan, shouldBeRequiredToFailBy: hold))
+        XCTAssertTrue(coordinator.gestureRecognizer(pan, shouldBeRequiredToFailBy: drag))
+        XCTAssertFalse(coordinator.gestureRecognizer(pan, shouldBeRequiredToFailBy: edge))
+        let thumb = UILongPressGestureRecognizer()
+        control.addGestureRecognizer(thumb)
+        XCTAssertFalse(coordinator.gestureRecognizer(pan, shouldBeRequiredToFailBy: thumb))
+        XCTAssertTrue(coordinator.gestureRecognizer(pan, shouldRecognizeSimultaneouslyWith: thumb))
         let native = UITapGestureRecognizer()
         control.addGestureRecognizer(native)
         XCTAssertTrue(coordinator.gestureRecognizer(pan, shouldRecognizeSimultaneouslyWith: native))
@@ -972,12 +987,16 @@ final class SwipeLandingTests: XCTestCase {
         }
     }
 
-    func testMultiSegmentNativeSelectionAndOutsideCancellation() {
+    func testMultiSegmentNativeSelectionAndOutsideCancellation() throws {
         for count in [2, 3, 4, 6] {
             let last = count - 1
-            XCTAssertEqual(SwipeLanding.selection(origin: 0, fallback: 0, native: last, count: count, releasedInside: true), last)
-            XCTAssertEqual(SwipeLanding.selection(origin: 0, fallback: last, native: count, count: count, releasedInside: true), last)
-            XCTAssertEqual(SwipeLanding.selection(origin: 0, fallback: last, native: last, count: count, releasedInside: false), 0)
+            // Starting on an unselected label still honors UIKit's selection.
+            var drag = try XCTUnwrap(SegmentDrag(origin: 0, count: count, width: 360, rightToLeft: false,
+                                                start: CGPoint(x: 340, y: 16), time: 0))
+            XCTAssertEqual(drag.move(to: CGPoint(x: 20, y: 16), time: 1), 0)
+            XCTAssertEqual(drag.target(at: 20, time: 2, native: last), last)
+            XCTAssertEqual(drag.target(at: 340, time: 2, native: count), last)
+            XCTAssertEqual(drag.target(at: 340, time: 2, native: last, releasedInside: false), 0)
         }
         for (index, count, width) in [(-1, 2, 320), (2, 2, 320), (0, 1, 320), (0, 2, 0)] {
             XCTAssertNil(SegmentDrag(origin: index, count: count, width: CGFloat(width),
@@ -1043,13 +1062,21 @@ final class SwipeLandingTests: XCTestCase {
         }
     }
 
-    func testMediaReleaseHonorsNativeSelectionAndCancellation() {
-        for origin in 0...1 {
-            let next = 1 - origin
-            XCTAssertEqual(SwipeLanding.selection(origin: origin, fallback: next, native: nil, count: 2, releasedInside: true), next)
-            XCTAssertEqual(SwipeLanding.selection(origin: origin, fallback: origin, native: next, count: 2, releasedInside: true), next)
-            XCTAssertEqual(SwipeLanding.selection(origin: origin, fallback: next, native: origin, count: 2, releasedInside: true), origin)
-            XCTAssertEqual(SwipeLanding.selection(origin: origin, fallback: next, native: next, count: 2, releasedInside: false), origin)
+    func testHeldPolicyThumbIgnoresLateNativeSelectionInBothDirections() throws {
+        for rtl in [false, true] {
+            for origin in 0...1 {
+                let x = PageTrackGeometry.center(for: CGFloat(origin), width: 320, count: 2, rightToLeft: rtl)
+                let start = CGPoint(x: x, y: 16)
+                let end = CGPoint(x: 320 - x, y: 16)
+                var drag = try XCTUnwrap(SegmentDrag(origin: origin, count: 2, width: 320, rightToLeft: rtl,
+                                                    start: start, time: 0))
+                XCTAssertNil(drag.move(to: start, time: 1.5))
+                XCTAssertEqual(drag.move(to: end, time: 2), 1 - origin)
+                XCTAssertEqual(drag.target(at: end.x, time: 2.2, native: origin), 1 - origin)
+                XCTAssertEqual(drag.target(at: end.x, time: 2.2, native: 1 - origin, releasedInside: false), origin)
+                XCTAssertEqual(drag.move(to: start, time: 3), origin)
+                XCTAssertEqual(drag.target(at: start.x, time: 3.2, native: 1 - origin), origin)
+            }
         }
     }
 

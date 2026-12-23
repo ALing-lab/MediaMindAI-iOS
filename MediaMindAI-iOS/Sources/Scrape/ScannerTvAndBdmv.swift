@@ -110,6 +110,63 @@ public enum ScannerTvAndBdmv {
               let s = Range(match.range(at: 1), in: name), let e = Range(match.range(at: 2), in: name) else { return false }
         return Int(name[s]) == season && Int(name[e]) == episode
     }
+
+    /// 手动匹配整季或初扫提示疑似剧集时接受「01.2026.2160p…」或「01」。
+    /// 必须同一命名模板、从 1 连续且不重复，不按云盘返回顺序补号。
+    static func numberedSeason(_ names: [String]) -> [String: Int] {
+        guard names.count > 1 else { return [:] }
+        var suffix: Substring?
+        var seen = Set<Int>()
+        var episodes: [String: Int] = [:]
+        for name in names {
+            let stem = MediaParser.splitNameExt(name).0
+            let digits = stem.prefix { $0 >= "0" && $0 <= "9" }
+            let tail = stem.dropFirst(digits.count)
+            guard digits.count <= 3, let number = Int(digits), (1...names.count).contains(number),
+                  seen.insert(number).inserted, suffix == nil || suffix == tail else { return [:] }
+            if suffix == nil, !tail.isEmpty {
+                let parsed = MediaParser.parse(stem)
+                guard let separator = tail.first, ". _-".contains(separator),
+                      parsed.cleanTitle == String(digits), parsed.year != nil || parsed.resolution != nil,
+                      parsed.season == nil, parsed.episode == nil, !VarietyTag.needsEpisodeReview(stem),
+                      extraKind(of: stem) == nil else { return [:] }
+            }
+            suffix = tail
+            episodes[name] = number
+        }
+        return episodes
+    }
+
+    /// 连号仅是待确认线索，不直接推断剧名、季号或 TMDB 身份。
+    static func suspectedEpisodes(folder: String, files: [String]) -> [String: Int] {
+        guard files.count >= 3, !folder.isEmpty, !ScannerTreeEngine.isGenericDir(folder),
+              !ScannerTreeEngine.isCategoryDir(folder), !ScannerTreeEngine.looksLikeCollectionName(folder),
+              MediaParser.tmdbHint(folder) == nil, files.allSatisfy({ MediaParser.tmdbHint($0) == nil }) else { return [:] }
+        return numberedSeason(files)
+    }
+
+    private static func pendingShow(folder: CloudEntry, videos: [CloudEntry], reason: String? = nil,
+                                    actions: inout [PlanAction], groups: inout [PlanGroup]) -> Int {
+        let title = reason == nil ? folder.fileName : MediaParser.parse(folder.fileName).cleanTitle
+        let gid = "unmatched-\(folder.fileId)"
+        groups.append(PlanGroup(
+            id: gid, kind: "unmatched", tmdbId: nil, title: title.isEmpty ? folder.fileName : title, year: "",
+            posterPath: nil, folderId: folder.fileId, folderName: folder.fileName,
+            folderNewName: nil, rating: nil, confidence: nil,
+            note: reason ?? "剧集 TMDB 未匹配", warn: reason, actionIds: []
+        ))
+        for v in videos {
+            actions.append(PlanAction(
+                id: aid(), op: "unmatched", groupId: gid, fileId: v.fileId,
+                parentId: v.parentFileId ?? folder.fileId,
+                oldName: v.fileName, newName: "", destParentId: nil, destRef: nil, destLabel: nil,
+                kind: "file", mediaKind: nil, tmdbId: nil, season: nil, episode: nil, artworkUrl: nil,
+                selected: false, enabled: true, blocked: nil, done: false, error: nil, note: nil
+            ))
+        }
+        return videos.count
+    }
+
     private static let cnExtraRx = try! NSRegularExpression(
         pattern: #"番外|花絮|加更|彩蛋|先导|纯享|特辑|特别篇|特別篇|幕后|剧场版|劇場版|OVA|OAD"#,
         options: [.caseInsensitive]
@@ -279,6 +336,7 @@ public enum ScannerTvAndBdmv {
         strategy: EpisodeStrategy = .original,
         episodeGroupId: String? = nil,
         episodeGroupName: String? = nil,
+        manualSeason: Int? = nil,
         hooks: ScannerTvAndBdmvHooks
     ) async throws -> Int {
         try await ScanPauseGate.checkpoint()
@@ -344,6 +402,14 @@ public enum ScannerTvAndBdmv {
             resolvedIsTv = hasSeasonSubdir || hasEpisodeVideo
         }
 
+        // 不把 01、02 等集号分别当作电影片名。保留全部源文件，确认前不建立任何整理或归档动作。
+        if match0 == nil, !resolvedIsTv, !isMultiPartMovie, tree.count == 1,
+           folder.fileId != drive.rootId, !items.contains(where: \.isDir),
+           !suspectedEpisodes(folder: folder.fileName, files: allVideos.map(\.fileName)).isEmpty {
+            let reason = "疑似剧集，检测到连续编号的 \(allVideos.count) 个文件，请确认剧名和季号"
+            return pendingShow(folder: folder, videos: allVideos, reason: reason, actions: &actions, groups: &groups)
+        }
+
         let doneId = folderHint?.id ?? tagHint?.id
         // 纯 TMDB 标签目录（无片名且未写 tv/movie 前缀）：按电影查不到时自动尝试按剧集 ID 查询
         if match0 == nil && !resolvedIsTv, let doneId, tagHint?.kind == nil,
@@ -365,7 +431,7 @@ public enum ScannerTvAndBdmv {
                 actions: &actions, groups: &groups, flags: &flags, rootTaken: &rootTaken,
                 forced: forced, remembered: remembered, doneId: doneId, startIdx: startIdx,
                 strategy: strategy, episodeGroupId: episodeGroupId, episodeGroupName: episodeGroupName,
-                parentName: parentName, hooks: hooks
+                parentName: parentName, manualSeason: manualSeason, hooks: hooks
             )
         } else {
             return try await hooks.planMovieFolder(
@@ -394,6 +460,7 @@ public enum ScannerTvAndBdmv {
         episodeGroupId: String? = nil,
         episodeGroupName: String? = nil,
         parentName: String? = nil,
+        manualSeason: Int? = nil,
         hooks: ScannerTvAndBdmvHooks
     ) async throws -> Int {
         let root = tree[0]
@@ -423,24 +490,8 @@ public enum ScannerTvAndBdmv {
 
         try await ScanPauseGate.checkpoint()
         guard let candidate else {
-            let gid = "unmatched-\(folder.fileId)"
-            groups.append(PlanGroup(
-                id: gid, kind: "unmatched", tmdbId: nil, title: folder.fileName, year: "",
-                posterPath: nil, folderId: folder.fileId, folderName: folder.fileName,
-                folderNewName: nil, rating: nil, confidence: nil,
-                note: "剧集 TMDB 未匹配", warn: nil, actionIds: []
-            ))
             flags.append("剧集「\(folder.fileName)」TMDB 未匹配，整个文件夹未改名")
-            for v in allVideos {
-                actions.append(PlanAction(
-                    id: aid(), op: "unmatched", groupId: gid, fileId: v.fileId,
-                    parentId: v.parentFileId ?? folder.fileId,
-                    oldName: v.fileName, newName: "", destParentId: nil, destRef: nil, destLabel: nil,
-                    kind: "file", mediaKind: nil, tmdbId: nil, season: nil, episode: nil, artworkUrl: nil,
-                    selected: false, enabled: true, blocked: nil, done: false, error: nil, note: nil
-                ))
-            }
-            return allVideos.count
+            return pendingShow(folder: folder, videos: allVideos, actions: &actions, groups: &groups)
         }
 
         let show = await tmdb.preparedForNaming(candidate)
@@ -471,6 +522,7 @@ public enum ScannerTvAndBdmv {
                 for entry in node.items where ScannerTreeEngine.isVideo(entry) { hints[entry.fileId] = season }
             }
         }
+        let numbered = forced != nil && tree.count == 1 ? numberedSeason(allVideos.map(\.fileName)) : [:]
         let variety = await VarietyEpisodes.resolve(allVideos, hints: hints, show: show.id, tmdb: tmdb)
         // 综艺已按期号或播出表核对，不再自动套用全局拆并季。作品手动选择仍优先。
         let isVariety = !variety.isEmpty || PreviewFilter.isVariety(genreIds: show.genreIds ?? [],
@@ -523,8 +575,8 @@ public enum ScannerTvAndBdmv {
                     v.special = true
                     v.season = 0
                     v.number = (parsed.season == 0 ? parsed.episode : nil) ?? extraNumber(of: stem)
-                } else if let epNum = parsed.episode {
-                    v.season = parsed.season ?? hint ?? 1
+                } else if let epNum = parsed.episode ?? numbered[f.fileName] {
+                    v.season = manualSeason ?? parsed.season ?? hint ?? 1
                     v.episode = epNum
                     v.episodeEnd = parsed.episodeEnd
                 } else {

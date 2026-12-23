@@ -18,9 +18,10 @@ public enum ManualConfirmation {
     public static func evaluateGroup(
         _ group: PlanGroup,
         actions: [PlanAction],
-        standardSpec: Bool = false
+        standardSpec: Bool = false,
+        checkYear: Bool = true
     ) -> [String] {
-        if group.kind == "unmatched" { return ["未能自动识别影视信息"] }
+        if group.kind == "unmatched" { return [group.warn ?? "未能自动识别影视信息"] }
         var reasons = actions.compactMap { !$0.done && $0.op == "unmatched" ? $0.blocked : nil }
         let sourceHint = !group.folderName.isEmpty
             ? group.folderName
@@ -31,7 +32,7 @@ public enum ManualConfirmation {
             reasons.append("原名称包含 TMDB \(embeddedId)，与当前匹配 TMDB \(tmdbId) 矛盾")
         }
 
-        if let rx = yearRegex, let matchedYear = Int(group.year) {
+        if checkYear, let rx = yearRegex, let matchedYear = Int(group.year) {
             let title = removingIDTags(from: sourceHint)
             let matches = rx.matches(in: title, range: NSRange(title.startIndex..<title.endIndex, in: title))
             let sourceYears = Array(Set(matches.compactMap { m -> Int? in
@@ -102,6 +103,12 @@ public enum ManualConfirmation {
 
 extension PlanGroup {
     var needsManualMatchReview: Bool { kind == "unmatched" || confirmRequired }
+
+    // 年份待确认由系统整组取消勾选，手动确认后不能把它当成用户取消整理。
+    var awaitingSeasonYearConfirmation: Bool {
+        kind == "tv" && confirmRequired && !confirmReasons.isEmpty &&
+            confirmReasons.allSatisfy { $0.hasPrefix("原名称年份（") }
+    }
 
     var manualReviewReasons: [String] {
         var seen = Set<String>()
@@ -279,6 +286,7 @@ struct ManualMatchFacts: Sendable {
     let seasons: Set<Int>
     let episodes: Set<Int>
     let fileCount: Int
+    let inferredFromNumbers: Bool
     var season: Int? { seasons.count == 1 ? seasons.first : nil }
     var mixed: Bool { seasons.count > 1 }
 
@@ -307,6 +315,9 @@ struct ManualMatchFacts: Sendable {
         if (tagged ?? sourceKind) == "movie", foundEpisodes.isEmpty, foundSeasons == [0] {
             foundSeasons.removeAll()
         }
+        let numbered = foundEpisodes.isEmpty ? ScannerTvAndBdmv.suspectedEpisodes(folder: folder, files: names) : [:]
+        inferredFromNumbers = !numbered.isEmpty
+        foundEpisodes.formUnion(numbered.values)
         let tv = !foundSeasons.isEmpty || !foundEpisodes.isEmpty
         kind = tagged ?? (tv ? "tv" : (["tv", "movie"].contains(sourceKind ?? "") ? sourceKind : nil))
         seasons = foundSeasons
@@ -317,7 +328,7 @@ struct ManualMatchFacts: Sendable {
         let fileTitle = Self.cleanTitle(sample, season: season)
         let folderTitle = Self.cleanTitle(directory, season: season)
         let useFolder = !folderTitle.isEmpty && !ScannerTreeEngine.isCategoryDir(folder)
-            && (fileTitle.isEmpty || (tv && folderTitle.range(of: #"\p{Han}"#, options: .regularExpression) != nil
+            && (!numbered.isEmpty || fileTitle.isEmpty || (tv && folderTitle.range(of: #"\p{Han}"#, options: .regularExpression) != nil
                 && fileTitle.range(of: #"\p{Han}"#, options: .regularExpression) == nil))
         title = useFolder ? folderTitle : fileTitle
     }

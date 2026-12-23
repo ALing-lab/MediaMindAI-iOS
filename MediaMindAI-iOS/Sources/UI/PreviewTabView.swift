@@ -1567,8 +1567,9 @@ struct PreviewTabView: View {
         }
         let card = PreviewWorkspaceScope.cards(in: drafts).first { $0.sources.contains { $0.id == work.id } }
         let copies = card.map { mergedInfo[$0.id]?.duplicateSets.isEmpty == false } ?? false
-        let otherWorks = copies ? [] : (card?.sources.filter { $0.id != work.id }.map(\.id) ?? [])
-        return previewDetail(for: work, additionalWorks: work.group.needsManualMatchReview ? [] : otherWorks,
+        let primary = copies ? work : (card?.primary ?? work)
+        let otherWorks = copies ? [] : (card?.sources.filter { $0.id != primary.id }.map(\.id) ?? [])
+        return previewDetail(for: primary, additionalWorks: work.group.needsManualMatchReview ? [] : otherWorks,
                              goBack: goBack)
         .tint(Color(uiColor: .label))
         .toolbar(.hidden, for: .navigationBar)
@@ -1604,6 +1605,7 @@ struct PreviewTabView: View {
             } : nil
         )
         detail.additionalWorks = additionalWorks
+        detail.seriesTitle = group.kind == "collection" ? group.title : nil
         return detail
         .safeAreaInset(edge: .top, spacing: 0) {
             ZStack {
@@ -1875,8 +1877,13 @@ struct PreviewTabView: View {
                 source.plan.versionArchiveVideos(in: $0, group: option.work.group).compactMap(\.fileId)
             }.filter(option.videoIDs.contains)
         })
+        let archiveRows = group.kind == "collection" ? groupActions + otherActions.map { row in
+            var copy = row
+            copy.groupId = group.id
+            return copy
+        } : groupActions
         let archivePreview = LibraryDestination.cardPreview(
-            for: group, actions: groupActions, plan: plan, showManagedArchive: !source.archiveCleared,
+            for: group, actions: archiveRows, plan: plan, showManagedArchive: !source.archiveCleared,
             currentArchiveConfigured: currentArchiveConfigured
         )
         return MediaGroupCardRow(
@@ -1884,7 +1891,7 @@ struct PreviewTabView: View {
             group: group,
             actions: groupActions + (isManual ? [] : otherActions),
             archivePreview: archivePreview,
-            moviePreview: source.movies[group.id],
+            moviePreview: group.kind == "collection" ? nil : source.movies[group.id],
             sourceSummary: summary,
             complement: plan.policySnapshot?.defaults.episodeFileComplement ?? true,
             managesVersions: !options.isEmpty,
@@ -2458,6 +2465,19 @@ struct PreviewTabView: View {
                 try planStore.saveEdits(edits)
                 batchSelectedManualIds.removeAll()
                 rematchRequest = nil
+                // 整目录纠正会更换分组 ID。跟随原片源进入新详情，避免导航仍引用旧电影卡。
+                if let opened = detailGroup, let (before, after) = edits.first(where: { $0.0.id == opened.id.plan }) {
+                    let works = PreviewWorkspaceScope.works(in: [after])
+                    if let retained = works.first(where: { $0.id == opened.id }) {
+                        detailGroup = retained
+                    } else {
+                        let files = Set(before.manualMatchActions(groupId: opened.id.group).compactMap(\.fileId))
+                        let owners = Set(after.actions.filter {
+                            $0.kind == "file" && $0.fileId.map(files.contains) == true
+                        }.map(\.groupId))
+                        detailGroup = owners.count == 1 ? works.first { owners.contains($0.id.group) } : nil
+                    }
+                }
             } catch {
                 rematchError = error.localizedDescription
             }
@@ -2543,6 +2563,9 @@ struct PreviewTabView: View {
             plan.groups[i].genreIds = match.genreIds ?? (previous.kind == match.kind && previous.tmdbId == match.id ? previous.genreIds : [])
             plan.groups[i].kind = match.kind
             plan.groups[i].tmdbId = match.id
+            plan.groups[i].folderInstallment = nil
+            plan.groups[i].collectionId = match.collectionId
+            plan.groups[i].collectionName = match.collectionName
             plan.groups[i].title = match.title
             plan.groups[i].originalTitle = named.originalTitle
             plan.groups[i].originalLanguage = named.originalLanguage
@@ -2641,7 +2664,7 @@ struct PreviewTabView: View {
                 await AiRuleDistiller.shared.distill(pattern: cleanPat, targetTitle: match.title, mediaType: match.kind, tmdbId: match.id)
             }
         }
-        return plan
+        return await Scanner.numberingFolders(plan, provider: RealScannerTmdbProvider(), global: global, matching: match)
     }
 }
 
@@ -3965,8 +3988,6 @@ private struct PreviewVersionSelector: View {
     }
 
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.dynamicTypeSize) private var typeSize
-    @State private var showing = false
     let rows: [Row]
     let current: PreviewVersions.Version
     let label: String
@@ -3976,7 +3997,20 @@ private struct PreviewVersionSelector: View {
 
     var body: some View {
         if rows.count > 1 {
-            Button { showing = true } label: {
+            Menu {
+                Picker("预览版本", selection: Binding(
+                    get: { current.id },
+                    set: { id in
+                        guard id != current.id else { return }
+                        AppHaptics.selectionChanged()
+                        onSelect(id)
+                    }
+                )) {
+                    ForEach(rows) { row in
+                        Text(row.title).tag(row.id)
+                    }
+                }
+            } label: {
                 versionLabel(hasMenu: true)
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
@@ -3985,40 +4019,6 @@ private struct PreviewVersionSelector: View {
             .accessibilityLabel("预览版本")
             .accessibilityValue(currentTitle)
             .accessibilityHint("只切换已选版本的预览")
-            .popover(isPresented: $showing, arrowEdge: .top) {
-                ScrollView {
-                    VStack(spacing: 0) {
-                        ForEach(rows) { row in
-                            Button {
-                                showing = false
-                                guard current.id != row.id else { return }
-                                AppHaptics.selectionChanged()
-                                onSelect(row.id)
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "checkmark").font(.caption.weight(.semibold))
-                                        .opacity(row.id == current.id ? 1 : 0)
-                                        .accessibilityHidden(true)
-                                    Text(row.title)
-                                        .font(.subheadline)
-                                        .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
-                                        .minimumScaleFactor(typeSize.isAccessibilitySize ? 1 : 0.72)
-                                        .monospacedDigit()
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .padding(.horizontal, 12)
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(row.id == current.id ? .isSelected : [])
-                        }
-                    }
-                }
-                .scrollBounceBehavior(.basedOnSize)
-                .frame(idealWidth: 344, idealHeight: min(330, CGFloat(rows.count) * 48 + 8))
-                .presentationCompactAdaptation(.popover)
-            }
         } else {
             versionLabel(hasMenu: false).accessibilityLabel(currentTitle)
         }

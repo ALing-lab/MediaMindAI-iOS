@@ -16,6 +16,7 @@ public protocol ScannerTmdbProvider: Sendable {
     func movie(stem: String, fallbackNames: [String], fallbackId: Int?) async -> MatchInfo?
     func movieInfo(id: Int) async -> MatchInfo?
     func titleTranslations(kind: String, id: Int) async -> [String: String]
+    func collectionPosition(movieId: Int, collectionId: Int) async -> Int?
     func collectionOf(movieId: Int) async -> (Int, String)?
     func collectionPosterOf(movieId: Int, collectionId: Int) async -> String?
     func seasonCounts(showId: Int) async -> [Int: Int]
@@ -24,6 +25,7 @@ public protocol ScannerTmdbProvider: Sendable {
 }
 
 public extension ScannerTmdbProvider {
+    func collectionPosition(movieId: Int, collectionId: Int) async -> Int? { nil }
     func titleTranslations(kind: String, id: Int) async -> [String: String] { [:] }
     func collectionPosterOf(movieId: Int, collectionId: Int) async -> String? { nil }
     func seasonCounts(showId: Int) async -> [Int: Int] { [:] }
@@ -242,6 +244,28 @@ public enum ScannerTreeEngine {
         seasonOfDir(name) == nil && !isGenericDir(name) && !ignoredDir(name) && !isCategoryDir(name)
     }
 
+    /// 平铺混放时不能把整层交给一部剧集。保留剧场版、花絮、综艺和已标注的整剧目录。
+    private static func mixesMoviesAndEpisodes(_ videos: [CloudEntry], folder: String) -> Bool {
+        guard videos.count > 1, MediaParser.tmdbHint(folder) == nil, seasonOfDir(folder) == nil,
+              !PreviewFilter.isVariety(name: folder) else { return false }
+        var episodeTitles = Set<String>()
+        var films = Set<String>()
+        for file in videos {
+            let stem = MediaParser.splitNameExt(file.fileName).0
+            let parsed = MediaParser.parse(stem)
+            let title = parsed.cleanTitle.lowercased()
+            let hint = MediaParser.tmdbHint(stem)?.kind
+            if hint == "tv" || parsed.episode != nil {
+                episodeTitles.insert(title)
+            } else if hint == "movie" || (!title.isEmpty && title.contains(where: { $0.isLetter })
+                        && ScannerTvAndBdmv.extraKind(of: stem) == nil && !VarietyTag.suggestsTV(stem)
+                        && EditionParser.parseStackPart(stem) == nil) {
+                films.insert(title)
+            }
+        }
+        return !episodeTitles.isEmpty && !films.isSubset(of: episodeTitles)
+    }
+
     /// 1:1 复刻 `Scanner.classify(d, kids)`：判断目录是「一部片子」还是「分类 / 归档目录」。
     public static func classify(
         dir: CloudEntry,
@@ -273,6 +297,7 @@ public enum ScannerTreeEngine {
             return .title
         }
         if titleDirs.isEmpty {
+            if dirs.isEmpty, mixesMoviesAndEpisodes(vids, folder: name) { return .container }
             return .title
         }
 

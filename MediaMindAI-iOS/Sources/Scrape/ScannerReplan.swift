@@ -115,6 +115,29 @@ public enum ScannerReplan {
 
     private static func aid() -> String { String(UUID().uuidString.prefix(8)) }
 
+    /// 旧版逐文件改成剧集后可能只留下建电影目录和写素材的空卡。
+    /// 仅当同目录的手动剧集接收了快照中的全部视频，且没有其他依赖时才可替换。
+    static func obsoleteMovieGroup(in plan: ScrapePlan, for show: PlanGroup) -> String? {
+        guard show.kind == "tv", show.confidence == "手动", show.id.contains("-loose-"),
+              let folder = show.folderId, let entries = plan.scanListings?[folder],
+              !entries.contains(where: \.isDir),
+              let movie = plan.groups.first(where: { $0.id == "folder-\(folder)" && $0.folderId == folder }),
+              movie.kind == "movie", movie.tmdbId == nil, movie.sourceRootId == show.sourceRootId else { return nil }
+        let videos = entries.filter(ScannerTreeEngine.isVideo)
+        let files = plan.actions.filter { $0.groupId == show.id && $0.kind == "file" }
+        guard videos.count > 1, files.count == videos.count,
+              files.allSatisfy({ $0.parentId == folder && $0.op == "unmatched" }),
+              Set(files.compactMap(\.fileId)) == Set(videos.map(\.fileId)) else { return nil }
+        let leftovers = plan.actions.filter { $0.groupId == movie.id }
+        let reserved = Set(plan.submittedActionIds ?? [])
+        let ids = Set(leftovers.map(\.id))
+        guard !leftovers.isEmpty, reserved.isDisjoint(with: ids),
+              leftovers.allSatisfy({ !$0.done && ($0.op == "mkdir" || $0.op == "artwork") }),
+              !plan.actions.contains(where: { $0.groupId != movie.id && $0.destRef.map(ids.contains) == true })
+        else { return nil }
+        return movie.id
+    }
+
     // MARK: - 1. 群组手动重规划（1:1 对标 Scanner.replanGroupLocked）
 
     public static func replanGroup(
@@ -149,6 +172,10 @@ public enum ScannerReplan {
         }
 
         guard let folderId = old.folderId else {
+            let files = plan.manualMatchActions(groupId: groupId)
+            if files.count > 1 {
+                return try await replanFiles(plan: plan, actionIds: files.map(\.id), info: info, cloud: cloud, hooks: hooks)
+            }
             var loose = try await replanLoose(
                 plan: plan,
                 groupId: groupId,
@@ -432,8 +459,15 @@ public enum ScannerReplan {
 
         let folderTag = "「\(old.folderName)」"
         let keptFlags = plan.flags.filter { !$0.contains(folderTag) }
-        let newActions = plan.actions.filter { $0.groupId != groupId } + all
-        let newGroups = plan.groups.map { $0.id == groupId ? finalGroup : $0 }
+        let obsolete = info.kind == "tv" ? obsoleteMovieGroup(in: plan, for: old) : nil
+        var newActions = plan.actions.filter { $0.groupId != groupId && $0.groupId != obsolete } + all
+        let newGroups = plan.groups.filter { $0.id != obsolete }.map { $0.id == groupId ? finalGroup : $0 }
+        // 分类目录可能由多部作品共用，只去掉已无任何引用的原分类。
+        if old.kind != info.kind || obsolete != nil {
+            let oldRefs = Set(plan.actions.filter { $0.groupId == groupId || $0.groupId == obsolete }.compactMap(\.destRef))
+            let unused = oldRefs.subtracting(newActions.compactMap(\.destRef)).subtracting(submitted)
+            newActions.removeAll { $0.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir && !$0.done && unused.contains($0.id) }
+        }
 
         var result = plan
         result.groups = newGroups
@@ -474,7 +508,7 @@ public enum ScannerReplan {
 
         // 若此前该作品所有常规可执行项都未勾选，重规划后继续保持未勾选
         let regularBefore = oldActions.filter { PlanSelection.executable($0) && $0.kind != "cleanup" && $0.op != "delete" }
-        if !regularBefore.isEmpty && regularBefore.allSatisfy({ !$0.selected }) {
+        if !old.awaitingSeasonYearConfirmation && !regularBefore.isEmpty && regularBefore.allSatisfy({ !$0.selected }) {
             let ids = result.actions.filter { $0.groupId == gid && $0.kind != "cleanup" && $0.op != "delete" }.map { $0.id }
             result = PlanSelection.set(plan: result, ids: ids, on: false)
         }
@@ -510,6 +544,17 @@ public enum ScannerReplan {
         }
         let temporaryId = "manual-\(UUID().uuidString.lowercased())"
         let origGroup = plan.groups.first(where: { $0.id == source.groupId })
+        // 单片独立目录整部纠正，直接替换原卡和原目录计划，避免再套一个单片目录。
+        if info.kind == "movie", let original = origGroup, original.kind == "movie",
+           let folder = original.folderId, folder == source.parentId, folder != cloud.rootId,
+           plan.manualMatchActions(groupId: original.id).count == 1 {
+            let contents = try await cloud.list(folderId: folder)
+            let videos = contents.filter(ScannerTreeEngine.isVideo)
+            if !contents.contains(where: \.isDir), videos.count == 1, videos.first?.fileId == source.fileId,
+               source.op == "move" || videos.first?.fileName == source.oldName {
+                return try await replanGroup(plan: plan, groupId: original.id, info: info, cloud: cloud, hooks: hooks)
+            }
+        }
         let sameWork = origGroup?.kind == info.kind && origGroup?.tmdbId == info.id
         var detachedIds: Set<String> = [actionId]
         if source.op != "unmatched" {
@@ -538,6 +583,16 @@ public enum ScannerReplan {
                         detachedIds.insert(a.id)
                     }
                 }
+            }
+        }
+        // 字幕、NFO 的移动行可能已经写成新文件名，按同一来源 ID 连同改名行一起替换。
+        let sidecars = Set(plan.actions.filter {
+            detachedIds.contains($0.id) && ($0.kind == "subtitle" || $0.kind == "companion")
+        }.compactMap(\.fileId))
+        if !sidecars.isEmpty {
+            for row in plan.actions where row.groupId == source.groupId &&
+                (row.kind == "subtitle" || row.kind == "companion") && row.fileId.map(sidecars.contains) == true {
+                detachedIds.insert(row.id)
             }
         }
         let reserved = Set(plan.submittedActionIds ?? [])
@@ -602,6 +657,28 @@ public enum ScannerReplan {
             if !stillHasSeasonVideo {
                 result.actions.removeAll { a in
                     a.groupId == sourceGroup && !a.done && !reserved.contains(a.id) && a.season == srcSeason && (a.op == "mkdir" || a.op == "artwork")
+                }
+            }
+        }
+        // 逐文件改配后只剩旧素材、目录或归档动作时，不能保留一张零视频作品卡。
+        let residual = result.actions.filter { $0.groupId == sourceGroup }
+        if !residual.contains(where: { $0.kind == "file" || $0.op == "unmatched" }) {
+            guard !residual.contains(where: { $0.done || reserved.contains($0.id) }) else {
+                throw ScannerReplanError.alreadyExecuted
+            }
+            let kept = result.actions.filter { $0.groupId != sourceGroup }
+            var shared: [PlanAction] = []
+            for var directory in residual where directory.op == "mkdir" && directory.mediaKind != "collection" {
+                if let next = kept.first(where: { $0.destRef == directory.id || $0.sourceDirectoryRef == directory.id }) {
+                    directory.groupId = next.groupId
+                    shared.append(directory)
+                }
+            }
+            result.actions = kept + shared
+            result.groups.removeAll { $0.id == sourceGroup }
+            for action in shared {
+                if let index = result.groups.firstIndex(where: { $0.id == action.groupId }) {
+                    result.groups[index].actionIds.append(action.id)
                 }
             }
         }
@@ -915,7 +992,7 @@ public enum ScannerReplan {
         var kept = plan.actions.filter { $0.groupId != groupId }
         // 原分组的 mkdir 可能被别的散电影共用，保留并交给实际依赖的分组
         for mkdir in oldActions where mkdir.op == "mkdir" {
-            if let dependent = kept.first(where: { PlanSelection.dependencyOf($0, all: plan.actions)?.id == mkdir.id }) {
+            if let dependent = kept.first(where: { PlanSelection.dependencies($0, all: plan.actions).contains { $0.id == mkdir.id } }) {
                 kept.append(PlanAction(
                     id: mkdir.id, op: mkdir.op, groupId: dependent.groupId, fileId: mkdir.fileId,
                     parentId: mkdir.parentId, oldName: mkdir.oldName, newName: mkdir.newName,

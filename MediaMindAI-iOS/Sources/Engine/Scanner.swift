@@ -141,6 +141,11 @@ public struct RealScannerTmdbProvider: ScannerTmdbProvider {
         await tmdb.movieDetails(id: id)
     }
 
+    public func collectionPosition(movieId: Int, collectionId: Int) async -> Int? {
+        guard await ScanPauseGate.canContinue() else { return nil }
+        return await tmdb.collectionPosition(movieId: movieId, collectionId: collectionId)
+    }
+
     public func collectionOf(movieId: Int) async -> (Int, String)? {
         guard let detail = await tmdb.movieDetails(id: movieId),
               let cid = detail.collectionId, cid > 0 else { return nil }
@@ -326,7 +331,6 @@ public enum Scanner {
 
     private struct RecognitionContext: Sendable {
         let handler: RecognitionHandler?
-        let mergeMovies: Bool
     }
     @TaskLocal private static var recognitionContext: RecognitionContext?
 
@@ -336,7 +340,7 @@ public enum Scanner {
         if distinctFile, let file { id = .file(file.fileId) }
         else { id = .folder(folder.fileId, match.kind, match.id) }
         let work = RecognizedWork(identity: .init(kind: match.kind, tmdbID: match.id),
-            collectionID: context.mergeMovies && match.kind == "movie" ? match.collectionId : nil, id: id, title: match.title, year: match.year, posterPath: match.posterPath,
+            collectionID: match.kind == "movie" ? match.collectionId : nil, id: id, title: match.title, year: match.year, posterPath: match.posterPath,
             sourceLabel: file?.fileName ?? folder.fileName, fileId: file?.fileId)
         try? await ScanPauseGate.publish(work, to: recognitionHandler)
     }
@@ -365,8 +369,7 @@ public enum Scanner {
         try await HybridRecognitionOrchestrator.withScanBudget {
         let captured = policySnapshot ?? .capture(defaults: globalPolicies, accountId: drive.accountId)
         let global = captured.defaults
-        let liveMovies = (taskPolicy?.mergeSeries ?? global.mergeSeries) && (taskPolicy?.mergeMovieSeries ?? global.mergeMovieSeries)
-        let context = RecognitionContext(handler: onRecognition, mergeMovies: liveMovies)
+        let context = RecognitionContext(handler: onRecognition)
         return try await $recognitionContext.withValue(context) {
         let profile = DriveRateProfile.forDrive(drive)
         // 快照已有独立读目录任务，不等整批兄弟目录到齐才处理第一部。
@@ -433,7 +436,7 @@ public enum Scanner {
                 actionCursor = actions.count
                 let listings = await (drive as? ScanSnapshotDrive)?.captured().listings ?? [:]
                 let events = merges.ingest(groups: batchGroups, actions: batchActions, listings: listings,
-                                           movies: liveMovies, tv: true)
+                                           movies: true, tv: true)
                 if let onMerge {
                     for event in events { try await ScanPauseGate.publish(event, to: onMerge) }
                 }
@@ -686,6 +689,7 @@ public enum Scanner {
         let mergeTv = taskPolicy?.mergeTvSeries ?? global.mergeTvSeries
         let appendTag = (taskPolicy?.movieNaming ?? global.movieNaming).folderTmdbEnabled
         plan = try await complementingEpisodes(plan, provider: provider, drive: drive)
+        plan = await numberingFolders(plan, provider: provider, global: global)
         if let snapshot = drive as? ScanSnapshotDrive { plan.scanListings = await snapshot.captured().listings }
         plan = SeriesMerger.mergeIfEnabled(plan, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv).protectingSurplusFolders()
         plan.scanListings = nil
@@ -848,7 +852,7 @@ public enum Scanner {
         var resolved = PolicyResolver.applyOverrides(to: filtered, global: global, groupIds: Set(fresh.map(\.groupId)), replanOrganization: false)
         let disabledDirs = Set(filtered.actions.filter { $0.op == "mkdir" && !$0.enabled && !$0.done }.map(\.id))
         for i in resolved.actions.indices where !previousIds.contains(resolved.actions[i].id)
-            && resolved.actions[i].destRef.map({ disabledDirs.contains($0) }) == true {
+            && (resolved.actions[i].sourceDirectoryRef ?? resolved.actions[i].destRef).map({ disabledDirs.contains($0) }) == true {
             resolved.actions[i].enabled = false
             resolved.actions[i].selected = false
         }
@@ -872,7 +876,7 @@ public enum Scanner {
 
     private static func restoringArchive(
         in updated: ScrapePlan, original: ScrapePlan, replacedGroup: PlanGroup? = nil,
-        policies: DefaultPolicies, drive: any CloudDrive
+        refreshing: Set<String> = [], policies: DefaultPolicies, drive: any CloudDrive
     ) async -> ScrapePlan {
         guard updated.hasConfiguredArchiveTarget else { return updated }
         let oldIds = Set(original.actions.map(\.id))
@@ -882,11 +886,11 @@ public enum Scanner {
         let previousMoves = original.actions.filter {
             $0.groupId == replacedGroup?.id && $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove
         }
-        let deselectedFolders = Set(previousMoves.filter { !$0.selected }.compactMap(\.fileId))
+        let deselectedFolders = Set(previousMoves.filter { !$0.selected && replacedGroup?.awaitingSeasonYearConfirmation != true }.compactMap(\.fileId))
         let previousChoices = original.actions.filter {
             $0.groupId == replacedGroup?.id && PlanSelection.executable($0) && $0.kind != "cleanup" && $0.op != "delete"
         }
-        let workWasDeselected = !previousChoices.isEmpty && previousChoices.allSatisfy { !$0.selected }
+        let workWasDeselected = replacedGroup?.awaitingSeasonYearConfirmation != true && !previousChoices.isEmpty && previousChoices.allSatisfy { !$0.selected }
 
         let archiveDrive = ScanSnapshotDrive(drive)
         var result = updated
@@ -894,7 +898,7 @@ public enum Scanner {
             let sameFolder = replacedGroup?.folderId != nil && replacedGroup?.folderId == group.folderId
             // A file/season edit can leave a shared source folder with its original group.
             // Only rebuild the archive for the replaced folder or for a new work.
-            guard (sameFolder && (freshGroups.contains(group.id) || group.id == replacedGroup?.id))
+            guard refreshing.contains(group.id) || (sameFolder && (freshGroups.contains(group.id) || group.id == replacedGroup?.id))
                 || (freshGroups.contains(group.id) && (!originalGroups.contains(group.id) || group.id == replacedGroup?.id))
             else { continue }
             guard !result.actions.contains(where: { $0.groupId == group.id && ($0.done || reserved.contains($0.id)) }) else { continue }
@@ -906,7 +910,7 @@ public enum Scanner {
                 let isMove = action.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove
                 let isFolder = action.op == "mkdir" && action.note?.hasPrefix("自适应目录：") == true
                 let seasonRename = action.op == "rename" && action.archiveTargetAccountId != nil
-                if workWasDeselected || (group.confirmRequired && (isMove || isFolder || seasonRename))
+                if (workWasDeselected && (sameFolder || !refreshing.contains(group.id))) || (group.confirmRequired && (isMove || isFolder || seasonRename))
                     || (sameFolder && (isMove || seasonRename) && action.fileId.map(deselectedFolders.contains) == true) {
                     result.actions[index].selected = false
                 }
@@ -985,6 +989,144 @@ public enum Scanner {
         return result
     }
 
+    /// 纠正同剧的另一个作品目录时，先合并季目录，再为最终主目录安排一次归档。
+    /// 重扫要等各目录的匹配和选择全部回放完毕再合并，避免中途丢失待处理的分组。
+    /// 等全部目录识别完才决定是否为单季或单部。相同作品的多个版本只计一次。
+    static func numberingFolders(_ plan: ScrapePlan, provider: any ScannerTmdbProvider,
+                                 global: DefaultPolicies, matching match: MatchInfo? = nil, refreshing: Set<String> = []) async -> ScrapePlan {
+        let groups = Dictionary(plan.groups.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var seasons: [Int: Set<Int>] = [:]
+        var movies: [Int: Set<Int>] = [:]
+        for group in plan.groups {
+            guard let id = group.tmdbId, id > 0 else { continue }
+            if group.kind == "movie", let collection = group.collectionId, collection > 0 {
+                movies[collection, default: []].insert(id)
+            } else if let season = group.standaloneSeason {
+                seasons[id, default: []].insert(season)
+            }
+        }
+        for row in PreviewVersions.videoActions(plan.actions) {
+            guard let group = groups[row.groupId], group.kind == "tv", let id = group.tmdbId,
+                  let season = row.metadataSeason ?? row.season else { continue }
+            seasons[id, default: []].insert(season)
+        }
+
+        let reserved = Set(plan.submittedActionIds ?? [])
+        let rows = Dictionary(grouping: plan.actions.indices, by: { plan.actions[$0].groupId })
+        var positions: [Int: Int] = [:]
+        var out = plan
+        for i in plan.groups.indices {
+            let group = plan.groups[i]
+            guard let id = group.tmdbId, id > 0, match == nil || refreshing.contains(group.id) || (match?.kind == group.kind && match?.id == id),
+                  let local = rows[group.id], !local.contains(where: {
+                      let a = plan.actions[$0]
+                      return a.done || reserved.contains(a.id) || a.protectsSourceTree
+                  }) else { continue }
+            let isTV = group.kind == "tv"
+            let prefs = PolicyResolver.resolve(isTv: isTV, global: global, task: plan.taskPolicy, film: group.policyOverride).naming
+            let title = prefs.titles(for: group).folder
+            var number: Int?
+            if isTV, let set = seasons[id], set.count == 1, let season = set.first, season > 1 {
+                number = season
+            } else if group.kind == "movie", let collection = group.collectionId, movies[collection]?.count == 1,
+                      SequelDisambiguator.extractSequelNumber(title) == nil {
+                if positions[collection] == nil {
+                    positions[collection] = await provider.collectionPosition(movieId: id, collectionId: collection) ?? 0
+                }
+                if let position = positions[collection], position > 1 { number = position }
+            }
+            guard number != group.folderInstallment else { continue }
+            out.groups[i].folderInstallment = number
+            guard group.standaloneSeason == nil else { continue }
+            let target = StandardNaming.folderName(title: title, year: group.year, tmdbId: id, prefs: prefs, installment: number)
+            if let folder = group.folderId {
+                guard let index = local.first(where: {
+                    let a = plan.actions[$0]
+                    return a.fileId == folder && a.kind == "folder" && a.season == nil && ["rename", "skip"].contains(a.op)
+                }) else { continue }
+                let a = plan.actions[index]
+                guard a.blocked == nil, a.newName != target else { continue }
+                let same = target == a.oldName
+                out.actions[index] = PlanAction(id: a.id, op: same ? "skip" : "rename", groupId: a.groupId,
+                    fileId: folder, parentId: a.parentId, oldName: a.oldName, newName: target, destParentId: nil, destRef: nil,
+                    kind: "folder", mediaKind: group.kind, tmdbId: id, season: nil, episode: nil, artworkUrl: nil,
+                    selected: a.selected, enabled: a.enabled, done: false, error: nil,
+                    note: same ? "文件夹已是目标名" : nil, folderPath: a.folderPath)
+                out.groups[i].folderNewName = same ? nil : target
+                for j in local where plan.actions[j].fileId == folder && plan.actions[j].isVersionArchiveFolderMove {
+                    out.actions[j].newName = target
+                }
+            } else if group.kind == "movie" {
+                // 散落电影只调整本次新建的目录，已有目录按真实 ID 复用。
+                for j in local {
+                    let a = plan.actions[j]
+                    if a.kind == "folder", a.op == "mkdir", a.mediaKind == "movie", a.tmdbId == id {
+                        out.actions[j].newName = target
+                    }
+                    if a.destRef != nil, a.destLabel == group.folderName { out.actions[j].destLabel = target }
+                }
+                if local.contains(where: { plan.actions[$0].destRef != nil }) { out.groups[i].folderName = target }
+            }
+        }
+        return out
+    }
+
+    private static func finishReplan(_ updated: ScrapePlan, original: ScrapePlan, replaced: PlanGroup?,
+                                     info: MatchInfo, global: DefaultPolicies, drive: any CloudDrive,
+                                     provider: any ScannerTmdbProvider, planAdaptiveArchive: Bool) async -> ScrapePlan {
+        let policy = global.applying(original.taskPolicy)
+        let show = info.kind == "tv" && replaced?.folderId != nil ? info.id : nil
+        var result = updated
+        let currentIDs = Set(updated.actions.map(\.id))
+        let changed = Set(original.actions.filter {
+            ($0.kind == "file" || $0.op == "unmatched") && !currentIDs.contains($0.id)
+        }.map(\.groupId))
+        var collections = Set(original.groups.filter { changed.contains($0.id) }.compactMap(\.collectionId))
+        if info.kind == "movie", let cid = info.collectionId { collections.insert(cid) }
+        let previous = Set(original.actions.map(\.id))
+        let fresh = Set(updated.actions.filter { $0.kind == "file" && !previous.contains($0.id) }.map(\.groupId))
+        collections.formUnion(updated.groups.filter { fresh.contains($0.id) }.compactMap(\.collectionId))
+        // 单文件纠正可能原地替换整部电影，分组 ID 未变也必须重新生成归档。
+        var refresh = info.kind == "movie" ? changed.intersection(fresh) : Set<String>()
+        if !collections.isEmpty && policy.mergeSeries && policy.mergeMovieSeries {
+            let owners = Set((original.groups + updated.groups).filter {
+                $0.collectionId.map(collections.contains) == true
+            }.map(\.id))
+            let submitted = Set(original.submittedActionIds ?? [])
+            let protected = Set(original.actions.filter {
+                $0.done || submitted.contains($0.id) || $0.kind == LibraryDestination.kind ||
+                ($0.op == "move" && !$0.selected && !changed.contains($0.groupId))
+            }.map(\.groupId))
+            refresh.formUnion(owners)
+            refresh.subtract(protected)
+            result.actions.removeAll { a in
+                guard refresh.contains(a.groupId), !a.done, !submitted.contains(a.id) else { return false }
+                return a.isMovieCollectionMemberMove || (a.op == "mkdir" && a.mediaKind == "collection") ||
+                    (a.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove && a.archiveTargetAccountId == original.accountId && !a.isVersionArchive)
+            }
+            for i in result.groups.indices where refresh.contains(result.groups[i].id) {
+                let id = result.groups[i].id
+                result.groups[i].actionIds = result.actions.filter { $0.groupId == id }.map(\.id)
+            }
+        }
+        result = await numberingFolders(result, provider: provider, global: global, matching: info, refreshing: refresh)
+        if planAdaptiveArchive || info.kind != "tv" {
+            result = SeriesMerger.mergeIfEnabled(result, enabled: policy.mergeSeries,
+                appendTag: policy.movieNaming.folderTmdbEnabled, mergeMovies: policy.mergeMovieSeries,
+                mergeTv: policy.mergeTvSeries, correctingShow: show).protectingSurplusFolders()
+        }
+        if planAdaptiveArchive {
+            result = await restoringArchive(in: result, original: original, replacedGroup: replaced, refreshing: refresh,
+                                            policies: global, drive: drive)
+            if let show { result.includeVacatedTVFolders(rootID: drive.rootId, onlyShow: show) }
+        }
+        let used = Set(result.actions.compactMap(\.destRef))
+        let reserved = Set(original.submittedActionIds ?? [])
+        result.actions.removeAll { $0.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir && !$0.done &&
+            !reserved.contains($0.id) && !used.contains($0.id) }
+        return applyingReplanSwitches(to: result, original: original, global: global).applyingRenameOnly()
+    }
+
     // MARK: - 手动重规划快捷入口（1:1 委托 ScannerReplan + ScannerMovieLooseAndArtwork）
 
     public static func replanGroup(
@@ -1019,10 +1161,6 @@ public enum Scanner {
             }
         }
         let hooks = ScannerMovieLooseAndArtwork.makeReplanHooks(drive: replanDrive, tmdb: provider, fullScrape: effective.fullScrape)
-        let mergeEnabled = plan.taskPolicy?.mergeSeries ?? global.mergeSeries
-        let mergeMovies = plan.taskPolicy?.mergeMovieSeries ?? global.mergeMovieSeries
-        let mergeTv = plan.taskPolicy?.mergeTvSeries ?? global.mergeTvSeries
-        let appendTag = (plan.taskPolicy?.movieNaming ?? global.movieNaming).folderTmdbEnabled
         return try await StandardNaming.withPlanNaming(movie: effMovie, tv: effTv,
             fullFileSeparator: plan.policySnapshot?.fullFileSeparator == true) {
             let replanned = try await ScannerReplan.replanGroup(
@@ -1031,11 +1169,8 @@ public enum Scanner {
                 policyOverride: policyOverride, hooks: hooks
             )
             let updated = try await complementingEpisodes(replanned, provider: provider, drive: replanDrive, only: groupId)
-            let organized = planAdaptiveArchive
-                ? await restoringArchive(in: updated, original: plan, replacedGroup: oldGroup, policies: global, drive: drive)
-                : updated
-            let merged = SeriesMerger.mergeIfEnabled(organized, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv).protectingSurplusFolders()
-            return applyingReplanSwitches(to: merged, original: plan, global: global).applyingRenameOnly()
+            return await finishReplan(updated, original: plan, replaced: oldGroup, info: info,
+                                      global: global, drive: drive, provider: provider, planAdaptiveArchive: planAdaptiveArchive)
         }
     }
 
@@ -1053,19 +1188,77 @@ public enum Scanner {
         let effTv = PolicyResolver.resolve(isTv: true, global: global, task: plan.taskPolicy).naming
         let provider = tmdbProvider ?? RealScannerTmdbProvider()
         let hooks = ScannerMovieLooseAndArtwork.makeReplanHooks(drive: drive, tmdb: provider, fullScrape: global.fullScrape)
-        let mergeEnabled = plan.taskPolicy?.mergeSeries ?? global.mergeSeries
-        let mergeMovies = plan.taskPolicy?.mergeMovieSeries ?? global.mergeMovieSeries
-        let mergeTv = plan.taskPolicy?.mergeTvSeries ?? global.mergeTvSeries
-        let appendTag = (plan.taskPolicy?.movieNaming ?? global.movieNaming).folderTmdbEnabled
         return try await StandardNaming.withPlanNaming(movie: effMovie, tv: effTv,
             fullFileSeparator: plan.policySnapshot?.fullFileSeparator == true) {
             let updated = try await ScannerReplan.replanFiles(
                 plan: plan, actionIds: actionIds, info: info, cloud: drive, hooks: hooks
             )
-            let organized = await restoringArchive(in: updated, original: plan, policies: global, drive: drive)
-            let merged = SeriesMerger.mergeIfEnabled(organized, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv).protectingSurplusFolders()
-            return applyingReplanSwitches(to: merged, original: plan, global: global).applyingRenameOnly()
+            return await finishReplan(updated, original: plan, replaced: nil, info: info,
+                                      global: global, drive: drive, provider: provider, planAdaptiveArchive: true)
         }
+    }
+
+    /// 整目录纠正剧集或季号时一次替换旧计划，避免逐文件移出后留下电影目录和素材。单集、混放和多季仍逐文件处理。
+    private static func verifiedSeasonFolder(plan: ScrapePlan, targets: [GroupMatchOverride],
+                                             info: MatchInfo, drive: ScanSnapshotDrive) async throws -> (group: PlanGroup, season: Int)? {
+        guard info.kind == "tv", info.id > 0, let season = targets.first?.season, (1...99).contains(season),
+              targets.allSatisfy({ $0.season == season && ($0.year.isEmpty || $0.year == info.year) }),
+              plan.accountId == drive.accountId, plan.provider == drive.kind.rawValue,
+              plan.scanBinding?.isEmpty != false || plan.scanBinding == drive.approvalBinding else { return nil }
+        let ids = targets.flatMap(\.actionIds)
+        let requested = Set(ids)
+        guard ids.count > 1, requested.count == ids.count,
+              let first = plan.actions.first(where: { requested.contains($0.id) }),
+              let group = plan.groups.first(where: { $0.id == first.groupId }),
+              ["tv", "unmatched", "movie", "collection"].contains(group.kind), !group.id.hasPrefix("unmatched-dir-"),
+              let folder = group.folderId, folder != drive.rootId, !folder.isEmpty,
+              ScannerTreeEngine.seasonOfDir(group.folderName) == nil, !ScannerTreeEngine.isGenericDir(group.folderName),
+              !ScannerTreeEngine.isCategoryDir(group.folderName), group.episodeGroupId == nil, group.episodeStrategy == "original",
+              group.episodeResolution == nil, group.mergedTVRoots == nil, group.versionExcludedVideos?.isEmpty != false else { return nil }
+        let obsolete = ScannerReplan.obsoleteMovieGroup(in: plan, for: group)
+        guard !plan.groups.contains(where: { $0.id != group.id && $0.id != obsolete && $0.folderId == folder }) else { return nil }
+        let files = plan.manualMatchActions(groupId: group.id)
+        guard Set(files.map(\.id)) == requested,
+              !plan.actions.contains(where: { $0.groupId == group.id && ($0.isSurplusEpisode ||
+                  $0.kind == DuplicateRetentionPlanner.kindRetentionDuplicate || $0.archiveVideoId != nil) }) else { return nil }
+        var names: [String: String] = [:]
+        // 重扫会按单集回放旧编号。只有集号不变时才能把它们视作一次整季修改。
+        var episodes: [String: Int] = [:]
+        for target in targets where target.episode != nil {
+            guard target.actionIds.count == 1, let id = target.actionIds.first else { return nil }
+            episodes[id] = target.episode
+        }
+        let numbered = ScannerTvAndBdmv.numberedSeason(files.map(\.oldName))
+        var sourceSeason: Int?
+        for file in files {
+            guard file.parentId == folder, let id = file.fileId, !id.isEmpty, names[id] == nil else { return nil }
+            let episode: Int
+            if let number = numbered[file.oldName] {
+                episode = number
+            } else {
+                let stem = MediaParser.splitNameExt(file.oldName).0
+                let parsed = MediaParser.parse(stem)
+                guard let source = parsed.season, sourceSeason == nil || sourceSeason == source,
+                      let number = parsed.episode, number > 0, !VarietyTag.needsEpisodeReview(stem),
+                      ScannerTvAndBdmv.hasExplicitRegularEpisode(stem, season: source, episode: number) else { return nil }
+                sourceSeason = source
+                episode = number
+            }
+            guard episodes[file.id] == nil || episodes[file.id] == episode else { return nil }
+            names[id] = file.oldName
+        }
+        // 使用同一份实时列表核对和规划，禁止把未选视频或子目录随整剧移走。
+        let entries = try await drive.list(folderId: folder)
+        let videos = entries.filter(ScannerTreeEngine.isVideo)
+        guard !entries.contains(where: \.isDir), videos.count == names.count,
+              Set(videos.map(\.fileId)).count == names.count, videos.allSatisfy({
+                  names[$0.fileId] == $0.fileName && ($0.parentFileId == nil || $0.parentFileId == folder)
+              }) else {
+            // 不能在整季核验失败后退回逐文件匹配，让用户误以为已替换整部作品。
+            if !numbered.isEmpty { throw ScannerReplanError.sourceVideoChanged }
+            return nil
+        }
+        return (group, season)
     }
 
     public static func replanTargetGroups(
@@ -1079,24 +1272,26 @@ public enum Scanner {
         let plan = plan.withPolicySnapshot(.capture(accountId: plan.accountId)).consolidatingLegacyTaskPolicy()
             .restoringRenameOnlySelections()
         let global = plan.policySnapshot?.defaults ?? AppSettings.shared.policies
-        let effMovie = PolicyResolver.resolve(isTv: false, global: global, task: plan.taskPolicy).naming
-        let effTv = PolicyResolver.resolve(isTv: true, global: global, task: plan.taskPolicy).naming
         let provider = tmdbProvider ?? RealScannerTmdbProvider()
-        let hooks = ScannerMovieLooseAndArtwork.makeReplanHooks(drive: drive, tmdb: provider, fullScrape: global.fullScrape)
-        let mergeEnabled = plan.taskPolicy?.mergeSeries ?? global.mergeSeries
-        let mergeMovies = plan.taskPolicy?.mergeMovieSeries ?? global.mergeMovieSeries
-        let mergeTv = plan.taskPolicy?.mergeTvSeries ?? global.mergeTvSeries
-        let appendTag = (plan.taskPolicy?.movieNaming ?? global.movieNaming).folderTmdbEnabled
-        return try await StandardNaming.withPlanNaming(movie: effMovie, tv: effTv,
+        let snapshot = drive as? ScanSnapshotDrive ?? ScanSnapshotDrive(drive)
+        let folder = try await verifiedSeasonFolder(plan: plan, targets: targets, info: info, drive: snapshot)
+        let effMovie = PolicyResolver.resolve(isTv: false, global: global, task: plan.taskPolicy).naming
+        let tv = PolicyResolver.resolve(isTv: true, global: global, task: plan.taskPolicy, film: folder?.group.policyOverride)
+        let hooks = ScannerMovieLooseAndArtwork.makeReplanHooks(drive: snapshot, tmdb: provider,
+            fullScrape: tv.fullScrape, manualSeason: folder?.season)
+        return try await StandardNaming.withPlanNaming(movie: effMovie, tv: tv.naming,
             fullFileSeparator: plan.policySnapshot?.fullFileSeparator == true) {
-            let updated = try await ScannerReplan.replanTargetGroups(
-                plan: plan, targets: targets, info: info, cloud: drive, tmdb: provider, hooks: hooks
-            )
-            let organized = planAdaptiveArchive
-                ? await restoringArchive(in: updated, original: plan, policies: global, drive: drive)
-                : updated
-            let merged = SeriesMerger.mergeIfEnabled(organized, enabled: mergeEnabled, appendTag: appendTag, mergeMovies: mergeMovies, mergeTv: mergeTv).protectingSurplusFolders()
-            return applyingReplanSwitches(to: merged, original: plan, global: global).applyingRenameOnly()
+            let updated: ScrapePlan
+            if let folder {
+                updated = try await ScannerReplan.replanGroup(plan: plan, groupId: folder.group.id,
+                    info: info, cloud: snapshot, hooks: hooks)
+            } else {
+                updated = try await ScannerReplan.replanTargetGroups(
+                    plan: plan, targets: targets, info: info, cloud: snapshot, tmdb: provider, hooks: hooks
+                )
+            }
+            return await finishReplan(updated, original: plan, replaced: folder?.group, info: info,
+                                      global: global, drive: snapshot, provider: provider, planAdaptiveArchive: planAdaptiveArchive)
         }
     }
 }
@@ -1654,11 +1849,17 @@ public enum ScanPlanUpdater {
         try await checking(1) // 核对新旧文件身份
         var deselectedArchiveGroups = Set<String>()
         var deselectedArchiveFolders = Set<String>()
+        let previousGroups = affected.flatMap { old in
+            let obsolete = Set(old.groups.compactMap { ScannerReplan.obsoleteMovieGroup(in: old, for: $0) })
+            return old.groups.filter { !obsolete.contains($0.id) }.map { (old, $0) }
+        }
+        var replayedTV = false
         for freshGroup in plan.groups {
             try await ScanPauseGate.checkpoint()
             let ids = fileIds(freshGroup, plan: plan)
-            let matches = affected.flatMap { old in old.groups.map { (old, $0) } }.filter { old, group in
-                !fileIds(group, plan: old).intersection(Set(ids.map(original))).isEmpty || (group.folderId != nil && group.folderId == freshGroup.folderId)
+            let originals = Set(ids.map(original))
+            let matches = previousGroups.filter { old, group in
+                !fileIds(group, plan: old).isDisjoint(with: originals) || (group.folderId != nil && group.folderId == freshGroup.folderId)
             }
             guard let (_, oldGroup) = matches.first else {
                 let ambiguous = ids.contains { id in
@@ -1690,15 +1891,19 @@ public enum ScanPlanUpdater {
                 }
                 continue
             }
-            let manual = oldGroup.confidence == "手动"
+            let manualPrimary = oldGroup.confidence == "手动" &&
+                (oldGroup.mergedTVRoots == nil || freshGroup.folderId == oldGroup.folderId)
+            let manualSeason = freshGroup.folderId.map { oldGroup.manuallyMatchedTVFolders?.contains($0) == true } == true
+            let manual = manualPrimary || manualSeason
             if regrouped || manual || (oldGroup.tmdbId == freshGroup.tmdbId && oldGroup.kind == freshGroup.kind) {
                 if let index = plan.groups.firstIndex(where: { $0.id == freshGroup.id }) {
                     plan.groups[index].policyOverride = oldGroup.policyOverride
                     // Strategy replanning inherits its input's confidence. Carry forward the verified manual choice.
-                    if manual { plan.groups[index].confidence = oldGroup.confidence }
+                    if manual { plan.groups[index].confidence = "手动" }
                 }
                 if !regrouped, let id = oldGroup.tmdbId, ["movie", "tv"].contains(oldGroup.kind),
                    manual || oldGroup.policyOverride != nil || oldGroup.episodeStrategy != "original" || oldGroup.episodeGroupId != nil {
+                    if oldGroup.kind == "tv" { replayedTV = true }
                     let info = MatchInfo(kind: oldGroup.kind, id: id, title: oldGroup.title, year: oldGroup.year,
                         posterPath: oldGroup.posterPath, originalTitle: oldGroup.originalTitle, rating: oldGroup.rating, genreIds: oldGroup.genreIds,
                         originalLanguage: oldGroup.originalLanguage, titleTranslations: oldGroup.titleTranslations)
@@ -1798,6 +2003,12 @@ public enum ScanPlanUpdater {
             }
         }
         try await checking(2) // 核对作品匹配和原有选择
+        let policy = selected.snapshot.defaults
+        if replayedTV && policy.mergeSeries && policy.mergeTvSeries {
+            plan.scanListings = sourceListings
+            plan = SeriesMerger.mergeIfEnabled(plan, enabled: true, appendTag: policy.movieNaming.folderTmdbEnabled,
+                                               mergeMovies: false, mergeTv: true).protectingSurplusFolders()
+        }
         let unselected = Set(plan.actions.filter {
             !$0.selected && ($0.enabled || $0.artworkScanState?.alreadyPresent != true)
         }.map(\.id))
@@ -1878,6 +2089,7 @@ public enum ScanPlanUpdater {
         }
         for index in committed.actions.indices where changedIntentGroups.contains(committed.actions[index].groupId) { committed.actions[index].selected = false }
         for index in committed.actions.indices {
+            if let ref = committed.actions[index].sourceDirectoryRef { committed.actions[index].sourceDirectoryRef = remapped[ref] ?? ref }
             if let ref = committed.actions[index].destRef { committed.actions[index].destRef = remapped[ref] ?? ref }
         }
         for index in committed.groups.indices { committed.groups[index].actionIds = committed.groups[index].actionIds.map { remapped[$0] ?? $0 } }
@@ -1909,16 +2121,20 @@ public enum ScanPlanUpdater {
 
 extension ScrapePlan {
     /// 只处理本次归并腾空的目录。扫描时先证明所有子项都有去向，执行时再两次核对目录为空。
-    mutating func includeVacatedTVFolders(rootID: String) {
+    mutating func includeVacatedTVFolders(rootID: String, onlyShow: Int? = nil) {
         guard let listings = scanListings else { return }
         let local = Dictionary(grouping: actions, by: \.groupId)
         for index in groups.indices {
             let group = groups[index]
-            guard group.kind == "tv", !group.needsManualMatchReview, let rows = local[group.id],
+            guard group.kind == "tv", onlyShow == nil || group.tmdbId == onlyShow,
+                  !group.needsManualMatchReview, let rows = local[group.id],
                   group.mergedTVRoots != nil || rows.contains(where: \.protectsSourceTree) else { continue }
             let moves = rows.filter { $0.op == "move" && $0.enabled && $0.selected && $0.blocked == nil }
             var leaving = Set(moves.flatMap(\.sourceIDs))
-            let destinations = Set(moves.compactMap(\.destParentId) + rows.filter { $0.op == "mkdir" }.compactMap(\.parentId))
+            let departingSeasons = Set(moves.compactMap(\.sourceDirectoryRef))
+            let destinations = Set(moves.compactMap(\.destParentId) + rows.filter {
+                $0.op == "mkdir" && !departingSeasons.contains($0.id)
+            }.compactMap(\.parentId))
             var visited = Set<String>()
             var folders = [SurplusFile]()
             func visit(_ root: PlanRoot, include: Bool) {
@@ -1944,7 +2160,8 @@ extension ScrapePlan {
             guard !folders.isEmpty else { continue }
             if let row = actions.firstIndex(where: { $0.groupId == group.id && $0.isSurplusEpisode }) {
                 guard actions[row].isRetentionMove && actions[row].selected else { continue }
-                actions[row].surplusFiles?.append(contentsOf: folders)
+                let existing = Set(actions[row].surplusMembers.map(\.fileId))
+                actions[row].surplusFiles?.append(contentsOf: folders.filter { !existing.contains($0.fileId) })
             } else {
                 var summary = PlanAction.surplusSummary(groupId: group.id, tmdbId: group.tmdbId, files: folders, retain: true)
                 summary.surplusFiles = folders // 子目录在父目录前，撤销时反序恢复。

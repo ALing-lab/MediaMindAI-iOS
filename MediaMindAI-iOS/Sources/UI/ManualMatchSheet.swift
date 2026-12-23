@@ -115,6 +115,7 @@ struct ManualMatchSheet: View {
             let input = groupInputs[group.id] ?? GroupInputState()
             if isTV {
                 if usesSeason(group) {
+                    if facts[group.id]?.inferredFromNumbers == true && input.season.isEmpty { return false }
                     if !seasons.isEmpty && !seasons.contains(where: { $0.number == Int(input.season) }) { return false }
                     if !input.season.isEmpty && !(0...99).contains(Int(input.season) ?? -1) { return false }
                 }
@@ -237,6 +238,7 @@ struct ManualMatchSheet: View {
 
     private var searchHint: String {
         if !year.isEmpty && year.count != 4 { return "请输入四位年份，或清空年份搜索" }
+        if isTV, firstFacts?.inferredFromNumbers == true { return "搜索词取自目录名，文件开头的连续数字作为集号" }
         if isTV { return "已自动去掉季号和发布站点信息" }
         return sourceYear == nil ? "已自动去掉发布站点信息" : "已自动去掉发布站点信息，年份取自来源文件"
     }
@@ -366,6 +368,11 @@ struct ManualMatchSheet: View {
                     if isTV {
                         if usesSeason(group) {
                             seasonPicker(group)
+                            if source.inferredFromNumbers, let number = Int(groupInputs[group.id]?.season ?? "") {
+                                let range = String(format: "S%02dE01 – S%02dE%02d", number, number, source.episodes.count)
+                                Text(group.kind == "movie" ? "确认后将替换原电影计划，按 \(range) 整理。" : "确认后按 \(range) 整理。")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
                         } else if group.multipleSeasons || source.mixed {
                             Text("包含多季，保留各文件的季号。如需改季，请从对应季进入手动识别。")
                                 .font(.footnote).foregroundStyle(.secondary)

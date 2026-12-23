@@ -2525,25 +2525,14 @@ private struct ScanPosterReel: View {
     }
 }
 
-private struct ScanResultsBody: View {
+private struct ScanResultDetails: View {
     let report: ScanCompletionReport
-    let progress: [ScanStageProgress.Stage: ScanStageProgress]
     let open: (ScanCompletionReport.Item) -> Void
     @Environment(\.dynamicTypeSize) private var dynamicType
 
     var body: some View {
-        let clear = report.attention.isEmpty
         VStack(spacing: 0) {
-            Text(report.summary).font(.subheadline).foregroundStyle(ScanInk.secondary)
-                .multilineTextAlignment(.center).frame(minHeight: 22)
-            let folders = progress[.reading]?.completed ?? 0
-            let sources = progress[.recognizing]?.completed ?? 0
-            let steps = progress[.checking]?.completed ?? 0
-            Text("已读取 \(folders) 个目录 · 识别 \(sources) 项 · 核对 \(steps) 步")
-                .font(.caption).foregroundStyle(ScanInk.color(0x8A847E, 0x6B6560))
-                .multilineTextAlignment(.center).frame(minHeight: 18)
-                .padding(.top, 8)
-            if clear {
+            if report.attention.isEmpty {
                 if !report.covers.isEmpty {
                     ScanPosterReel(items: report.covers, open: open)
                         .padding(.top, 36)
@@ -2552,8 +2541,6 @@ private struct ScanResultsBody: View {
                 let layout = dynamicType.isAccessibilitySize
                     ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
                     : AnyLayout(HStackLayout(spacing: 8))
-                ScanMetrics(recognized: report.recognized, ready: report.ready, pending: report.pending)
-                    .padding(.top, 28)
                 HStack {
                     Text("需要留意").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
                     Spacer()
@@ -2629,6 +2616,7 @@ private struct ScanSessionBody: View {
     let preview: () -> Void
     let open: (ScanCompletionReport.Item) -> Void
     @ReduceDecorativeMotion private var reduceMotion
+    @ScaledMetric(relativeTo: .subheadline) private var summaryHeight: CGFloat = 48
     @State private var expanded = false
 
     private var title: String {
@@ -2637,10 +2625,12 @@ private struct ScanSessionBody: View {
         return session.isPaused ? "扫描已暂停" : "正在扫描"
     }
 
-    private var liveMetrics: some View {
-        let counts = session.liveCounts
+    private var metrics: some View {
+        let counts = session.report.map {
+            (recognized: $0.recognized, ready: $0.ready, pending: $0.pending)
+        } ?? session.liveCounts
         return ScanMetrics(recognized: counts.recognized, ready: counts.ready, pending: counts.pending)
-            .padding(.top, 12)
+            .padding(.top, 16)
     }
 
     private var progressLabel: String {
@@ -2654,8 +2644,36 @@ private struct ScanSessionBody: View {
         return "已识别 \(session.works.count) 部 · \(name) \(number)"
     }
 
+    @ViewBuilder
+    private var summary: some View {
+        if session.isComplete {
+            VStack(spacing: 8) {
+                Text(session.report?.summary ?? session.progressText)
+                    .font(.subheadline).foregroundStyle(ScanInk.secondary)
+                let folders = session.progress[.reading]?.completed ?? 0
+                let sources = session.progress[.recognizing]?.completed ?? 0
+                let steps = session.progress[.checking]?.completed ?? 0
+                Text("已读取 \(folders) 个目录 · 识别 \(sources) 项 · 核对 \(steps) 步")
+                    .font(.caption).foregroundStyle(ScanInk.color(0x8A847E, 0x6B6560))
+            }
+            .multilineTextAlignment(.center)
+        } else {
+            Button {
+                withAnimation(reduceMotion ? nil : .smooth(duration: 0.24)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 5) {
+                    Text(progressLabel).font(.subheadline).monospacedDigit()
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption2)
+                }
+                .foregroundStyle(ScanInk.secondary).frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("展开或收起目录与进度明细")
+        }
+    }
+
     var body: some View {
-        let clear = session.report?.attention.isEmpty == true
         let enabled = !session.isCancelling && !session.isDismissed
         let capacity = multiple ? 1 : min(BackgroundScanSession.ScanArrival.limit, max(1, Int((height - 350) / 70)))
         VStack(spacing: 0) {
@@ -2663,7 +2681,7 @@ private struct ScanSessionBody: View {
                 if session.isComplete { preview() }
                 else { BackgroundScanManager.shared.togglePause(id: session.id) }
             } label: {
-                ScanStatusMark(session: session, large: clear)
+                ScanStatusMark(session: session)
             }
             .buttonStyle(.plain)
             .disabled(!enabled || (session.isComplete && (session.report?.total ?? 0) == 0))
@@ -2672,26 +2690,15 @@ private struct ScanSessionBody: View {
             .accessibilityIdentifier("scanSessionControl")
             Text(title).font(.title.bold()).multilineTextAlignment(.center)
                 .accessibilityAddTraits(.isHeader).padding(.top, 22).padding(.bottom, 4)
+            // 进度、报告加载和最终结果共用顶部布局，列表长度不参与定位。
+            if enabled {
+                summary.frame(minHeight: max(44, summaryHeight))
+                if session.report?.attention.isEmpty != true { metrics }
+            }
             if let report = session.report {
-                ScanResultsBody(report: report, progress: session.progress, open: open)
+                ScanResultDetails(report: report, open: open)
                     .transition(reduceMotion ? .identity : .opacity)
-            } else if session.isComplete {
-                Text(session.progressText).font(.subheadline).foregroundStyle(ScanInk.secondary)
-                liveMetrics
-            } else if enabled {
-                Button {
-                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.24)) { expanded.toggle() }
-                } label: {
-                    HStack(spacing: 5) {
-                        Text(progressLabel).font(.subheadline).monospacedDigit()
-                        Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption2)
-                    }
-                    .foregroundStyle(ScanInk.secondary).frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityHint("展开或收起目录与进度明细")
-                liveMetrics
+            } else if enabled && !session.isComplete {
                 if expanded {
                     VStack(spacing: 10) {
                         Text(session.source).font(.footnote).foregroundStyle(ScanInk.secondary).lineLimit(3)
@@ -2706,10 +2713,9 @@ private struct ScanSessionBody: View {
                 ScanWorkStream(session: session, capacity: expanded ? 1 : capacity).padding(.top, 10)
             }
         }
-        // 完成内容在导航与预览按钮之间整体居中，留出光环和长列表滚动间距。
-        .padding(.vertical, 12)
-        .padding(.bottom, session.isComplete ? 14 : 2)
-        .frame(maxWidth: .infinity, minHeight: multiple ? 0 : height, alignment: session.isComplete ? .center : .top)
+        .padding(.top, 12)
+        .padding(.bottom, 14)
+        .frame(maxWidth: .infinity, minHeight: multiple ? 0 : height, alignment: .top)
         .animation(reduceMotion ? nil : .smooth(duration: 0.32), value: session.report != nil)
         .task(id: session.isComplete) {
             if session.isComplete { await session.loadReport() }
@@ -2719,28 +2725,29 @@ private struct ScanSessionBody: View {
 
 private struct ScanStatusMark: View {
     let session: BackgroundScanSession
-    let large: Bool
     @ReduceDecorativeMotion private var reduceMotion
 
     var body: some View {
         ZStack {
+            // 两种状态的主圆均为 72 点，外圈各延伸 8 点，描边不改变直径。
+            Circle().strokeBorder((session.isComplete ? ScanInk.green : ScanInk.orange).opacity(0.1), lineWidth: 8)
+                .padding(-8)
             if session.isComplete {
-                Circle().fill(ScanInk.green.opacity(0.1)).padding(-8)
                 Circle().fill(ScanInk.greenFill)
                 Image(systemName: "checkmark").resizable().scaledToFit().fontWeight(.bold)
-                    .frame(width: large ? 29 : 24, height: large ? 22 : 18)
+                    .frame(width: 24, height: 18)
                     .foregroundStyle(ScanInk.green)
             } else {
-                Circle().stroke(ScanInk.divider, lineWidth: 5).padding(6)
-                Circle().trim(from: 0, to: 0.60)
+                Circle().strokeBorder(ScanInk.divider, lineWidth: 5)
+                Circle().inset(by: 2.5).trim(from: 0, to: 0.60)
                     .stroke(ScanInk.orange, style: StrokeStyle(lineWidth: 5, lineCap: .round))
-                    .padding(6).rotationEffect(.degrees(-90))
+                    .rotationEffect(.degrees(-90))
                     .modifier(ActivityRotation(rotating: session.state == .running))
                 Image(systemName: session.isPaused ? "play.fill" : "magnifyingglass")
                     .font(.title3.weight(.semibold)).foregroundStyle(ScanInk.orange)
             }
         }
-        .frame(width: large ? 88 : 72, height: large ? 88 : 72)
+        .frame(width: 72, height: 72)
         .contentShape(Circle())
         .animation(reduceMotion ? nil : .smooth(duration: 0.28), value: session.isComplete)
     }

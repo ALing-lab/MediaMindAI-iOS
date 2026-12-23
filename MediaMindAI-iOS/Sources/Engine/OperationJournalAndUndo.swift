@@ -22,10 +22,10 @@ public struct TaskLogScope: Sendable {
         var ids = Set(actions.filter { $0.groupId == groupId }.map(\.id))
         var queue = Array(ids)
         while let id = queue.popLast() {
-            guard let action = actions.first(where: { $0.id == id }),
-                  let dependency = PlanSelection.dependencyOf(action, all: actions),
-                  ids.insert(dependency.id).inserted else { continue }
-            queue.append(dependency.id)
+            guard let action = actions.first(where: { $0.id == id }) else { continue }
+            for dependency in PlanSelection.dependencies(action, all: actions) where ids.insert(dependency.id).inserted {
+                queue.append(dependency.id)
+            }
         }
         actionIds = ids
     }

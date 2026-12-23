@@ -681,7 +681,7 @@ public enum PolicyResolver {
                     && PlanSelection.executable($0) && !reserved.contains($0.id)
             })
 
-            let hasCollectionMkdir = isCollection && out.actions.contains(where: {
+            let hasCollectionMkdir = out.actions.contains(where: {
                 $0.groupId == group.id && $0.op == "mkdir" && $0.mediaKind == "collection"
             })
             let targetFolder: String = {
@@ -707,7 +707,7 @@ public enum PolicyResolver {
                         ? MediaParser.buildCollectionName(name: group.title, collectionId: cid, appendTag: eff.naming.folderTmdbEnabled)
                         : group.title
                 }
-                let base = StandardNaming.folderName(title: titles.folder, year: group.year, tmdbId: group.tmdbId, prefs: eff.naming)
+                let base = StandardNaming.folderName(title: titles.folder, year: group.year, tmdbId: group.tmdbId, prefs: eff.naming, installment: group.folderInstallment)
                 return base + (eff.mergeTvSeries ? "" : suffixes[group.id] ?? "")
             }()
             if replanOrganization {
@@ -750,20 +750,27 @@ public enum PolicyResolver {
                 if act.kind == "file" && act.op == "skip" {
                     videoTargets[act.newName.lowercased()] = act
                 }
-                if isCollection && hasCollectionMkdir && act.op == "mkdir" && act.mediaKind == "collection" {
-                    out.actions[aIdx].newName = targetFolder
-                    let enableFolder = eff.organizeEnabled && eff.renameFolders
+                if hasCollectionMkdir && act.op == "mkdir" && act.mediaKind == "collection" {
+                    // 合集目录与首部的单片目录是两项不同操作。
+                    if isCollection { out.actions[aIdx].newName = targetFolder }
+                    let enableFolder = eff.organizeEnabled && eff.mergeMovieSeries
                     out.actions[aIdx].enabled = enableFolder
                     out.actions[aIdx].selected = enableFolder && maySelect
                     if !enableFolder { disabledMkdirIds.append(act.id) }
                 } else if act.op == "rename" && act.kind == "folder" {
-                    if act.fileId == group.folderId && act.season == nil && (!isCollection || !hasCollectionMkdir) {
+                    if act.fileId == group.folderId && act.season == nil && !isCollection {
                         out.actions[aIdx].newName = targetFolder
                     }
                     let enableFolder = eff.organizeEnabled && eff.renameFolders && (act.season == nil || eff.seasonFolders)
                     out.actions[aIdx].enabled = enableFolder
                     out.actions[aIdx].selected = enableFolder && maySelect
                     if act.season != nil && !enableFolder { disabledSeasonIds.append(act.id) }
+                } else if act.isMovieCollectionMemberMove {
+                    out.actions[aIdx].enabled = eff.organizeEnabled && eff.mergeMovieSeries
+                    out.actions[aIdx].selected = eff.organizeEnabled && eff.mergeMovieSeries && maySelect
+                    if !isCollection, act.fileId == group.folderId {
+                        out.actions[aIdx].newName = eff.renameFolders ? targetFolder : group.folderName
+                    }
                 } else if act.op == "move" && act.archiveVideoId != nil {
                     out.actions[aIdx].enabled = eff.organizeEnabled
                     out.actions[aIdx].selected = eff.organizeEnabled && maySelect

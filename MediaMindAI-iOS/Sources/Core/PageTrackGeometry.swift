@@ -48,8 +48,15 @@ struct SegmentDrag {
         return Int(position(at: point.x).rounded())
     }
 
-    func target(at x: CGFloat, time: TimeInterval) -> Int {
-        guard direction == .horizontal else { return origin }
+    func target(at x: CGFloat, time: TimeInterval, native: Int? = nil, releasedInside: Bool = true) -> Int {
+        guard direction == .horizontal, releasedInside else { return origin }
+        // UIKit may report the original segment after a held thumb has already crossed
+        // the divider. Use the same grip and travel as the preview, including drag-back.
+        if let native, (0..<count).contains(native),
+           !PageTrackGeometry.hitsThumb(at: start.x, position: CGFloat(origin), width: width,
+                                        count: count, rightToLeft: rightToLeft) {
+            return native
+        }
         // Stopping on the track must not turn a previous flick into a new selection.
         let velocity = time - previousTime > 0.10 ? 0 : speed
         return SwipeLanding.segment(position: position(at: x), origin: origin, count: count,
@@ -59,12 +66,6 @@ struct SegmentDrag {
 
 /// Distances are measured in points, in the logical direction of increasing page numbers.
 enum SwipeLanding {
-    static func selection(origin: Int, fallback: Int, native: Int?, count: Int, releasedInside: Bool) -> Int {
-        guard releasedInside else { return origin }
-        if let native, (0..<count).contains(native) { return native }
-        return fallback
-    }
-
     static func segment(position: CGFloat, origin: Int, count: Int, cell: CGFloat, speed: CGFloat = 0) -> Int {
         guard count > 1, cell > 0 else { return origin }
         let delta = position - CGFloat(origin)

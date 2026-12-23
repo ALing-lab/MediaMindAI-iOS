@@ -89,8 +89,19 @@ enum PreviewWorkspaceScope {
     }
 
     struct Card: Identifiable, Sendable {
-        let primary: Work
+        var primary: Work
         var sources: [Work]
+
+        // 合集仅用于展示。独立整理时每部仍持有自己的策略、勾选和操作 ID。
+        mutating func presentSeries() {
+            guard primary.group.kind == "movie", let cid = primary.group.collectionId, cid > 0,
+                  sources.contains(where: { $0.group.kind == "collection" || $0.group.tmdbId != primary.group.tmdbId }) else { return }
+            let first = sources.min { SeriesMerger.moviePrecedes($0.group, $1.group) } ?? primary
+            var summary = first.group
+            summary.kind = "collection"
+            summary.title = sources.compactMap { $0.group.collectionName }.first { !$0.isEmpty } ?? summary.title
+            primary = Work(id: first.id, group: summary, root: first.root)
+        }
         var id: Work.ID { primary.id }
     }
 
@@ -116,11 +127,12 @@ enum PreviewWorkspaceScope {
             }, by: \.groupId)
             for work in works(in: [plan]) {
                 let group = work.group
-                let media = group.kind == "collection" ? group.collectionId : group.tmdbId
+                let series = group.kind == "collection" || (group.kind == "movie" && !group.needsManualMatchReview && (group.collectionId ?? 0) > 0)
+                let media = series ? group.collectionId : group.tmdbId
                 // 只把相同片单的命名冲突放在一起，不跨过识别确认门槛。
                 let names = pending[group.id].map { PreviewVersions.inventoryNames($0) }
                 if !group.needsManualMatchReview || names?.isEmpty == false, let media, media > 0, ["tv", "movie", "collection"].contains(group.kind) {
-                    let key = Identity(account: account, binding: plan.scanBinding, kind: group.kind, media: media, pending: names)
+                    let key = Identity(account: account, binding: plan.scanBinding, kind: series ? "collection" : group.kind, media: media, pending: names)
                     if let position = index[key] {
                         result[position].sources.append(work)
                         continue
@@ -130,6 +142,7 @@ enum PreviewWorkspaceScope {
                 result.append(Card(primary: work, sources: [work]))
             }
         }
+        for i in result.indices { result[i].presentSeries() }
         return result
     }
 
@@ -186,7 +199,6 @@ enum PreviewWorkspaceScope {
                 if $0.group.id == $1.group.id && $0.group.title == $1.group.title { return $0.id.plan < $1.id.plan }
                 return PreviewSectionGrouping.ordered($0.group, $1.group)
             }
-            categories = labels
             animatedMovies = animation
             manual = all.filter { $0.group.needsManualMatchReview }
             ready = all.filter { !$0.group.needsManualMatchReview }
@@ -194,6 +206,10 @@ enum PreviewWorkspaceScope {
             let rank = Dictionary(uniqueKeysWithValues: all.enumerated().map { ($1.id, $0) })
             let combined = cards(in: drafts)
                 .sorted { rank[$0.id, default: 0] < rank[$1.id, default: 0] }
+            for card in combined where card.primary.group.kind == "collection" {
+                for film in card.sources { labels[film.id] = PreviewFilterKind.collection.rawValue }
+            }
+            categories = labels
             readyCards = combined.filter { !$0.primary.group.needsManualMatchReview }
             manualCards = combined.filter { $0.primary.group.needsManualMatchReview }
             checks = combined.filter { $0.sources.count > 1 || (overlaps.contains($0.id) && !$0.primary.group.needsManualMatchReview) }
@@ -280,6 +296,12 @@ enum PreviewWorkspaceScope {
             // 先筛选来源，避免批量勾选把筛选外的同名目录也算进去。
             let rows = isManual ? manualCards : readyCards
             let matches = rows.compactMap { card -> Card? in
+                if card.primary.group.kind == "collection", card.sources.count > 1 {
+                    guard (category == nil || category == PreviewFilterKind.collection.rawValue || isManual),
+                          PreviewFilter.matches(card.primary.group, query: query) ||
+                          card.sources.contains(where: { PreviewFilter.matches($0.group, query: query) }) else { return nil }
+                    return card
+                }
                 let visible = card.sources.filter {
                     (isManual || category == nil || categories[$0.id] == category || (animation && animatedMovies.contains($0.id)))
                         && PreviewFilter.matches($0.group, query: query)
@@ -553,7 +575,8 @@ enum PreviewWorkspaceScope {
                     return [(label, page, items)]
                 }
             case "movie":
-                groups = movieReleases(videos, page: "movie-single")
+                let page = work.group.collectionId != nil ? work.group.tmdbId.map { "movie-tmdb-\($0)" } : nil
+                groups = movieReleases(videos, page: page ?? "movie-single")
             case "collection":
                 groups = CollectionDetailSequence.films(in: work.group, files: videos).flatMap {
                     movieReleases($0.files, page: $0.id)
@@ -2653,7 +2676,7 @@ struct ScanCompletionReport: Sendable {
             $0.id != plan.id && $0.accountId == plan.accountId && $0.provider == plan.provider
                 && $0.scanBinding == plan.scanBinding
         }
-        let cards = PreviewWorkspaceScope.cards(in: plans).filter { $0.id.plan == plan.id }
+        let cards = PreviewWorkspaceScope.cards(in: plans).filter { $0.sources.contains { $0.id.plan == plan.id } }
         let included = Set(cards.flatMap { $0.sources.map(\.id.plan) })
         let inputs = plans.filter { included.contains($0.id) }.map { PreviewWorkspaceScope.CardSource(plan: $0, grouped: grouped) }
         let info = await PreviewWorkspaceScope.CardSource.details(for: cards, in: inputs)

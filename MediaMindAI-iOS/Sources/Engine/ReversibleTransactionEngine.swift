@@ -902,10 +902,13 @@ public final class ReversibleTransaction: @unchecked Sendable {
     }
 
     /// 两阶段 `mkdir`：先创建 `.PanScraper.New-<UUID>` 私有临时目录，再改名为目标名，防止云盘静默复用已有同名目录。
-    public func mkdir(action: String, parent: String, name: String, operation: String = "mkdir") async throws -> String {
+    public func mkdir(action: String, parent: String, name: String, operation: String = "mkdir", requireNew: Bool = false) async throws -> String {
         let finalAction = "\(action):finalize"
         if let existing = try known(action: action) {
-            if existing.state == "skipped" { return try await replay(existing) }
+            if existing.state == "skipped" {
+                guard !requireNew else { throw DriveError.invalidInput("季目录已存在，无法确认来源，请重新扫描") }
+                return try await replay(existing)
+            }
             if let finalized = try known(action: finalAction) { return try await replay(finalized) }
             guard let temp = existing.after else { throw DriveError.invalidInput("新目录日志缺失") }
             _ = try await verify(temp)
@@ -913,6 +916,7 @@ public final class ReversibleTransaction: @unchecked Sendable {
         }
         if let found = try await drive.uniqueEntry(parentId: parent, name: name) {
             guard found.isDir else { throw DriveError.invalidInput("目录名称已被文件占用") }
+            guard !requireNew else { throw DriveError.invalidInput("源目录已有同名季目录，未合并，请重新扫描") }
             guard operation != "undo_stash" else { throw DriveError.invalidInput("撤销暂存位置已被占用") }
             let s = RemoteSnapshot.from(found, parent: parent)
             let row = try wal.prepare(taskId: taskId, accountId: drive.accountId, actionId: action, operation: operation, before: s, after: s)

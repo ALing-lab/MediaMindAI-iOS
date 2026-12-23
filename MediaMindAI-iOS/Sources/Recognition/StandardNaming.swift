@@ -520,10 +520,17 @@ public enum StandardNaming {
         year: String,
         tmdbId: Int?,
         prefs: MediaNamingPrefs? = nil,
-        isTv: Bool = false
+        isTv: Bool = false,
+        installment: Int? = nil
     ) -> String {
         let effPrefs = prefs ?? (isTv ? Self.scopedTvPrefs : Self.scopedMoviePrefs)
-        let clean = cleanTitle(title)
+        var clean = cleanTitle(title)
+        if let number = installment, number > 1, !clean.isEmpty,
+           SequelDisambiguator.extractSequelNumber(clean) == nil,
+           clean.range(of: #"第\s*[0-9零〇一二两三四五六七八九十百]+\s*[季部]|(?:^|\D)0*"# + String(number) + #"$"#,
+                       options: .regularExpression) == nil {
+            clean += " \(number)"
+        }
         let sep = effPrefs?.folderSeparator ?? " "
         let yEnabled = effPrefs?.folderYearEnabled ?? true
         let yStyle = effPrefs?.folderYearStyle ?? "(year)"

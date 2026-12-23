@@ -311,18 +311,17 @@ final class NativeSegmentPan: UIGestureRecognizer {
             if let pending { selectionChanged(to: pending) }
             return
         }
-        let target = drag.target(at: point.x, time: touch.timestamp)
+        let releaseTime = touch.timestamp
         finishing = true
         let ending = generation
         state = .ended
         // Wait for UIKit's last valueChanged before updating a Form or paging its content.
         DispatchQueue.main.async { [weak self, weak control] in
             guard let self, let control, self.generation == ending else { return }
-            let final = SwipeLanding.selection(origin: drag.origin, fallback: target,
-                native: self.nativeSelection, count: drag.count, releasedInside: inside)
             guard control.window != nil, control.isEnabled,
                   control.numberOfSegments == drag.count, control.bounds.width == drag.width,
                   self.modelIndex == drag.origin else { self.restore(); return }
+            let final = drag.target(at: point.x, time: releaseTime, native: self.nativeSelection, releasedInside: inside)
             self.clear()
             if control.selectedSegmentIndex != final { control.selectedSegmentIndex = final }
             if self.modelIndex != final {
@@ -368,8 +367,12 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
 
         func gestureRecognizer(_ gesture: UIGestureRecognizer,
                                shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
-            guard let control = gesture.view, let scroll = other.view as? UIScrollView else { return false }
-            return other === scroll.panGestureRecognizer && control.isDescendant(of: scroll)
+            // Form rows and the enclosing pager can have their own press/drag recognizers
+            // in addition to the scroll pans. Let the segment decide direction first.
+            guard let control = gesture.view, let ancestor = other.view, ancestor !== control,
+                  control.isDescendant(of: ancestor), !(other is UIScreenEdgePanGestureRecognizer),
+                  other is UIPanGestureRecognizer || other is UILongPressGestureRecognizer else { return false }
+            return ancestor is UIScrollView || ancestor.enclosingScrollView != nil
         }
 
         func selected(_ index: Int) {
