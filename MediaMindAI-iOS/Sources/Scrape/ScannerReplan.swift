@@ -544,9 +544,12 @@ public enum ScannerReplan {
         }
         let temporaryId = "manual-\(UUID().uuidString.lowercased())"
         let origGroup = plan.groups.first(where: { $0.id == source.groupId })
+        let reserved = Set(plan.submittedActionIds ?? [])
+        // 仅剩一个可编辑视频时，同组仍可能有已提交或完成的操作，只能逐文件改配。
         // 单片独立目录整部纠正，直接替换原卡和原目录计划，避免再套一个单片目录。
         if info.kind == "movie", let original = origGroup, original.kind == "movie",
            let folder = original.folderId, folder == source.parentId, folder != cloud.rootId,
+           !plan.actions.contains(where: { $0.groupId == original.id && ($0.done || reserved.contains($0.id)) }),
            plan.manualMatchActions(groupId: original.id).count == 1 {
             let contents = try await cloud.list(folderId: folder)
             let videos = contents.filter(ScannerTreeEngine.isVideo)
@@ -595,7 +598,6 @@ public enum ScannerReplan {
                 detachedIds.insert(row.id)
             }
         }
-        let reserved = Set(plan.submittedActionIds ?? [])
         guard !plan.actions.contains(where: { detachedIds.contains($0.id) && ($0.done || reserved.contains($0.id)) }) else {
             throw ScannerReplanError.fileAlreadyProcessed
         }
