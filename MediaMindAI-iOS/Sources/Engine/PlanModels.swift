@@ -169,7 +169,9 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
         case folderId, folderName, folderNewName, rating, confidence, note, warn, actionIds
         case policyOverride, sourceRootId, confirmRequired, confirmReasons
         case episodeStrategy, episodeGroupId, episodeGroupName, folderPath, genreIds, originalTitle, originalLanguage, titleTranslations
-        case archiveScanStatus, episodeResolution, mergedTVRoots, manuallyMatchedTVFolders, folderInstallment, versionExcludedVideos, versionSuspendedActions, confirmedVersionPages
+        case archiveScanStatus, episodeResolution, mergedTVRoots, manuallyMatchedTVFolders, folderInstallment
+        case versionExcludedVideos, versionSuspendedActions, confirmedVersionPages
+        case matchedSeason, verifiedSeasonDirectory
     }
 
     public init(from decoder: Decoder) throws {
@@ -203,6 +205,8 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
         self.originalLanguage = try c.decodeIfPresent(String.self, forKey: .originalLanguage)
         self.titleTranslations = try c.decodeIfPresent([String: String].self, forKey: .titleTranslations)
         self.folderInstallment = try c.decodeIfPresent(Int.self, forKey: .folderInstallment)
+        self.matchedSeason = try c.decodeIfPresent(ManualSeason.self, forKey: .matchedSeason)
+        self.verifiedSeasonDirectory = try c.decodeIfPresent(Int.self, forKey: .verifiedSeasonDirectory)
         self.manuallyMatchedTVFolders = try c.decodeIfPresent([String].self, forKey: .manuallyMatchedTVFolders)
         self.mergedTVRoots = try c.decodeIfPresent([PlanRoot].self, forKey: .mergedTVRoots)
         self.confirmedVersionPages = try c.decodeIfPresent([String: String].self, forKey: .confirmedVersionPages)
@@ -1515,20 +1519,95 @@ struct TaskResult {
         }
     }
 
-    enum ActionSection: String, CaseIterable, Identifiable {
-        case rename = "重命名"
-        case move = "移动归档"
-        case artwork = "海报与 NFO"
+    // 一项操作只计一次。同一文件的改名、移动各有独立回执。
+    enum Category: String, CaseIterable {
+        case video = "视频", subtitle = "字幕", nfo = "NFO", image = "海报", other = "其他操作"
 
+        init(_ action: PlanAction) {
+            if action.op == "artwork" {
+                self = action.kind.hasSuffix("nfo") || action.newName.lowercased().hasSuffix(".nfo") ? .nfo : .image
+            } else if action.kind == "subtitle" {
+                self = .subtitle
+            } else if action.kind == "file" || action.kind == "video", action.op == "rename" || action.op == "move" {
+                self = .video
+            } else {
+                self = .other
+            }
+        }
+    }
+
+    enum ActionSection: String, CaseIterable, Identifiable {
+        case video = "视频", subtitle = "字幕", artwork = "NFO 与海报", other = "其他操作"
         var id: Self { self }
 
         init(_ action: PlanAction) {
-            switch action.op {
-            case "rename": self = .rename
-            case "artwork": self = .artwork
-            default: self = .move
+            switch Category(action) {
+            case .video: self = .video
+            case .subtitle: self = .subtitle
+            case .nfo, .image: self = .artwork
+            case .other: self = .other
             }
         }
+    }
+
+    struct Work: Identifiable {
+        let group: PlanGroup
+        let actions: [PlanAction]
+        var id: String { group.id }
+        var title: String { group.title.isEmpty ? group.folderName : group.title }
+    }
+
+    // 执行记录内的动作顺序固定。只缓存索引，每次仍从当前快照读取状态和文件名。
+    final class WorkOrder {
+        private var scope: [String] = []
+        private var actionIDs: [String] = []
+        private var order: [(group: String, indices: [Int])] = []
+
+        func works(for run: TaskRun) -> [Work] {
+            guard let plan = run.executionSnapshot, plan.accountId == run.accountId,
+                  plan.id == run.planId, plan.provider == run.provider else { return [] }
+            let key = [run.accountId, run.planId, run.id]
+            if key != scope || !plan.actions.lazy.map(\.id).elementsEqual(actionIDs) {
+                scope = key
+                actionIDs = plan.actions.map(\.id)
+                let actions = Dictionary(plan.actions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                let indices = Dictionary(actionIDs.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+                let sorted = ExecutionEngine.executionOrder(ids: actionIDs, actions: actions)
+                var positions: [String: Int] = [:]
+                order.removeAll(keepingCapacity: true)
+                for id in sorted {
+                    guard let index = indices[id] else { continue }
+                    let group = plan.actions[index].groupId
+                    if let pos = positions[group] { order[pos].indices.append(index) }
+                    else {
+                        positions[group] = order.count
+                        order.append((group, [index]))
+                    }
+                }
+            }
+            let groups = Dictionary(plan.groups.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            return order.compactMap { entry in
+                guard let group = groups[entry.group], group.kind != "unmatched" else { return nil }
+                return Work(group: group, actions: entry.indices.map { plan.actions[$0] })
+            }
+        }
+    }
+
+    static func sessionCounts(runs: [TaskRun], waiting: [QueuedTaskItem]) -> Counts {
+        let started = Set(runs.compactMap(\.queuedItemId))
+        var seen = Set<String>()
+        var total = runs.reduce(0) { $0 + $1.total }
+        for item in waiting where !started.contains(item.id) && seen.insert(item.id).inserted {
+            let ids = item.approval?.allowedWriteIds ?? item.actionIds
+            let covered = runs.first { item.isRetry(of: $0, in: runs) }?.executionSnapshot?.actions
+            if let ids, let covered {
+                total += Set(ids).subtracting(covered.map(\.id)).count
+            } else {
+                total += ids?.count ?? item.actionCount
+            }
+        }
+        return Counts(total: total, success: runs.reduce(0) { $0 + $1.succeeded },
+                      failed: runs.reduce(0) { $0 + $1.failed })
     }
 
     enum Interruption: String, Codable {
@@ -1540,6 +1619,7 @@ struct TaskResult {
                 case .unauthorized: return .authorization
                 case .network: return .network
                 case .api(let code, _) where provider == .p123 && code == 5055: return .storageFull
+                case .api(let code, _) where provider == .webdav && code == 507: return .storageFull
                 default: break
                 }
             }
@@ -1550,8 +1630,10 @@ struct TaskResult {
 
     let state: State
     let counts: Counts
+    let undoCompleted: Bool
+    let canOfferRetry: Bool
 
-    init(_ run: TaskRun) {
+    init(_ run: TaskRun, control: TaskControl? = nil) {
         counts = Counts(total: run.total, success: run.succeeded, failed: run.failed)
         switch run.status {
         case "running": state = .running
@@ -1562,6 +1644,7 @@ struct TaskResult {
         case "paused" where run.message.hasPrefix("独立项已完成") && counts.failed > 0:
             state = .failed(stopped: false)
         case "paused": state = .interrupted
+        case "failed" where run.interruption != nil: state = .interrupted
         case "failed" where counts.failed > 0: state = .failed(stopped: false)
         case "failed": state = .interrupted
         case "done" where counts.failed > 0: state = .failed(stopped: false)
@@ -1569,10 +1652,18 @@ struct TaskResult {
         case "done" where counts.success > 0: state = .finishedWithSkips
         default: state = .noChanges
         }
+
+        // 撤销后仍保留原始操作计数供日志查看，未执行项不再代表可重试。
+        let undo = control?.taskId == run.id && control?.accountId == run.accountId && control?.mode == "undo"
+        undoCompleted = undo && control?.state == "completed"
+        switch state {
+        case .stopped, .interrupted, .failed: canOfferRetry = !undo && counts.remaining > 0
+        default: canOfferRetry = false
+        }
     }
 
     func canOfferUndo(hasReversibleChanges: Bool) -> Bool {
-        state != .running && counts.success > 0 && hasReversibleChanges
+        !undoCompleted && state != .running && counts.success > 0 && hasReversibleChanges
     }
 
     func stage(_ actions: [PlanAction], active: Set<String> = [], interruptedAction: String? = nil,

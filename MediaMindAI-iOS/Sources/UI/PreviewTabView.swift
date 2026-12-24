@@ -540,7 +540,7 @@ private struct ResultBadge: View {
 
     var body: some View {
         Text(title)
-            .font(.caption2.weight(.medium))
+            .font(WorkBadge.labelFont)
             .foregroundStyle(tint)
             .lineLimit(1)
             .padding(.horizontal, 6)
@@ -579,8 +579,10 @@ struct WorkBadge: View {
         case pending
     }
 
+    fileprivate static let labelFont = Font.caption2.weight(.medium)
+
     let kind: Kind
-    @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
+    @ScaledMetric(relativeTo: .caption2) private var scale: CGFloat = 1
     @Environment(\.colorScheme) private var colorScheme
 
     // 以多版本紫色为基准，共用饱和度，按色相调整亮度。
@@ -593,28 +595,41 @@ struct WorkBadge: View {
         tint(scheme, hue: 275, dark: 1, light: 0.89)
     }
 
-    private var label: (title: String, tint: Color) {
+    private static func rgb(_ hex: UInt32) -> Color {
+        Color(.sRGB, red: Double(hex >> 16) / 255,
+              green: Double((hex >> 8) & 0xFF) / 255, blue: Double(hex & 0xFF) / 255)
+    }
+
+    private var label: (title: String, tint: Color, background: Color) {
+        let title: String
+        let tint: Color
         switch kind {
         case let .quantity(count, unit):
-            ("\(count) \(unit)", Self.tint(colorScheme, hue: 28, dark: 1, light: 0.69))
+            title = "\(count) \(unit)"
+            let dark = colorScheme == .dark
+            return (title, Self.rgb(dark ? 0xFFBE85 : 0x9A5016), Self.rgb(dark ? 0x46301E : 0xFBE5D2))
         case .multipleVersions:
-            ("多版本", Self.versionTint(colorScheme))
+            title = "多版本"
+            tint = Self.versionTint(colorScheme)
         case .pending:
-            ("待确认", Self.tint(colorScheme, hue: 210, dark: 0.91, light: 0.66))
+            title = "待确认"
+            tint = Self.tint(colorScheme, hue: 210, dark: 0.91, light: 0.66)
         case .ready:
-            ("可整理", Self.tint(colorScheme, hue: 142, dark: 0.85, light: 0.52))
+            title = "可整理"
+            tint = Self.tint(colorScheme, hue: 142, dark: 0.85, light: 0.52)
         }
+        return (title, tint, tint.opacity(0.14))
     }
 
     var body: some View {
         let badge = label
         Text(badge.title)
-            .font(.system(size: 10.5 * scale, weight: .medium))
+            .font(Self.labelFont)
             .foregroundStyle(badge.tint)
             .lineLimit(1)
             .padding(.horizontal, 3.5 * scale)
             .frame(minWidth: 39 * scale, minHeight: 17 * scale)
-            .background(badge.tint.opacity(0.14), in: Capsule())
+            .background(badge.background, in: Capsule())
             .fixedSize()
     }
 }
@@ -1942,7 +1957,7 @@ struct PreviewTabView: View {
             currentArchiveConfigured: currentArchiveConfigured
         )
         return MediaGroupCardRow(
-            planID: plan.id,
+            planID: plan.id, topBarHeight: topBarHeight,
             group: group,
             actions: groupActions + (isManual ? [] : otherActions),
             archivePreview: archivePreview,
@@ -3222,19 +3237,65 @@ private struct FilmPolicyRequest: Identifiable {
     var id: String { group.id }
 }
 
+@MainActor
+private final class EpisodeRevealScroll {
+    let anchor = MaterialScrollAnchor()
+    private weak var list: UIScrollView?
+    private var travel: EpisodeRevealTravel?
+    private var height: CGFloat = 0
+    private var awaitingLayout = false
+
+    func begin(from progress: CGFloat, topBarHeight: CGFloat, mounting: Bool) {
+        cancel()
+        if mounting { height = 0 }
+        guard let marker = anchor.marker, let list = marker.enclosingScrollView else { return }
+        let button = marker.convert(marker.bounds, to: list)
+        let bottom = list.bounds.maxY - list.adjustedContentInset.bottom
+        self.list = list
+        travel = EpisodeRevealTravel(
+            start: progress, offset: list.contentOffset.y,
+            spaceBelow: bottom - button.maxY - 12,
+            roomAbove: max(0, button.minY - list.bounds.minY - list.adjustedContentInset.top - topBarHeight),
+            remainingScroll: list.contentSize.height - bottom,
+            minimumOffset: -list.adjustedContentInset.top
+        )
+    }
+
+    func measured(_ value: CGFloat) {
+        height = value
+        if awaitingLayout && value > 0 { finish(at: 1) }
+    }
+
+    func move(to progress: CGFloat) {
+        guard let travel, let list, list.window != nil,
+              !list.isDragging, !list.isDecelerating else { cancel(); return }
+        guard height > 0 else { return }
+        let y = travel.position(height: height, progress: progress)
+        if abs(list.contentOffset.y - y) > 0.01 {
+            list.setContentOffset(CGPoint(x: list.contentOffset.x, y: y), animated: false)
+        }
+    }
+
+    func finish(at progress: CGFloat) {
+        // With reduced motion the first measurement arrives after the tap.
+        if progress == 1, height == 0, travel != nil {
+            awaitingLayout = true
+            return
+        }
+        move(to: progress)
+        cancel()
+    }
+
+    func cancel() {
+        awaitingLayout = false
+        travel = nil
+        list = nil
+    }
+}
+
 /// Lay out the episode list at its natural height and reveal it from the top.
 struct EpisodeDetailReveal: Layout {
     let progress: CGFloat
-    let visible: CGFloat
-
-    // Spend most of the curve on the part above the footer. Ease the offscreen
-    // remainder into the scroll range without a discontinuity at either end.
-    static func height(natural: CGFloat, visible: CGFloat, progress: CGFloat) -> CGFloat {
-        let p = min(1, max(0, progress))
-        let shown = min(natural, max(0, visible))
-        let tail = max(0, 1 - (1 - p) / 0.06)
-        return shown * p + (natural - shown) * tail * tail * (3 - 2 * tail)
-    }
 
     struct Cache {
         var width: CGFloat?
@@ -3252,7 +3313,7 @@ struct EpisodeDetailReveal: Layout {
             cache.naturalSize = detail.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
         }
         let size = cache.naturalSize ?? .zero
-        return CGSize(width: size.width, height: Self.height(natural: size.height, visible: visible, progress: progress))
+        return CGSize(width: size.width, height: EpisodeRevealTravel.height(natural: size.height, progress: progress))
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
@@ -3264,87 +3325,93 @@ struct EpisodeDetailReveal: Layout {
 private struct PreviewDisclosureLabel: View {
     let title: String
     let progress: CGFloat
+    var movement: MediaPageMovement? = nil
 
     var body: some View {
         HStack {
             Text(title).font(.caption.weight(.medium))
             Spacer()
-            Image(systemName: "chevron.down")
-                .font(.caption2.weight(.semibold))
-                .rotationEffect(.degrees(180 * Double(progress)))
+            Chevron(progress: progress, movement: movement)
         }
         .foregroundStyle(MMTheme.accent)
+    }
+
+    private struct Chevron: View {
+        let progress: CGFloat
+        let movement: MediaPageMovement?
+
+        var body: some View {
+            Image(systemName: "chevron.down")
+                .font(.caption2.weight(.semibold))
+                .rotationEffect(.degrees(180 * Double(movement?.position ?? progress)))
+        }
     }
 }
 
 /// Keep the expensive season grouping outside the animation and build details only on demand.
 private struct EpisodeDisclosure<Trailing: View, Detail: View>: View {
+    let topBarHeight: CGFloat
     @ViewBuilder let trailing: () -> Trailing
     @ViewBuilder let detail: () -> Detail
     @ReduceDecorativeMotion private var reduceMotion
     @State private var movement = MediaPageMovement()
-    @State private var anchor = MaterialScrollAnchor()
-    @State private var visible = CGFloat.greatestFiniteMagnitude
+    @State private var scroll = EpisodeRevealScroll()
     @State private var expanded = false
     @State private var mounted = false
 
     var body: some View {
-        Frame(movement: movement, anchor: anchor, visible: visible, expanded: expanded, toggle: toggle, trailing: trailing) {
+        // Only the chevron and the reveal layout observe the display link.
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Button(action: toggle) {
+                    PreviewDisclosureLabel(title: expanded ? "收起剧集详情" : "查看剧集详情",
+                                           progress: expanded ? 1 : 0, movement: movement)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .background { MaterialScrollMarker(anchor: scroll.anchor) }
+                trailing()
+            }
             if mounted {
-                detail().padding(.top, 2).padding(.bottom, 12)
+                Reveal(movement: movement, expanded: expanded) {
+                    detail().padding(.top, 2).padding(.bottom, 12)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { scroll.measured($0) }
+                }
             }
         }
         .onDisappear {
+            scroll.cancel()
             movement.reset()
             mounted = expanded
         }
     }
 
     private func toggle() {
-        // Sample only on tap. Reversals must use the same height mapping.
-        if movement.position == nil {
-            if let marker = anchor.marker, let list = marker.enclosingScrollView {
-                visible = list.bounds.maxY - list.adjustedContentInset.bottom - marker.convert(marker.bounds, to: list).maxY
-            } else {
-                visible = .greatestFiniteMagnitude
-            }
-        }
         let start = movement.position ?? (expanded ? 1 : 0)
+        scroll.begin(from: start, topBarHeight: topBarHeight, mounting: !mounted)
         expanded.toggle()
         if expanded { mounted = true }
-        movement.settle(from: start, to: expanded ? 1 : 0, animated: !reduceMotion,
-                        timing: .materialCards, startOnFirstFrame: true) {
+        let target: CGFloat = expanded ? 1 : 0
+        movement.settle(from: start, to: target, animated: !reduceMotion,
+                        timing: .materialCards, onFrame: scroll.move(to:)) {
+            scroll.finish(at: target)
             if !expanded { mounted = false }
         }
     }
 
-    private struct Frame<Content: View>: View {
+    private struct Reveal<Content: View>: View {
         let movement: MediaPageMovement
-        let anchor: MaterialScrollAnchor
-        let visible: CGFloat
         let expanded: Bool
-        let toggle: () -> Void
-        @ViewBuilder let trailing: () -> Trailing
         @ViewBuilder let content: Content
 
         var body: some View {
-            let progress = movement.position ?? (expanded ? 1 : 0)
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Button(action: toggle) {
-                        PreviewDisclosureLabel(title: expanded ? "收起剧集详情" : "查看剧集详情", progress: progress)
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .background { MaterialScrollMarker(anchor: anchor) }
-                    trailing()
-                }
-                EpisodeDetailReveal(progress: progress, visible: visible) { content }
-                    .clipped()
-                    .allowsHitTesting(expanded && movement.position == nil)
-                    .accessibilityHidden(!expanded || movement.position != nil)
-            }
+            let position = movement.position
+            let interactive = expanded && position == nil
+            // The enclosing disclosure already clips at its lower edge.
+            EpisodeDetailReveal(progress: position ?? (expanded ? 1 : 0)) { content }
+                .allowsHitTesting(interactive)
+                .accessibilityHidden(!interactive)
         }
     }
 }
@@ -3352,6 +3419,7 @@ private struct EpisodeDisclosure<Trailing: View, Detail: View>: View {
 private struct MediaGroupCardRow: View {
     @Environment(\.colorScheme) private var colorScheme
     let planID: String
+    let topBarHeight: CGFloat
     @ReduceDecorativeMotion private var reduceMotion
     @State private var seasonMotion = PageMotion()
     let group: PlanGroup
@@ -3666,7 +3734,7 @@ private struct MediaGroupCardRow: View {
 
             VStack(alignment: .leading, spacing: 0) {
                 if group.kind == "tv" && !isManualMode {
-                    EpisodeDisclosure {
+                    EpisodeDisclosure(topBarHeight: topBarHeight) {
                         if let season = buckets.first(where: { $0.season == selectedSeason }) ?? buckets.first {
                             let versions = selectedPreviewVersions(season.versions)
                             if let current = versions.first(where: { $0.id == previewVersionBySeason[season.season] }) ?? versions.first {
@@ -3860,7 +3928,7 @@ private struct MediaGroupCardRow: View {
     private func episodeBadge(_ title: String, isVersion: Bool = true) -> some View {
         let color = isVersion ? WorkBadge.versionTint(colorScheme) : MMTheme.accent
         return Text(title)
-            .font(.caption2.weight(.medium))
+            .font(WorkBadge.labelFont)
             .foregroundStyle(color)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
@@ -3916,16 +3984,25 @@ private struct MediaGroupCardRow: View {
     @ViewBuilder
     private func seasonSelector(_ buckets: [SeasonBucket], current: SeasonBucket) -> some View {
         if buckets.count > 1 {
+            let seasons = buckets.map(\.season)
+            let titles = Dictionary(uniqueKeysWithValues: buckets.map { ($0.season, "\($0.label) (\($0.uniqueEpisodes))") })
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    MotionSegments(pages: buckets.map(\.season),
+                    NativeSegments(label: "选择季",
                         selection: Binding(get: { current.season }, set: { selectedSeason = $0 }),
-                        motion: seasonMotion, tint: MMTheme.accent, scrollableTrack: buckets.count > 2) { season in
-                        guard let bucket = buckets.first(where: { $0.season == season }) else { return "" }
-                        return "\(bucket.label) (\(bucket.uniqueEpisodes))"
-                    }
-                    .frame(width: CGFloat(buckets.count) * 105)
+                        values: seasons, preselectOnMount: true, scrollable: true) { titles[$0] ?? "" }
+                        .background {
+                            // UIKit draws all titles. Only supply scroll targets for the surrounding strip.
+                            HStack(spacing: 0) {
+                                ForEach(seasons, id: \.self) { season in
+                                    Color.clear.id(season)
+                                }
+                            }
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                        }
                 }
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                 .onChange(of: current.season, initial: true) { _, season in
                     withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) { proxy.scrollTo(season, anchor: .center) }
                 }

@@ -3,6 +3,7 @@ import SwiftUI
 /// 1:1 复刻自 Android `TaskItemsScreen.kt`：任务内逐条操作状态筛选（全部/成功/失败/未执行）、失败项依赖闭包勾选（`FailedRetry`）与选中子集重试。
 public struct TaskItemsView: View {
     public let run: TaskRun
+    private let work: PlanGroup?
 
     private enum Filter: String, CaseIterable, Identifiable {
         case all = "全部"
@@ -23,8 +24,9 @@ public struct TaskItemsView: View {
     }
     @State private var pendingRetry: RetryRequest?
 
-    public init(run: TaskRun) {
+    public init(run: TaskRun, work: PlanGroup? = nil) {
         self.run = run
+        self.work = work
     }
 
     private var currentAttempt: TaskRun? {
@@ -46,11 +48,13 @@ public struct TaskItemsView: View {
         let current = currentAttempt
         let linkedPlan = current?.executionSnapshot ?? run.executionSnapshot
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let allActions = linkedPlan?.actions.filter { $0.op != "unmatched" } ?? []
+        let allActions = linkedPlan?.actions.filter { action in
+            action.op != "unmatched" && (work == nil || action.groupId == work?.id)
+        } ?? []
         let pending = pendingReceipts(for: current)
         let failedActions = allActions.filter { !$0.done && $0.error != nil && !pending.contains($0.id) }
         let failedSet = Set(failedActions.map(\.id))
-        let canRetry = !failedSet.isEmpty && !TaskCancellation.shared.hasUndoRequest(for: run.id)
+        let canRetry = work == nil && !failedSet.isEmpty && !TaskCancellation.shared.hasUndoRequest(for: run.id)
         let filtered = allActions.filter { act in
             let statusOk: Bool
             switch filter {
@@ -139,7 +143,9 @@ public struct TaskItemsView: View {
                                 }
                             }
                             if let err = act.error {
-                                Text(err).font(.caption2).foregroundStyle(MMTheme.redErr)
+                                Text(TaskFailure(id: act.id, action: act, raw: err, provider: run.provider,
+                                                 interruption: act.id == run.interruptionActionId ? run.interruption : nil).explanation)
+                                    .font(.caption2).foregroundStyle(MMTheme.redErr)
                             }
                         }
                     }
@@ -149,7 +155,7 @@ public struct TaskItemsView: View {
         }
         .bottomFloatingSearch(text: $query, prompt: "搜索文件名")
         .softTopScrollEdge()
-        .navigationTitle("任务操作明细")
+        .navigationTitle(work.map { $0.title.isEmpty ? $0.folderName : $0.title } ?? "任务操作明细")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             if selectedFailedIds.isEmpty {
@@ -164,7 +170,7 @@ public struct TaskItemsView: View {
             }
             Button("取消", role: .cancel) {}
         } message: { request in
-            Text("将重试选中的 \(request.ids.count) 项失败操作，并补齐必要的目录依赖。确认后会生成新的执行记录，旧记录保留。")
+            Text("将重试选中的 \(request.ids.count) 项失败操作，并自动创建需要的目录。确认后会生成新的执行记录，旧记录保留。")
         }
         .toolbar {
             if canRetry, let current, ExecutionEngine.shared.liveRun(id: current.id) == nil,
@@ -185,7 +191,7 @@ public struct TaskItemsView: View {
               !ExecutionEngine.shared.isAutomaticallyVerifying(runId: scope.id),
               let current = scope.confirmed(request.attempt, selected: run, in: store.tasks),
               let plan = current.executionSnapshot, plan.id == current.planId, plan.accountId == current.accountId else {
-            retryHint = "原尝试已变化或删除，未重试"
+            retryHint = "原记录已变化或删除，未重试"
             return
         }
         guard pendingReceipts(for: current).isEmpty else {
@@ -213,7 +219,7 @@ public struct TaskItemsView: View {
         }
         let extraDeps = max(0, idsToRun.count - selectedIds.count)
         retryHint = extraDeps > 0
-            ? "已提交重试 \(selectedIds.count) 项（自动连带 \(extraDeps) 项前置目录依赖）"
+            ? "已提交重试 \(selectedIds.count) 项（另有 \(extraDeps) 项目录操作）"
             : "已将选中的 \(idsToRun.count) 项失败操作提交执行队列"
     }
 }

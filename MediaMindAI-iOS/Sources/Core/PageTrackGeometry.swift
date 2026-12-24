@@ -26,6 +26,11 @@ struct SegmentDrag {
         previousTime = time
     }
 
+    var startedOnThumb: Bool {
+        PageTrackGeometry.hitsThumb(at: start.x, position: CGFloat(origin), width: width,
+                                    count: count, rightToLeft: rightToLeft)
+    }
+
     private func position(at x: CGFloat) -> CGFloat {
         PageTrackGeometry.dragPosition(startX: start.x, x: x, origin: origin, width: width,
                                        count: count, rightToLeft: rightToLeft)
@@ -53,8 +58,7 @@ struct SegmentDrag {
         // UIKit can revert to the original selection outside the track. Keep using
         // horizontal travel there, just as for a drag that started on the thumb.
         if releasedInside, let native, (0..<count).contains(native),
-           !PageTrackGeometry.hitsThumb(at: start.x, position: CGFloat(origin), width: width,
-                                        count: count, rightToLeft: rightToLeft) {
+           !startedOnThumb {
             return native
         }
         // Stopping on the track must not turn a previous flick into a new selection.
@@ -125,5 +129,35 @@ enum PageTrackGeometry {
         let cell = width / CGFloat(max(1, count))
         let x = (index + 0.5) * cell
         return rightToLeft ? width - x : x
+    }
+}
+
+/// Capture the viewport once per tap. Both the height and the scroll distance
+/// use the same eased fraction, including when a tap reverses a partial reveal.
+struct EpisodeRevealTravel {
+    let start: CGFloat
+    let offset: CGFloat
+    let spaceBelow: CGFloat
+    let roomAbove: CGFloat
+    let remainingScroll: CGFloat  // Negative when the content is shorter than the viewport.
+    let minimumOffset: CGFloat
+
+    static func height(natural: CGFloat, progress: CGFloat) -> CGFloat {
+        natural * min(1, max(0, progress))
+    }
+
+    func position(height: CGFloat, progress: CGFloat) -> CGFloat {
+        if progress > start {
+            let needed = max(0, height - spaceBelow)
+            let shift = min(needed, roomAbove, height * (1 - start))
+            // The display link fires before the list lays out this frame. Use the
+            // corresponding new bottom, not the previous frame's contentSize.
+            let available = max(0, remainingScroll + height * (progress - start))
+            return offset + min(available, shift * ((progress - start) / (1 - start)))
+        }
+        guard progress < start else { return offset }
+        // Only follow the bottom when closing would put the viewport past it.
+        let shift = min(max(0, height * start - remainingScroll), max(0, offset - minimumOffset))
+        return offset - shift * ((start - progress) / start)
     }
 }

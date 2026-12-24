@@ -216,6 +216,7 @@ final class NativeSegmentPan: UIGestureRecognizer {
     private var finishing = false
     private var generation = 0
     private var control: UISegmentedControl? { view as? UISegmentedControl }
+    var scrollable = false
     var modelIndex = UISegmentedControl.noSegment
     var active: Bool { drag != nil }
 
@@ -290,6 +291,13 @@ final class NativeSegmentPan: UIGestureRecognizer {
             if drag?.direction == .vertical { cancelInteraction() }
             return
         }
+        // A tap anywhere still belongs to UIKit. Only the selected segment
+        // owns a horizontal drag when the strip overflows its viewport.
+        if state == .possible, scrollable, drag?.startedOnThumb == false,
+           let scroll = control.enclosingScrollView, control.bounds.width > scroll.bounds.width {
+            cancelInteraction()
+            return
+        }
         state = state == .possible ? .began : .changed
         guard state == .began || state == .changed else { return }
         // An earlier valueChanged may describe a segment the finger has already left.
@@ -345,6 +353,7 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
     @Binding var selection: Value
     let values: [Value]
     var preselectOnMount = false
+    var scrollable = false
     let title: (Value) -> String
 
     @MainActor
@@ -398,6 +407,7 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
             coordinator?.selected(index)
         }
         coordinator.pan?.delegate = coordinator
+        coordinator.pan?.scrollable = scrollable
         if preselectOnMount {
             // 从静音轨道切回时，原生控件挂载前就对齐当前选择，不补播切换。
             let index = modelIndex
@@ -420,6 +430,7 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
             pan.cancelInteraction()
         }
         coordinator.picker = self
+        coordinator.pan?.scrollable = scrollable
         control.accessibilityLabel = label
         if control.isEnabled != context.environment.isEnabled { control.isEnabled = context.environment.isEnabled }
         while control.numberOfSegments > values.count {
@@ -448,8 +459,22 @@ struct NativeSegments<Value: Hashable>: UIViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UISegmentedControl, context: Context) -> CGSize? {
+        if scrollable { return scrollableSize(of: uiView) }
         let naturalSize = uiView.intrinsicContentSize
         return CGSize(width: proposal.width ?? naturalSize.width, height: naturalSize.height)
+    }
+
+    func scrollableSize(of control: UISegmentedControl) -> CGSize {
+        // Reserve the longest title in every segment, including bold selection.
+        // Equal widths also keep the drag hit map and scroll targets aligned.
+        let font = UIFont.boldSystemFont(ofSize: UIFont.labelFontSize)
+        var width: CGFloat = 105
+        for index in 0..<control.numberOfSegments {
+            guard let text = control.titleForSegment(at: index) else { continue }
+            width = max(width, ceil((text as NSString).size(withAttributes: [.font: font]).width) + 28)
+        }
+        let natural = control.intrinsicContentSize
+        return CGSize(width: max(natural.width, width * CGFloat(control.numberOfSegments)), height: natural.height)
     }
 }
 
@@ -609,56 +634,6 @@ extension UITouch {
     }
 }
 
-/// 可横向滚动的季选择条使用连续滑块。
-enum PageSegmentMotion {
-    static let tapSpring = Spring.smooth(duration: 0.28)
-    static let tapAnimation = Animation.spring(tapSpring)
-}
-
-struct PageSegmentIndicator: View, Animatable {
-    var progress: CGFloat
-    let count: Int
-    let rtl: Bool
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
-    var animatableData: CGFloat {
-        get { progress }
-        set { progress = newValue }
-    }
-
-    var body: some View {
-        GeometryReader { proxy in
-            let cell = proxy.size.width / CGFloat(max(1, count))
-            let stretch = abs(sin(.pi * progress))
-            // Scale the rendered surface instead of resizing the glass effect at every touch sample.
-            let width = max(1, cell - 4)
-            let height = max(1, proxy.size.height - 4)
-            surface
-                .frame(width: width, height: height)
-                .scaleEffect(x: 1 + cell * 0.18 * stretch / width, y: 1 + 5 * stretch / height)
-                .position(x: PageTrackGeometry.center(for: progress, width: proxy.size.width, count: count, rightToLeft: rtl), y: proxy.size.height / 2)
-        }
-    }
-
-    @ViewBuilder private var surface: some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26, *), !reduceTransparency {
-            Capsule().fill(.clear).glassEffect(.clear, in: Capsule())
-        } else {
-            fallback
-        }
-        #else
-        fallback
-        #endif
-    }
-
-    private var fallback: some View {
-        Capsule().fill(Color(uiColor: .secondarySystemGroupedBackground))
-            .overlay { Capsule().strokeBorder(.primary.opacity(0.1), lineWidth: 0.6) }
-            .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
-    }
-}
-
 /// Fractional index of the native pager. Only the indicator observes frame-by-frame updates.
 @Observable
 final class PageMotion {
@@ -683,7 +658,6 @@ final class PageMotion {
 /// SwiftUI buttons remain the accessibility elements; ordinary taps use their actions.
 struct PageTrackInput: UIViewRepresentable {
     let count: Int
-    var scrollable = false
     let thumbPosition: () -> CGFloat
     let shortDragOrigin: Int
     let press: (Int?) -> Void
@@ -824,11 +798,7 @@ struct PageTrackInput: UIViewRepresentable {
         override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
             guard gesture === pan else { return true }
             let velocity = pan.velocity(in: self)
-            guard abs(velocity.x) > abs(velocity.y) else { return false }
-            // On long season strips leave the unselected labels free for scrolling.
-            return !input.scrollable || PageTrackGeometry.hitsThumb(
-                at: touchStart, position: input.thumbPosition(), width: bounds.width, count: input.count,
-                rightToLeft: effectiveUserInterfaceLayoutDirection == .rightToLeft)
+            return abs(velocity.x) > abs(velocity.y)
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
@@ -844,13 +814,12 @@ struct PageTrackDrag: ViewModifier {
     let motion: PageMotion
     let count: Int
     let selectedIndex: Int
-    var scrollable = false
     let tap: (Int) -> Void
 
     func body(content: Content) -> some View {
         if count > 1 {
             content.overlay {
-                PageTrackInput(count: count, scrollable: scrollable,
+                PageTrackInput(count: count,
                                 thumbPosition: { motion.indicatorIndex ?? CGFloat(selectedIndex) },
                                 shortDragOrigin: selectedIndex,
                                 press: { motion.pressedIndex = $0 },
@@ -879,91 +848,6 @@ struct PageTrackDrag: ViewModifier {
         guard motion.fingerIndex != nil else { return }
         motion.fingerIndex = nil
         motion.commands.send(.snap(Int(index.rounded())))
-    }
-}
-
-struct MotionSegments<Page: Hashable>: View {
-    let pages: [Page]
-    @Binding var selection: Page
-    let motion: PageMotion
-    var tint: Color? = nil
-    let nativeLabel: String?
-    let scrollableTrack: Bool
-    let title: (Page) -> String
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.layoutDirection) private var direction
-
-    init(pages: [Page], selection: Binding<Page>, motion: PageMotion, nativeLabel: String? = nil, tint: Color? = nil, scrollableTrack: Bool = false,
-         title: @escaping (Page) -> String) {
-        self.pages = pages
-        self._selection = selection
-        self.motion = motion
-        self.nativeLabel = nativeLabel
-        self.tint = tint
-        self.scrollableTrack = scrollableTrack
-        self.title = title
-    }
-
-    var body: some View {
-        if let nativeLabel {
-            NativeSegments(label: nativeLabel, selection: $selection, values: pages, title: title)
-        } else {
-            track
-        }
-    }
-
-    private var indicatorPosition: CGFloat {
-        motion.indicatorIndex ?? CGFloat(pages.firstIndex(of: selection) ?? 0)
-    }
-
-    private var track: some View {
-        HStack(spacing: 0) {
-            ForEach(Array(pages.enumerated()), id: \.element) { index, page in
-                Button {
-                    select(page)
-                } label: {
-                    Text(title(page))
-                        .font(.subheadline.weight(selection == page ? .semibold : .regular))
-                        .lineLimit(1).minimumScaleFactor(0.75)
-                        .frame(maxWidth: .infinity, minHeight: 32)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(tint != nil && selection == page ? Color.white : Color.primary)
-                .id(page)
-                .accessibilityAddTraits(page == selection ? .isSelected : [])
-            }
-        }
-        .background {
-            GeometryReader { geo in
-                let count = CGFloat(max(1, pages.count))
-                let width = geo.size.width / count
-                let index = indicatorPosition
-                if let tint {
-                    Capsule().fill(tint)
-                        .frame(width: max(0, width - 4), height: max(0, geo.size.height - 4))
-                        .position(x: PageTrackGeometry.center(for: index, width: geo.size.width, count: pages.count,
-                                                              rightToLeft: direction == .rightToLeft), y: geo.size.height / 2)
-                } else {
-                    PageSegmentIndicator(progress: index, count: pages.count, rtl: direction == .rightToLeft)
-                }
-            }
-        }
-        .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
-        .modifier(PageTrackDrag(motion: motion, count: pages.count, selectedIndex: pages.firstIndex(of: selection) ?? 0,
-                                scrollable: scrollableTrack) { index in
-            if pages.indices.contains(index) { select(pages[index]) }
-        })
-    }
-
-    private func select(_ page: Page) {
-        if motion.releaseIndex != nil, let target = pages.firstIndex(of: page) {
-            motion.commands.send(.snap(target))
-            return
-        }
-        guard selection != page else { return }
-        AppHaptics.segmentChanged()
-        withAnimation(reduceMotion ? nil : PageSegmentMotion.tapAnimation) { selection = page }
     }
 }
 

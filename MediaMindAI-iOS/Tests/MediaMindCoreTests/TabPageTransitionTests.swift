@@ -145,6 +145,82 @@ final class TabPageTransitionTests: XCTestCase {
     }
     // MARK: 分页与行布局
 
+    func testTaskErrorsSeparateFolderConflictsFromStorageAndHideDirectoryIDs() {
+        let action = PlanAction(id: "m", op: "move", groupId: "g", fileId: nil, parentId: "internal",
+                                oldName: "第一季", newName: "Season 01", destParentId: "internal-destination",
+                                destRef: nil, destLabel: "internal-destination", kind: "folder", mediaKind: "tv",
+                                tmdbId: nil, season: 1, episode: nil, artworkUrl: nil, selected: true,
+                                done: false, error: nil, note: nil)
+        let failure = TaskFailure(id: "m", action: action, raw: "目标目录已有同名对象 folderId=internal-destination",
+                                  provider: "123", interruption: nil)
+        XCTAssertTrue(failure.nextStep.contains("先将已有文件夹改名"))
+        XCTAssertFalse(failure.explanation.contains("internal"))
+        XCTAssertFalse(failure.logMessage.contains("internal"))
+        XCTAssertFalse(failure.explanation.contains("删除"))
+        let storage = TaskFailure(id: "p", action: nil, raw: "5055", provider: "123", interruption: .storageFull)
+        XCTAssertTrue(storage.storageFull)
+        XCTAssertTrue(storage.explanation.contains("5055"))
+        XCTAssertTrue(storage.nextStep.contains("扩容"))
+    }
+
+    @MainActor
+    func testTaskDialogMaskCoversSafeAreasDuringCardScale() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        format.preferredRange = .standard
+        for progress in [0.25, 0.5, 0.75, 1.0] {
+            let surface = TaskDialogSurface(progress: progress, reduceMotion: false) {
+                Color.blue.frame(width: 80, height: 100)
+            }
+            let host = UIHostingController(rootView: surface)
+            host.additionalSafeAreaInsets = UIEdgeInsets(top: 24, left: 8, bottom: 18, right: 8)
+            host.view.backgroundColor = .white
+            window.rootViewController = host
+            window.isHidden = false
+            window.layoutIfNeeded()
+            let bounds = host.view.bounds
+            let image = UIGraphicsImageRenderer(bounds: bounds, format: format).image { _ in
+                host.view.drawHierarchy(in: bounds, afterScreenUpdates: true)
+            }
+            let bitmap = try XCTUnwrap(image.cgImage)
+            let pixels = try XCTUnwrap(bitmap.dataProvider?.data) as Data
+            func green(_ x: Int, _ y: Int) -> Int {
+                Int(pixels[y * bitmap.bytesPerRow + x * (bitmap.bitsPerPixel / 8) + 1])
+            }
+            let x = bitmap.width / 2, y = bitmap.height / 2
+            let reference = green(x / 2, y / 2)
+            XCTAssertLessThan(reference, 250)
+            for edge in [green(0, y), green(bitmap.width - 1, y), green(x, 0), green(x, bitmap.height - 1)] {
+                XCTAssertLessThanOrEqual(abs(edge - reference), 2, "progress=\(progress)")
+            }
+        }
+    }
+
+    @MainActor
+    func testTaskConfirmationButtonsStackBeforeCancelCanBeCompressed() {
+        for (text, cancel) in [("确认撤销", "取消"), ("确认继续", "取消"), ("停止任务", "返回")] {
+            let buttons = TaskDialogActions(confirmText: text, destructive: text == "确认撤销", cancelText: cancel,
+                                            cancel: {}, confirm: {})
+            func size(_ width: CGFloat, _ type: DynamicTypeSize) -> CGSize {
+                let host = UIHostingController(rootView: buttons.dynamicTypeSize(type))
+                host.safeAreaRegions = []
+                return host.sizeThatFits(in: CGSize(width: width, height: 1000))
+            }
+            let normal = size(260, .large)
+            XCTAssertEqual(normal.width, 260, accuracy: 1)
+            XCTAssertEqual(normal.height, 48, accuracy: 1)
+            for (width, type) in [(CGFloat(176), DynamicTypeSize.large), (248, .accessibility5)] {
+                let narrow = size(width, type)
+                XCTAssertGreaterThanOrEqual(narrow.height, 48 * 2 + 10)
+                XCTAssertLessThanOrEqual(narrow.width, width + 1)
+            }
+        }
+    }
+
     @MainActor
     func testTaskNameRowsWrapIndependentlyAtNarrowWidths() {
         func height(_ names: TaskLogNames) -> CGFloat {
@@ -791,22 +867,6 @@ final class ScanSessionLayoutTests: XCTestCase {
 }
 
 final class PreviewInteractionTests: XCTestCase {
-    func testEpisodeRevealUsesVisibleTravelAndRetainsFullHeight() {
-        let natural: CGFloat = 380
-        for visible: CGFloat in [36, 144, 380, 690] {
-            let heights = (0...100).map {
-                EpisodeDetailReveal.height(natural: natural, visible: visible, progress: CGFloat($0) / 100)
-            }
-            XCTAssertEqual(heights[0], 0)
-            XCTAssertEqual(heights[100], natural, accuracy: 0.001)
-            XCTAssertEqual(heights, heights.sorted())
-            XCTAssertEqual(heights[50], min(natural, visible) / 2, accuracy: 0.001)
-            // The lowest card must still show movement halfway through closing.
-            XCTAssertLessThan(heights[25], heights[50])
-            XCTAssertGreaterThan(heights[75], heights[50])
-        }
-    }
-
     func testResultBarsFollowPagingAndNeverOverlap() {
         for step in -1...101 {
             let page = CGFloat(step) / 100
@@ -949,6 +1009,74 @@ final class SwipeLandingTests: XCTestCase {
     }
 
     @MainActor
+    func testSeasonStripKeepsBothTitlesLegibleInLightAndDark() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIViewController()
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2
+        format.opaque = true
+        format.preferredRange = .standard
+
+        for titles in [["第 1 季 (20)", "第 2 季 (28)"], ["季号待确认 (123)", "特别篇 (9)", "第 12 季 (108)"]] {
+            let picker = NativeSegments(label: "选择季", selection: .constant(titles[0]),
+                                        values: titles, preselectOnMount: true, scrollable: true) { $0 }
+            let coordinator = picker.makeCoordinator()
+            let control = picker.makeControl(coordinator)
+            defer {
+                NativeSegments<String>.dismantleUIView(control, coordinator: coordinator)
+                control.removeFromSuperview()
+            }
+            host.view.addSubview(control)
+            let size = picker.scrollableSize(of: control)
+            control.frame = CGRect(origin: CGPoint(x: 0, y: 100), size: size)
+            XCTAssertEqual(control.selectedSegmentIndex, 0)
+            XCTAssertFalse(control.apportionsSegmentWidthsByContent)
+            for (index, title) in titles.enumerated() {
+                XCTAssertEqual(control.titleForSegment(at: index), title)
+                let width = (title as NSString).size(withAttributes: [.font: UIFont.boldSystemFont(ofSize: 17)]).width
+                XCTAssertGreaterThanOrEqual(size.width / CGFloat(titles.count), width + 16)
+            }
+            guard titles.count == 2 else { continue }
+            // Sample each title away from the divider and thumb edges. White text
+            // left on the unselected light track has very little local contrast.
+            for style in [UIUserInterfaceStyle.light, .dark] {
+                window.overrideUserInterfaceStyle = style
+                for selected in [0, 1, 0] {
+                    UIView.performWithoutAnimation {
+                        control.selectedSegmentIndex = selected
+                        host.view.layoutIfNeeded()
+                        control.layoutIfNeeded()
+                    }
+                    let image = UIGraphicsImageRenderer(size: size, format: format).image { output in
+                        output.cgContext.setFillColor(UIColor.systemBackground.resolvedColor(with: control.traitCollection).cgColor)
+                        output.fill(control.bounds)
+                        control.drawHierarchy(in: control.bounds, afterScreenUpdates: true)
+                    }
+                    let bitmap = try XCTUnwrap(image.cgImage)
+                    let pixels = try XCTUnwrap(bitmap.dataProvider?.data) as Data
+                    let cell = bitmap.width / titles.count
+                    for index in titles.indices {
+                        var low = 255, high = 0
+                        for y in (bitmap.height / 3)..<(bitmap.height * 2 / 3) {
+                            for x in (cell / 4)..<(cell * 3 / 4) {
+                                let offset = y * bitmap.bytesPerRow + (index * cell + x) * (bitmap.bitsPerPixel / 8)
+                                let green = Int(pixels[offset + 1])
+                                low = min(low, green)
+                                high = max(high, green)
+                            }
+                        }
+                        XCTAssertGreaterThan(high - low, 80, "\(titles[index]), style \(style), selected \(selected)")
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
     func testNativeSegmentsYieldOnlyAfterCheckingTheDragInsideTheirScrollView() throws {
         let picker = NativeSegments(label: "策略类别", selection: .constant(0), values: [0, 1, 2]) { String($0) }
         let coordinator = picker.makeCoordinator()
@@ -990,6 +1118,58 @@ final class SwipeLandingTests: XCTestCase {
         XCTAssertNil(coordinator.pan)
     }
     #endif
+
+    func testLastEpisodeCardUsesTheSameCurveForHeightAndScroll() {
+        let height: CGFloat = 380
+        let open = EpisodeRevealTravel(start: 0, offset: 800, spaceBelow: 0, roomAbove: 590,
+                                       remainingScroll: 0, minimumOffset: 0)
+        let close = EpisodeRevealTravel(start: 1, offset: 1180, spaceBelow: 380, roomAbove: 210,
+                                        remainingScroll: 0, minimumOffset: 0)
+        for step in 0...100 {
+            let progress = CGFloat(step) / 100
+            let shown = EpisodeRevealTravel.height(natural: height, progress: progress)
+            XCTAssertEqual(shown, height * progress, accuracy: 0.001)
+            // The lower edge stays above the action bar throughout both directions.
+            XCTAssertEqual(open.position(height: height, progress: progress) - shown, 800, accuracy: 0.001)
+            XCTAssertEqual(close.position(height: height, progress: progress) - shown, 800, accuracy: 0.001)
+        }
+    }
+
+    func testEpisodeScrollMovesOnlyAsFarAsNecessaryAndKeepsTriggerOnScreen() {
+        for space: CGFloat in [0, 36, 144, 380, 690] {
+            let open = EpisodeRevealTravel(start: 0, offset: 100, spaceBelow: space, roomAbove: 280,
+                                           remainingScroll: 600, minimumOffset: 0)
+            let shift = min(280, max(0, 380 - space))
+            XCTAssertEqual(open.position(height: 380, progress: 0.5), 100 + shift / 2)
+            XCTAssertEqual(open.position(height: 380, progress: 1), 100 + shift)
+        }
+        for remaining: CGFloat in [0, 100, 380, 900] {
+            let close = EpisodeRevealTravel(start: 1, offset: 300, spaceBelow: 225, roomAbove: 300,
+                                            remainingScroll: remaining, minimumOffset: -12)
+            let target = max(-12, 300 - max(0, 380 - remaining))
+            XCTAssertEqual(close.position(height: 380, progress: 0.5), (300 + target) / 2)
+            XCTAssertEqual(close.position(height: 380, progress: 0), target)
+        }
+    }
+
+    func testEpisodeRevealWaitsUntilAShortListFillsTheViewport() {
+        let short = EpisodeRevealTravel(start: 0, offset: -12, spaceBelow: 200, roomAbove: 340,
+                                        remainingScroll: -200, minimumOffset: -12)
+        XCTAssertEqual(short.position(height: 380, progress: 0.5), -12)
+        XCTAssertEqual(short.position(height: 380, progress: 0.75), 73)
+        XCTAssertEqual(short.position(height: 380, progress: 1), 168)
+        XCTAssertEqual(short.position(height: 180, progress: 1), -12)
+    }
+
+    func testEpisodeRevealReversalStartsAtCurrentOffsetAndCanFinishImmediately() {
+        let reverse = EpisodeRevealTravel(start: 0.4, offset: 952, spaceBelow: 152, roomAbove: 440,
+                                          remainingScroll: 0, minimumOffset: 0)
+        XCTAssertEqual(reverse.position(height: 380, progress: 0.4), 952)
+        XCTAssertEqual(reverse.position(height: 380, progress: 0), 800)
+        XCTAssertEqual(reverse.position(height: 380, progress: 1), 1180)
+        XCTAssertEqual(EpisodeRevealTravel.height(natural: 380, progress: -0.01), 0)
+        XCTAssertEqual(EpisodeRevealTravel.height(natural: 380, progress: 1.01), 380)
+    }
 
     func testHeldThumbPreviewsEverySegmentAndReturnsWithoutCommitting() throws {
         for count in [2, 3, 4, 6] {
@@ -1086,13 +1266,14 @@ final class SwipeLandingTests: XCTestCase {
         }
     }
 
-    func testSeasonStripSeparatesDraggingFromBrowsing() {
+    func testSeasonStripSeparatesDraggingFromBrowsing() throws {
         for rtl in [false, true] {
             for index in 0..<6 {
                 let x = PageTrackGeometry.center(for: CGFloat(index), width: 630, count: 6, rightToLeft: rtl)
                 for offset: CGFloat in [-49, 0, 49] {
-                    XCTAssertEqual(PageTrackGeometry.hitsThumb(at: x + offset, position: 2, width: 630,
-                                                               count: 6, rightToLeft: rtl), index == 2)
+                    let drag = try XCTUnwrap(SegmentDrag(origin: 2, count: 6, width: 630, rightToLeft: rtl,
+                                                         start: CGPoint(x: x + offset, y: 16), time: 0))
+                    XCTAssertEqual(drag.startedOnThumb, index == 2)
                 }
             }
         }

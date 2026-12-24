@@ -19,15 +19,29 @@ public struct TaskLogScope: Sendable {
     public init(plan: ScrapePlan?, groupId: String) {
         let actions = plan?.actions ?? []
         allActionIds = Set(actions.map(\.id))
-        var ids = Set(actions.filter { $0.groupId == groupId }.map(\.id))
-        var queue = Array(ids)
-        while let id = queue.popLast() {
-            guard let action = actions.first(where: { $0.id == id }) else { continue }
+        var queue = actions.filter { $0.groupId == groupId }
+        var ids = Set(queue.map(\.id))
+        while let action = queue.popLast() {
             for dependency in PlanSelection.dependencies(action, all: actions) where ids.insert(dependency.id).inserted {
-                queue.append(dependency.id)
+                queue.append(dependency)
             }
         }
         actionIds = ids
+    }
+
+    /// Only the fallback summary requests an unfiltered log. A missing work snapshot
+    /// must never widen the selection to the whole attempt.
+    static func records(for run: TaskRun, groupId: String?, journal: [JournalRow], wal: [ReversibleWalRecord])
+        -> (journal: [JournalRow], wal: [ReversibleWalRecord]) {
+        let plan = run.executionSnapshot
+        if groupId != nil, plan?.id != run.planId || plan?.accountId != run.accountId || plan?.provider != run.provider {
+            return ([], [])
+        }
+        let scope = groupId.map { TaskLogScope(plan: plan, groupId: $0) }
+        return (
+            journal.filter { $0.runId == run.id && (scope?.contains(actionId: $0.actionId) ?? true) },
+            wal.filter { $0.taskId == run.id && $0.accountId == run.accountId && (scope?.contains(actionId: $0.actionId) ?? true) }
+        )
     }
 
     public func contains(actionId: String) -> Bool {
@@ -595,6 +609,9 @@ struct TaskUndoImpact: Equatable {
     let restored: Int
     let stashed: Int
     let deleted: Int
+    let renamedFiles: Int
+    let nfo: Int
+    let images: Int
     let example: String?
 
     var total: Int { ids.count }
@@ -608,9 +625,13 @@ struct TaskUndoImpact: Equatable {
             let additions = rows.filter { ($0.operation == "upload" || $0.operation == "mkdir") && $0.before == nil }
             ids = Set((moves + additions).map(\.id))
             restored = moves.count
+            renamedFiles = moves.filter { $0.operation == "rename" && $0.before?.directory == false }.count
+            let uploads = additions.filter { $0.operation == "upload" }
+            nfo = uploads.filter { $0.after?.name.lowercased().hasSuffix(".nfo") == true }.count
+            images = uploads.count - nfo
             stashed = additions.count
             deleted = 0
-            example = moves.first(where: { $0.operation == "rename" }).flatMap { row in
+            example = (moves.first { $0.operation == "rename" && $0.before?.directory == false } ?? moves.first { $0.operation == "rename" }).flatMap { row in
                 guard let after = row.after, let before = row.before else { return nil }
                 return "\(after.name) → \(before.name)"
             }
@@ -621,6 +642,10 @@ struct TaskUndoImpact: Equatable {
             ids = Set((moves + additions).map(\.id))
             restored = moves.count
             stashed = 0
+            renamedFiles = moves.filter { $0.op == "rename" && $0.kind != "folder" }.count
+            let uploads = additions.filter { $0.op == "artwork" }
+            nfo = uploads.filter { $0.newName.lowercased().hasSuffix(".nfo") }.count
+            images = uploads.count - nfo
             deleted = additions.count
             example = moves.first(where: { $0.op == "rename" }).map { "\($0.newName) → \($0.oldName)" }
         }

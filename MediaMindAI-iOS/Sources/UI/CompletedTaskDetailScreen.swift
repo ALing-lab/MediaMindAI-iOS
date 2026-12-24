@@ -81,18 +81,26 @@ enum TaskUploadRecovery {
 public struct CompletedTaskDetailScreen: View {
     private let initialRun: TaskRun
 
-    @State private var logsPresented = false
+    private struct LogTarget: Identifiable {
+        let id = UUID()
+        let run: TaskRun
+        let work: PlanGroup?
+    }
+
+    @State private var logTarget: LogTarget?
     @State private var rollingBack = false
     @State private var cancellation = TaskCancellation.shared
     @State private var assetChoice: TaskControl?
     @State private var rollbackHint: String?
     @State private var retryHint: String?
-    @State private var rollbackTarget: TaskRun?
-    @State private var retryTarget: RetryConfirmation?
+    @State private var confirmation: Confirmation?
+    @State private var decision: (target: Confirmation, accepted: Bool)?
     @State private var retryPreview: RetryConfirmation?
     @State private var selectedAttempt: TaskRun?
     @State private var recoveringUpload = false
     @State private var expandedWorks: Set<String> = []
+    @State private var workOrder = TaskResult.WorkOrder()
+    @State private var didSetInitialExpansion = false
     @State private var showOtherFailures = false
     @State private var copiedErrors = false
     @ReduceDecorativeMotion private var reduceMotion
@@ -101,6 +109,18 @@ public struct CompletedTaskDetailScreen: View {
     private let onContinue: (() -> Void)?
 
     private enum ActionFocus: Hashable { case primary, undo }
+
+    private enum Confirmation: Identifiable {
+        case retry(RetryConfirmation)
+        case undo(TaskRun, TaskUndoImpact)
+
+        var id: ActionFocus {
+            switch self {
+            case .retry: return .primary
+            case .undo: return .undo
+            }
+        }
+    }
 
     private struct RetryConfirmation: Equatable {
         let attempt: TaskRun
@@ -146,13 +166,13 @@ public struct CompletedTaskDetailScreen: View {
     }
 
     private func select(_ batch: TaskRun) {
-        guard !rollingBack, !recoveringUpload, retryTarget == nil, rollbackTarget == nil, assetChoice == nil else { return }
+        guard !rollingBack, !recoveringUpload, confirmation == nil, decision == nil, assetChoice == nil else { return }
         selectedAttempt = batch
         retryPreview = nil
-        expandedWorks = Set(batch.executionSnapshot?.groups.lazy.filter { $0.kind != "unmatched" }.prefix(1).map(\.id) ?? [])
+        expandedWorks = Set(workOrder.works(for: batch).prefix(1).map(\.id))
         showOtherFailures = false
         copiedErrors = false
-        logsPresented = false
+        logTarget = nil
         retryHint = nil
         rollbackHint = nil
     }
@@ -160,7 +180,7 @@ public struct CompletedTaskDetailScreen: View {
     private func batchTitle(_ batch: TaskRun) -> String {
         let provider = ProviderKind.ofOrNull(batch.provider)?.label ?? batch.provider
         let alias = AccountStore.shared.get(id: batch.accountId)?.label ?? String(batch.accountId.suffix(5))
-        return "\(provider) · \(alias) · \(batch.sourceLabel.isEmpty ? batch.planId : batch.sourceLabel)"
+        return "\(provider) · \(alias) · \(batch.sourceLabel.isEmpty ? "本次整理" : batch.sourceLabel)"
     }
 
     private var batchSelector: some View {
@@ -171,7 +191,7 @@ public struct CompletedTaskDetailScreen: View {
                 }
             }
         } label: {
-            Label("本轮 \(batches.count) 批 · \(batchTitle(run))", systemImage: "square.stack")
+            Label("共 \(batches.count) 个来源 · \(batchTitle(run))", systemImage: "square.stack")
                 .font(.footnote).foregroundStyle(MMTheme.accent).lineLimit(2)
         }
         .disabled(rollingBack || recoveringUpload)
@@ -187,7 +207,7 @@ public struct CompletedTaskDetailScreen: View {
                 }
             }
         } label: {
-            Label("执行尝试 (\(attempts.count)) · 当前 \(run.id)", systemImage: "clock.arrow.circlepath")
+            Label("执行记录 (\(attempts.count)) · 当前 \(run.id)", systemImage: "clock.arrow.circlepath")
                 .font(.footnote).foregroundStyle(MMTheme.accent)
         }
         .disabled(rollingBack || recoveringUpload)
@@ -234,15 +254,24 @@ public struct CompletedTaskDetailScreen: View {
         run.executionSnapshot
     }
 
-    private var matchedGroups: [PlanGroup] {
-        (matchingPlan?.groups ?? []).filter { $0.kind != "unmatched" }
+    private var result: TaskResult {
+        let attempt = run
+        return TaskResult(attempt, control: cancellation.controls[attempt.id])
     }
 
-    private var result: TaskResult { TaskResult(run) }
+    private var attempting: Bool {
+        let engine = ExecutionEngine.shared
+        return engine.liveRun(id: run.id) != nil || engine.isAutomaticallyVerifying(runId: run.id)
+    }
 
-    private var confirmationVisible: Bool { retryTarget != nil || rollbackTarget != nil }
+    private var pausedInPlace: Bool {
+        let engine = ExecutionEngine.shared
+        return engine.isPaused && engine.liveRun(id: run.id) != nil && run.interruption == nil
+    }
 
     public var body: some View {
+        let works = workOrder.works(for: run)
+        let sharedCount = (matchingPlan?.actions.count ?? 0) - works.reduce(0) { $0 + $1.actions.count }
         ZStack(alignment: .top) {
             TaskRedesignTheme.page.ignoresSafeArea()
             LinearGradient(colors: [result.state == .interrupted ? TaskRedesignTheme.interruptedGlow : TaskRedesignTheme.detailGlow,
@@ -257,11 +286,14 @@ public struct CompletedTaskDetailScreen: View {
                     if batches.count > 1 { batchSelector }
                     if attempts.count > 1 { attemptSelector }
 
-                    if let plan = matchingPlan, !matchedGroups.isEmpty {
-                        let actionsByGroup = Dictionary(grouping: plan.actions, by: \.groupId)
+                    if !works.isEmpty {
                         let active = Set(ExecutionEngine.shared.activeActionIds(runId: run.id))
-                        ForEach(matchedGroups) { group in
-                            workResultCard(group, actions: actionsByGroup[group.id] ?? [], active: active)
+                        ForEach(works) { work in
+                            workResultCard(work, active: active)
+                        }
+                        if sharedCount > 0 {
+                            Text("另有 \(sharedCount) 项任务操作，可在下方「查看全部」中查看。")
+                                .font(.footnote).foregroundStyle(TaskRedesignTheme.secondary)
                         }
                     } else {
                         fallbackSummaryCard
@@ -302,7 +334,11 @@ public struct CompletedTaskDetailScreen: View {
 
                     failureSection
 
-                    // 提示信息
+                    // 没有可执行按钮时，说明随正文滚动，避免占用底部安全区。
+                    if result.canOfferRetry && !attempting && !rollingBack && retryPreview?.attempt != run && retryHint == nil {
+                        Text(hasUncertainReceipts ? "核实网盘回执后可继续。" : "原计划暂无可继续的操作，请在预览中核对。")
+                            .font(.caption).foregroundStyle(TaskRedesignTheme.secondary)
+                    }
                     if let retryHint {
                         Text(retryHint)
                             .font(.footnote)
@@ -334,38 +370,37 @@ public struct CompletedTaskDetailScreen: View {
                 .padding(.vertical, 10)
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) { actionBar }
-        .accessibilityHidden(confirmationVisible)
-        .overlay {
-            if let target = retryTarget {
-                retryConfirmation(target)
-            } else if let target = rollbackTarget {
-                undoConfirmation(target)
-            }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !result.undoCompleted { actionBar }
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: confirmationVisible)
         .task(id: run) {
             let attempt = run
-            guard confirmedAttempt(attempt) != nil else { retryPreview = nil; return }
-            switch TaskResult(attempt).state {
-            case .stopped, .interrupted, .failed: retryPreview = try? previewRetry(attempt)
-            default: retryPreview = nil
-            }
+            guard result.canOfferRetry, confirmedAttempt(attempt) != nil else { retryPreview = nil; return }
+            retryPreview = try? previewRetry(attempt)
         }
         .onAppear {
-            if expandedWorks.isEmpty, result.state == .stopped, let first = matchedGroups.first {
+            guard !didSetInitialExpansion else { return }
+            didSetInitialExpansion = true
+            if expandedWorks.isEmpty, result.state == .succeeded || result.state == .stopped, let first = works.first {
                 expandedWorks.insert(first.id)
             }
         }
         .softTopScrollEdge()
         .navigationTitle(taskCopy("整理详情"))
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(confirmationVisible ? .hidden : .automatic, for: .navigationBar)
-        .sheet(isPresented: $logsPresented) {
-            TaskExecutionLogSheet(run: run, initialTab: .organize, journalRows: journalRows,
-                                  walRows: walRows, scopeTitle: "本次整理")
-                .presentationDetents([.large, .medium])
-                .presentationDragIndicator(.visible)
+        // 在导航栈上方展示，保留导航栏、安全区和滚动位置。
+        .fullScreenCover(item: $confirmation, onDismiss: finishConfirmation) { target in
+            Group {
+                switch target {
+                case .retry(let preview): retryConfirmation(preview)
+                case .undo(_, let impact): undoConfirmation(effect: impact)
+                }
+            }
+            .presentationBackground(.clear)
+            .interactiveDismissDisabled()
+        }
+        .sheet(item: $logTarget) { target in
+            TaskExecutionLogSheet(run: target.run, work: target.work)
         }
         .alert("确认转存旧素材？", isPresented: Binding(get: { assetChoice != nil }, set: { if !$0 { assetChoice = nil } }), presenting: assetChoice) { control in
             Button("确认转存并继续撤销") {
@@ -384,23 +419,29 @@ public struct CompletedTaskDetailScreen: View {
         let counts = result.counts
         let content: (title: String, subtitle: String, icon: String, fill: Color, tint: Color)
         switch result.state {
+        case _ where result.undoCompleted:
+            content = (taskCopy("已撤销"), taskCopy("本次整理已撤销，可在日志中查看处理结果。"), "arrow.uturn.backward",
+                       TaskRedesignTheme.neutralFill, TaskRedesignTheme.text)
+        case .running where pausedInPlace, .stopped where pausedInPlace:
+            content = ("已暂停", "已完成 \(counts.success)/\(counts.total) 项，可在任务中心继续。", "pause.fill",
+                       TaskRedesignTheme.neutralFill, TaskRedesignTheme.text)
         case .running:
             content = ("整理中", "已完成 \(counts.success)/\(counts.total) 项。", "arrow.triangle.2.circlepath",
                        TaskRedesignTheme.warningFill, TaskRedesignTheme.link)
         case .stopped:
             let subtitle = hasUncertainReceipts
-                ? "你手动停止了任务，仍有网盘回执待核实。"
+                ? "已完成 \(counts.success)/\(counts.total) 项，仍有网盘回执待核实。"
                 : (counts.success == 0 && !hasRollbackable
                 ? taskCopy("你手动停止了任务，%lld 部作品共完成 %lld/%lld 项，文件还没有被改动。", matchingPlan?.uniqueMediaCount ?? 0, counts.success, counts.total)
-                : taskCopy("你手动停止了任务，已完成的 %lld 项保持不变，%lld 项还没执行。", counts.success, counts.notRun))
-            content = (taskCopy("已停止"), subtitle, "pause.fill", TaskRedesignTheme.neutralFill, TaskRedesignTheme.text)
+                : taskCopy("你手动停止了任务，已完成 %lld/%lld 项，已完成的操作保持不变。", counts.success, counts.total))
+            content = (taskCopy("已停止"), subtitle, "stop.fill", TaskRedesignTheme.neutralFill, TaskRedesignTheme.text)
         case .interrupted:
-            content = (taskCopy("任务已中断"), taskCopy("遇到错误，已自动停止。已完成的 %lld 项保持不变，%lld 项还没执行。", counts.success, counts.notRun),
+            content = (taskCopy("出错中断"), taskCopy("遇到错误，已自动停止。已完成的 %lld 项保持不变，%lld 项还没执行。", counts.success, counts.notRun),
                        "exclamationmark.octagon.fill", TaskRedesignTheme.failureFill, TaskRedesignTheme.failureText)
         case .failed(let stopped):
             let summary = stopped
                 ? taskCopy("任务已手动停止 · 成功 %lld · 失败 %lld · 未执行 %lld · 共 %lld 项", counts.success, counts.failed, counts.notRun, counts.total)
-                : taskCopy("任务已结束 · 成功 %lld · 失败 %lld · 共 %lld 项", counts.success, counts.failed, counts.total)
+                : taskCopy("任务已结束 · 成功 %lld · 失败 %lld · 未执行 %lld · 共 %lld 项", counts.success, counts.failed, counts.notRun, counts.total)
             content = (taskCopy("%lld 项需要处理", counts.failed), summary, "exclamationmark.triangle.fill",
                        TaskRedesignTheme.warningFill, TaskRedesignTheme.link)
         case .succeeded:
@@ -431,51 +472,44 @@ public struct CompletedTaskDetailScreen: View {
         .padding(.vertical, 6)
     }
 
-    private func workResultCard(_ group: PlanGroup, actions: [PlanAction], active: Set<String>) -> some View {
+    private func workResultCard(_ work: TaskResult.Work, active: Set<String>) -> some View {
+        let group = work.group
+        let actions = work.actions
         let counts = TaskResult.Counts(actions)
-        let title = group.title.isEmpty ? group.folderName : group.title
         let expanded = expandedWorks.contains(group.id)
-        let organize = actions.filter { $0.op != "artwork" }
-        let scrape = actions.filter { $0.op == "artwork" }
-        let stoppedAction = run.stoppedActionId
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 12) {
+        let planned = result.state == .stopped || result.state == .running
+        let stoppedAt = run.stoppedActionId ?? (result.state == .stopped ? actions.first(where: { !$0.done })?.id : nil)
+        let summary = taskWorkSubtitle(group, actions: actions, detail: true)
+        let items = planned || result.state == .interrupted ? "共 \(counts.total) 项"
+            : "\(counts.failed > 0 ? "成功 " : "")\(counts.success)/\(counts.total) 项"
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 14) {
                 taskWorkPoster(group, width: 64, height: 92)
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(taskMediaType(group)).font(.caption2.bold()).foregroundStyle(.white)
-                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .padding(.horizontal, 6).padding(.vertical, 2).fixedSize()
                             .background(TaskRedesignTheme.typeFill, in: RoundedRectangle(cornerRadius: 4))
-                        Text(title).font(.headline).lineLimit(2)
+                        Text(work.title).font(.headline).lineLimit(2)
                     }
-                    Text(taskWorkSubtitle(group, actions: actions))
+                    Text([summary, items].filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.footnote).foregroundStyle(TaskRedesignTheme.secondary)
                     if result.state == .succeeded {
-                        let labels = [
-                            ("视频", actions.filter { $0.kind == "file" && $0.done }),
-                            ("字幕", actions.filter { $0.kind == "subtitle" && $0.done }),
-                            ("NFO", scrape.filter { $0.newName.lowercased().hasSuffix(".nfo") && $0.done }),
-                            ("海报", scrape.filter { $0.kind == "image" && $0.done })
-                        ].compactMap { label, entries in
-                            entries.isEmpty ? nil : "\(label) \(Set(entries.map { $0.fileId ?? $0.id }).count)"
-                        }
-                        Text(labels.joined(separator: " · "))
-                            .font(.caption.monospacedDigit()).foregroundStyle(TaskRedesignTheme.secondary)
+                        let categories = Dictionary(grouping: actions, by: TaskResult.Category.init)
+                        Text(TaskResult.Category.allCases.compactMap { category in
+                            categories[category].map { "\(category.rawValue) \($0.count)" }
+                        }.joined(separator: " · "))
+                        .font(.caption.monospacedDigit()).foregroundStyle(TaskRedesignTheme.secondary)
                     }
+                    TaskStagePair(result: result, actions: actions, active: active, stopped: stoppedAt,
+                                  interrupted: run.interruptionActionId, paused: pausedInPlace)
+                        .padding(.top, 3)
                 }
             }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 5) {
-                    stageChip("整理", actions: organize, active: active, stoppedAction: stoppedAction)
-                    Rectangle().fill(TaskRedesignTheme.border).frame(width: 10, height: 1).accessibilityHidden(true)
-                    stageChip("刮削", actions: scrape, active: active, stoppedAction: stoppedAction)
-                }
-                VStack(alignment: .leading, spacing: 5) {
-                    stageChip("整理", actions: organize, active: active, stoppedAction: stoppedAction)
-                    stageChip("刮削", actions: scrape, active: active, stoppedAction: stoppedAction)
-                }
+            .padding(16)
+            if result.state == .interrupted {
+                TaskSegmentedProgress(counts: counts).padding(.horizontal, 16).padding(.bottom, 14)
             }
-            if result.state == .interrupted { TaskSegmentedProgress(counts: counts) }
             Divider()
             HStack(spacing: 8) {
                 Button {
@@ -483,7 +517,7 @@ public struct CompletedTaskDetailScreen: View {
                         if expanded { expandedWorks.remove(group.id) } else { expandedWorks.insert(group.id) }
                     }
                 } label: {
-                    Label("\(result.state == .succeeded ? "改动明细" : "计划改动") · \(counts.total) 项", systemImage: "chevron.right")
+                    Label("\(planned ? "计划改动" : "改动明细") · \(counts.total) 项", systemImage: "chevron.right")
                         .labelStyle(TaskDisclosureLabelStyle(expanded: expanded))
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
@@ -491,34 +525,51 @@ public struct CompletedTaskDetailScreen: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityValue(expanded ? "已展开" : "已收起")
-                NavigationLink {
-                    TaskItemsView(run: run)
-                } label: {
-                    Text(taskCopy("查看全部")).font(.subheadline).frame(minWidth: 44, minHeight: 44)
+                Button { logTarget = LogTarget(run: run, work: group) } label: {
+                    Text(taskCopy("查看日志")).font(.subheadline).frame(minWidth: 44, minHeight: 44)
                 }
+                .buttonStyle(.plain)
                 .foregroundStyle(TaskRedesignTheme.link)
+                .accessibilityLabel("查看《\(work.title)》日志")
             }
+            .padding(.horizontal, 16)
             if expanded {
-                ForEach(actions.prefix(2)) { action in
+                let files = Array(actions.lazy.filter {
+                    !$0.oldName.isEmpty && !$0.newName.isEmpty && $0.oldName != $0.newName
+                }.prefix(2))
+                let sample = files.isEmpty ? Array(actions.prefix(2)) : files
+                ForEach(sample) { action in
+                    Divider()
                     VStack(alignment: .leading, spacing: 4) {
                         if !action.oldName.isEmpty {
                             Text(action.oldName).font(.caption).foregroundStyle(TaskRedesignTheme.secondary)
                                 .lineLimit(1).truncationMode(.middle)
                         }
-                        Label(action.newName.isEmpty ? action.oldName : action.newName, systemImage: "arrow.turn.down.right")
-                            .font(.footnote).lineLimit(1).truncationMode(.middle)
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.right").foregroundStyle(TaskRedesignTheme.link)
+                            Text(action.newName.isEmpty ? action.oldName : action.newName)
+                                .lineLimit(1).truncationMode(.middle)
+                        }.font(.footnote.weight(.medium))
                     }
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                }
+                if actions.count > sample.count {
+                    Divider()
+                    NavigationLink {
+                        TaskItemsView(run: run, work: group)
+                    } label: {
+                        Text("查看全部 \(actions.count) 项改动")
+                            .font(.footnote.weight(.medium))
+                            .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(TaskRedesignTheme.link)
+                    .accessibilityLabel("查看《\(work.title)》全部 \(actions.count) 项改动")
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
         .background(TaskRedesignTheme.card, in: RoundedRectangle(cornerRadius: 20))
-    }
-
-    private func stageChip(_ label: String, actions: [PlanAction], active: Set<String>, stoppedAction: String?) -> some View {
-        TaskStatusChip(label: label, status: result.stage(actions, active: active,
-                      interruptedAction: run.interruptionActionId, stoppedAction: stoppedAction))
     }
 
     private var fallbackSummaryCard: some View {
@@ -526,11 +577,11 @@ public struct CompletedTaskDetailScreen: View {
             Text(run.sourceLabel.isEmpty ? "本次整理" : run.sourceLabel).font(.headline)
             Text("成功 \(run.succeeded) · 失败 \(run.failed) · 共 \(run.total) 项")
                 .font(.footnote.monospacedDigit()).foregroundStyle(TaskRedesignTheme.secondary)
-            if matchingPlan != nil {
-                NavigationLink(taskCopy("查看全部")) { TaskItemsView(run: run) }.frame(minHeight: 44)
-            } else {
+            if matchingPlan == nil {
                 Text("旧版记录只保存了汇总计数。").font(.caption).foregroundStyle(TaskRedesignTheme.secondary)
             }
+            Button("查看原始日志") { logTarget = LogTarget(run: run, work: nil) }
+                .frame(minHeight: 44)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
@@ -551,7 +602,7 @@ public struct CompletedTaskDetailScreen: View {
                 counted[raw, default: 0] -= 1
             } else {
                 failures.append(TaskFailure(id: "log-\(index)", action: nil, raw: raw,
-                                            provider: run.provider, interruption: nil))
+                                            provider: run.provider, interruption: raw == run.errors.last ? run.interruption : nil))
             }
         }
         return failures
@@ -561,6 +612,7 @@ public struct CompletedTaskDetailScreen: View {
         let entries = failures
         if result.state == .interrupted {
             let primary = entries.first { $0.id == run.interruptionActionId }
+                ?? entries.first(where: \.storageFull) ?? entries.last
             let others = entries.filter { $0.id != primary?.id }
             VStack(alignment: .leading, spacing: 8) {
                 Text(taskCopy("中断原因")).font(.caption.bold()).foregroundStyle(TaskRedesignTheme.failureText)
@@ -588,6 +640,8 @@ public struct CompletedTaskDetailScreen: View {
                     .frame(minHeight: 44)
                 }
                 .buttonStyle(.plain)
+                .padding(.horizontal, 16).padding(.vertical, 6)
+                .background(TaskRedesignTheme.card, in: RoundedRectangle(cornerRadius: 20))
                 .accessibilityValue(showOtherFailures ? "已展开" : "已收起")
                 if showOtherFailures { ForEach(others) { TaskErrorCard(error: $0) } }
             }
@@ -599,7 +653,7 @@ public struct CompletedTaskDetailScreen: View {
                 if !entries.isEmpty { copyErrors(entries) }
             }
             if entries.isEmpty {
-                Text("这次尝试没有可显示的逐项错误，请查看日志。")
+                Text("本次整理没有可显示的逐项错误，请查看日志。")
                     .font(.footnote).foregroundStyle(TaskRedesignTheme.secondary)
             }
             ForEach(entries) { TaskErrorCard(error: $0) }
@@ -608,7 +662,9 @@ public struct CompletedTaskDetailScreen: View {
 
     private func copyErrors(_ entries: [TaskFailure]) -> some View {
         Button(copiedErrors ? "已复制" : taskCopy("复制错误详情")) {
-            UIPasteboard.general.string = entries.map(\.raw).joined(separator: "\n")
+            UIPasteboard.general.string = entries.map { error in
+                error.title + "\n" + error.explanation
+            }.joined(separator: "\n\n")
             copiedErrors = true
         }
         .font(.footnote.weight(.medium))
@@ -622,59 +678,54 @@ public struct CompletedTaskDetailScreen: View {
         let duration = seconds < 60
             ? "\(seconds.formatted(.number.precision(.fractionLength(0...1)))) 秒"
             : "\(Int(seconds) / 60) 分 \(Int(seconds) % 60) 秒"
-        return VStack(spacing: 2) {
-            Text(finish != nil ? taskCopy("任务 ID %@ · 耗时 %@", run.id, duration) : "任务 ID \(run.id)")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(TaskRedesignTheme.secondary)
-                .textSelection(.enabled)
-            Button { logsPresented = true } label: {
-                Text(taskCopy("查看日志")).font(.footnote).foregroundStyle(TaskRedesignTheme.link)
-                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+        let summary = Text(finish != nil ? taskCopy("任务 ID %@ · 耗时 %@", run.id, duration) : "任务 ID \(run.id)")
+            .font(.caption.monospacedDigit()).foregroundStyle(TaskRedesignTheme.secondary)
+            .textSelection(.enabled)
+        let link = NavigationLink {
+            TaskItemsView(run: run)
+        } label: {
+            Text(taskCopy("查看全部")).font(.footnote).underline().foregroundStyle(TaskRedesignTheme.link)
+                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) { summary; link }
+            VStack(spacing: 0) { summary; link }
         }
         .frame(maxWidth: .infinity)
         .multilineTextAlignment(.center)
     }
 
     private func retryTitle(_ count: Int) -> String {
-        switch result.state {
-        case .interrupted: return taskCopy("已处理，继续剩余 %lld 项", count)
-        case .failed:
-            if count != result.counts.remaining { return taskCopy("重试剩余 %lld 项", count) }
-            return taskCopy("重试剩余 %lld 项（失败 %lld · 未执行 %lld）", count, result.counts.failed, result.counts.notRun)
-        default: return taskCopy("继续完成剩余 %lld 项", count)
+        let counts = result.counts
+        if result.state == .interrupted { return taskCopy("已处理，继续剩余 %lld 项", count) }
+        if counts.failed > 0 && count == counts.remaining {
+            return taskCopy("继续剩余 %lld 项（失败 %lld · 未执行 %lld）", count, counts.failed, counts.notRun)
         }
+        return taskCopy("继续剩余 %lld 项", count)
     }
 
     @ViewBuilder private var actionBar: some View {
         let engine = ExecutionEngine.shared
-        let attempting = engine.liveRun(id: run.id) != nil || engine.isAutomaticallyVerifying(runId: run.id)
-        let preview = retryPreview.flatMap { $0.attempt == run ? $0 : nil }
-        let canContinue = !attempting && ![.noChanges, .succeeded, .finishedWithSkips].contains(result.state)
+        let preview = retryPreview.flatMap { result.canOfferRetry && !attempting && $0.attempt == run ? $0 : nil }
         let impact = TaskUndoImpact(wal: walRows.filter { $0.accountId == run.accountId }, journal: journalRows)
         let canUndo = !attempting && result.canOfferUndo(hasReversibleChanges: impact.total > 0)
-        if result.state == .succeeded || result.state == .finishedWithSkips || canContinue || canUndo || rollingBack {
+        if result.state == .succeeded || result.state == .finishedWithSkips || preview != nil || canUndo || rollingBack {
             VStack(spacing: 2) {
                 if result.state == .succeeded || result.state == .finishedWithSkips {
                     NavigationLink { FilmLibraryView() } label: { primaryLabel(taskCopy("查看媒体库")) }
                         .buttonStyle(.plain)
-                } else if canContinue, let preview {
+                } else if let preview {
                     Button { openRetry(preview) } label: { primaryLabel(retryTitle(preview.writes.count)) }
                         .buttonStyle(.plain)
                         .accessibilityFocused($actionFocus, equals: .primary)
                         .disabled(recoveringUpload || rollingBack || engine.isCancellingSession
                                   || hasUncertainReceipts || cancellation.hasUndoRequest(for: run.id))
-                } else if canContinue && result.counts.remaining > 0 {
-                    Text(hasUncertainReceipts ? "核实网盘回执后可继续。" : "原计划暂无可继续的操作，请在预览中核对。")
-                        .font(.caption).foregroundStyle(TaskRedesignTheme.secondary)
-                        .padding(.vertical, 5)
                 }
                 if canUndo || rollingBack {
-                    Button { rollbackTarget = run } label: {
+                    Button { presentConfirmation(.undo(run, impact)) } label: {
                         HStack(spacing: 6) {
                             if rollingBack { ProgressView().controlSize(.small) }
-                            Text(rollingBack ? (engine.rollbackMessage ?? "正在逆序撤销…") : taskCopy("撤销本次整理…"))
+                            Text(rollingBack ? "正在撤销…" : taskCopy("撤销本次整理…"))
                         }
                         .font(.subheadline.weight(.medium)).foregroundStyle(TaskRedesignTheme.errorLink)
                         .frame(minWidth: 44, minHeight: 44)
@@ -705,43 +756,71 @@ public struct CompletedTaskDetailScreen: View {
             .background(TaskRedesignTheme.orange, in: Capsule())
     }
 
-    private func retryConfirmation(_ target: RetryConfirmation) -> some View {
-        let actions = target.writes
-        let artwork = actions.filter { $0.op == "artwork" }.count
-        return TaskConfirmDialog(
-            title: taskCopy("继续完成剩余 %lld 项？", actions.count),
-            message: taskCopy("只处理任务 %@ 中还没完成的操作，并补齐必要的目录依赖。确认后会生成新的执行记录，旧记录保留。", target.attempt.id),
-            confirmText: taskCopy("确认继续"), destructive: false, reduceMotion: reduceMotion,
-            cancel: { retryTarget = nil; actionFocus = .primary },
-            confirm: { retryTarget = nil; actionFocus = .primary; retryFailedActions(target) }
-        ) {
-            TaskDialogRow(title: "重命名 · 移动", value: "\(actions.count - artwork) 项")
-            TaskDialogRow(title: "海报与 NFO", value: "\(artwork) 项")
+    private func presentConfirmation(_ target: Confirmation) {
+        guard confirmation == nil, decision == nil else { return }
+        withoutViewAnimation { confirmation = target }
+    }
+
+    private func closeConfirmation(_ accepted: Bool) {
+        guard let confirmation else { return }
+        withoutViewAnimation {
+            decision = (confirmation, accepted)
+            self.confirmation = nil
         }
     }
 
-    private func undoConfirmation(_ target: TaskRun) -> some View {
-        let effect = TaskUndoImpact(wal: walRows.filter { $0.accountId == target.accountId }, journal: journalRows)
+    // 等系统关闭透明全屏层后再恢复焦点或跳转，避免重试成功时关闭了错误的页面。
+    private func finishConfirmation() {
+        guard let decision else { return }
+        self.decision = nil
+        actionFocus = decision.target.id
+        guard decision.accepted else { return }
+        switch decision.target {
+        case .retry(let preview): retryFailedActions(preview)
+        case .undo(let attempt, let impact):
+            Task { await runRollback(confirmed: attempt, expectedImpact: impact) }
+        }
+    }
+
+    private func retryConfirmation(_ target: RetryConfirmation) -> some View {
+        let actions = target.writes
+        let grouped = Dictionary(grouping: actions, by: TaskResult.ActionSection.init)
+        let other = grouped[.other]?.count ?? 0
+        let artwork = grouped[.artwork]?.count ?? 0
         return TaskConfirmDialog(
+            title: taskCopy("继续剩余 %lld 项？", actions.count),
+            message: taskCopy("只处理本次任务中还没完成的操作，并自动创建需要的目录。原执行记录会保留。"),
+            confirmText: taskCopy("确认继续"), destructive: false, reduceMotion: reduceMotion,
+            finish: closeConfirmation
+        ) {
+            TaskDialogRow(title: "视频与字幕", value: "\(actions.count - artwork - other) 项")
+            TaskDialogRow(title: "NFO 与海报", value: "\(artwork) 项")
+            if other > 0 { TaskDialogRow(title: "其他操作", value: "\(other) 项") }
+        }
+    }
+
+    private func undoConfirmation(effect: TaskUndoImpact) -> some View {
+        TaskConfirmDialog(
             title: taskCopy("撤销本次整理？"),
-            message: taskCopy("仅撤销当前尝试（%@）已执行的操作，其他批次保留。遇到文件变更、冲突或素材校验信息不足时会停止，并保留日志。", target.id),
-            confirmText: taskCopy("确认逆序撤销"), destructive: true, reduceMotion: reduceMotion,
-            cancel: { rollbackTarget = nil; actionFocus = .undo },
-            confirm: {
-                rollbackTarget = nil
-                actionFocus = .undo
-                Task { await runRollback(confirmed: target, expectedImpact: effect) }
-            }
+            message: taskCopy("仅撤销本次整理已执行的操作，其他任务不受影响。遇到文件变更、冲突或素材校验信息不足时会停止，并保留日志。"),
+            confirmText: taskCopy("确认撤销"), destructive: true, reduceMotion: reduceMotion,
+            finish: closeConfirmation
         ) {
             Text("将还原 \(effect.total) 项").font(.caption.weight(.semibold)).foregroundStyle(TaskRedesignTheme.secondary)
-            if effect.restored > 0 {
-                TaskDialogRow(title: "\(effect.restored) 项改名或移动", value: "恢复原名或位置")
+            if effect.renamedFiles > 0 {
+                TaskDialogRow(title: "\(effect.renamedFiles) 个文件", value: "恢复原文件名")
             }
-            if effect.stashed > 0 {
-                TaskDialogRow(title: "\(effect.stashed) 项本次新建内容", value: "移入撤销暂存")
+            if effect.restored > effect.renamedFiles {
+                TaskDialogRow(title: "\(effect.restored - effect.renamedFiles) 项改动", value: "恢复原名或位置")
             }
-            if effect.deleted > 0 {
-                TaskDialogRow(title: "\(effect.deleted) 项本次新建内容", value: "将被删除", destructive: true)
+            if effect.nfo + effect.images > 0 {
+                TaskDialogRow(title: "\(effect.nfo) 个 NFO、\(effect.images) 张海报",
+                              value: effect.deleted > 0 ? "移入回收站" : "移入撤销暂存", destructive: effect.deleted > 0)
+            }
+            let folders = effect.stashed + effect.deleted - effect.nfo - effect.images
+            if folders > 0 {
+                TaskDialogRow(title: "\(folders) 个新建目录", value: effect.deleted > 0 ? "移入回收站" : "移入撤销暂存",
+                              destructive: effect.deleted > 0)
             }
             if let example = effect.example {
                 Divider()
@@ -794,7 +873,7 @@ public struct CompletedTaskDetailScreen: View {
                 retryHint = "待处理范围已变化，请重新核对后继续"
                 return
             }
-            retryTarget = preview
+            presentConfirmation(.retry(preview))
         } catch {
             retryPreview = nil
             retryHint = error.localizedDescription
@@ -803,7 +882,7 @@ public struct CompletedTaskDetailScreen: View {
 
     private func retryFailedActions(_ target: RetryConfirmation) {
         guard let attempt = confirmedAttempt(target.attempt) else {
-            retryHint = "原尝试已变化或删除，未重试"
+            retryHint = "原记录已变化或删除，未重试"
             return
         }
         let current = attempt.status == "paused" ? TaskUploadRecovery.settle(attempt) : attempt
@@ -841,7 +920,7 @@ public struct CompletedTaskDetailScreen: View {
         guard !rollingBack && !ExecutionEngine.shared.isRollingBack else { return }
         guard let attempt = confirmedAttempt(target ?? run),
               control == nil || (control?.taskId == attempt.id && control?.accountId == attempt.accountId) else {
-            rollbackHint = "原尝试已变化或删除，未撤销"
+            rollbackHint = "原记录已变化或删除，未撤销"
             return
         }
         let taskId = attempt.id
@@ -856,7 +935,7 @@ public struct CompletedTaskDetailScreen: View {
         }
         if ExecutionEngine.shared.isRunning || ExecutionEngine.shared.isCancellingSession
             || ExecutionEngine.shared.manuallyVerifyingRunIds.contains(taskId) {
-            rollbackHint = "其他任务正在执行，请等待其停止后再撤销本次尝试"
+            rollbackHint = "其他任务正在执行，请等待其停止后再撤销本次整理"
             return
         }
         guard let drive = try? TaskUploadRecovery.drive(for: attempt) else {
@@ -864,6 +943,7 @@ public struct CompletedTaskDetailScreen: View {
             return
         }
         rollingBack = true
+        retryHint = nil
         defer { rollingBack = false }
         do {
             let request: TaskControl
@@ -883,7 +963,7 @@ public struct CompletedTaskDetailScreen: View {
             case "needs_asset_choice": rollbackHint = "撤销暂停：" + counts + "。旧素材缺少摘要，请确认是否转存保留。"
             case "needs_backup_choice": rollbackHint = "撤销暂停：" + counts + "。原备份缺失，请在任务中心选择处理方式。"
             default:
-                let reason = PlanAndTaskStore.shared.tasks.first(where: { $0.id == taskId })?.message ?? "请核实冲突或待核实日志后继续"
+                let reason = "请在日志中核对冲突或尚未确认的操作后继续。"
                 rollbackHint = "撤销暂停：" + counts + "。" + reason
             }
         } catch {
@@ -948,16 +1028,19 @@ private struct TaskExecutionLogSheet: View {
     let run: TaskRun
     let journalRows: [JournalRow]
     let walRows: [ReversibleWalRecord]
-    let scopeTitle: String
+    let work: PlanGroup?
 
-    @State private var selectedTab: TaskLogTab
+    @State private var selectedTab: TaskLogTab = .organize
+    @State private var detent: PresentationDetent = .medium
 
-    init(run: TaskRun, initialTab: TaskLogTab, journalRows: [JournalRow], walRows: [ReversibleWalRecord], scopeTitle: String) {
+    init(run: TaskRun, work: PlanGroup?) {
         self.run = run
-        self.journalRows = journalRows
-        self.walRows = walRows
-        self.scopeTitle = scopeTitle
-        self._selectedTab = State(initialValue: initialTab)
+        self.work = work
+        let records = TaskLogScope.records(for: run, groupId: work?.id,
+                                           journal: OperationJournal.shared.rows(forRunId: run.id),
+                                           wal: ReversibleWalStore.shared.rows(taskId: run.id))
+        journalRows = records.journal
+        walRows = records.wal
     }
 
     private var entries: [TaskLogEntry] {
@@ -998,7 +1081,7 @@ private struct TaskExecutionLogSheet: View {
             let final = row.operation == "mkdir" ? walByAction[row.actionId + ":finalize"] : nil
             let displayed = final ?? row
             let isScrape = row.operation == "artwork" || row.operation == "upload"
-            let primaryName = displayed.after?.name ?? displayed.before?.name ?? row.actionId
+            let primaryName = displayed.after?.name ?? displayed.before?.name ?? "未记录文件名"
             let title = humanTitle(op: isFinalize ? "mkdir" : row.operation, kind: displayed.after?.directory == true ? "folder" : "", newName: primaryName)
             let status = TaskLogStatus(walState: displayed.state, walError: displayed.error)
             let (stLabel, stColor) = statusPresentation(status)
@@ -1058,7 +1141,7 @@ private struct TaskExecutionLogSheet: View {
                 .padding(.top, 16)
                 .padding(.bottom, 12)
 
-                Text("作品：\(scopeTitle)")
+                Text(work.map { "作品：\($0.title.isEmpty ? $0.folderName : $0.title)" } ?? "本次整理")
                     .font(.caption).foregroundStyle(.secondary)
                     .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 18).padding(.bottom, 8)
@@ -1071,6 +1154,8 @@ private struct TaskExecutionLogSheet: View {
                     .animation(nil, value: selectedTab)
             }
         }
+        .presentationDetents([.medium, .large], selection: $detent)
+        .presentationDragIndicator(.visible)
     }
 
     @ViewBuilder private var logPane: some View {
@@ -1079,7 +1164,7 @@ private struct TaskExecutionLogSheet: View {
             ContentUnavailableView(
                 selectedTab == .organize ? "暂无整理日志" : "暂无刮削日志",
                 systemImage: selectedTab == .organize ? "folder" : "photo.on.rectangle.angled",
-                description: Text("这部作品在本轮任务中没有对应的执行日志记录。")
+                description: Text(work == nil ? "本次整理没有对应的执行日志记录。" : "这部作品在本轮任务中没有对应的执行日志记录。")
             )
         } else {
             ScrollView {
@@ -1104,7 +1189,8 @@ private struct TaskExecutionLogSheet: View {
                             TaskNameDetails(names: entry.names, note: entry.note, usesSecondaryName: entry.hasTargetName)
 
                             if let err = entry.error, !err.isEmpty {
-                                Text(err)
+                                Text(TaskFailure(id: entry.id, action: nil, raw: err, provider: run.provider,
+                                                 interruption: nil).logMessage)
                                     .font(.caption2)
                                     .foregroundStyle(MMTheme.redErr)
                             }
@@ -1216,16 +1302,17 @@ func taskMediaType(_ group: PlanGroup) -> String {
     }
 }
 
-func taskWorkSubtitle(_ group: PlanGroup, actions: [PlanAction]) -> String {
+func taskWorkSubtitle(_ group: PlanGroup, actions: [PlanAction], detail: Bool = false) -> String {
     if group.kind == "tv" {
-        let video = actions.filter { $0.kind == "file" }
+        let video = actions.filter { $0.kind == "file" || $0.kind == "subtitle" || $0.kind == "episode_nfo" }
         let seasons = Set(video.compactMap(\.season)).sorted()
         let episodes = Set(video.compactMap(taskEpisodeTag))
         let seasonText = seasons.count == 1 ? "第 \(seasons[0]) 季" : (seasons.isEmpty ? nil : "\(seasons.count) 季")
-        return [taskMediaType(group), seasonText, episodes.isEmpty ? nil : "\(episodes.count) 集"]
+        let type = detail ? (seasons.isEmpty ? nil : "已识别 \(seasons.count) 季") : taskMediaType(group)
+        return [type, detail ? nil : seasonText, episodes.isEmpty ? nil : "\(episodes.count) 集"]
             .compactMap { $0 }.joined(separator: " · ")
     }
-    return [taskMediaType(group), group.year].filter { !$0.isEmpty }.joined(separator: " · ")
+    return [detail ? "" : taskMediaType(group), group.year].filter { !$0.isEmpty }.joined(separator: " · ")
 }
 
 func taskEpisodeTag(_ action: PlanAction) -> String? {
@@ -1252,23 +1339,58 @@ func taskWorkPoster(_ group: PlanGroup, width: CGFloat, height: CGFloat) -> some
         .accessibilityHidden(true)
 }
 
+struct TaskStagePair: View {
+    let result: TaskResult
+    let actions: [PlanAction]
+    let active: Set<String>
+    var stopped: String? = nil
+    var interrupted: String? = nil
+    var compact = false
+    var animate = false
+    var paused = false
+
+    var body: some View {
+        let organize = chip("整理", actions.filter { $0.op != "artwork" })
+        let scrape = chip("刮削", actions.filter { $0.op == "artwork" })
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 5) {
+                organize
+                Rectangle().fill(TaskRedesignTheme.border).frame(width: 10, height: 1).accessibilityHidden(true)
+                scrape
+            }
+            VStack(alignment: .leading, spacing: 5) { organize; scrape }
+        }
+    }
+
+    private func chip(_ title: String, _ rows: [PlanAction]) -> some View {
+        let interruptedHere = result.state == .interrupted && rows.contains { $0.id == interrupted }
+        let status = interruptedHere ? TaskResult.Stage.interrupted
+            : result.stage(rows, active: active, interruptedAction: interrupted, stoppedAction: stopped)
+        return TaskStatusChip(label: title, status: status, animate: animate && !paused, compact: compact, paused: paused)
+    }
+}
+
 struct TaskStatusChip: View {
     let label: String
     let status: TaskResult.Stage
     var animate: Bool = false
+    var compact = false
+    var paused = false
 
     private var appearance: (title: String, symbol: String, foreground: Color, background: Color) {
         switch status {
         case .notStarted:
-            return (taskCopy("%@ 未开始", label), "circle", TaskRedesignTheme.secondary, TaskRedesignTheme.card)
+            return (compact ? label : taskCopy("%@ 未开始", label), "circle", TaskRedesignTheme.secondary, TaskRedesignTheme.card)
         case .running:
+            if paused { return ("已暂停", "pause.fill", TaskRedesignTheme.secondary, .clear) }
             return (taskCopy("%@中", label), "arrow.triangle.2.circlepath", TaskRedesignTheme.link, .clear)
         case .succeeded:
             return (taskCopy("已%@", label), "checkmark", TaskRedesignTheme.successText, TaskRedesignTheme.successFill)
         case .failed(let count):
             return (taskCopy("%@ %lld 项失败", label, count), "exclamationmark.circle.fill", TaskRedesignTheme.failureText, TaskRedesignTheme.failureFill)
         case .stopped:
-            return (taskCopy("%@ 已停止", label), "pause.fill", TaskRedesignTheme.text, TaskRedesignTheme.neutralFill)
+            if paused { return ("\(label) 已暂停", "pause.fill", TaskRedesignTheme.text, TaskRedesignTheme.neutralFill) }
+            return (taskCopy("%@ 已停止", label), "stop.fill", TaskRedesignTheme.text, TaskRedesignTheme.neutralFill)
         case .interrupted:
             return (taskCopy("%@ 已中断", label), "stop.fill", TaskRedesignTheme.failureText, TaskRedesignTheme.failureFill)
         }
@@ -1285,12 +1407,12 @@ struct TaskStatusChip: View {
         }
         .font(.caption.weight(.semibold))
         .foregroundStyle(appearance.foreground)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 3)
-        .frame(minHeight: 28)
-        .fixedSize(horizontal: true, vertical: false)
-        .background(appearance.background, in: Capsule())
-        .overlay { if status == .notStarted { Capsule().strokeBorder(TaskRedesignTheme.border) } }
+        .padding(.horizontal, compact ? 0 : 9)
+        .padding(.vertical, compact ? 0 : 3)
+        .frame(minHeight: compact ? 20 : 28)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(compact ? Color.clear : appearance.background, in: Capsule())
+        .overlay { if !compact && status == .notStarted { Capsule().strokeBorder(TaskRedesignTheme.border) } }
     }
 }
 
@@ -1309,8 +1431,8 @@ private struct TaskSegmentedProgress: View {
     let counts: TaskResult.Counts
 
     var body: some View {
-        let segments = [(counts.success, TaskRedesignTheme.success), (counts.failed, TaskRedesignTheme.failure),
-                        (counts.notRun, TaskRedesignTheme.border)]
+        let segments = [(counts.success, TaskRedesignTheme.success, "成功"), (counts.failed, TaskRedesignTheme.failure, "失败"),
+                        (counts.notRun, TaskRedesignTheme.border, "未执行")]
         let visible = segments.enumerated().filter { $0.element.0 > 0 }
         VStack(alignment: .leading, spacing: 6) {
             GeometryReader { proxy in
@@ -1325,47 +1447,89 @@ private struct TaskSegmentedProgress: View {
                 }
             }
             .frame(height: 8)
-            Text("成功 \(counts.success)  失败 \(counts.failed)  未执行 \(counts.notRun)")
-                .font(.caption.monospacedDigit()).foregroundStyle(TaskRedesignTheme.secondary)
+            HStack(spacing: 12) {
+                ForEach(segments.indices, id: \.self) { i in
+                    HStack(spacing: 5) {
+                        Circle().fill(segments[i].1).frame(width: 8, height: 8)
+                        Text("\(segments[i].2) \(segments[i].0)")
+                    }
+                }
+            }
+            .font(.caption.monospacedDigit()).foregroundStyle(TaskRedesignTheme.secondary)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("成功 \(counts.success) 项，失败 \(counts.failed) 项，未执行 \(counts.notRun) 项")
     }
 }
 
-private struct TaskFailure: Identifiable {
+struct TaskFailure: Identifiable {
     let id: String
     let action: PlanAction?
     let raw: String
     let provider: String
     let interruption: TaskResult.Interruption?
 
+    var storageFull: Bool {
+        if interruption == .storageFull { return true }
+        return (provider == ProviderKind.p123.rawValue && raw.range(of: #"(?<!\d)5055(?!\d)"#, options: .regularExpression) != nil)
+            || (provider == ProviderKind.webdav.rawValue && raw.contains("服务器空间不足"))
+    }
+
     var code: String? {
-        guard provider == ProviderKind.p123.rawValue,
-              interruption == .storageFull || raw.range(of: #"(?<!\d)5055(?!\d)"#, options: .regularExpression) != nil else { return nil }
-        return "123 云盘错误码 5055"
+        if storageFull {
+            if provider == ProviderKind.p123.rawValue { return "123 云盘错误码 5055" }
+            if provider == ProviderKind.webdav.rawValue { return "WebDAV HTTP 507" }
+        }
+        if let range = raw.range(of: #"(?:错误码|HTTP|code)\s*[:：=]?\s*-?\d{3,6}\b"#, options: [.regularExpression, .caseInsensitive]) {
+            return String(raw[range])
+        }
+        guard let action else { return nil }
+        let labels: [String?] = [action.destLabel, action.newName, action.oldName]
+        guard let label = labels.compactMap({ $0 }).first(where: {
+            !$0.isEmpty && !$0.hasPrefix("action:") && $0 != action.destParentId && $0 != action.parentId
+                && $0 != action.fileId && $0 != action.destRef && UUID(uuidString: $0) == nil
+                && $0.contains(where: { $0.isLetter || $0 == "/" })
+        }) else { return nil }
+        return "目标：\(label)"
+    }
+
+    // 详细日志仍保留可读的服务端原因，过滤目录标识和执行内部引用。
+    var logMessage: String {
+        let identifiers = #"(?i)(?:parent_?id|folder_?id|dir_?id|file_?id|目录\s*ID|action:)\s*[:=：]?\s*[^\s,，;；\]\)）]+"#
+        return raw.replacingOccurrences(of: identifiers, with: "（内部标识已隐藏）", options: .regularExpression)
+    }
+
+    var explanation: String {
+        [reason, nextStep, code].compactMap { $0 }.joined(separator: "\n")
     }
 
     var title: String {
         guard let action else { return "操作失败" }
-        let name = action.newName.isEmpty ? action.oldName : action.newName
+        let candidate = action.newName.isEmpty ? action.oldName : action.newName
+        let name = candidate == action.destParentId || candidate == action.parentId || candidate.hasPrefix("action:") ? "" : candidate
         let operation = action.op == "artwork" ? "上传" : MMTheme.opLabel(action.op)
         return name.isEmpty ? "\(operation)失败" : "\(operation) \(name) 失败"
     }
 
     var reason: String {
-        if code != nil { return "123 云盘空间已满，部分功能被限制。" }
+        if storageFull { return provider == ProviderKind.p123.rawValue ? "123 云盘空间已满" : "云盘空间已满" }
         if interruption == .authorization { return "云盘登录已失效或当前账号没有权限。" }
         if interruption == .network { return "云盘连接中断，本次操作需要核实。" }
-        if ConflictPolicy.isDeferrableConflict(raw) { return "目标目录里有同名对象，操作已停止以保护原文件。" }
+        if ConflictPolicy.isDeferrableConflict(raw) || raw.contains("目标已存在") {
+            return "目标目录里已有同名文件或文件夹，已跳过，原文件没有改动。"
+        }
+        if raw.contains("没有权限") || raw.contains("权限不足") { return "当前账号没有操作权限。" }
+        if raw.contains("目录不存在") || raw.contains("路径不存在") { return "目标路径不存在。" }
         return "操作没有成功。"
     }
 
     var nextStep: String {
-        if code != nil { return "先清理云盘空间或扩容，再继续。" }
+        if storageFull { return "请先清理云盘空间或扩容，否则继续仍会失败。" }
         if interruption == .authorization { return "请重新登录或检查云盘权限，再继续。" }
         if interruption == .network { return "恢复网络连接，核实网盘回执后再继续。" }
-        if ConflictPolicy.isDeferrableConflict(raw) { return "请核对同名对象，改名或改选目标后再重试。" }
+        if ConflictPolicy.isDeferrableConflict(raw) || raw.contains("目标已存在") { return "先将已有\(action?.kind == "folder" || action?.op == "mkdir" ? "文件夹" : "文件")改名，再继续。" }
+        if raw.contains("没有权限") || raw.contains("权限不足") { return "请检查云盘账号的读写权限，再继续。" }
+        if raw.contains("目录不存在") || raw.contains("路径不存在") { return "请在云盘核对目标目录，再继续。" }
         return taskCopy("请查看日志，或稍后重试。")
     }
 }
@@ -1392,7 +1556,7 @@ private struct TaskErrorCard: View {
     }
 }
 
-private struct TaskDialogRow: View {
+struct TaskDialogRow: View {
     let title: String
     let value: String
     var destructive = false
@@ -1408,32 +1572,65 @@ private struct TaskDialogRow: View {
     }
 }
 
-private struct TaskConfirmDialog<Details: View>: View {
+struct TaskDialogSurface<Content: View>: View {
+    let progress: Double
+    let reduceMotion: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ZStack {
+            // 遮罩始终铺满整个屏幕，只有卡片参与缩放。
+            TaskRedesignTheme.overlay
+                .opacity(progress)
+                .ignoresSafeArea()
+                .accessibilityHidden(true)
+            content()
+                .scaleEffect(reduceMotion ? 1 : 0.96 + 0.04 * progress)
+                .opacity(progress)
+        }
+    }
+}
+
+struct TaskConfirmDialog<Details: View>: View {
     let title: String
     let message: String
     let confirmText: String
     let destructive: Bool
     let reduceMotion: Bool
-    let cancel: () -> Void
-    let confirm: () -> Void
+    var cancelText = "取消"
+    let finish: (Bool) -> Void
     @ViewBuilder let details: () -> Details
     @AccessibilityFocusState private var focused: Bool
+    @State private var visible = false
+
+    private var animation: Animation? { reduceMotion ? nil : .easeOut(duration: 0.18) }
 
     var body: some View {
-        ZStack {
-            TaskRedesignTheme.overlay.ignoresSafeArea().accessibilityHidden(true)
+        TaskDialogSurface(progress: visible ? 1 : 0, reduceMotion: reduceMotion) {
             ViewThatFits(in: .vertical) {
                 card
                 ScrollView { card }
             }
             .frame(maxWidth: 300)
             .padding(16)
+            .disabled(!visible)
+            .allowsHitTesting(visible)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityAddTraits(.isModal)
-        .accessibilityAction(.escape) { cancel() }
-        .onAppear { focused = true }
-        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96)))
+        .accessibilityAction(.escape) { close(false) }
+        .onAppear {
+            withAnimation(animation) { visible = true }
+            focused = true
+        }
+    }
+
+    private func close(_ accepted: Bool) {
+        guard visible else { return }
+        withAnimation(animation, completionCriteria: .removed) {
+            visible = false
+        } completion: {
+            finish(accepted)
+        }
     }
 
     private var card: some View {
@@ -1444,27 +1641,53 @@ private struct TaskConfirmDialog<Details: View>: View {
             VStack(alignment: .leading, spacing: 6, content: details)
                 .padding(12)
                 .background(TaskRedesignTheme.dialogBlock, in: RoundedRectangle(cornerRadius: 14))
-            HStack(spacing: 10) {
-                button("取消", fill: TaskRedesignTheme.cancelFill, tint: TaskRedesignTheme.text, action: cancel)
-                button(confirmText, fill: destructive ? TaskRedesignTheme.failure : TaskRedesignTheme.orange,
-                       tint: destructive ? .white : TaskRedesignTheme.orangeInk, action: confirm)
-                    .layoutPriority(destructive ? 1 : 0)
-            }
+            TaskDialogActions(confirmText: confirmText, destructive: destructive, cancelText: cancelText,
+                              cancel: { close(false) }, confirm: { close(true) })
         }
         .foregroundStyle(TaskRedesignTheme.text)
         .padding(.horizontal, 20).padding(.top, 24).padding(.bottom, 20)
         .background(TaskRedesignTheme.dialog, in: RoundedRectangle(cornerRadius: 28))
         .shadow(color: .black.opacity(0.16), radius: 18, y: 6)
     }
+}
 
-    private func button(_ label: String, fill: Color, tint: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(label).font(.subheadline.bold()).multilineTextAlignment(.center)
-                .foregroundStyle(tint).padding(.horizontal, 8)
-                .frame(maxWidth: .infinity, minHeight: 48)
-                .background(fill, in: Capsule())
+struct TaskDialogActions: View {
+    let confirmText: String
+    let destructive: Bool
+    var cancelText = "取消"
+    let cancel: () -> Void
+    let confirm: () -> Void
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) { buttons(inline: true) }
+            VStack(spacing: 10) { buttons(inline: false) }
         }
         .buttonStyle(.plain)
+    }
+
+    @ViewBuilder private func buttons(inline: Bool) -> some View {
+        Button(action: cancel) {
+            label(cancelText, inline: inline, fill: TaskRedesignTheme.cancelFill, tint: TaskRedesignTheme.text)
+        }
+        Button(action: confirm) {
+            label(confirmText, inline: inline, fill: destructive ? TaskRedesignTheme.failure : TaskRedesignTheme.orange,
+                  tint: destructive ? .white : TaskRedesignTheme.orangeInk)
+        }
+    }
+
+    private func label(_ title: String, inline: Bool, fill: Color, tint: Color) -> some View {
+        Text(title)
+            .font(.subheadline.bold())
+            .multilineTextAlignment(.center)
+            .foregroundStyle(tint)
+            .fixedSize(horizontal: inline, vertical: true)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(minWidth: 88)
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .background(fill, in: Capsule())
+            .contentShape(Rectangle())
     }
 }
 

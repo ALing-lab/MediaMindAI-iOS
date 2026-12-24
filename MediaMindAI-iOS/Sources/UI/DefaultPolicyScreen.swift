@@ -91,7 +91,7 @@ public struct DefaultPolicyScreen: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            MotionSegments(pages: PolicyCategory.allCases, selection: $category, motion: categoryMotion, nativeLabel: "策略类别") { $0.title }
+            NativeSegments(label: "策略类别", selection: $category, values: PolicyCategory.allCases) { $0.title }
             .padding(.horizontal, 20)
             .padding(.vertical, 8)
 
@@ -1131,7 +1131,7 @@ final class MediaPageMovement {
         position = value
     }
 
-    func settle(from value: CGFloat, to target: CGFloat, animated: Bool, timing: Timing = .snap, startOnFirstFrame: Bool = false, onFrame: ((CGFloat) -> Void)? = nil, completion: (() -> Void)?) {
+    func settle(from value: CGFloat, to target: CGFloat, animated: Bool, timing: Timing = .snap, onFrame: ((CGFloat) -> Void)? = nil, completion: (() -> Void)?) {
         stop()
         guard animated, abs(value - target) > 0.001 else {
             position = nil
@@ -1145,7 +1145,7 @@ final class MediaPageMovement {
         self.timing = timing
         self.completion = completion
         // Material layout can occupy the tap frame. Start the spring on its first displayed frame.
-        startTime = startOnFirstFrame || timing == .snap || onFrame != nil ? nil : CACurrentMediaTime()
+        startTime = timing == .snap || onFrame != nil ? nil : CACurrentMediaTime()
         let link = CADisplayLink(target: self, selector: #selector(advance(_:)))
         self.link = link
         link.add(to: .main, forMode: .common)

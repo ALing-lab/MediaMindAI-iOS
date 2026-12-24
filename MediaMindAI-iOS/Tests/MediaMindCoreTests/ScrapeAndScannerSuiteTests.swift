@@ -528,6 +528,39 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertEqual(ExecutionEngine.executableActionIds(plan: plan, requested: ["a1"]), ["a1"])
     }
 
+    func testStoppedWorkLogsStayWithinAttemptAndKeepEmptyWorksEmpty() {
+        var plan = makeSamplePlan()
+        plan.actions.append(videoAction(id: "a10", fileId: "other", groupId: "g2"))
+        plan.actions.append(videoAction(id: "pending", fileId: "pending", groupId: "g3"))
+        var run = TaskRun(id: "stop", planId: plan.id, accountId: plan.accountId, provider: plan.provider,
+                          sourceLabel: "", status: "stopped", total: 4, completed: 2, succeeded: 2, failed: 0,
+                          message: "", startedAt: Date(), finishedAt: nil, errors: [])
+        run.executionSnapshot = plan
+        func journal(_ id: String, attempt: String = "stop") -> JournalRow {
+            JournalRow(runId: attempt, actionId: id, op: "rename", fileId: id, parentId: "root",
+                       destParentId: nil, oldName: "same", newName: "same.mkv")
+        }
+        func receipt(_ id: String, attempt: String = "stop", account: String? = nil) -> ReversibleWalRecord {
+            ReversibleWalRecord(taskId: attempt, accountId: account ?? plan.accountId, actionId: id,
+                                operation: "upload", sequence: 1)
+        }
+        let rows = [journal("a1"), journal("a10"), journal("a1", attempt: "previous"), journal("helper")]
+        let wal = [receipt("a1"), receipt("a1:backup"), receipt("a10"), receipt("a10:backup"),
+                   receipt("a2", attempt: "previous"), receipt("a2", account: "other")]
+        func check(_ group: String?, _ expectedJournal: [String], _ expectedWal: [String]) {
+            let result = TaskLogScope.records(for: run, groupId: group, journal: rows, wal: wal)
+            XCTAssertEqual(result.journal.map(\.actionId), expectedJournal)
+            XCTAssertEqual(result.wal.map(\.actionId), expectedWal)
+        }
+        check("g1", ["a1"], ["a1", "a1:backup"])
+        check("g2", ["a10"], ["a10", "a10:backup"])
+        check("g3", [], [])
+        check(nil, ["a1", "a10", "helper"], ["a1", "a1:backup", "a10", "a10:backup"])
+        run.executionSnapshot = nil
+        check("g1", [], [])
+        check(nil, ["a1", "a10", "helper"], ["a1", "a1:backup", "a10", "a10:backup"])
+    }
+
     func testWorkLogScopeSeparatesSameTitleAndPrefixCollisions() {
         var plan = makeSamplePlan()
         let movie = plan.groups[0]
@@ -3858,6 +3891,89 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
                 XCTAssertEqual(plan.groups.first?.folderId, "s2")
                 XCTAssertEqual(plan.actions.first(where: \.isVersionArchiveFolderMove)?.newName, "猎罪图鉴 (2022) {tmdb-139797}")
             }
+        }
+    }
+
+    @MainActor
+    func testManualFirstSeasonJoinsVerifiedSecondSeasonInSameParent() async throws {
+        let show = MatchInfo(kind: "tv", id: 139797, title: "猎罪图鉴", year: "2022")
+        let wrong = MatchInfo(kind: "tv", id: 777, title: "Under the Skin", year: "2022")
+        var provider = MockScannerTmdb(movies: [:], shows: ["Under.the.Skin.S02": show, "Under.the.Skin.S01": wrong],
+                                       seasonCounts: [show.id: [1: 20, 2: 28], wrong.id: [1: 20]])
+        provider.seasonRows = [.init(number: 1, year: 2022, count: 20), .init(number: 2, year: 2024, count: 28)]
+        let root = PlanRoot(folderId: "tests", name: "命名规范测试区", parentId: "root")
+        var tree: [String: [CloudEntry]] = ["library": [], "tests": []]
+        for season in [2, 1] {
+            let id = "s\(season)"
+            let year = season == 1 ? 2022 : 2024
+            let title = season == 1 ? "【高清剧集网发布 www.BPHDTV.com】猎罪图鉴[60帧率版本][全20集].Under.the.Skin.S01.2022.2160p.WEB-DL.H265.60fps.DDP5.1-ColorTV"
+                : "【高清剧集网发布 www.BPHDTV.com】猎罪图鉴 2[杜比视界版本][全28集].Under.The.Skin.S02.2024.2160p.WEB-DL.H265.DV-ZeroTV"
+            tree["tests"]?.append(CloudEntry(fileId: id, fileName: title, isDir: true, parentFileId: "tests"))
+            tree[id] = (1...(season == 1 ? 20 : 28)).map { ep in
+                let number = String(format: "S%02dE%02d", season, ep)
+                return CloudEntry(fileId: number, fileName: "Under.The.Skin.\(number).\(year).2160p.WEB-DL.mkv",
+                                  isDir: false, size: 100, parentFileId: id, etag: number)
+            }
+        }
+        let settings = AppSettings.shared
+        let previous = settings.policies
+        defer { settings.policies = previous }
+        settings.policies = DefaultPolicies()
+        for archive in [true, false] {
+            let drive = MockScrapeDrive(tree: tree, accountId: UUID().uuidString, kind: .guangya)
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(drive.accountId)
+            if archive { settings.setArchiveTarget(.init(folderId: "library", displayPath: "/媒体库"), for: drive.accountId) }
+            defer {
+                settings.setArchiveTarget(nil, for: drive.accountId)
+                try? FileManager.default.removeItem(at: dir)
+            }
+            let store = PlanAndTaskStore(storageURL: dir)
+            let scanned = try await ScanPlanUpdater.scan(roots: [root], drive: drive, store: store,
+                tmdbProvider: provider, preflightTmdb: false)
+            // 详情可能在下次启动后才打开，季表证据要能通过计划持久化。
+            let saved = try JSONDecoder().decode(ScrapePlan.self, from: JSONEncoder().encode(scanned))
+            XCTAssertEqual(saved.groups.first { $0.folderId == "s2" }?.matchedSeason?.year, 2024)
+            var legacy = saved
+            for index in legacy.groups.indices { legacy.groups[index].matchedSeason = nil }
+            for (draft, scoped) in [(scanned, false), (saved, false), (legacy, false), (legacy, true)] {
+                let first = try XCTUnwrap(draft.groups.first { $0.folderId == "s1" })
+                let second = try XCTUnwrap(draft.groups.first { $0.folderId == "s2" })
+                XCTAssertEqual(first.tmdbId, wrong.id)
+                XCTAssertEqual(second.tmdbId, show.id)
+                XCTAssertFalse(second.needsManualMatchReview)
+                let target = GroupMatchOverride(key: first.id, actionIds: draft.manualMatchActions(groupId: first.id).map(\.id), season: 1)
+                let result: ScrapePlan
+                if scoped {
+                    result = try await Scanner.replanTargetGroups(plan: draft, targets: [target], info: show, drive: drive, tmdbProvider: provider)
+                } else {
+                    result = try await Scanner.replanGroup(plan: draft, groupId: first.id, info: show, drive: drive, tmdbProvider: provider)
+                }
+                XCTAssertEqual(result.groups.count, 1)
+                XCTAssertEqual(result.groups.first?.folderId, "s1")
+                XCTAssertNil(result.groups.first?.archiveScanStatus)
+                XCTAssertEqual(result.actions.flatMap(\.surplusMembers).map(\.fileId), ["s2"])
+                XCTAssertEqual(result.groups.first?.mergedTVRoots?.map(\.folderId), ["s2"])
+                var preview = result.actions
+                for i in preview.indices { preview[i].selected = true }
+                XCTAssertTrue(ConflictDetector.detect(in: preview).isEmpty)
+                XCTAssertEqual(result.actions.filter { $0.op == "rename" && $0.kind == "folder" }.compactMap(\.fileId), ["s1"])
+                XCTAssertEqual(result.actions.filter { $0.kind == "file" && $0.op == "rename" && $0.selected }.count, 48)
+                let transfer = try XCTUnwrap(result.actions.first { $0.kind == "folder" && $0.op == "move" && $0.season == 2 && $0.selected })
+                XCTAssertEqual(transfer.destParentId, "s1")
+                let folder = try XCTUnwrap(result.actions.first { $0.op == "mkdir" && $0.season == 2 && $0.selected })
+                XCTAssertEqual(transfer.sourceDirectoryRef, folder.id)
+                XCTAssertEqual(result.actions.filter { $0.kind == "file" && $0.op == "move" && $0.destRef == folder.id && $0.selected }.count, 28)
+                XCTAssertEqual(result.actions.filter { $0.isVersionArchiveFolderMove && $0.selected }.compactMap(\.fileId), archive ? ["s1"] : [])
+            }
+            // 旧计划中没有季表，且不能从 TMDB 核实第二季年份时，保留真实的目录冲突。
+            let first = try XCTUnwrap(legacy.groups.first { $0.folderId == "s1" })
+            var unverified = provider
+            unverified.seasonRows = [.init(number: 1, year: 2022, count: 20),
+                                     .init(number: 2, year: archive ? 2023 : nil, count: 28)]
+            let protected = try await Scanner.replanGroup(plan: legacy, groupId: first.id, info: show,
+                                                          drive: drive, tmdbProvider: unverified)
+            XCTAssertEqual(protected.groups.count, 2)
+            XCTAssertFalse(ConflictDetector.detect(in: protected.actions).isEmpty)
         }
     }
 

@@ -1081,6 +1081,33 @@ public enum Scanner {
         return out
     }
 
+    /// 旧草稿没有保存已核实的季表。只为同剧、单季、仅年份存疑的兄弟目录补证，
+    /// 未取得该季日期时仍交给原有归并校验，不放宽冲突检测。
+    private static func restoringSeasonEvidence(in plan: ScrapePlan, show: MatchInfo,
+                                                provider: any ScannerTmdbProvider) async -> ScrapePlan {
+        let siblings = plan.groups.indices.filter {
+            let group = plan.groups[$0]
+            return group.kind == "tv" && group.tmdbId == show.id && group.folderId != nil && group.standaloneSeason == nil
+        }
+        guard siblings.count > 1 else { return plan }
+        var result = plan
+        var seasons: [ManualSeason]?
+        for i in siblings {
+            let group = plan.groups[i]
+            guard group.matchedSeason == nil, group.confidence != "手动", !group.needsManualMatchReview,
+                  group.warn == nil, group.confidence != "低" else { continue }
+            let reasons = ManualConfirmation.evaluateGroup(group, actions: [])
+            guard reasons.count == 1, reasons[0].hasPrefix("原名称年份（") else { continue }
+            let files = PreviewVersions.videoActions(plan.actions.filter { $0.groupId == group.id && $0.kind == "file" })
+            let numbers = Set(files.compactMap { $0.metadataSeason ?? $0.season })
+            guard numbers.count == 1, let number = numbers.first, number > 0 else { continue }
+            if seasons == nil { seasons = await provider.seasons(showId: show.id) }
+            guard let season = seasons?.first(where: { $0.number == number }), season.year != nil else { continue }
+            result.groups[i].matchedSeason = season
+        }
+        return result
+    }
+
     private static func finishReplan(_ updated: ScrapePlan, original: ScrapePlan, replaced: PlanGroup?,
                                      info: MatchInfo, global: DefaultPolicies, drive: any CloudDrive,
                                      provider: any ScannerTmdbProvider, planAdaptiveArchive: Bool) async -> ScrapePlan {
@@ -1121,6 +1148,9 @@ public enum Scanner {
         }
         result = await numberingFolders(result, provider: provider, global: global, matching: info, refreshing: refresh)
         if planAdaptiveArchive || info.kind != "tv" {
+            if show != nil, policy.mergeSeries, policy.mergeTvSeries {
+                result = await restoringSeasonEvidence(in: result, show: info, provider: provider)
+            }
             result = SeriesMerger.mergeIfEnabled(result, enabled: policy.mergeSeries,
                 appendTag: policy.movieNaming.folderTmdbEnabled, mergeMovies: policy.mergeMovieSeries,
                 mergeTv: policy.mergeTvSeries, correctingShow: show).protectingSurplusFolders()

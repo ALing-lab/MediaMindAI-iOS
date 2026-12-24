@@ -286,6 +286,27 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
     // MARK: - 1. ExecPhases & ExecutionEngine 排序 / 并发判定 / 目标解析 / 有界视频扫描
 
     @MainActor
+    func testStoppedTaskUndoRestoresExactEpisodeNameAndParentAfterRestart() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let drive = InMemoryCloudDrive(kind: .p123, accountId: "undo-episode", rootId: "0")
+        let src = drive.seedDir(parentId: "0", name: "原目录")
+        let dst = drive.seedDir(parentId: "0", name: "Season 01")
+        let raw = "Eight.Hundred.S01E01.2160p.HDR.DDP2.0.mkv"
+        let file = drive.seedFile(parentId: src, name: raw, size: 2048)
+        let task = UUID().uuidString
+        let tx = ReversibleTransaction(taskId: task, drive: drive, wal: ReversibleWalStore(storageURL: url))
+        let renamed = try await tx.rename(action: "rename", id: file, parent: src, name: "方圆八百米 - S01E01.mkv")
+        _ = try await tx.move(action: "move", id: renamed, parent: src, dest: dst)
+        XCTAssertEqual(drive.node(id: file)?.parentId, dst)
+        let restored = ReversibleTransaction(taskId: task, drive: drive, wal: ReversibleWalStore(storageURL: url))
+        try await restored.undo()
+        XCTAssertEqual(drive.node(id: file)?.parentId, src)
+        XCTAssertEqual(drive.node(id: file)?.name, raw)
+        XCTAssertTrue(drive.trashedIds.isEmpty)
+    }
+
+    @MainActor
     func testMovieSeriesOrdersLocalWorkBeforeCollectionAndArchiveWithRollback() async throws {
         let engine = ExecutionEngine.shared
         guard !engine.isRunning && !engine.isRollingBack else { throw XCTSkip("another engine test is active") }
