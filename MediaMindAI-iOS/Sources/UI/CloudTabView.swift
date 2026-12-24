@@ -2132,21 +2132,20 @@ private struct ScanProgressLine: View {
     let unit: String
     let progress: ScanStageProgress?
     let state: BackgroundScanSession.State
+    let sweepStart: CFTimeInterval
     @Environment(\.scenePhase) private var scenePhase
     @ReduceDecorativeMotion private var reduceMotion
 
-    private var status: String { statusText() }
-
-    private func statusText(forAccessibility: Bool = false) -> String {
+    private var status: String {
         guard let progress else { return "等待中" }
         if progress.isComplete {
             return progress.completed == 0 ? "无待处理项" : "\(progress.completed) \(unit)"
         }
         guard let total = progress.total else {
             if progress.stage == .reading {
-                return forAccessibility ? "已读 \(progress.completed) \(unit)" : "\(progress.completed)"
+                return "已读 \(progress.completed) \(unit)"
             }
-            if progress.stage == .recognizing && progress.completed > 0 { return "已处理 \(progress.completed) \(unit)" }
+            if progress.stage == .recognizing { return "已处理 \(progress.completed) \(unit)" }
             return state == .paused ? "等待继续" : "正在检查"
         }
         return "\(progress.completed) / \(total) \(unit)"
@@ -2162,7 +2161,8 @@ private struct ScanProgressLine: View {
         let active = progress != nil && !complete && (state == .running || state == .paused)
         let animate = scenePhase == .active && !reduceMotion && (state == .running || state == .complete)
         let stage = complete ? "已完成" : (state == .paused ? "已暂停" : "进行中")
-        let spokenStatus = statusText(forAccessibility: true)
+        let indeterminate = active && progress?.total == nil
+        let detail = status
         VStack(spacing: 6) {
             HStack(spacing: 6) {
                 Text(title)
@@ -2179,7 +2179,7 @@ private struct ScanProgressLine: View {
                                     .scaleEffect(0.62).foregroundStyle(.white)
                             }
                             .transition(.scale(scale: 0.72).combined(with: .opacity))
-                    } else if active {
+                    } else if active && !indeterminate {
                         Image(systemName: state == .paused ? "pause.fill" : "arrow.triangle.2.circlepath")
                             .foregroundStyle(state == .paused ? Color.gray : MMTheme.accent)
                             .modifier(ActivityRotation(rotating: animate))
@@ -2188,26 +2188,20 @@ private struct ScanProgressLine: View {
                 }
                 .animation(animate ? .smooth(duration: 0.18) : nil, value: complete)
                 .id(animate)
-                Text(status).foregroundStyle(.secondary).monospacedDigit().multilineTextAlignment(.trailing)
+                Text(indeterminate ? "\(stage) · \(detail)" : detail)
+                    .foregroundStyle(.secondary).monospacedDigit().multilineTextAlignment(.trailing)
             }
             .font(.footnote)
             GeometryReader { bar in
                 Capsule().fill(Color.primary.opacity(0.08))
                     .overlay(alignment: .leading) {
-                        if active && progress?.stage == .reading && progress?.total == nil {
-                            ScanProgressBarFill(color: MMTheme.accent.opacity(0.42), showsGlow: animate && state == .running)
+                        if indeterminate {
+                            ScanProgressSweep(width: bar.size.width, start: sweepStart, animate: animate)
                                 .transition(.identity)
-                        } else if active && progress?.total == nil {
-                            Path { path in
-                                path.move(to: CGPoint(x: 0, y: bar.size.height / 2))
-                                path.addLine(to: CGPoint(x: bar.size.width, y: bar.size.height / 2))
-                            }
-                            .stroke(MMTheme.accent, style: StrokeStyle(lineWidth: 3, dash: [5, 5]))
                         } else {
                             let fill = fraction
                             let verifiesSourcesOrPlan = progress?.stage == .recognizing || progress?.stage == .checking
                             ScanProgressBarFill(
-                                color: MMTheme.accent,
                                 showsGlow: active && animate && verifiesSourcesOrPlan && fill > 0 && fill < 1
                             )
                             .frame(width: bar.size.width * fill)
@@ -2219,13 +2213,14 @@ private struct ScanProgressLine: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(title))
-        .accessibilityValue(Text(complete || active ? "\(stage)，\(spokenStatus)" : spokenStatus))
+        .accessibilityValue(Text(complete || active ? "\(stage)，\(detail)" : detail))
     }
 }
 
 /// 只让当前账号的进度变化刷新它自己的三行。
 private struct ScanSessionProgress: View {
     let session: BackgroundScanSession
+    @State private var sweepStart = CACurrentMediaTime()
 
     private var status: String {
         if session.isCancelling { return "正在取消…" }
@@ -2235,18 +2230,38 @@ private struct ScanSessionProgress: View {
 
     var body: some View {
         VStack(spacing: 16) {
-            ScanProgressLine(title: "读取目录", unit: "个", progress: session.progress[.reading], state: session.state)
-            ScanProgressLine(title: "识别片源", unit: "项", progress: session.progress[.recognizing], state: session.state)
-            ScanProgressLine(title: "核对计划", unit: "步", progress: session.progress[.checking], state: session.state)
+            ScanProgressLine(title: "读取目录", unit: "个", progress: session.progress[.reading], state: session.state, sweepStart: sweepStart)
+            ScanProgressLine(title: "识别片源", unit: "项", progress: session.progress[.recognizing], state: session.state, sweepStart: sweepStart)
+            ScanProgressLine(title: "核对计划", unit: "步", progress: session.progress[.checking], state: session.state, sweepStart: sweepStart)
             Text(status).foregroundStyle(.secondary).lineLimit(2)
         }
         .font(.footnote)
     }
 }
 
-/// 高光仅在这段橙色填充的实际尺寸中活动；未知总量用淡橙轨道而非百分比。
+/// 未知总量时共用展开时刻，后加入的识别行和读取行保持同步，计数变化不重启动画。
+private struct ScanProgressSweep: View {
+    let width: CGFloat
+    let start: CFTimeInterval
+    let animate: Bool
+    @Environment(\.layoutDirection) private var layoutDirection
+
+    var body: some View {
+        let length = width * 0.35
+        let travel = (width - length) * (layoutDirection == .leftToRight ? 1 : -1)
+        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !animate)) { _ in
+            let phase = ((CACurrentMediaTime() - start) / 1.4).truncatingRemainder(dividingBy: 2)
+            let position = animate ? UnitCurve.easeInOut.value(at: 1 - abs(phase - 1)) : 0.5
+            Capsule().fill(MMTheme.accent)
+                .offset(x: travel * CGFloat(position))
+                .transaction { $0.animation = nil }
+        }
+        .frame(width: length)
+    }
+}
+
+/// 已知总量时，高光仅在这段橙色填充的实际尺寸中活动。
 private struct ScanProgressBarFill: View {
-    let color: Color
     let showsGlow: Bool
     @Environment(\.layoutDirection) private var layoutDirection
 
@@ -2258,7 +2273,7 @@ private struct ScanProgressBarFill: View {
     )
 
     var body: some View {
-        Capsule().fill(color)
+        Capsule().fill(MMTheme.accent)
             .overlay {
                 if showsGlow {
                     GeometryReader { fill in
