@@ -298,7 +298,7 @@ extension View {
     func measureStorage(revision: Int = 0) -> some View {
         task(id: revision, priority: .utility) { @MainActor in
             let measured = await AppDirs.measuredUsage()
-            if !Task.isCancelled { SettingsSummary.shared.usage = measured }
+            if !Task.isCancelled, SettingsSummary.shared.usage != measured { SettingsSummary.shared.usage = measured }
         }
     }
 }
@@ -594,21 +594,14 @@ public struct AboutView: View {
                 .frame(maxWidth: 520)
                 .padding(.horizontal, 28)
                 .frame(maxWidth: .infinity, minHeight: geometry.size.height, alignment: .top)
-                .background {
-                    GeometryReader { content in
-                        Color.clear.preference(key: AboutScrollTopKey.self,
-                            value: content.frame(in: .named("aboutScrollViewport")).minY)
-                    }
+                .onGeometryChange(for: Bool.self) { proxy in
+                    proxy.frame(in: .named("aboutScrollViewport")).minY >= -1
+                } action: { atTop in
+                    if aboutAtTop != atTop { aboutAtTop = atTop }
                 }
             }
             .coordinateSpace(name: "aboutScrollViewport")
             .scrollBounceBehavior(aboutPortrait ? .always : .basedOnSize, axes: .vertical)
-            .onPreferenceChange(AboutScrollTopKey.self) { y in
-                guard let y else { return }
-                // 容许像素舍入误差；回弹结束不沿用系统残留的滚动态材质。
-                let atTop = y >= -1
-                if aboutAtTop != atTop { aboutAtTop = atTop }
-            }
             .onAppear { aboutPortrait = geometry.size.height > geometry.size.width }
             .onChange(of: geometry.size) { _, size in
                 aboutPortrait = size.height > size.width
@@ -656,13 +649,6 @@ public struct AboutView: View {
             }
             Button("关闭", role: .cancel) {}
         } message: { Text(updateMessage) }
-    }
-}
-
-private struct AboutScrollTopKey: PreferenceKey {
-    static let defaultValue: CGFloat? = nil
-    static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
-        if let next = nextValue() { value = next }
     }
 }
 

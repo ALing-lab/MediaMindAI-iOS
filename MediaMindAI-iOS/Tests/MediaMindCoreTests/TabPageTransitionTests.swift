@@ -265,6 +265,60 @@ final class TabPageTransitionTests: XCTestCase {
         }
     }
 
+    func testLayerTravelMatchesDragAtReleaseAndSettlesBothPages() throws {
+        for width: CGFloat in [320, 428, 1024] {
+            let size = CGSize(width: width, height: 926)
+            for start: CGFloat in [0, 0.18, 0.75, 0.999, 1] {
+                for end: CGFloat in [0, 1] {
+                    let frames = TabPageMotion.travel(from: start, to: end, size: size, scale: 3)
+                    let initial = TabPageMotion.frame(size: size, progress: start, displayScale: 3)
+                    XCTAssertEqual(try XCTUnwrap(frames.first).page, initial.page)
+                    XCTAssertEqual(try XCTUnwrap(frames.last).page, width * (1 - end))
+                    var previous = initial.page
+                    for frame in frames {
+                        XCTAssertEqual(frame.home, -0.30 * (width - frame.page), accuracy: 0.001)
+                        XCTAssertEqual(frame.aligned, frame.page == 0)
+                        XCTAssertTrue(end == 1 ? frame.page <= previous : frame.page >= previous)
+                        previous = frame.page
+                    }
+                }
+            }
+        }
+    }
+
+    func testDirectorySwitchKeepsFilesAndRestoresFormerArchiveFolder() async {
+        let raw = [CloudEntry(fileId: "v", fileName: "01.mkv", isDir: false),
+                   CloudEntry(fileId: "b", fileName: "Season 10", isDir: true),
+                   CloudEntry(fileId: "a", fileName: "Season 2", isDir: true)]
+        let listing = await CloudDirectoryListing.sorted(raw, foldersOnly: false, excluding: nil)
+        XCTAssertEqual(listing.visible(hiding: "a").map(\.fileId), ["b", "v"])
+        XCTAssertEqual(listing.visible(hiding: "b").map(\.fileId), ["a", "v"])
+        XCTAssertEqual(listing.visible(hiding: nil).map(\.fileId), ["a", "b", "v"])
+        XCTAssertEqual(listing.visible(hiding: "elsewhere"), listing.entries)
+        XCTAssertEqual(listing.visible(hiding: "v"), listing.entries)
+        XCTAssertNil(listing.folder("v"))
+        let picker = await CloudDirectoryListing.sorted(raw, foldersOnly: true, excluding: "a")
+        XCTAssertEqual(picker.folder("b"), raw[1])
+        XCTAssertNil(picker.folder("a"))
+        XCTAssertEqual(picker.entries, [raw[1]])
+    }
+
+    @MainActor
+    func testArchiveShortcutRefreshesOnlyItsDestinationAndReusesOneRead() async {
+        let reads = CloudDirectoryReads()
+        let folder = CloudEntry(fileId: "show", fileName: "Season 01", isDir: true)
+        XCTAssertNil(reads.take("library"))
+        reads.provide([folder], for: "library")
+        XCTAssertEqual(reads.revision("elsewhere"), 0)
+        XCTAssertEqual(reads.revision("library"), 1)
+        XCTAssertEqual(reads.take("library"), [folder])
+        XCTAssertNil(reads.take("library"))
+        XCTAssertEqual(reads.revision("library"), 1)
+        reads.provide([], for: "library")
+        XCTAssertEqual(reads.revision("library"), 2)
+        XCTAssertEqual(reads.take("library"), [])
+    }
+
     func testRadiusMatchesTheWindowAndIsIndependentOfTravel() {
         for size in [CGSize(width: 428, height: 926), CGSize(width: 926, height: 428),
                      CGSize(width: 320, height: 568), CGSize(width: 744, height: 1133)] {
@@ -400,7 +454,7 @@ final class TabPageTransitionTests: XCTestCase {
             let favorite = FavoriteCloudFolder(accountId: account.id, provider: provider,
                 accountLabel: account.label, folderId: provider.idsArePaths ? "/TV" : "42",
                 folderName: "TV", pathLabel: "TV")
-            let request = CloudDirectoryRequest(account: account, favorite: favorite, onFavoritesChanged: {})
+            let request = CloudDirectoryRequest(account: account, favorite: favorite)
             var path = CloudFolderRoute.initial(request)
             let root = try XCTUnwrap(path.first)
             let child = try XCTUnwrap(path.last)
@@ -433,7 +487,7 @@ final class TabPageTransitionTests: XCTestCase {
             XCTAssertEqual(path, [root])
             root.back(using: navigate)
             XCTAssertTrue(path.isEmpty)
-            let direct = CloudDirectoryRequest(account: account, favorite: nil, onFavoritesChanged: {})
+            let direct = CloudDirectoryRequest(account: account, favorite: nil)
             XCTAssertEqual(CloudFolderRoute.initial(direct).count, 1)
         }
     }
@@ -602,7 +656,7 @@ final class TabPageTransitionTests: XCTestCase {
         let account = DriveAccount(provider: .p123, label: "测试账号")
         let favorite = FavoriteCloudFolder(accountId: account.id, provider: account.provider,
             accountLabel: account.label, folderId: "42", folderName: "测试子目录", pathLabel: "测试子目录")
-        let path = CloudFolderRoute.initial(.init(account: account, favorite: favorite, onFavoritesChanged: {}))
+        let path = CloudFolderRoute.initial(.init(account: account, favorite: favorite))
         var state = TabPageContainer(home: home.rootView, first: nil, atFirst: false,
                                      onBack: {}, makePage: { _, _ in AnyView(EmptyView()) })
         for depth in [1, 2, 1, 0, 1, 2, 0] {
@@ -832,6 +886,37 @@ final class ScanSessionLayoutTests: XCTestCase {
         let multiple = ScanSessionLayout(height: 728, summaryHeight: 48, multiple: true)
         XCTAssertEqual(multiple.topInset, 12)
         XCTAssertEqual(multiple.streamRows, 1)
+    }
+
+    @MainActor
+    func testPreparedPosterReusesOnlyIdenticalPixelsAndBytes() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let loader = TmdbImageLoader(cacheDir: directory)
+        let url = "https://image.tmdb.org/t/p/w342/detail.jpg"
+        let size = CGSize(width: 60, height: 90)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        func data(_ color: UIColor) -> Data {
+            renderer.pngData { context in
+                color.setFill()
+                context.fill(CGRect(origin: .zero, size: size))
+            }
+        }
+        let preview = data(.gray), full = data(.blue)
+        let first = await loader.preparedImage(preview, url: url, pixels: size)
+        let repeatHit = await loader.preparedImage(preview, url: url, pixels: size)
+        XCTAssertNotNil(first)
+        XCTAssertTrue(first === repeatHit)
+        let upgrade = await loader.preparedImage(full, url: url, pixels: size)
+        XCTAssertNotNil(upgrade)
+        XCTAssertFalse(upgrade === first)
+        let smaller = await loader.preparedImage(full, url: url, pixels: CGSize(width: 20, height: 30))
+        XCTAssertNotNil(smaller)
+        XCTAssertFalse(smaller === upgrade)
+        await loader.clearMemoryCache()
+        let restored = await loader.preparedImage(full, url: url, pixels: size)
+        XCTAssertNotNil(restored)
+        XCTAssertFalse(restored === upgrade)
     }
 
     func testScanPosterCanDisplayCachedPreviewBeforeUpgrade() async throws {
@@ -1263,6 +1348,23 @@ final class SwipeLandingTests: XCTestCase {
             XCTAssertEqual(SwipeLanding.segment(position: 1.04, origin: 1, count: 3, cell: cell), 1)
             XCTAssertEqual(SwipeLanding.segment(position: 1.38, origin: 0, count: 3, cell: cell), 1)
             XCTAssertEqual(SwipeLanding.segment(position: 1.8, origin: 0, count: 3, cell: cell), 2)
+        }
+    }
+
+    func testSeasonSwipePreservesEdgeAndRejectsDiagonalAndShortDrags() {
+        for width: CGFloat in [375, 390] {
+            func target(_ dx: CGFloat, _ dy: CGFloat, start: CGFloat? = nil, index: Int = 1) -> Int? {
+                SwipeLanding.season(index: index, count: 3, startX: start ?? width / 2, horizontal: dx, vertical: dy)
+            }
+            XCTAssertNil(target(90, 0, start: 23))
+            XCTAssertNil(target(40, 0))
+            XCTAssertNil(target(-40, 0))
+            XCTAssertNil(target(60, 50))
+            XCTAssertNil(target(-55, 60))
+            XCTAssertEqual(target(41, 0, start: 24), 2)
+            XCTAssertEqual(target(-61, 50), 0)
+            XCTAssertNil(target(90, 0, index: 2))
+            XCTAssertNil(target(-90, 0, index: 0))
         }
     }
 

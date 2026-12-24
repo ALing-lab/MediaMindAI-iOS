@@ -111,6 +111,18 @@ public final class AppSettings: @unchecked Sendable {
         }
     }
 
+    // 本机缓存偏好，不写入任务策略快照，已扫描的预览也能立即启用。
+    @ObservationIgnored private var storedPreloadArtwork: Bool
+    public var preloadArtwork: Bool {
+        get { read(\.preloadArtwork) { storedPreloadArtwork } }
+        set {
+            update(\.preloadArtwork) {
+                storedPreloadArtwork = newValue
+                defaults.set(newValue, forKey: "preload_preview_artwork")
+            }
+        }
+    }
+
     // 扫描限流
     @ObservationIgnored private var stored_scanAutomatic: Bool = false
     public var scanAutomatic: Bool {
@@ -128,6 +140,7 @@ public final class AppSettings: @unchecked Sendable {
     public var policies: DefaultPolicies {
         get { read(\.policies) { stored_policies } }
         set {
+            guard locked({ stored_policies != newValue }) else { return }
             update(\.policies) {
                 stored_policies = newValue
                 if let d = try? JSONEncoder().encode(policies) {
@@ -144,6 +157,7 @@ public final class AppSettings: @unchecked Sendable {
 
     public func setArchiveTarget(_ target: ArchiveTargetDirectory?, for accountId: String) {
         guard !accountId.isEmpty, target?.isInDuplicateRetentionZone != true else { return }
+        guard locked({ stored_archiveTargets[accountId] != target }) else { return }
         update(\.archiveTargets) {
             stored_archiveTargets[accountId] = target
             if let data = try? JSONEncoder().encode(stored_archiveTargets) {
@@ -469,6 +483,7 @@ public final class AppSettings: @unchecked Sendable {
         self.defaults = defaults
         self.stored_themeMode = AppThemeMode(rawValue: defaults.string(forKey: "app_theme_mode") ?? "") ?? .system
         self.storedHapticsEnabled = defaults.object(forKey: "interaction_haptics_enabled") as? Bool ?? true
+        self.storedPreloadArtwork = defaults.bool(forKey: "preload_preview_artwork")
         self.stored_scanAutomatic = defaults.object(forKey: "scan_auto") as? Bool ?? true
         if let d = defaults.data(forKey: "global_default_policies_v2"),
            let p = try? JSONDecoder().decode(DefaultPolicies.self, from: d) {

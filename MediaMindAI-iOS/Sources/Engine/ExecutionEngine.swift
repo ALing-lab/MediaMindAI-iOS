@@ -145,7 +145,7 @@ public final class ExecutionEngine {
         "folder", "disc_folder", "cleanup",
         LibraryDestination.kind,
         AdaptiveDirectoryPlanner.kindAdaptiveMove,
-        DuplicateRetentionPlanner.kindRetentionDuplicate, "surplus_episode",
+        DuplicateRetentionPlanner.kindRetentionDuplicate, DuplicateRetentionPlanner.reviewedMove, "surplus_episode",
     ]
 
     @MainActor @Observable
@@ -485,6 +485,14 @@ public final class ExecutionEngine {
             let entry = entries[action.id]
             let row = transactions[action.id]
             guard entry != nil || row != nil, !action.isRetentionMove else { continue }
+            if action.kind == DuplicateRetentionPlanner.reviewedDelete {
+                guard let row, row.operation == action.kind, row.accountId == run.accountId,
+                      row.before?.id == action.fileId, row.before?.parent == action.parentId,
+                      row.before?.name == action.oldName, row.before?.directory == false,
+                      row.state == "applied" else { continue }
+                successes.insert(i)
+                continue
+            }
             if let row {
                 let operation = action.op == "artwork" ? "upload" : action.op
                 guard row.accountId == run.accountId, row.operation == operation else { continue }
@@ -815,7 +823,8 @@ public final class ExecutionEngine {
                 parentAttempt = parent
                 // An interrupted attempt can have terminal WAL entries ahead of its saved UI state.
                 let completed = Set(rows.filter {
-                    $0.taskId == retryOfRunId && $0.operation != "mkdir" && $0.after != nil
+                    $0.taskId == retryOfRunId && $0.operation != "mkdir" &&
+                        ($0.after != nil || ($0.operation == DuplicateRetentionPlanner.reviewedDelete && $0.state == "applied"))
                 }.map(\.actionId))
                 let requestedFiles = Set(captured.actions.filter {
                     ($0.op == "rename" || $0.op == "move") && !$0.isRetentionMove
@@ -1187,7 +1196,7 @@ public final class ExecutionEngine {
     static func hasRollbackableOperations(runId: String) -> Bool {
         OperationJournal.shared.hasRollbackableRows(runId: runId)
             || ReversibleWalStore.shared.rows(taskId: runId).contains {
-                $0.state == "applied" && $0.operation != "undo_stash"
+                $0.state == "applied" && $0.participatesInUndo
             }
     }
 
@@ -1340,7 +1349,7 @@ public final class ExecutionEngine {
         runId: String, errors: [String] = [], missingBackups: [MissingBackup] = [], unverifiedAssets: [UnverifiedAsset] = []
     ) -> RollbackSummary {
         let ignored: Set<String> = ["skipped", "not_applied", "substitution_output"]
-        let rows = ReversibleWalStore.shared.rows(taskId: runId).filter { $0.operation != "undo_stash" && !ignored.contains($0.state) }
+        let rows = ReversibleWalStore.shared.rows(taskId: runId).filter { $0.participatesInUndo && !ignored.contains($0.state) }
         let terminal: Set<String> = ["reverted", "substituted", "preserved"]
         let undone = rows.filter { terminal.contains($0.state) }.count
         let needsChoice = !missingBackups.isEmpty || !unverifiedAssets.isEmpty
@@ -1401,7 +1410,7 @@ public final class ExecutionEngine {
             let actual = ReversibleWalStore.shared.rows(taskId: runId)
             for row in journal.rows(forRunId: runId) where row.status == .applied {
                 let related = actual.filter { $0.actionId == row.actionId || $0.actionId.hasPrefix(row.actionId + ":") }
-                    .filter { $0.operation != "undo_stash" && !["skipped", "not_applied", "substitution_output"].contains($0.state) }
+                    .filter { $0.participatesInUndo && !["skipped", "not_applied", "substitution_output"].contains($0.state) }
                 if !related.isEmpty && related.allSatisfy({ terminal.contains($0.state) }) {
                     journal.markStatus(rowId: row.id, status: .undone)
                 }
@@ -2058,6 +2067,10 @@ public final class ExecutionEngine {
                     return (nil, created ? nil : "已存在")
 
                 case "delete", "trash":
+                    if act.kind == DuplicateRetentionPlanner.reviewedDelete {
+                        try await DuplicateRetentionPlanner.deleteVerifiedCopy(action: act, ops: tx, remap: idRemap, prior: priorApplied)
+                        return (nil, "已复核并删除副本，整理回滚不恢复该文件")
+                    }
                     if let blocked = act.blocked { throw DriveError.invalidInput(blocked) }
                     guard let rawFid = act.fileId else { throw DriveError.invalidInput("缺少 fileId") }
                     let fid = ((try? idRemap.resolve(rawFid)) ?? rawFid)

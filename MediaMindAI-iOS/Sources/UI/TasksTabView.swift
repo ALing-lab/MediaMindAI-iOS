@@ -395,7 +395,8 @@ struct TasksTabView: View {
     @ReduceDecorativeMotion private var reduceMotion
     @State private var taskViewportHeight: CGFloat = 0
     @State private var pickerHeight: CGFloat = 0
-    @State private var measuredPages: [TaskFilterTab: CGFloat] = [:]
+    @State private var shortPages: [TaskFilterTab: Bool] = [:]
+    @State private var emptyContentHeights: [TaskFilterTab: CGFloat] = [:]
     @State private var taskMotion = PageMotion(usesOuterPan: true)
     @State private var engine = ExecutionEngine.shared
     @State private var store = PlanAndTaskStore.shared
@@ -515,10 +516,6 @@ struct TasksTabView: View {
         })
     }
 
-    private func attemptCount(_ run: TaskRun) -> Int {
-        TaskRunHistory.attempts(for: run, in: store.tasks).count
-    }
-
     // 两页和标题共享本轮计算结果。手指拖动只更新分页进度。
     private struct TaskSections {
         let session: RunningSession?
@@ -548,7 +545,7 @@ struct TasksTabView: View {
 
     private func taskPageContent(_ sections: TaskSections, pendingChecks: [JournalReconciler.PendingTask]) -> some View {
         let pageHeight = max(0, taskViewportHeight - pickerHeight)
-        let shortPage = measuredPages[selectedTab].map { $0 <= pageHeight + 0.5 } ?? false
+        let shortPage = shortPages[selectedTab] ?? true
         return ScrollView {
             VStack(spacing: 0) {
                 taskStatusPicker(activeCount: sections.activeCount)
@@ -573,7 +570,7 @@ struct TasksTabView: View {
             }
         }
         .scrollBounceBehavior(.always, axes: .vertical)
-        .scrollIndicators(shortPage || pageHeight == 0 || measuredPages[selectedTab] == nil ? .hidden : .automatic, axes: .vertical)
+        .scrollIndicators(shortPage || pageHeight == 0 ? .hidden : .automatic, axes: .vertical)
         .background {
             ZStack(alignment: .top) {
                 TaskRedesignTheme.page.ignoresSafeArea()
@@ -605,8 +602,9 @@ struct TasksTabView: View {
         if isTabEmpty && !hasBanners {
             emptyTaskHint(for: tab)
                 .fixedSize(horizontal: false, vertical: true)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measuredPages[tab] = $0 }
-                .padding(.top, max(0, (emptyHeight - (measuredPages[tab] ?? emptyHeight)) / 2))
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { emptyContentHeights[tab] = $0 }
+                .onGeometryChange(for: Bool.self) { $0.size.height <= emptyHeight + 0.5 } action: { shortPages[tab] = $0 }
+                .padding(.top, max(0, (emptyHeight - (emptyContentHeights[tab] ?? emptyHeight)) / 2))
         } else {
             LazyVStack(spacing: 12) {
                 ForEach(interruptedUndoControls) { control in
@@ -661,7 +659,7 @@ struct TasksTabView: View {
             .padding(.horizontal, 16)
             .padding(.top, 6)
             .padding(.bottom, 24)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measuredPages[tab] = $0 }
+            .onGeometryChange(for: Bool.self) { $0.size.height <= emptyHeight + 0.5 } action: { shortPages[tab] = $0 }
         }
     }
 
@@ -921,9 +919,14 @@ struct TasksTabView: View {
     @ViewBuilder
     private func completedTabContent(_ completedRuns: [TaskRun], pendingChecks: [JournalReconciler.PendingTask]) -> some View {
         let counts = Dictionary(uniqueKeysWithValues: pendingChecks.map { ($0.id, $0.actionCount) })
+        let index = TaskRunHistory.CompletedIndex(store.tasks)
+        let reversible = ReversibleWalStore.shared.rollbackableTaskIDs()
+            .union(OperationJournal.shared.rows.lazy.filter(\.isReversible).map(\.runId))
         ForEach(completedRuns) { run in
-            let members = run.executionSessionId == nil ? [run] : TaskRunHistory.sessionRuns(for: run, in: store.tasks)
-            completedTaskCard(run, members: members, pendingCount: members.reduce(0) { $0 + (counts[$1.id] ?? 0) })
+            let members = index.members(of: run)
+            completedTaskCard(run, members: members, pendingCount: members.reduce(0) { $0 + (counts[$1.id] ?? 0) },
+                              attempts: index.attemptCount(of: run),
+                              hasUndo: members.contains { $0.succeeded > 0 && reversible.contains($0.id) })
         }
     }
 
@@ -1103,15 +1106,14 @@ struct TasksTabView: View {
     }
 
     // 已完成页与详情页使用同一状态口径。多来源任务只合并展示，仍打开真实的执行记录。
-    private func completedTaskCard(_ run: TaskRun, members: [TaskRun], pendingCount: Int) -> some View {
+    private func completedTaskCard(_ run: TaskRun, members: [TaskRun], pendingCount: Int,
+                                   attempts: Int, hasUndo: Bool) -> some View {
         let latest = run.executionSessionId == nil ? [run] : RunningSession.progressRuns(members)
         let counts = TaskResult.sessionCounts(runs: latest, waiting: [])
         let groups = latest.flatMap { $0.executionSnapshot?.groups.filter { $0.kind != "unmatched" } ?? [] }
         let first = groups.first
         let name = first.map { $0.title.isEmpty ? $0.folderName : $0.title } ?? run.sourceLabel
         let title = name.isEmpty ? "本次整理" : name
-        let hasUndo = members.contains { $0.succeeded > 0 && ExecutionEngine.hasRollbackableOperations(runId: $0.id) }
-        let attempts = attemptCount(run)
         let status = historyStatus(latest, counts: counts, pending: pendingCount)
         let date = Self.shortDateFormatter.string(from: run.finishedAt ?? run.interruptedAt ?? run.startedAt)
         return TaskHistoryCardLink(allowsMenu: pendingCount == 0, openDetail: { openTask(run) }) {

@@ -338,11 +338,12 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
                         folderNewName: name, rating: nil, confidence: "高", note: nil, warn: nil, actionIds: [rename.id,file.id]))
                     actions += [rename,file]
                 }
-                let input = ScrapePlan(id: UUID().uuidString, accountId: drive.accountId, provider: drive.kind.rawValue,
+                var input = ScrapePlan(id: UUID().uuidString, accountId: drive.accountId, provider: drive.kind.rawValue,
                                        createdAt: Date(), roots: [], groups: groups, actions: actions, flags: [])
+                input.policySnapshot = .capture(defaults: policy, accountId: drive.accountId)
                 let merged = SeriesMerger.mergeIfEnabled(input, enabled: true, appendTag: false, mergeMovies: merge)
                 let plan = await AdaptiveDirectoryPlanner.apply(plan: merged, policies: policy, drive: drive)
-                XCTAssertEqual(PreviewWorkspaceScope.cards(in: [plan]).count, 1)
+                XCTAssertEqual(PreviewWorkspaceScope.cards(in: [plan]).count, merge ? 1 : 2)
                 XCTAssertEqual(plan.actions.filter { $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove }.count,
                                archive ? (merge ? 1 : 2) : 0)
                 let store = PlanAndTaskStore.shared
@@ -471,6 +472,23 @@ final class ExecReversibleRetentionArtworkTests: XCTestCase {
                 XCTAssertEqual(drive.node(id: "s\(number)")?.parentId, drive.rootId)
             }
         }
+    }
+
+    func testHistoryRollbackMarkersTrackOnlyAppliedOperations() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let wal = ReversibleWalStore(storageURL: url)
+        let after = RemoteSnapshot(id: "f", parent: "0", name: "video.mkv", directory: false, size: 5)
+        let row = try wal.prepare(taskId: "visible", accountId: "a", actionId: "one", operation: "rename",
+                                  before: nil, after: after)
+        let stash = try wal.prepare(taskId: "stash", accountId: "a", actionId: "two", operation: "undo_stash",
+                                    before: nil, after: after)
+        try wal.change(stash, state: "applied")
+        XCTAssertTrue(wal.rollbackableTaskIDs().isEmpty)
+        try wal.change(row, state: "applied")
+        XCTAssertEqual(wal.rollbackableTaskIDs(), ["visible"])
+        try wal.change(row, state: "reverted")
+        XCTAssertTrue(wal.rollbackableTaskIDs().isEmpty)
     }
 
     func testExecPhasesAndExecutionOrder() {

@@ -134,7 +134,14 @@ struct SettingsTabView: View {
         }
         .scrollContentBackground(.hidden)
         .measureStorage()
-        .onAppear { engineRetainedCount = RetentionZoneEngine.shared.retainedRecords().count }
+        .task(priority: .utility) {
+            let count = await Self.retainedCount()
+            if !Task.isCancelled, count != engineRetainedCount { engineRetainedCount = count }
+        }
+    }
+
+    nonisolated private static func retainedCount() async -> Int {
+        RetentionZoneEngine.shared.allRecords().lazy.filter { $0.status == RetentionZoneEngine.statusRetained }.count
     }
 }
 

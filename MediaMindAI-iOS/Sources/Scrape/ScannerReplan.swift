@@ -160,7 +160,9 @@ public enum ScannerReplan {
         }
         let sameShowForStrategy = (old.tmdbId == info.id && old.kind == "tv")
         let policy = info.kind == "tv" ? (strategy ?? (sameShowForStrategy ? EpisodeStrategy.fromId(old.episodeStrategy) : .original)) : .original
-        guard old.folderId != nil || policy == .original else {
+        // 共用父目录的分季卡仅借父目录重算集序，提交范围必须保持为原卡的文件。
+        let shared = info.kind == "tv" ? old.sharedSeasonRootId : nil
+        guard old.folderId != nil || shared != nil || policy == .original else {
             throw ScannerReplanError.looseStrategyUnsupported
         }
 
@@ -171,7 +173,7 @@ public enum ScannerReplan {
             }
         }
 
-        guard let folderId = old.folderId else {
+        guard let folderId = old.folderId ?? shared else {
             let files = plan.manualMatchActions(groupId: groupId)
             if files.count > 1 {
                 return try await replanFiles(plan: plan, actionIds: files.map(\.id), info: info, cloud: cloud, hooks: hooks)
@@ -241,7 +243,7 @@ public enum ScannerReplan {
         let trash = items.first(where: { $0.isDir && $0.fileName == ScannerTreeEngine.trashDir })
         var pre: [PlanAction] = []
         var post: [PlanAction] = []
-        let needsCleanup = !stale.isEmpty || !seasonDirs.isEmpty
+        let needsCleanup = shared == nil && (!stale.isEmpty || !seasonDirs.isEmpty)
         var trashMk: String? = nil
 
         if needsCleanup && trash == nil {
@@ -299,7 +301,7 @@ public enum ScannerReplan {
             )
         }
 
-        for s in stale {
+        for s in stale where shared == nil {
             pre.append(makeToTrash(s, note: "清理旧刮削文件：旧匹配的 \(s.fileName)，移进 \(ScannerTreeEngine.trashDir)"))
         }
 
@@ -352,6 +354,21 @@ public enum ScannerReplan {
         }
 
         var g = groups.first
+        if shared != nil {
+            let expected = Set(plan.manualMatchActions(groupId: groupId).compactMap(\.fileId))
+            let seasons = Set(actions.lazy.filter {
+                $0.kind == "file" && $0.fileId.map(expected.contains) == true
+            }.compactMap(\.season))
+            guard !expected.isEmpty, let fresh = g, fresh.kind == "tv",
+                  seasons.count == 1, let number = seasons.first else { throw ScannerReplanError.sourceVideoChanged }
+            actions = actions.filter { $0.groupId == fresh.id && $0.season == number }
+            // 重新分季后若本季会纳入其他卡的片源，不能单独应用这份计划。
+            guard Set(actions.filter { $0.kind == "file" }.compactMap(\.fileId)) == expected,
+                  !actions.contains(where: { $0.op == "unmatched" }) else {
+                throw ScannerReplanError.duplicateInOtherAction
+            }
+            g = fresh.seasonPart(number, actions: actions, keepingID: old.id)
+        }
         let gid = g?.id ?? gidHint
         if g == nil {
             var ids: [String] = []

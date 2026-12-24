@@ -13,14 +13,17 @@ public final class BackgroundTaskManager {
     private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
     #endif
 
-    private init() {}
+    // 预加载独立持有短时后台额度，不能提前结束整理任务的保活。
+    init() {}
 
-    public func begin(name: String = "MediaMindExecution") {
+    public func begin(name: String = "MediaMindExecution", onExpiration: (@MainActor @Sendable () -> Void)? = nil) {
         #if canImport(UIKit)
         guard bgTaskId == .invalid else { return }
         bgTaskId = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
             Task { @MainActor in
-                self?.end()
+                guard let self, self.bgTaskId != .invalid else { return }
+                self.end()
+                onExpiration?()
             }
         }
         #endif

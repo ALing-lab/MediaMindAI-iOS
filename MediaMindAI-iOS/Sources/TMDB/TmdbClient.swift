@@ -53,6 +53,13 @@ public struct MatchInfo: Codable, Hashable, Sendable {
     }
 }
 
+/// 只保留详情首屏需要的字段，列表与详情共用同一条 TMDB 响应。
+struct TmdbDetailPreview: Sendable, Equatable {
+    let expanded: [String]
+    let compact: [String]
+    let seasonPosters: [Int: String]
+}
+
 /// 制片国家／地区只来自同一条 TMDB 详情的 production_countries。
 enum TmdbProductionRegions {
     enum Presentation: Sendable { case compact, expanded }
@@ -68,9 +75,29 @@ enum TmdbProductionRegions {
             }
         }
 
+        struct Season: Decodable {
+            let number: Int?
+            let poster: String?
+            private enum CodingKeys: String, CodingKey { case number = "season_number", poster = "poster_path" }
+
+            init(from decoder: Decoder) throws {
+                let item = try? decoder.container(keyedBy: CodingKeys.self)
+                number = try? item?.decode(Int.self, forKey: .number)
+                poster = try? item?.decode(String.self, forKey: .poster)
+            }
+        }
+
         let id: Int
-        let countries: [Country]?
-        private enum CodingKeys: String, CodingKey { case id; case countries = "production_countries" }
+        let countries: [Country]
+        let seasons: [Season]
+        private enum CodingKeys: String, CodingKey { case id, seasons, countries = "production_countries" }
+
+        init(from decoder: Decoder) throws {
+            let item = try decoder.container(keyedBy: CodingKeys.self)
+            id = try item.decode(Int.self, forKey: .id)
+            countries = (try? item.decode([Country].self, forKey: .countries)) ?? []
+            seasons = (try? item.decode([Season].self, forKey: .seasons)) ?? []
+        }
     }
 
     private static let regionCodes = Set(Locale.Region.isoRegions.map(\.identifier))
@@ -78,10 +105,21 @@ enum TmdbProductionRegions {
     private static let preferredNames = ["CN": "中国大陆", "TW": "中国台湾", "HK": "中国香港", "MO": "中国澳门"]
 
     static func displayNames(in data: Data, expectedID: Int, presentation: Presentation) -> [String] {
+        guard let preview = preview(in: data, expectedID: expectedID) else { return [] }
+        return presentation == .expanded ? preview.expanded : preview.compact
+    }
+
+    static func preview(in data: Data, expectedID: Int) -> TmdbDetailPreview? {
         guard expectedID > 0, let detail = try? JSONDecoder().decode(Detail.self, from: data),
-              detail.id == expectedID, let countries = detail.countries else { return [] }
+              detail.id == expectedID else { return nil }
+        var posters: [Int: String] = [:]
+        for season in detail.seasons {
+            guard let number = season.number, number >= 0, let path = season.poster,
+                  !path.isEmpty, posters[number] == nil else { continue }
+            posters[number] = path
+        }
         var seen = Set<String>()
-        let verified = countries.compactMap { row -> (code: String, name: String)? in
+        let verified = detail.countries.compactMap { row -> (code: String, name: String)? in
             guard let code = row.code?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
                   code.utf8.count == 2, regionCodes.contains(code), seen.insert(code).inserted,
                   let name = preferredNames[code] ?? language.localizedString(forRegionCode: code),
@@ -89,12 +127,14 @@ enum TmdbProductionRegions {
             return (code, name)
         }
         let names = verified.map(\.name)
-        guard presentation == .compact, verified.count > 1 else { return names }
         // 「多国」只由确有依据的不同国家组触发，不把中国不同地区当作多国。
         let chinese = verified.filter { preferredNames[$0.code] != nil }
         let otherCount = verified.count - chinese.count
-        if otherCount > 1 || (otherCount == 1 && !chinese.isEmpty) { return ["多国合拍"] }
-        return chinese.count > 1 && chinese.contains { $0.code == "CN" } ? ["中国"] : names
+        let compact: [String]
+        if otherCount > 1 || (otherCount == 1 && !chinese.isEmpty) { compact = ["多国合拍"] }
+        else if chinese.count > 1 && chinese.contains(where: { $0.code == "CN" }) { compact = ["中国"] }
+        else { compact = names }
+        return TmdbDetailPreview(expanded: names, compact: compact, seasonPosters: posters)
     }
 }
 
@@ -161,6 +201,31 @@ public actor TmdbClient {
         var lastAccess: UInt64
     }
 
+    // 与原 LRU 同步淘汰。同步读取只取不可变值，锁内不做文件访问和 JSON 解码。
+    private final class DetailIndex: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: (preview: TmdbDetailPreview, expires: TimeInterval)] = [:]
+
+        func lookup(_ key: String) -> TmdbDetailPreview? {
+            lock.withLock {
+                guard let entry = entries[key], entry.expires > Date().timeIntervalSince1970 else { return nil }
+                return entry.preview
+            }
+        }
+
+        func insert(_ data: Data, key: String, expires: TimeInterval) {
+            guard key.hasPrefix("/tv/") || key.hasPrefix("/movie/"),
+                  let path = key.split(separator: "?", maxSplits: 1).first,
+                  let id = Int(path.dropFirst(key.hasPrefix("/tv/") ? 4 : 7)) else { return }
+            let preview = TmdbProductionRegions.preview(in: data, expectedID: id)
+            lock.withLock { entries[key] = preview.map { ($0, expires) } }
+        }
+
+        func remove(_ key: String) { lock.withLock { entries[key] = nil } }
+        func clear() { lock.withLock { entries.removeAll() } }
+    }
+
+    private let detailIndex = DetailIndex()
     private let customSession: URLSession?
     private let cacheDir: URL
     private var memCache: [String: MemCacheEntry] = [:]
@@ -192,13 +257,13 @@ public actor TmdbClient {
 
     @discardableResult
     public func clearCache() -> Bool {
-        memCache.removeAll()
-        negSearchCache.removeAll()
+        clearMemoryCache()
         resetFailures()
         return AppDirs.clearFiles(in: cacheDir) { $0.pathExtension == "json" }
     }
 
     public func clearMemoryCache() {
+        detailIndex.clear()
         memCache.removeAll()
         negSearchCache.removeAll()
     }
@@ -226,7 +291,9 @@ public actor TmdbClient {
         accessCounter &+= 1
         if memCache.count >= Self.maxMemCache, let victim = memCache.min(by: { $0.value.lastAccess < $1.value.lastAccess })?.key {
             memCache.removeValue(forKey: victim)
+            detailIndex.remove(victim)
         }
+        detailIndex.insert(data, key: key, expires: diskMtime + Self.cacheDays)
         memCache[key] = MemCacheEntry(data: data, diskMtime: diskMtime, lastAccess: accessCounter)
     }
 
@@ -257,7 +324,7 @@ public actor TmdbClient {
         }
     }
 
-    private func localizedQuery(_ query: [String: String]) -> [String: String] {
+    private nonisolated func localizedQuery(_ query: [String: String]) -> [String: String] {
         guard query["language"] == nil else { return query }
         var full = query
         let lang = AppSettings.shared.tmdbLanguage
@@ -265,7 +332,7 @@ public actor TmdbClient {
         return full
     }
 
-    private func cacheKey(path: String, query: [String: String]) -> String {
+    private nonisolated func cacheKey(path: String, query: [String: String]) -> String {
         path + "?" + query
             .filter { $0.key != "api_key" }
             .sorted { $0.key < $1.key }
@@ -300,12 +367,25 @@ public actor TmdbClient {
         return nil
     }
 
+    private nonisolated func detailKey(kind: String, id: Int) -> String? {
+        guard id > 0, kind == "movie" || kind == "tv" else { return nil }
+        return cacheKey(path: "/\(kind)/\(id)", query: localizedQuery([:]))
+    }
+
+    nonisolated func memoryDetailPreview(kind: String, id: Int) -> TmdbDetailPreview? {
+        detailKey(kind: kind, id: id).flatMap { detailIndex.lookup($0) }
+    }
+
     /// 详情界面只读已在本机的同身份资料，不调用 GET，也不需要设置密钥。
+    func cachedDetailPreview(kind: String, id: Int) -> TmdbDetailPreview? {
+        guard let key = detailKey(kind: kind, id: id),
+              cachedData(cacheKey: key, file: cacheFileURL(for: key), now: Date()) != nil else { return nil }
+        return detailIndex.lookup(key)
+    }
+
     func cachedProductionRegions(kind: String, id: Int, presentation: TmdbProductionRegions.Presentation) -> [String] {
-        guard id > 0, kind == "movie" || kind == "tv" else { return [] }
-        let key = cacheKey(path: "/\(kind)/\(id)", query: localizedQuery([:]))
-        guard let data = cachedData(cacheKey: key, file: cacheFileURL(for: key), now: Date()) else { return [] }
-        return TmdbProductionRegions.displayNames(in: data, expectedID: id, presentation: presentation)
+        guard let preview = cachedDetailPreview(kind: kind, id: id) else { return [] }
+        return presentation == .expanded ? preview.expanded : preview.compact
     }
 
     // MARK: - 2. 官方双域名回退、Bearer/api_key 自动识别与核心 GET

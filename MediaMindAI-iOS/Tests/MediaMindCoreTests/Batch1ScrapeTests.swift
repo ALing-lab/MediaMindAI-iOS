@@ -166,6 +166,50 @@ final class Batch1ScrapeTests: XCTestCase {
         XCTAssertNil(group.reviewCandidate)
     }
 
+    func testManualEvidenceShowsNumberedFilesInNaturalOrderAndPreservesNames() {
+        let files = (1...29).map {
+            String(format: "%02d", $0) + ".2026.2160p.HD国语内封中字无水印[最新电影www.dyg7.com].mkv"
+        }
+        let source = ManualMatchSource(id: "g", folderName: "炽夏.2160p", folderPath: "/炽夏.2160p", names: files.reversed())
+        let evidence = ManualMatchEvidence(source: source, kind: "unmatched")
+        XCTAssertEqual(evidence.rows.map(\.label), ["剧名", "年份", "集号", "季号"])
+        XCTAssertEqual(evidence.rows.map(\.origin), ["来自文件夹名", "来自文件名", "来自文件名开头", "文件名中未见"])
+        XCTAssertEqual(evidence.rows.map(\.value), ["炽夏", "2026", "01–29 · 连续", nil])
+        XCTAssertEqual(evidence.examples, [files[0], files[1], files[28]])
+        XCTAssertEqual(evidence.names, files)
+        XCTAssertTrue(evidence.notes.isEmpty)
+    }
+
+    func testManualEvidenceUsesActualSourceForShortAndSparseGroups() {
+        let names = ["示例.S02E10.mkv", "示例.S02E03.mkv"]
+        let source = ManualMatchSource(id: "g", folderName: "示例 (2024)", folderPath: "", names: names)
+        let evidence = ManualMatchEvidence(source: source, kind: "tv")
+        XCTAssertEqual(evidence.examples, [names[1], names[0]])
+        XCTAssertEqual(evidence.rows[1].origin, "来自文件夹名")
+        XCTAssertEqual(evidence.rows[1].value, "2024")
+        XCTAssertEqual(evidence.rows[2].value, "03–10 · 不连续")
+        XCTAssertEqual(evidence.rows[3].value, "第 2 季")
+        XCTAssertEqual(evidence.rows[3].origin, "来自文件名")
+        let film = ManualMatchSource(id: "film", folderName: "电影", folderPath: "", sampleName: "示例.2023.mkv")
+        let single = ManualMatchEvidence(source: film, kind: "movie")
+        XCTAssertEqual(single.examples, ["示例.2023.mkv"])
+        XCTAssertEqual(single.rows.map(\.label), ["片名", "年份"])
+        let empty = ManualMatchSource(id: "none", folderName: "", folderPath: "", sampleName: nil)
+        XCTAssertTrue(ManualMatchEvidence(source: empty, kind: "unmatched").examples.isEmpty)
+    }
+
+    func testManualEvidenceKeepsCandidateConflictsAndRealSeason() {
+        let source = ManualMatchSource(id: "a", folderName: "示例 第三季 (2024) {tv-tmdb-77}", folderPath: "",
+                                       names: ["1.mkv", "10.mkv", "2.mkv"])
+        let candidate = MatchInfo(kind: "tv", id: 88, title: "示例", year: "2021")
+        let evidence = ManualMatchEvidence(source: source, kind: "tv", candidate: candidate)
+        XCTAssertEqual(evidence.examples, ["1.mkv", "2.mkv", "10.mkv"])
+        XCTAssertEqual(evidence.rows.last?.value, "第 3 季")
+        XCTAssertEqual(evidence.rows.last?.origin, "来自文件夹名")
+        XCTAssertTrue(evidence.notes.contains { $0.differs && $0.text.contains("来源 TMDB 77") })
+        XCTAssertTrue(evidence.notes.contains { $0.differs && $0.text.contains("来源年份 2024") })
+    }
+
     func testReviewSourceUsesOnlyRemainingOriginalNames() {
         let group = PlanGroup(id: "g1", kind: "movie", tmdbId: 2020, title: "示例", year: "1998",
             posterPath: nil, folderId: nil, folderName: "拟建目录 {tmdb-2020}", folderNewName: nil, rating: nil,
@@ -185,6 +229,7 @@ final class Batch1ScrapeTests: XCTestCase {
         plan.scanListings = ["/root": [CloudEntry(fileId: "v2", fileName: "真实来源.mkv", isDir: false)]]
         source = plan.manualMatchSource(for: group, restrictedTo: ["move"])
         XCTAssertEqual(source.sampleName, "真实来源.mkv")
+        XCTAssertEqual(plan.manualMatchSource(for: group).names, ["真实来源.mkv", "其他版本.mkv"])
         XCTAssertTrue(source.folderPath.isEmpty)
     }
 
@@ -653,6 +698,43 @@ final class Batch1ScrapeTests: XCTestCase {
         let result = SeriesMerger.mergeIfEnabled(plan, enabled: true, appendTag: false)
         XCTAssertEqual(result.groups, plan.groups)
         XCTAssertTrue(result.actions.isEmpty)
+    }
+
+    func testBatchEpisodeAssetsMatchIndividualPlansAfterChangingDirectoryPolicy() throws {
+        let first = makeAction(id: "one", op: "rename", fileId: "video1", parentId: "p1",
+                               oldName: "S01E01.mkv", newName: "A.mkv", season: 1, episode: 1)
+        let second = makeAction(id: "two", op: "rename", groupId: "g2", fileId: "video2", parentId: "p2",
+                                oldName: "S01E01.mkv", newName: "B.mkv", season: 1, episode: 1)
+        let directory = makeAction(id: "season", op: "mkdir", parentId: "p1", newName: "Season 01", kind: "folder", season: 1)
+        let move = makeAction(id: "move", op: "move", fileId: first.fileId, parentId: "p1", newName: first.newName,
+                              destRef: directory.id, season: 1, episode: 1)
+        var plan = episodeAssetPlan(actions: [first, directory, move])
+        plan.actions.insert(second, at: 1)
+        plan.groups.append(PlanGroup(id: "g2", kind: "tv", tmdbId: 2, title: "Other", year: "2023",
+                                     posterPath: nil, folderId: "p2", folderName: "Other", folderNewName: nil,
+                                     rating: nil, confidence: nil, note: nil, warn: nil, actionIds: ["two"]))
+        var policy = DefaultPolicies()
+        policy.episodeNfo = true
+        policy.episodeThumb = true
+        for organize in [true, false, true] {
+            policy.seasonFolders = organize
+            plan = PolicyResolver.applyOverrides(to: plan, global: policy)
+            let asset = try XCTUnwrap(plan.actions.first { $0.groupId == "g1" && $0.kind == "episode_nfo" })
+            XCTAssertEqual(asset.destRef, organize ? "season" : nil)
+            XCTAssertEqual(asset.parentId, organize ? nil : "p1")
+            XCTAssertEqual(plan.actions.first { $0.id == "move" }?.enabled, organize)
+            XCTAssertEqual(plan.actions.first { $0.groupId == "g2" && $0.kind == "episode_nfo" }?.parentId, "p2")
+            for thumb in [false, true] {
+                var settings = policy
+                settings.episodeThumb = thumb
+                var individual = plan
+                for group in plan.groups {
+                    individual = try EpisodeAssets.configure(plan: individual, groupId: group.id, nfo: true,
+                                                             thumbnails: thumb, fullScrape: policy.fullScrape)
+                }
+                XCTAssertEqual(EpisodeAssets.applyingPolicies(to: plan, global: settings), individual)
+            }
+        }
     }
 
     func testEpisodePolicyCreatesMissingAssetsAndTracksDisabledOrganizing() throws {

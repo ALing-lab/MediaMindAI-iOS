@@ -722,33 +722,152 @@ private struct MatchComparisonView: View {
 }
 
 struct ManualMatchSourceView: View {
-    let source: ManualMatchSource
-    let candidate: MatchInfo?
+    let group: PlanGroup
+    let actions: [PlanAction]
+    let source: @Sendable () -> ManualMatchSource
+    @State private var evidence: ManualMatchEvidence?
+    @State private var showingFiles = false
+    @Environment(\.dynamicTypeSize) private var typeSize
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            if !source.folderPath.isEmpty {
-                Label("来源目录 · \(source.folderPath)", systemImage: "folder")
-                comparisonLines(source.folder)
-            }
-            if let name = source.sampleName, !name.isEmpty, let clues = source.file {
-                Label("样本文件 · \(name)", systemImage: "doc")
-                comparisonLines(clues)
-            }
-        }
-        .font(.caption)
-        .foregroundStyle(.secondary)
-        .accessibilityElement(children: .combine)
+    private struct Input: Equatable {
+        let group: PlanGroup
+        let actions: [PlanAction]
     }
 
-    private func comparisonLines(_ clues: ManualMatchSource.NameClues) -> some View {
-        ForEach(clues.compared(with: candidate), id: \.text) { row in
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                if row.differs { Image(systemName: "exclamationmark.triangle") }
-                Text(verbatim: row.text)
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let evidence {
+                VStack(spacing: 8) {
+                    ForEach(evidence.rows, id: \.label) { row in
+                        let layout = typeSize.isAccessibilitySize
+                            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+                            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
+                        layout {
+                            Text("\(row.label) · \(row.origin)")
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Text(verbatim: row.value ?? "待确认")
+                                .fontWeight(.semibold)
+                                .foregroundStyle(row.value == nil ? MMTheme.accent : Color.primary)
+                                .multilineTextAlignment(typeSize.isAccessibilitySize ? .leading : .trailing)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+                .font(.footnote)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 11)
+                .background(Color.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+
+                ForEach(evidence.notes, id: \.text) { row in
+                    Text(verbatim: row.text)
+                        .font(.caption)
+                        .foregroundStyle(row.differs ? MMTheme.accent : Color.secondary)
+                        .padding(.top, 4)
+                }
+
+                if !evidence.names.isEmpty {
+                    Text("文件示例")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 12)
+                        .padding(.bottom, 5)
+                    ForEach(evidence.examples.indices, id: \.self) { index in
+                        Divider()
+                        example(evidence.examples[index])
+                    }
+                    Divider()
+                    Button {
+                        showingFiles = true
+                    } label: {
+                        HStack {
+                            Text("查看全部 \(evidence.names.count) 个文件")
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.caption2).accessibilityHidden(true)
+                        }
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(MMTheme.accent)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .sheet(isPresented: $showingFiles) {
+                        OriginalFileList(names: evidence.names)
+                            .presentationDetents([.fraction(0.76), .large])
+                            .presentationDragIndicator(.hidden)
+                    }
+                }
+            } else {
+                ProgressView("正在读取识别依据")
+                    .frame(maxWidth: .infinity, minHeight: 300)
             }
-            .foregroundStyle(row.differs ? Color.orange : Color.secondary)
         }
+        .task(id: Input(group: group, actions: actions)) {
+            let result = await Self.read(source, group: group)
+            guard !Task.isCancelled else { return }
+            evidence = result
+        }
+    }
+
+    // 文件名解析和排序只在展开或来源变化时执行，不占用主线程。
+    private nonisolated static func read(_ source: @Sendable () -> ManualMatchSource, group: PlanGroup) async -> ManualMatchEvidence {
+        ManualMatchEvidence(source: source(), kind: group.kind, candidate: group.reviewCandidate)
+    }
+
+    private func example(_ name: String) -> some View {
+        let label = name.isEmpty ? "原文件名不可用" : name
+        let digits = label.prefix(while: { $0.isNumber })
+        var text = AttributedString(label)
+        if (1...3).contains(digits.count), let range = text.range(of: String(digits)) {
+            text[range].swiftUI.font = Font.footnote.bold()
+            text[range].swiftUI.foregroundColor = Color.primary
+        }
+        return Text(text)
+            .foregroundStyle(.secondary)
+            .font(.footnote)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+            .accessibilityLabel(Text(verbatim: label))
+    }
+}
+
+private struct OriginalFileList: View {
+    let names: [String]
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("全部 \(names.count) 个文件")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button("关闭") { dismiss() }
+                    .font(.body)
+                    .foregroundStyle(MMTheme.accent)
+                    .frame(minWidth: 44, minHeight: 44)
+            }
+            .padding(.top, 10)
+            Divider()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(names.indices, id: \.self) { index in
+                        Text(verbatim: names[index].isEmpty ? "原文件名不可用" : names[index])
+                            .font(.footnote)
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 13)
+                        Divider()
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 20)
+        .presentationBackground(Color(uiColor: .secondarySystemGroupedBackground))
     }
 }
 

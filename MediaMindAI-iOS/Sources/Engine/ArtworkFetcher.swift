@@ -8,6 +8,88 @@ public struct ArtworkUnavailableError: LocalizedError, Sendable {
     public var errorDescription: String? { message }
 }
 
+/// 只读预览计划，选不选作品不影响预览范围。顺序为主海报、季海报、其他剧照与标志、分集图。
+struct ArtworkPreload: Equatable, Sendable {
+    let plans: [ScrapePlan]
+    let defaults: DefaultPolicies
+
+    struct Key: Hashable, Sendable {
+        let url: String?
+        let quality: ImageQualityOption
+        let movie: Bool
+        let tmdb: Int?
+        let role: String
+        let season: Int?
+        let episode: Int?
+
+        init(_ action: PlanAction, quality: ImageQualityOption) {
+            self.quality = quality
+            url = action.pendingArtworkURL(quality: quality)
+            movie = action.mediaKind == "movie"
+            tmdb = action.tmdbId
+            let name = action.newName.lowercased()
+            if action.episode != nil && name.hasSuffix("-thumb.jpg") {
+                role = "thumb"
+                season = action.metadataSeason ?? action.season ?? 1
+                episode = action.metadataEpisode ?? action.episode
+            } else {
+                season = action.season
+                episode = nil
+                if name.hasPrefix("season") && name.contains("poster") { role = "season" }
+                else if name.hasPrefix("logo") || name.hasPrefix("clearlogo") { role = "logo" }
+                else if name.hasPrefix("fanart") || name.hasPrefix("backdrop") || name.hasPrefix("background") { role = "backdrop" }
+                else { role = "poster" }
+            }
+        }
+    }
+
+    struct Item: Sendable {
+        let key: Key
+        let action: PlanAction
+    }
+
+    /// 与识别结果共用副本核对。只有命中待核对集合时才需比较视频清单。
+    func readyItems() async -> [Item] {
+        guard !Task.isCancelled, !plans.isEmpty else { return [] }
+        let checks = PreviewWorkspaceScope.Results(plans).checks.filter { !$0.primary.group.needsManualMatchReview }
+        guard !checks.isEmpty else { return items() }
+        let affected = Set(checks.flatMap { $0.sources.map(\.id.plan) })
+        let sources = plans.filter { affected.contains($0.id) }.map {
+            PreviewWorkspaceScope.CardSource(plan: $0, grouped: false)
+        }
+        let info = await PreviewWorkspaceScope.CardSource.details(for: checks, in: sources, copiesOnly: true)
+        guard !Task.isCancelled else { return [] }
+        let pending = checks.filter { info[$0.id]?.duplicateSets.isEmpty != true }
+        return items(excluding: Set(pending.flatMap { $0.sources.map(\.id) }))
+    }
+
+    func items(excluding pending: Set<PreviewWorkspaceScope.Work.ID> = []) -> [Item] {
+        var seen = Set<Key>()
+        var tiers = [[Item]](repeating: [], count: 4)
+        for plan in plans {
+            let global = plan.policySnapshot?.defaults ?? defaults
+            let submitted = Set(plan.submittedActionIds ?? [])
+            var policies: [String: EffectivePolicy] = [:]
+            for group in plan.groups where !group.needsManualMatchReview {
+                guard !pending.contains(.init(plan: plan.id, group: group.id)) else { continue }
+                policies[group.id] = PolicyResolver.resolve(isTv: group.kind == "tv", global: global,
+                    task: plan.taskPolicy, film: group.policyOverride)
+            }
+            for action in plan.actions where action.op == "artwork" {
+                guard !Task.isCancelled else { return [] }
+                guard action.kind == "image" || action.kind == "clearlogo",
+                      !submitted.contains(action.id), PlanSelection.executable(action), let policy = policies[action.groupId],
+                      policy.allowsArtwork(action) else { continue }
+                let key = Key(action, quality: action.artworkRenderConfig?.imageQuality ?? policy.imageQuality)
+                guard key.url != nil || key.tmdb != nil, seen.insert(key).inserted else { continue }
+                let tier = key.role == "poster" ? 0 : key.role == "season" ? 1 : key.role == "thumb" ? 3 : 2
+                tiers[tier].append(Item(key: key, action: action))
+            }
+        }
+        return tiers.flatMap { $0 }
+    }
+}
+
 /// 1:1 逐行复刻自 Android `ArtworkFetcher.kt`（490 行 / 24.6 KB）：
 /// - 8 MB / 32 项有界图片字节 LRU 内存缓存 + 磁盘原子缓存 + Singleflight 并发下载去重
 /// - 多语言评分优选器（`vote_average * 1000 + width`）：海报 `zh > 无字 > en`、背景图 `无字 > zh > en`、Logo `zh > en > 无字`
@@ -30,13 +112,17 @@ public actor ArtworkFetcher {
     private var accessClock: UInt64 = 0
     private var imgInFlight: [String: Task<Data, Error>] = [:]
     private let cacheDir: URL
+    private let images: TmdbImageLoader
 
     public init(cacheDir: URL? = nil) {
         self.cacheDir = cacheDir ?? AppDirs.imgCacheDir
+        images = cacheDir.map { TmdbImageLoader(cacheDir: $0) } ?? .shared
         try? FileManager.default.createDirectory(at: self.cacheDir, withIntermediateDirectories: true)
     }
 
     public func clearMemoryCache() {
+        generation &+= 1
+        preloaded.removeAll()
         imgMemCache.removeAll()
         imgMemBytes = 0
     }
@@ -56,6 +142,55 @@ public actor ArtworkFetcher {
         }
     }
 
+    // 只保留当前预览的地址，原始图片由有界图片缓存管理。清除缓存后旧任务不得回填。
+    private var preloaded: [ArtworkPreload.Key: String] = [:]
+    private var generation = 0
+
+    func preload(_ request: ArtworkPreload, tmdb: TmdbClient = .shared) async {
+        let start = generation
+        let items = await request.readyItems()
+        guard !Task.isCancelled, generation == start else { return }
+        let keys = Set(items.map(\.key))
+        preloaded = preloaded.filter { keys.contains($0.key) }
+        var fetched = Set<String>()
+        for item in items {
+            guard !Task.isCancelled, generation == start else { return }
+            let key = item.key
+            guard preloaded[key] == nil else { continue }
+            let url: String?
+            if let direct = key.url {
+                url = direct
+            } else if key.role == "season", let id = key.tmdb {
+                // 缺季图时不可将整剧海报写入季卡。
+                url = await seasonPosterUrl(tid: id, season: key.season ?? 1, quality: key.quality.rawValue, tmdb: tmdb)
+            } else {
+                url = try? await resolveImageUrl(action: item.action, imageQuality: key.quality, tmdb: tmdb)
+            }
+            guard !Task.isCancelled, generation == start else { return }
+            guard let url else { continue }
+            if !fetched.contains(url) {
+                guard let data = await images.load(urlString: url), ImageBytes.looksLikeImage(data) else { continue }
+                fetched.insert(url)
+            }
+            guard !Task.isCancelled, generation == start else { return }
+            preloaded[key] = url
+        }
+    }
+
+    /// 只替换显示副本的动态 URL，不改变原始待执行操作、选中范围和历史任务。
+    func previewActions(_ actions: [PlanAction], quality: ImageQualityOption) -> [PlanAction] {
+        guard !preloaded.isEmpty else { return actions }
+        var copy = actions
+        for (index, action) in actions.enumerated() where action.op == "artwork" && action.enabled {
+            guard action.kind == "image" || action.kind == "clearlogo",
+                  action.pendingArtworkURL(quality: quality) == nil,
+                  let url = preloaded[.init(action, quality: quality)] else { continue }
+            copy[index].artworkUrl = url
+            copy[index].artworkUrlQuality = quality
+        }
+        return copy
+    }
+
     // MARK: - 1. 统一内容生成入口（1:1 对标 ArtworkFetcher.contentFor）
 
     public func contentFor(action: PlanAction, config: ArtworkRenderConfig?, tmdb: TmdbClient = .shared) async throws -> Data {
@@ -66,6 +201,9 @@ public actor ArtworkFetcher {
                 url = direct
             } else {
                 guard let config else { throw Self.missingRenderConfig }
+                if let hit = preloaded[.init(action, quality: config.imageQuality)] {
+                    return try await download(url: hit)
+                }
                 guard let resolved = try await resolveImageUrl(action: action, imageQuality: config.imageQuality, tmdb: tmdb) else {
                     throw ArtworkUnavailableError("没有可用的图片 URL：\(action.newName)")
                 }
@@ -305,6 +443,10 @@ public actor ArtworkFetcher {
             try? FileManager.default.removeItem(at: cacheURL)
         }
 
+        // 只接受同一完整 URL 的原始字节，绝不以列表缩略图或其他清晰度代替上传素材。
+        if let cached = await images.cachedData(for: url), ImageBytes.looksLikeImage(cached) {
+            return cached
+        }
         if let existing = imgInFlight[url] {
             return try await existing.value
         }

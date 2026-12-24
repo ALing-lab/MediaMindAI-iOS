@@ -165,6 +165,17 @@ struct ReduceDecorativeMotion: DynamicProperty {
     var wrappedValue: Bool { system }
 }
 
+/// 版本切换时，列表与详情使用同一条曲线。减弱动态效果下只做短淡变。
+enum VersionChangeMotion {
+    static func animation(_ reduced: Bool) -> Animation {
+        reduced ? .easeOut(duration: 0.12) : .smooth(duration: 0.24)
+    }
+
+    static func transition(_ reduced: Bool) -> AnyTransition {
+        reduced ? .opacity : .opacity.combined(with: .offset(y: -6))
+    }
+}
+
 /// 相位只由单调时钟决定。截图、切换前后台或视图重建都不会叠加循环动画。
 struct ActivityRotation: ViewModifier {
     let rotating: Bool
@@ -178,13 +189,25 @@ struct ActivityRotation: ViewModifier {
 
     func body(content: Content) -> some View {
         if rotating && !reduceMotion && phase == .active {
-            TimelineView(.animation(minimumInterval: 1.0 / 60)) { _ in
-                content.rotationEffect(.degrees(Self.degrees(at: CACurrentMediaTime(), period: period)))
-                    .transaction { $0.animation = nil }
-            }
+            content.modifier(ContinuousRotation(period: period)).id(period)
         } else {
             content
         }
+    }
+}
+
+/// 每次可见时按单调时钟对齐角度。系统只插值旋转，不逐帧运行图标的 SwiftUI 构建代码。
+private struct ContinuousRotation: ViewModifier {
+    let period: TimeInterval
+    @State private var origin = CACurrentMediaTime()
+    @State private var turning = false
+
+    func body(content: Content) -> some View {
+        let start = ActivityRotation.degrees(at: origin, period: period)
+        content.rotationEffect(.degrees(start + (turning ? 360 : 0)))
+            .animation(.linear(duration: period).repeatForever(autoreverses: false), value: turning)
+            .onAppear { turning = true }
+            .onDisappear { withoutViewAnimation { turning = false } }
     }
 }
 
@@ -502,7 +525,7 @@ struct SettingSegments<Value: Hashable>: View {
 
 /// 同一套横滑只装在最近的纵向滚动容器上。命名和详情只接收卡内起手，任务列表排除顶部滑块。
 struct TwoPagePan: UIViewRepresentable {
-    enum Area: Equatable { case card, listOutsideControl, detailCard(count: Int) }
+    enum Area: Equatable { case card, listOutsideControl, detailCard(count: Int), seasons(count: Int) }
     let area: Area
     let position: () -> CGFloat
     var began: (() -> Void)? = nil
@@ -554,6 +577,7 @@ struct TwoPagePan: UIViewRepresentable {
             width = card ? bounds.width : list.bounds.width
             sign = effectiveUserInterfaceLayoutDirection == .rightToLeft ? 1 : -1
             startX = touch.location(in: window).x
+            if case .seasons = input.area, startX < 24 { return false }
             if case .detailCard = input.area {
                 let leadingDistance = sign < 0 ? startX - window.bounds.minX : window.bounds.maxX - startX
                 guard leadingDistance > 32 else { return false }
@@ -563,6 +587,7 @@ struct TwoPagePan: UIViewRepresentable {
 
         override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
             let velocity = pan.velocity(in: window)
+            if case .seasons = input.area { return abs(velocity.x) > abs(velocity.y) * 1.2 }
             if case let .detailCard(count) = input.area {
                 return SwipeLanding.canPageDetail(index: Int(input.position()), count: count,
                                                   horizontal: velocity.x * sign, vertical: velocity.y)
@@ -592,8 +617,16 @@ struct TwoPagePan: UIViewRepresentable {
             switch gesture.state {
             case .began, .changed:
                 if case .detailCard = input.area { return }
+                if case .seasons = input.area { return }
                 input.move(min(1, max(0, start + travel / width)))
             case .ended:
+                if case let .seasons(count) = input.area {
+                    guard input.position() == start else { end(nil); return }
+                    let delta = gesture.translation(in: window)
+                    end(SwipeLanding.season(index: Int(start), count: count, startX: startX,
+                                            horizontal: delta.x * sign, vertical: delta.y))
+                    return
+                }
                 let speed = gesture.velocity(in: window).x * sign
                 if case let .detailCard(count) = input.area {
                     guard input.position() == start,
@@ -1049,10 +1082,11 @@ struct InlineSegmentedPager<Page: Hashable, Content: View>: View {
                                 return min(CGFloat(pages.count - 1), max(0, offset / rect.width))
                             } action: { index in
                                 guard let index, motion.releaseIndex == nil else { return }
-                                motion.index = displayedIndex ?? index
+                                let next = displayedIndex ?? index
+                                if motion.index != next { motion.index = next }
                             }
                             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                                guard height > 0, heights[page] != height else { return }
+                                guard fixedHeight == nil, height > 0, heights[page] != height else { return }
                                 heights[page] = height
                                 didMeasure?(page, height)
                             }
@@ -1187,7 +1221,16 @@ enum CardPosterSize: Int, CaseIterable {
 extension TmdbImageLoader {
     /// 先复用任一清晰度的缓存。扫描完成页在没有缓存时先取小图，再由视图补齐目标清晰度。
     func initialCardPoster(_ target: String, previewURL: URL?) async -> (data: Data, sufficient: Bool)? {
-        if let hit = cachedCardPoster(target) { return hit }
+        let hit = cachedCardPoster(target)
+        if let hit, hit.sufficient { return hit }
+        // 详情页标题图可缩小同路径的素材；反过来，小图永远不作为上传源。
+        if AppSettings.shared.preloadArtwork, let range = target.range(of: "/t/p/w342/") {
+            for quality in ImageQualityOption.allCases {
+                let url = target.replacingCharacters(in: range, with: "/t/p/\(quality.posterSize)/")
+                if let data = cachedData(for: url) { return (data, true) }
+            }
+        }
+        if let hit { return hit }
         guard let previewURL, previewURL.absoluteString != target, !Task.isCancelled,
               let bytes = await load(urlString: previewURL.absoluteString) else { return nil }
         return (bytes, false)
@@ -1243,17 +1286,9 @@ public struct TmdbImageView: View {
     }
 
     #if canImport(UIKit)
-    /// 仅缩小界面解码副本。按 scaledToFill 的裁切比例计算，下载和归档仍使用原始数据。
-    private func preparedImage(_ raw: UIImage) async -> UIImage {
-        if let bounds = thumbnailSize, raw.size.width > 0, raw.size.height > 0 {
-            let scale = displayScale * max(bounds.width / raw.size.width, bounds.height / raw.size.height)
-            if scale < 1 {
-                let target = CGSize(width: ceil(raw.size.width * scale), height: ceil(raw.size.height * scale))
-                if let small = await raw.byPreparingThumbnail(ofSize: target) { return small }
-            }
-            return await raw.byPreparingForDisplay() ?? raw
-        }
-        return previewURL == nil ? raw : (await raw.byPreparingForDisplay() ?? raw)
+    private func preparedImage(_ data: Data, url: String) async -> UIImage? {
+        let pixels = thumbnailSize.map { CGSize(width: ceil($0.width * displayScale), height: ceil($0.height * displayScale)) }
+        return await TmdbImageLoader.shared.preparedImage(data, url: url, pixels: pixels)
     }
     #endif
 
@@ -1261,7 +1296,7 @@ public struct TmdbImageView: View {
         ZStack {
             if url != nil {
                 #if canImport(UIKit)
-                if let uiImg = decodedImage {
+                if let uiImg = decodedImage, loadedUrl == url?.absoluteString {
                     Color.clear
                         .overlay(
                             Image(uiImage: uiImg)
@@ -1329,9 +1364,7 @@ public struct TmdbImageView: View {
             #if canImport(UIKit)
             if cardThumbnail, attempt == 0,
                let hit = await TmdbImageLoader.shared.initialCardPoster(targetUrl, previewURL: previewURL),
-               let cached = UIImage(data: hit.data) {
-                guard !Task.isCancelled else { return }
-                let image = thumbnailSize == nil ? cached : await preparedImage(cached)
+               let image = await preparedImage(hit.data, url: targetUrl) {
                 guard !Task.isCancelled else { return }
                 decodedImage = image
                 loadedUrl = targetUrl
@@ -1342,8 +1375,7 @@ public struct TmdbImageView: View {
             let data = await TmdbImageLoader.shared.load(urlString: targetUrl, bypassCache: attempt > 0)
             guard !Task.isCancelled else { return }
             #if canImport(UIKit)
-            if let data, let raw = UIImage(data: data) {
-                let img = await preparedImage(raw)
+            if let data, let img = await preparedImage(data, url: targetUrl) {
                 guard !Task.isCancelled else { return }
                 if fadeOnLoad && !reduceMotion {
                     withAnimation(.easeOut(duration: 0.18)) { decodedImage = img }
@@ -1353,6 +1385,7 @@ public struct TmdbImageView: View {
                 loadedUrl = targetUrl
                 failed = false
             } else {
+                guard !Task.isCancelled else { return }
                 if !cardThumbnail || decodedImage == nil {
                     decodedImage = nil
                     failed = true

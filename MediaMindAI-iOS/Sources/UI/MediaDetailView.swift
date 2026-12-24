@@ -17,6 +17,8 @@ public struct MediaDetailView: View {
     @State private var planStore = PlanAndTaskStore.shared
     @State private var settings = AppSettings.shared
     @ReduceDecorativeMotion private var reduceMotion
+    @AppStorage("mediaDetail.switchedSeason") private var switchedSeason = false
+    @AppStorage("mediaDetail.switchedMovie") private var switchedMovie = false
     @State private var detailAppeared = false
     @State private var reviewingNames = false
     @State private var versionError: String?
@@ -28,7 +30,7 @@ public struct MediaDetailView: View {
     @State private var fetchedClearlogoPath: String? = nil
     @State private var fetchedBackdropPath: String? = nil
     @State private var resolvedMainPoster: (key: String, url: String)?
-    @State private var productionRegions: (source: DetailProductionSource, names: [String])?
+    @State private var localPreview: (source: DetailProductionSource, value: TmdbDetailPreview)?
 
     public init(
         planId: String,
@@ -57,7 +59,8 @@ public struct MediaDetailView: View {
             planStore.pendingPlan(id: id.plan).map { WorkDetailInput.Source(id: id, plan: $0) }
         }
         return WorkDetailInput(primary: primary, related: related, group: g, imageQuality: quality,
-                               posterURL: g.posterPath.flatMap { settings.imageUrl(path: $0, size: "w342")?.absoluteString })
+                               posterURL: g.posterPath.flatMap { settings.imageUrl(path: $0, size: "w342")?.absoluteString },
+                               showManagedArchive: !plan.archiveTargetWasCleared(settings.archiveTargets[plan.accountId]))
     }
 
     private func effectivePolicy(for g: PlanGroup) -> EffectivePolicy {
@@ -73,25 +76,26 @@ public struct MediaDetailView: View {
         Group {
             if let g = group, let plan {
                 let eff = effectivePolicy(for: g)
+                let detailSource = DetailProductionSource(planID: planId, group: g)
                 let input = self.input(for: g, plan: plan, quality: eff.imageQuality)
                 // 同一作品改勾选时保留滚动位置，旧按钮在新快照就绪前不能提交。
                 let snapshot = prepared.flatMap { previous in
                     let old = previous.input
                     return old.primary.id == input.primary.id && old.group.kind == g.kind
+                        && old.showManagedArchive == input.showManagedArchive
                         && old.group.tmdbId == g.tmdbId && old.related.map(\.id) == input.related.map(\.id)
                         ? previous : nil
                 }
                 let actions = snapshot?.actions ?? []
                 let pageList = snapshot?.pages ?? []
-                let pageIDs = pageList.map(\.id)
-                let showManagedArchive = !plan.archiveTargetWasCleared(settings.archiveTargets[plan.accountId])
-                let collectionArchive = g.kind == "collection" && pageList.count > 1
-                    ? LibraryDestination.collectionArchivePreview(for: g, actions: actions, accountId: plan.accountId,
-                        showManagedArchive: showManagedArchive, movieIDs: Set(pageList.compactMap(\.movieTmdbId)))
-                    : nil
+                let pageIDs = snapshot?.pageIDs ?? []
                 let safeIndex = CollectionDetailSequence.index(in: pageIDs, selectedID: currentPageID)
                 let page = pageList.indices.contains(safeIndex) ? pageList[safeIndex] : nil
-                let mainPoster = mainArtworkPoster(in: actions)
+                let empty = page.map { snapshot?.needsVersionSelection(for: $0.id) == true } ?? false
+                let seasonRequest = snapshot.flatMap { state in
+                    !empty && state.requests.indices.contains(safeIndex) ? SeasonRequest(tvID: g.tmdbId, episodes: state.requests[safeIndex]) : nil
+                }
+                let mainPoster = snapshot?.assets.poster
                 let mainPosterKey = artworkPreviewKey(mainPoster, quality: eff.imageQuality)
 
                 ScrollView {
@@ -99,27 +103,33 @@ public struct MediaDetailView: View {
                         headerCard(for: g, snapshot: snapshot)
                         if let page, let snapshot, let review = snapshot.reviews[page.id] {
                             DetailVersionCard(review: review, confirmed: g.confirmedVersionPages?[page.id] == review.stamp,
+                                initiallyExpanded: pageIDs.count > 1 && snapshot.reviews.count == 1,
                                 toggle: { chooseVersion($0, snapshot: snapshot) },
                                 setConfirmed: { setConfirmation($0, pageID: page.id, snapshot: snapshot) })
                                 .disabled(snapshot.input != input)
                                 .id(page.id)
-                                .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: -6)))
+                                .transition(reduceMotion ? .opacity : .modifier(
+                                    active: VersionCardReveal(progress: 0), identity: VersionCardReveal(progress: 1)))
                         }
-                        if snapshot != nil {
-                            quickActionsCard(for: g, actions: actions)
-                            baseAssetsCard(for: g, eff: eff, actions: actions, pageList: pageList,
-                                           showManagedArchive: showManagedArchive, collectionArchive: collectionArchive)
+                        if let snapshot {
+                            if !empty {
+                                Group {
+                                    quickActionsCard(for: g, actions: actions)
+                                    if g.kind != "unmatched" {
+                                        organizationPlanCard(for: g, plan: plan, snapshot: snapshot)
+                                    }
+                                    baseAssetsCard(for: g, eff: eff, assets: snapshot.assets, pageList: pageList)
+                                }
+                                .transition(VersionChangeMotion.transition(reduceMotion))
+                            }
+                            // 清空一季或一部时仍可切往其他页，版本选择卡始终留在原处。
+                            if pageList.count > 1 || (!empty && !pageList.isEmpty) {
+                                pagedContentSection(group: g, eff: eff, snapshot: snapshot, safeIndex: safeIndex,
+                                                    showDetails: !empty)
+                                    .transition(VersionChangeMotion.transition(reduceMotion))
+                            }
                         } else {
                             ProgressView().frame(maxWidth: .infinity).padding()
-                        }
-                        if !pageList.isEmpty {
-                            pagedContentSection(
-                                group: g,
-                                eff: eff,
-                                pageList: pageList,
-                                safeIndex: safeIndex,
-                                collectionArchive: collectionArchive
-                            )
                         }
                     }
                     .padding(.horizontal, 16)
@@ -135,13 +145,26 @@ public struct MediaDetailView: View {
                     fetchedBackdropPath = nil
                     currentPageID = nil
                 }
+                .task(id: detailSource) {
+                    // 仅在内存未命中时异步读本地缓存，不等进场动画或分集数据。
+                    guard let source = detailSource, detailPreview(for: g) == nil,
+                          let value = await TmdbClient.shared.cachedDetailPreview(kind: source.kind, id: source.tmdbID),
+                          !Task.isCancelled, let current = group,
+                          source == DetailProductionSource(planID: planId, group: current) else { return }
+                    localPreview = (source, value)
+                }
                 .task(id: input) {
                     guard prepared?.input != input, let result = await input.prepare(), !Task.isCancelled else { return }
-                    prepared = result
+                    if let page, prepared?.input.primary.id == result.input.primary.id,
+                       prepared?.reviews[page.id]?.stamp != result.reviews[page.id]?.stamp {
+                        withAnimation(VersionChangeMotion.animation(reduceMotion)) { prepared = result }
+                    } else {
+                        prepared = result
+                    }
                 }
-                .task(id: detailAppeared && g.kind == "tv" ? SeasonRequest(tvID: g.tmdbId, page: page) : nil) {
-                    guard detailAppeared, g.kind == "tv", let tid = g.tmdbId, tid > 0, let page else { return }
-                    await loadSeason(tvID: tid, page: page)
+                .task(id: detailAppeared ? seasonRequest : nil) {
+                    guard detailAppeared, let seasonRequest, let tid = seasonRequest.tvID, tid > 0 else { return }
+                    await loadSeason(tvID: tid, requests: seasonRequest.episodes)
                 }
                 .task(id: detailAppeared ? "\(planId)-\(g.id)-\(g.kind)-\(g.tmdbId ?? 0)-\(pageIDs.joined(separator: ","))-\(eff.scrapeEnabled)-\(eff.downloadFanart)-\(eff.downloadClearlogo)-\(eff.downloadEpisodeThumb)-\(eff.episodeNfo)" : nil) {
                     guard detailAppeared, snapshot != nil else { return }
@@ -194,6 +217,7 @@ public struct MediaDetailView: View {
         }
         var updated = original
         var stamps = original.groups[index].confirmedVersionPages ?? [:]
+        if confirmed { updated.groups[index].versionWorkDeselected = nil }
         stamps[pageID] = confirmed ? review.stamp : nil
         updated.groups[index].confirmedVersionPages = stamps.isEmpty ? nil : stamps
         do {
@@ -234,8 +258,7 @@ public struct MediaDetailView: View {
     // MARK: - 1. 顶部作品头卡
 
     private func headerCard(for g: PlanGroup, snapshot: WorkDetailInput.Snapshot?) -> some View {
-        let source = DetailProductionSource(planID: planId, group: g)
-        let countries = productionRegions.flatMap { $0.source == source ? $0.names : nil } ?? []
+        let countries = detailPreview(for: g)?.expanded ?? []
         let metadata = WorkDetailIdentification(year: g.year, countries: countries, tmdbID: g.tmdbId)
         return HStack(alignment: .top, spacing: 14) {
             ZStack {
@@ -259,6 +282,7 @@ public struct MediaDetailView: View {
 
                 if let snapshot, snapshot.fileCount > 0 {
                     Text("已选 \(snapshot.selectedFileCount) / \(snapshot.fileCount) 个视频文件")
+                        .contentTransition(reduceMotion ? .opacity : .numericText(value: Double(snapshot.selectedFileCount)))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -342,111 +366,119 @@ public struct MediaDetailView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - 3. 基础信息与主素材真实预览卡（无勾选项，关闭项自动隐藏）
+    // MARK: - 3. 整理计划与基础素材
 
-    private func baseAssetsCard(for g: PlanGroup, eff: EffectivePolicy, actions: [PlanAction], pageList: [DetailPage],
-                                showManagedArchive: Bool,
-                                collectionArchive: LibraryDestination.CollectionArchivePreview?) -> some View {
-        let showImages = buildBaseArtworkItems(for: g, eff: eff, actions: actions, pageList: pageList)
-        let mainNfo = actions.first {
-            $0.op == "artwork" && ($0.kind == "tvshow_nfo" || $0.kind == "movie_nfo") && $0.enabled
-        }
-        let incremental = actions.contains { $0.archiveVideoId != nil }
-        let showMainNfo = g.kind != "unmatched" && eff.scrapeEnabled && eff.writeNfo && (mainNfo != nil || (g.tmdbId != nil && g.standaloneSeason == nil && !incremental))
-        let collectionName = actions.first { $0.op == "mkdir" && $0.mediaKind == "collection" && $0.selected && $0.enabled }?.newName
-        let folderRename = g.kind == "collection" ? (collectionName ?? "各部独立整理")
-            : g.standaloneSeason == nil ? (g.folderNewName ?? g.folderName)
-            : (LibraryDestination.selectedFolderRename(for: g, actions: actions)?.newName ?? g.folderName)
-
-        return VStack(alignment: .leading, spacing: 10) {
-            Text("基础信息与素材")
+    private func organizationPlanCard(for g: PlanGroup, plan: ScrapePlan, snapshot: WorkDetailInput.Snapshot) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("整理计划")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 2)
 
-            VStack(alignment: .leading, spacing: 12) {
-                // 文件夹信息
-                HStack(spacing: 10) {
-                    Image(systemName: "folder.fill")
-                        .foregroundStyle(MMTheme.accent)
-                        .font(.title3)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(folderRename)
-                            .font(.subheadline.weight(.medium))
-                            .lineLimit(2)
-                        if g.kind != "collection", folderRename != g.folderName {
-                            Text("原目录：\(g.folderName)")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                    Spacer(minLength: 0)
+            VStack(alignment: .leading, spacing: 10) {
+                DetailDirectoryTree(plan: snapshot.folderPlan)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 6) {
+                    PlannedArchivePathsView(pages: snapshot.pages, group: g, actions: snapshot.actions,
+                        hasArchiveTarget: plan.hasConfiguredArchiveTarget,
+                        currentArchiveConfigured: settings.archiveTargets[plan.accountId] != nil, accountId: plan.accountId,
+                        showManagedArchive: snapshot.input.showManagedArchive,
+                        existingArchivePath: LibraryDestination.existingArchivePath(for: g, actions: snapshot.actions, plan: plan),
+                        collectionArchive: snapshot.collectionArchive)
                 }
-
-                PlannedArchivePathsView(group: g, actions: actions,
-                    hasArchiveTarget: plan?.hasConfiguredArchiveTarget ?? false, accountId: plan?.accountId,
-                    showManagedArchive: showManagedArchive,
-                    existingArchivePath: plan.flatMap { LibraryDestination.existingArchivePath(for: g, actions: actions, plan: $0) },
-                    collectionArchive: collectionArchive)
-
-                // 真实海报 / 背景图 / Logo 横向展示
-                if !showImages.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(spacing: 10) {
-                            ForEach(showImages) { item in
-                                VStack(spacing: 5) {
-                                    ZStack {
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .fill(Color.black.opacity(0.25))
-                                        TmdbImageView(
-                                            url: item.url,
-                                            placeholderSystemName: item.placeholder,
-                                            thumbnailSize: CGSize(width: item.isWide ? 128 : 78, height: 108)
-                                        )
-                                    }
-                                    .frame(width: item.isWide ? 128 : 78, height: 108)
-                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                                    if let title = item.title {
-                                        Text(title)
-                                            .font(.caption2.weight(.medium))
-                                            .lineLimit(1)
-                                            .frame(width: item.isWide ? 128 : 78)
-                                    }
-                                    Text(item.fileName)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 主 NFO 行
-                if showMainNfo {
-                    let nfoName = mainNfo?.newName ?? (g.kind == "tv" ? "tvshow.nfo" : "movie.nfo")
-                    let statusText = mainNfo?.done == true ? "已生成" : "执行任务时生成"
-                    HStack(spacing: 10) {
-                        Image(systemName: "doc.text.fill")
-                            .foregroundStyle(.white)
-                            .frame(width: 28, height: 28)
-                            .background(MMTheme.accent, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(nfoName)
-                                .font(.subheadline.weight(.medium))
-                            Text(statusText)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(MMTheme.accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
-            .padding(14)
+            .padding(12)
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
+    }
+
+    @ViewBuilder
+    private func baseAssetsCard(for g: PlanGroup, eff: EffectivePolicy, assets: WorkDetailInput.BaseAssets, pageList: [DetailPage]) -> some View {
+        let showImages = buildBaseArtworkItems(for: g, eff: eff, assets: assets, pageList: pageList)
+        let mainNfo = assets.nfo
+        let incremental = assets.incremental
+        let showMainNfo = g.kind != "unmatched" && eff.scrapeEnabled && eff.writeNfo && (mainNfo != nil || (g.tmdbId != nil && g.standaloneSeason == nil && g.sharedSeasonRootId == nil && !incremental))
+        if showMainNfo || !showImages.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("基础信息与素材")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 2)
+
+                VStack(alignment: .leading, spacing: 12) {
+                    // 主 NFO 行
+                    if showMainNfo {
+                        let nfoName = mainNfo?.newName ?? (g.kind == "tv" ? "tvshow.nfo" : "movie.nfo")
+                        let statusText = mainNfo?.done == true ? "已生成" : "执行任务时生成"
+                        HStack(spacing: 10) {
+                            Image(systemName: "doc.text.fill")
+                                .foregroundStyle(.white)
+                                .frame(width: 28, height: 28)
+                                .background(MMTheme.accent, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(nfoName)
+                                    .font(.subheadline.weight(.medium))
+                                Text(statusText)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                    }
+
+                    // 真实海报 / 背景图 / Logo 横向展示
+                    if !showImages.isEmpty {
+                        ScrollView(.horizontal) {
+                            LazyHStack(alignment: .top, spacing: 10) {
+                                ForEach(showImages) { item in
+                                    artworkTile(item)
+                                }
+                            }
+                            .scrollTargetLayout()
+                            .animation(VersionChangeMotion.animation(reduceMotion), value: showImages.map(\.id))
+                        }
+                        .scrollIndicators(.hidden)
+                        .scrollTargetBehavior(.viewAligned(limitBehavior: .always))
+                        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .id(g.id)
+                    }
+                }
+                .padding(14)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+        }
+    }
+
+    private func artworkTile(_ item: BaseArtworkItem) -> some View {
+        let width: CGFloat = item.isWide ? 128 : 78
+        return VStack(spacing: 5) {
+            ZStack {
+                Color.black.opacity(0.25)
+                TmdbImageView(url: item.url, placeholderSystemName: item.placeholder,
+                              thumbnailSize: CGSize(width: width, height: 108))
+            }
+            .frame(width: width, height: 108)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .accessibilityHidden(true)
+            if let title = item.title {
+                Text(title).fontWeight(.medium)
+            }
+            Text(item.fileName)
+                .foregroundStyle(.secondary)
+                .truncationMode(.middle)
+        }
+        .font(.caption2)
+        .lineLimit(1)
+        .frame(width: width)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: - 4. 下方可左滑切换的季卡 / 系列电影卡（完整海报 + 季目录/季NFO + 每集详情）
@@ -454,134 +486,123 @@ public struct MediaDetailView: View {
     private func pagedContentSection(
         group g: PlanGroup,
         eff: EffectivePolicy,
-        pageList: [DetailPage],
+        snapshot: WorkDetailInput.Snapshot,
         safeIndex: Int,
-        collectionArchive: LibraryDestination.CollectionArchivePreview?
+        showDetails: Bool
     ) -> some View {
+        let pageList = snapshot.pages
         let page = pageList[safeIndex]
         func select(_ index: Int) {
             guard pageList.indices.contains(index), index != safeIndex else { return }
             AppHaptics.segmentChanged()
+            if g.kind == "tv" { switchedSeason = true }
+            else if g.kind == "collection" { switchedMovie = true }
             pageSlideForward = index > safeIndex
-            withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) { currentPageID = pageList[index].id }
+            withAnimation(VersionChangeMotion.animation(reduceMotion)) { currentPageID = pageList[index].id }
         }
         return VStack(alignment: .leading, spacing: 10) {
-            // 顶部页码选择条 + 左滑提示
-            HStack {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(Array(pageList.enumerated()), id: \.element.id) { idx, item in
-                            Button { select(idx) } label: {
-                                Text(item.tabTitle)
-                                    .font(.caption.weight(idx == safeIndex ? .semibold : .regular))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        idx == safeIndex ? MMTheme.accent : Color(.secondarySystemGroupedBackground),
-                                        in: Capsule()
-                                    )
-                                    .foregroundStyle(idx == safeIndex ? .white : .primary)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(idx == safeIndex ? .isSelected : [])
-                        }
-                    }
-                }
-                .scrollDisabled(pageList.count == 1)
-                if pageList.count > 1 {
-                    Text("\(safeIndex + 1)/\(pageList.count)")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
+            if pageList.count > 1 {
+                WorkControlBar(interactive: true) {
+                    WorkPageSelector(tabs: snapshot.tabs, currentIndex: safeIndex, markVersions: true,
+                                     movieTitle: { pageTitle(pageList[$0], group: g) }, select: select)
+                } menu: { EmptyView() }
             }
 
-            // 当前季 / 当前部电影完整卡片（支持左右滑动切换，带定向滑动过渡动画）
-            ZStack(alignment: .topLeading) {
-                VStack(alignment: .leading, spacing: 14) {
-                    pageHeaderBlock(group: g, page: page, eff: eff)
+            if showDetails {
+                // 当前季 / 当前部电影完整卡片（支持左右滑动切换，带定向滑动过渡动画）
+                ZStack(alignment: .topLeading) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        pageHeaderBlock(group: g, page: page, eff: eff, canSwitch: pageList.count > 1)
 
-                    if let collectionArchive, let movieID = page.movieTmdbId, let archive = collectionArchive.byMovie[movieID] {
-                        ArchivePreviewDetails(destinations: archive.destinations, issues: archive.issues, allowsCopy: true,
-                                              requiresConfirmation: collectionArchive.requiresGroupConfirmation)
-                    }
-
-                    if !page.episodes.isEmpty {
-                        Divider()
-                        VStack(alignment: .leading, spacing: 12) {
-                            HStack {
-                                Text(g.kind == "tv" ? "分集明细" : "文件明细")
-                                    .font(.subheadline.weight(.semibold))
-                                Spacer()
-                                let uniqEpCount = Set(page.episodes.compactMap(\.episode)).count
-                                Text(
-                                    g.kind == "tv" && uniqEpCount > 0 && uniqEpCount < page.episodes.count
-                                        ? "\(uniqEpCount) 集 · \(page.episodes.count) 文件（多版本）"
-                                        : (g.kind == "tv" ? "\(page.episodes.count) 集" : "\(page.episodes.count) 项")
-                                )
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            }
-
-                            if g.kind == "tv", eff.scrapeEnabled, eff.downloadEpisodeThumb {
-                                let hasMetadata = page.episodes.contains { episodeMeta($0) != nil }
-                                let anyThumb = page.episodes.contains { ep in
-                                    if let raw = ep.thumbUrl, !raw.isEmpty { return true }
-                                    if let sp = episodeMeta(ep)?.stillPath, !sp.isEmpty { return true }
-                                    return false
+                        if !page.episodes.isEmpty {
+                            let uniqEpCount = snapshot.tabs[safeIndex].episodes ?? 0
+                            Divider()
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack {
+                                    Text(g.kind == "tv" ? "分集明细" : "文件明细")
+                                        .font(.subheadline.weight(.semibold))
+                                    Spacer()
+                                    Text(
+                                        g.kind == "tv" && uniqEpCount > 0 && uniqEpCount < page.episodes.count
+                                            ? "\(uniqEpCount) 集 · \(page.episodes.count) 文件（多版本）"
+                                            : (g.kind == "tv" ? "\(page.episodes.count) 集" : "\(page.episodes.count) 项")
+                                    )
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                                 }
-                                if hasMetadata && !anyThumb {
-                                    Label("当前剧集在 TMDB 暂无单集缩略图", systemImage: "info.circle")
-                                        .font(.caption2)
-                                        .foregroundStyle(.orange)
-                                }
-                            }
 
-                            LazyVStack(alignment: .leading, spacing: 12) {
-                                ForEach(page.episodes) { ep in
-                                    VStack(alignment: .leading, spacing: 12) {
-                                        episodeDetailRow(group: g, page: page, ep: ep, eff: eff)
-                                        if ep.id != page.episodes.last?.id { Divider() }
+                                if g.kind == "tv", eff.scrapeEnabled, eff.downloadEpisodeThumb {
+                                    let hasMetadata = page.episodes.contains { episodeMeta($0) != nil }
+                                    let anyThumb = page.episodes.contains { ep in
+                                        if let raw = ep.thumbUrl, !raw.isEmpty { return true }
+                                        if let sp = episodeMeta(ep)?.stillPath, !sp.isEmpty { return true }
+                                        return false
+                                    }
+                                    if hasMetadata && !anyThumb {
+                                        Label("当前剧集在 TMDB 暂无单集缩略图", systemImage: "info.circle")
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
                                     }
                                 }
+
+                                episodeRows(group: g, page: page, count: uniqEpCount, eff: eff)
                             }
                         }
                     }
+                    .padding(14)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    // 海报可能在翻页途中载入，让整张卡片共用同一段位移。
+                    .geometryGroup()
+                    .id(page.id)
+                    .transition(reduceMotion ? .opacity : .asymmetric(
+                        insertion: .move(edge: pageSlideForward ? .trailing : .leading).combined(with: .opacity),
+                        removal: .move(edge: pageSlideForward ? .leading : .trailing).combined(with: .opacity)
+                    ))
                 }
-                .padding(14)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                // 海报可能在翻页途中载入，让整张卡片共用同一段位移。
-                .geometryGroup()
-                .id(page.id)
-                .transition(.asymmetric(
-                    insertion: .move(edge: pageSlideForward ? .trailing : .leading).combined(with: .opacity),
-                    removal: .move(edge: pageSlideForward ? .leading : .trailing).combined(with: .opacity)
-                ))
-            }
-            .clipped()
-            .contentShape(Rectangle())
-            .background {
-                // 单页不安装横滑；多页在起手时把纵滑交还整页 ScrollView。
-                if pageList.count > 1 {
-                    TwoPagePan(area: .detailCard(count: pageList.count),
-                               position: { CGFloat(safeIndex) }, move: { _ in }) { target in
-                        if let target { select(target) }
+                .clipped()
+                .contentShape(Rectangle())
+                .background {
+                    // 单页不安装横滑；多页在起手时把纵滑交还整页 ScrollView。
+                    if pageList.count > 1 {
+                        TwoPagePan(area: .detailCard(count: pageList.count),
+                                   position: { CGFloat(safeIndex) }, move: { _ in }) { target in
+                            if let target { select(target) }
+                        }
                     }
                 }
-            }
-
-            if pageList.count > 1 {
-                Text(g.kind == "tv"
-                     ? "左滑卡片可切换下一季，对应季海报、季文件夹与分集信息会同步更新。"
-                     : "左滑卡片可切换系列电影的下一部，对应海报与文件信息会同步更新。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 4)
+                .transition(VersionChangeMotion.transition(reduceMotion))
             }
         }
     }
 
     @ViewBuilder
-    private func pageHeaderBlock(group g: PlanGroup, page: DetailPage, eff: EffectivePolicy) -> some View {
+    private func episodeRows(group: PlanGroup, page: DetailPage, count: Int, eff: EffectivePolicy) -> some View {
+        let collapsible = group.kind == "tv" && count > 1
+        let visible = collapsible ? page.firstEpisodeFileCount : page.episodes.count
+        LazyVStack(alignment: .leading, spacing: 12) {
+            ForEach(page.episodes.prefix(visible)) { ep in
+                episodeDetailRow(group: group, page: page, ep: ep, eff: eff)
+                if ep.id != page.episodes.last?.id { Divider() }
+            }
+        }
+        if collapsible {
+            DetailDisclosure { expanded in
+                Text(expanded ? "收起分集明细" : "查看全部 \(count) 集")
+                    .foregroundStyle(MMTheme.accent)
+                    .font(.subheadline.weight(.medium))
+            } detail: {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    ForEach(page.episodes.dropFirst(visible)) { ep in
+                        episodeDetailRow(group: group, page: page, ep: ep, eff: eff)
+                        if ep.id != page.episodes.last?.id { Divider() }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func pageHeaderBlock(group g: PlanGroup, page: DetailPage, eff: EffectivePolicy, canSwitch: Bool) -> some View {
         let posterURL = resolvedPagePosterURL(group: g, page: page)
         let showSeasonPoster = g.kind == "tv"
             ? (eff.scrapeEnabled && eff.seasonPoster)
@@ -598,6 +619,7 @@ public struct MediaDetailView: View {
                         placeholderSystemName: g.kind == "tv" ? "tv" : "film", cardThumbnail: true,
                         thumbnailSize: CGSize(width: 72, height: 106)
                     )
+                    .id(posterURL)
                     .transaction { $0.animation = nil }
                 }
                 .frame(width: 72, height: 106)
@@ -643,6 +665,9 @@ public struct MediaDetailView: View {
                 }
             }
             Spacer(minLength: 0)
+            if canSwitch && (g.kind == "tv" ? !switchedSeason : g.kind == "collection" && !switchedMovie) {
+                DetailSwipeHint(tv: g.kind == "tv")
+            }
         }
     }
 
@@ -759,17 +784,10 @@ public struct MediaDetailView: View {
         "\(action?.id ?? "")|\(action?.tmdbId ?? 0)|\(action?.artworkUrl ?? "")|\(quality.rawValue)"
     }
 
-    private func mainArtworkPoster(in actions: [PlanAction]) -> PlanAction? {
-        actions.first {
-            $0.op == "artwork" && $0.kind == "image" && $0.season == nil && $0.episode == nil
-                && $0.newName.lowercased().contains("poster") && $0.enabled
-        }
-    }
-
-    private func buildBaseArtworkItems(for g: PlanGroup, eff: EffectivePolicy, actions: [PlanAction], pageList: [DetailPage]) -> [BaseArtworkItem] {
+    private func buildBaseArtworkItems(for g: PlanGroup, eff: EffectivePolicy, assets: WorkDetailInput.BaseAssets, pageList: [DetailPage]) -> [BaseArtworkItem] {
         guard g.kind != "unmatched", eff.scrapeEnabled else { return [] }
-        if (g.standaloneSeason != nil || actions.contains(where: { $0.archiveVideoId != nil }))
-            && !actions.contains(where: { $0.op == "artwork" && $0.season == nil }) { return [] }
+        if (g.standaloneSeason != nil || g.sharedSeasonRootId != nil || assets.incremental)
+            && !assets.hasMainArtwork { return [] }
         var items: [BaseArtworkItem] = []
 
         if eff.downloadPoster && g.kind == "collection" {
@@ -785,7 +803,7 @@ public struct MediaDetailView: View {
                 ))
             }
         } else if eff.downloadPoster {
-            let act = mainArtworkPoster(in: actions)
+            let act = assets.poster
             let key = artworkPreviewKey(act, quality: eff.imageQuality)
             let resolved = resolvedMainPoster?.key == key ? resolvedMainPoster?.url : nil
             let url = (resolved ?? act?.pendingArtworkURL(quality: eff.imageQuality)).flatMap(URL.init(string:))
@@ -800,11 +818,7 @@ public struct MediaDetailView: View {
         }
 
         if eff.downloadFanart {
-            let fanartActs = actions.filter {
-                $0.op == "artwork" && $0.kind == "image" && $0.season == nil && $0.episode == nil
-                && ($0.newName.lowercased().hasPrefix("fanart") || $0.newName.lowercased().hasPrefix("backdrop"))
-                && $0.enabled
-            }
+            let fanartActs = assets.fanart
             if !fanartActs.isEmpty {
                 for a in fanartActs {
                     let backdropPath = g.kind == "collection"
@@ -833,7 +847,7 @@ public struct MediaDetailView: View {
         }
 
         if eff.downloadClearlogo {
-            let act = actions.first { $0.op == "artwork" && $0.kind == "clearlogo" && $0.enabled }
+            let act = assets.clearlogo
             let url = act?.pendingArtworkURL(quality: eff.imageQuality).flatMap(URL.init(string:))
                 ?? fetchedClearlogoPath.flatMap {
                     settings.imageUrl(path: $0, size: ArtworkFetcher.imageSize(slot: "logo", quality: eff.imageQuality.rawValue))
@@ -858,11 +872,14 @@ public struct MediaDetailView: View {
     }
 
     private func resolvedPagePosterURL(group g: PlanGroup, page: DetailPage) -> URL? {
-        let posterSize = effectivePolicy(for: g).imageQuality.posterSize
         if let raw = page.posterUrl, !raw.isEmpty, let u = URL(string: raw) { return u }
-        if let s = page.seasonNumber, let sp = seasons[s]?.info?.posterPath, !sp.isEmpty {
-            return settings.imageUrl(path: sp, size: posterSize)
+        if let number = page.seasonNumber {
+            // 季卡只用本季海报。缩略图沿用列表缓存，归档画质由素材策略决定。
+            let path = seasons[number]?.info?.posterPath.flatMap { $0.isEmpty ? nil : $0 }
+                ?? detailPreview(for: g)?.seasonPosters[number]
+            return path.flatMap { settings.imageUrl(path: $0, size: CardPosterSize.grid.token) }
         }
+        let posterSize = effectivePolicy(for: g).imageQuality.posterSize
         if let mid = page.movieTmdbId, let mp = movieMetas[mid]?.posterPath, !mp.isEmpty {
             return settings.imageUrl(path: mp, size: posterSize)
         }
@@ -871,12 +888,10 @@ public struct MediaDetailView: View {
         return g.posterPath.flatMap { settings.imageUrl(path: $0, size: posterSize) }
     }
 
-    private func loadProductionRegions(for source: DetailProductionSource?) async {
-        guard let source, productionRegions?.source != source, !Task.isCancelled else { return }
-        let names = await TmdbClient.shared.cachedProductionRegions(kind: source.kind, id: source.tmdbID, presentation: .expanded)
-        guard !names.isEmpty, !Task.isCancelled,
-              let group, source == DetailProductionSource(planID: planId, group: group) else { return }
-        productionRegions = (source, names)
+    private func detailPreview(for group: PlanGroup) -> TmdbDetailPreview? {
+        guard let source = DetailProductionSource(planID: planId, group: group) else { return nil }
+        if let localPreview, localPreview.source == source { return localPreview.value }
+        return TmdbClient.shared.memoryDetailPreview(kind: source.kind, id: source.tmdbID)
     }
 
     private func loadMetadata(for g: PlanGroup, pageList: [DetailPage], eff: EffectivePolicy) async {
@@ -892,9 +907,6 @@ public struct MediaDetailView: View {
             return
         }
         guard let tid = g.tmdbId, tid > 0 else { return }
-        let productionSource = DetailProductionSource(planID: planId, group: g)
-        await loadProductionRegions(for: productionSource)
-        guard !Task.isCancelled else { return }
 
         if g.kind != "collection" {
             if eff.scrapeEnabled && eff.downloadClearlogo && fetchedClearlogoPath == nil {
@@ -910,10 +922,9 @@ public struct MediaDetailView: View {
                     : await TmdbClient.shared.movieDetails(id: tid)
                 guard !Task.isCancelled else { return }
                 fetchedBackdropPath = detail?.backdropPath
-                if detail != nil {
-                    // 已有素材加载填了原详情缓存，不重复请求。
-                    await loadProductionRegions(for: productionSource)
-                    guard !Task.isCancelled else { return }
+                if detail != nil, let source = DetailProductionSource(planID: planId, group: g),
+                   let value = TmdbClient.shared.memoryDetailPreview(kind: source.kind, id: tid) {
+                    localPreview = (source, value)
                 }
             }
         }
@@ -922,11 +933,6 @@ public struct MediaDetailView: View {
     private struct SeasonRequest: Equatable {
         let tvID: Int?
         let episodes: [Int: Set<Int>]
-
-        init(tvID: Int?, page: DetailPage?) {
-            self.tvID = tvID
-            episodes = page?.metadataRequests ?? [:]
-        }
     }
 
     private func episodeMeta(_ row: DetailEpisodeItem) -> EpisodeMeta? {
@@ -934,8 +940,7 @@ public struct MediaDetailView: View {
         return seasons[key.season]?.episodes[key.episode]
     }
 
-    private func loadSeason(tvID: Int, page: DetailPage) async {
-        let requests = page.metadataRequests
+    private func loadSeason(tvID: Int, requests: [Int: Set<Int>]) async {
         for season in requests.keys.sorted() {
             guard !Task.isCancelled else { return }
             let existing = seasons[season]
@@ -949,9 +954,153 @@ public struct MediaDetailView: View {
     }
 }
 
+/// 与识别结果页共用箭头、裁剪布局和缓动。只让箭头和裁剪区跟随每一帧更新。
+private struct DetailDisclosure<Label: View, Detail: View>: View {
+    @ReduceDecorativeMotion private var reduceMotion
+    @State private var expanded: Bool
+    @State private var closing = false
+    @State private var movement = MediaPageMovement()
+    let label: (Bool) -> Label
+    let detail: () -> Detail
+
+    init(initiallyExpanded: Bool = false, @ViewBuilder label: @escaping (Bool) -> Label,
+         @ViewBuilder detail: @escaping () -> Detail) {
+        _expanded = State(initialValue: initiallyExpanded)
+        self.label = label
+        self.detail = detail
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                let start = movement.position ?? (expanded ? 1 : 0)
+                expanded.toggle()
+                closing = !expanded
+                movement.settle(from: start, to: expanded ? 1 : 0, animated: !reduceMotion,
+                                timing: .materialCards) { closing = false }
+            } label: {
+                HStack(spacing: 6) {
+                    label(expanded)
+                    CardDisclosureChevron(progress: expanded ? 1 : 0, movement: movement)
+                        .foregroundStyle(MMTheme.accent)
+                }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "已展开" : "已收起")
+            if expanded || closing {
+                CardDetailReveal(movement: movement, expanded: expanded) { detail() }
+                    .clipped()
+            }
+        }
+        .onDisappear {
+            movement.reset()
+            closing = false
+        }
+    }
+}
+
+private struct DetailDirectoryTree: View {
+    let plan: DetailFolderPlan
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(plan.title).font(.subheadline.weight(.semibold))
+            if plan.rows.isEmpty {
+                folderLabel
+            } else {
+                DetailDisclosure(initiallyExpanded: true) { _ in
+                    folderLabel
+                } detail: {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(plan.rows) { row in
+                            HStack(spacing: 8) {
+                                // 连接线随行高变化，长片名和大字号下不截断。
+                                VStack(spacing: 0) {
+                                    Rectangle()
+                                    Rectangle().fill(row.id == plan.rows.last?.id ? Color.clear : Color.secondary.opacity(0.38))
+                                }
+                                .foregroundStyle(Color.secondary.opacity(0.38))
+                                .frame(width: 1)
+                                .overlay(alignment: .leading) {
+                                    Rectangle().fill(Color.secondary.opacity(0.38)).frame(width: 10, height: 1)
+                                }
+                                .accessibilityHidden(true)
+                                Image(systemName: "folder.fill")
+                                    .padding(.leading, 8)
+                                    .foregroundStyle(row.highlighted ? MMTheme.accent : Color.secondary)
+                                Text(row.name).lineLimit(2).truncationMode(.middle)
+                                Spacer(minLength: 0)
+                                Text(row.detail)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(row.highlighted ? MMTheme.accent : Color.secondary)
+                                    .layoutPriority(1)
+                            }
+                            .font(.subheadline)
+                            .frame(minHeight: 30)
+                            .accessibilityElement(children: .combine)
+                        }
+                    }
+                    .padding(.leading, 10)
+                    .padding(.top, 4)
+                }
+            }
+        }
+    }
+
+    private var folderLabel: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "folder.fill").font(.title3).foregroundStyle(MMTheme.accent)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(plan.name).font(.subheadline.weight(.semibold)).lineLimit(2)
+                if !plan.originals.isEmpty {
+                    Text("原目录：\(plan.originals)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                }
+            }
+        }
+    }
+}
+
+private struct DetailSwipeHint: View {
+    let tv: Bool
+    @ReduceDecorativeMotion private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    private var symbol: some View {
+        HStack(spacing: 2) {
+            Image(systemName: "chevron.left")
+            Image(systemName: "hand.point.up.left.fill")
+        }
+        .font(.callout)
+    }
+
+    var body: some View {
+        VStack(spacing: 5) {
+            if reduceMotion || scenePhase != .active {
+                symbol
+            } else {
+                symbol.phaseAnimator([false, true]) { view, shifted in
+                    view.offset(x: shifted ? -7 : 0)
+                } animation: { _ in .easeInOut(duration: 0.85) }
+            }
+            Text(tv ? "左滑切季" : "左滑切换").font(.caption2)
+        }
+        .foregroundStyle(MMTheme.accent)
+        .fixedSize()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(tv ? "向左滑动切换下一季" : "向左滑动切换下一部")
+    }
+}
+
 // MARK: - 内部视图模型
 
 struct DetailProductionSource: Equatable {
+    let language = AppSettings.shared.tmdbLanguage
     let planID: String
     let groupID: String
     let kind: String
@@ -1024,17 +1173,34 @@ private struct BaseArtworkItem: Identifiable {
     var title: String? = nil
 }
 
+/// 切页只改变当前版本面板的可见高度，行内容按原尺寸排版。
+private struct VersionCardReveal: ViewModifier, Animatable {
+    var progress: CGFloat
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        EpisodeDetailReveal(progress: progress) { content }
+            .clipped()
+            .opacity(Double(progress))
+            .allowsHitTesting(progress >= 1)
+    }
+}
+
 private struct DetailVersionCard: View {
     let review: DetailVersionReview
     let confirmed: Bool
+    let initiallyExpanded: Bool
     let toggle: (PreviewWorkspaceScope.VersionOption) -> Void
     let setConfirmed: (Bool) -> Bool
     @ReduceDecorativeMotion private var reduceMotion
-    @State private var expanded = false
+    @State private var expanded: Bool?
     @State private var showingConfirmation = false
 
     var body: some View {
-        let showAll = expanded && !confirmed
+        let showAll = (expanded ?? initiallyExpanded) && !confirmed
         let remaining = review.rows.count - review.selected.count
         VStack(alignment: .leading, spacing: 0) {
             HStack {
@@ -1042,7 +1208,9 @@ private struct DetailVersionCard: View {
                 Spacer()
                 Button(confirmed ? "重选" : "确认版本") {
                     if confirmed {
-                        if setConfirmed(false) { expanded = true }
+                        if setConfirmed(false) {
+                            withAnimation(VersionChangeMotion.animation(reduceMotion)) { expanded = true }
+                        }
                     } else {
                         showingConfirmation = true
                     }
@@ -1053,9 +1221,11 @@ private struct DetailVersionCard: View {
                 .disabled(!review.canConfirm)
                 .frame(minHeight: 44)
             }
-            Text(confirmed ? review.summary : (review.canConfirm ? "内容不同，可以多选" : "请至少选择 1 个版本"))
+            Text(confirmed ? review.summary : (review.canConfirm ? "内容不同，可以多选" : "你至少选择一个版本才能为该影片建立整理预计划。"))
+                .contentTransition(.opacity)
+                .fixedSize(horizontal: false, vertical: true)
                 .font(.caption)
-                .foregroundStyle(review.canConfirm ? Color.secondary : MMTheme.redErr)
+                .foregroundStyle(review.canConfirm ? Color.secondary : MMTheme.accent)
                 .padding(.bottom, 10)
             Text(review.shared)
                 .font(.caption)
@@ -1064,7 +1234,7 @@ private struct DetailVersionCard: View {
                 .padding(8)
                 .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
             VStack(spacing: 6) {
-                ForEach(review.visibleRows(expanded: expanded, confirmed: confirmed)) { row in
+                ForEach(review.visibleRows(expanded: showAll, confirmed: confirmed)) { row in
                     if confirmed {
                         versionRow(row)
                             .accessibilityElement(children: .combine)
@@ -1077,9 +1247,9 @@ private struct DetailVersionCard: View {
                 }
             }
             .padding(.top, 6)
-            if !confirmed && (showAll || remaining > 0) {
+            if !confirmed && remaining > 0 {
                 Button {
-                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.25)) { expanded.toggle() }
+                    withAnimation(VersionChangeMotion.animation(reduceMotion)) { expanded = !showAll }
                 } label: {
                     HStack(spacing: 6) {
                         Text(showAll ? "收起" : "其余 \(remaining) 个版本")
@@ -1096,10 +1266,13 @@ private struct DetailVersionCard: View {
         .padding(.top, 5)
         .padding(.bottom, 10)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+        .animation(VersionChangeMotion.animation(reduceMotion), value: confirmed)
         .onChange(of: review.stamp) { _, _ in showingConfirmation = false }
         .sheet(isPresented: $showingConfirmation) {
             VersionConfirmationSheet(review: review) {
-                if setConfirmed(true) { expanded = false }
+                if setConfirmed(true) {
+                    withAnimation(VersionChangeMotion.animation(reduceMotion)) { expanded = false }
+                }
             }
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
@@ -1111,6 +1284,7 @@ private struct DetailVersionCard: View {
         return HStack(spacing: 10) {
             if !confirmed {
                 Image(systemName: option.selected ? "checkmark.square.fill" : "square")
+                    .contentTransition(.opacity)
                     .font(.title3).foregroundStyle(option.selected ? MMTheme.accent : .secondary)
                     .accessibilityHidden(true)
             }
@@ -1275,8 +1449,10 @@ private struct EpisodeConflictSheet: View {
                         Text("保留 \(batch.rows.count - copies.count) 个文件 · 移入保留区 \(copies.count) 个")
                         if onlySlot == 0 {
                             let actions = proposed.actions.filter { $0.groupId == work.id }
-                            PlannedArchivePathsView(group: work, actions: actions,
-                                hasArchiveTarget: proposed.hasConfiguredArchiveTarget, accountId: proposed.accountId,
+                            PlannedArchivePathsView(pages: [], group: work, actions: actions,
+                                hasArchiveTarget: proposed.hasConfiguredArchiveTarget,
+                                currentArchiveConfigured: AppSettings.shared.archiveTargets[proposed.accountId] != nil,
+                                accountId: proposed.accountId,
                                 showManagedArchive: !proposed.archiveTargetWasCleared(AppSettings.shared.archiveTargets[proposed.accountId]),
                                 existingArchivePath: LibraryDestination.existingArchivePath(for: work, actions: actions, plan: proposed),
                                 collectionArchive: nil)

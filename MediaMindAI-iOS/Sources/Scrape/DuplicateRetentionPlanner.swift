@@ -58,8 +58,9 @@ public enum DuplicateRetentionPlanner {
         func verifiedCopy(drive: any CloudDrive) async throws -> CloudEntry {
             func check(_ expected: CloudEntry, role: String) async throws -> CloudEntry {
                 guard let parent = expected.parentFileId else { throw DriveError.invalidInput("缺少\(role)所在目录") }
-                let live = try await RetentionFileCheck.locate(drive: drive, parent: parent,
+                let listed = try await RetentionFileCheck.locate(drive: drive, parent: parent,
                                                                id: expected.fileId, name: expected.fileName)
+                let live = try await withDigest(listed, parent: parent, drive: drive)
                 guard ContentDigest.isSameContent(expected, live) else {
                     throw DriveError.invalidInput("\(role)已变化或缺少完整摘要，副本保留在原处，请重新扫描")
                 }
@@ -158,7 +159,7 @@ public enum DuplicateRetentionPlanner {
     static func moveVerifiedCopy(action: PlanAction, workTitle: String, ops: ReversibleTransaction,
                                  remap: IdRemap, prior: [ReversibleWalRecord],
                                  engine: RetentionZoneEngine = .shared) async throws -> RetentionZoneEngine.Record {
-        guard action.kind == kindRetentionDuplicate, action.op == "move",
+        guard [kindRetentionDuplicate, reviewedMove].contains(action.kind), action.op == "move",
               let saved = action.duplicateEvidence, saved.candidate.fileId == action.fileId,
               saved.candidate.parentFileId == action.parentId, saved.candidate.fileName == action.oldName else {
             throw DriveError.invalidInput("缺少主本与副本的扫描证据，已保留原件，请重新扫描")
@@ -175,20 +176,21 @@ public enum DuplicateRetentionPlanner {
     }
 
     private static func retentionAction(meta: PlanAction, accountId: String, primary: CloudEntry,
-                                        candidate: CloudEntry, note: String, selected: Bool) -> PlanAction {
+                                        candidate: CloudEntry, note: String, selected: Bool,
+                                        kind: String = kindRetentionDuplicate) -> PlanAction {
         let fid = candidate.fileId
         return PlanAction(
-            id: "retention-dup-\(fid)",
-            op: "move",
+            id: kind == reviewedDelete ? "verified-delete-\(fid)" : "retention-dup-\(fid)",
+            op: kind == reviewedDelete ? "delete" : "move",
             groupId: meta.groupId,
             fileId: fid,
-            parentId: meta.parentId,
+            parentId: candidate.parentFileId ?? meta.parentId,
             oldName: candidate.fileName,
             newName: candidate.fileName,
             destParentId: nil,
             destRef: nil,
             destLabel: "重复保留区/确定重复",
-            kind: kindRetentionDuplicate,
+            kind: kind,
             mediaKind: meta.mediaKind,
             tmdbId: meta.tmdbId,
             season: meta.season,
@@ -214,10 +216,23 @@ public enum DuplicateRetentionPlanner {
         let digest: String
     }
 
-    struct Video {
+    struct Video: Sendable {
         let key: VideoKey
         let entry: CloudEntry
         let action: PlanAction
+    }
+
+    private static func videoKey(_ file: CloudEntry, action: PlanAction, group: PlanGroup) -> VideoKey? {
+        guard !group.needsManualMatchReview,
+              let kind = group.kind == "collection" ? action.mediaKind : group.kind, ["tv", "movie"].contains(kind),
+              let media = group.kind == "collection" ? action.tmdbId : group.tmdbId, media > 0,
+              let hash = ContentDigest.normalize(algorithm: file.hashAlgorithm, hash: file.contentHash) else { return nil }
+        let season = action.metadataSeason ?? action.season
+        let episode = action.metadataEpisode ?? action.episode
+        guard kind != "tv" || (season != nil && episode != nil) else { return nil }
+        let part = kind == "tv" ? VarietyTag.parse(file.fileName)?.label ?? "" : ""
+        return VideoKey(kind: kind, mediaID: media, season: season, episode: episode, part: part,
+                        size: file.size, algorithm: hash.algorithm, digest: hash.digest)
     }
 
     static func verifiedVideos(in plan: ScrapePlan, includingHistory: Bool = false) -> [String: Video] {
@@ -233,18 +248,10 @@ public enum DuplicateRetentionPlanner {
             let entries = Dictionary(grouping: files, by: \.fileId)
             for action in items {
                 guard let id = action.fileId, !id.isEmpty, !submitted.contains(id),
-                      let group = groups[action.groupId], !group.needsManualMatchReview,
-                      let kind = group.kind == "collection" ? action.mediaKind : group.kind, ["tv", "movie"].contains(kind),
-                      let media = group.kind == "collection" ? action.tmdbId : group.tmdbId, media > 0,
+                      let group = groups[action.groupId],
                       let candidates = entries[id], candidates.count == 1, let file = candidates.first,
                       !file.isDir, file.size > 0, file.parentFileId == nil || file.parentFileId == parent,
-                      let hash = ContentDigest.normalize(algorithm: file.hashAlgorithm, hash: file.contentHash) else { continue }
-                let season = action.metadataSeason ?? action.season
-                let episode = action.metadataEpisode ?? action.episode
-                guard kind != "tv" || (season != nil && episode != nil) else { continue }
-                let part = kind == "tv" ? VarietyTag.parse(file.fileName)?.label ?? "" : ""
-                let key = VideoKey(kind: kind, mediaID: media, season: season, episode: episode, part: part,
-                                   size: file.size, algorithm: hash.algorithm, digest: hash.digest)
+                      let key = videoKey(file, action: action, group: group) else { continue }
                 let entry = CloudEntry(fileId: id, fileName: file.fileName, isDir: false, size: file.size,
                     parentFileId: parent, etag: file.etag, contentHash: file.contentHash, hashAlgorithm: file.hashAlgorithm)
                 result[id] = Video(key: key, entry: entry, action: action)
@@ -429,5 +436,236 @@ public enum DuplicateRetentionPlanner {
             stripped.groups[i].actionIds = finalActions.filter { $0.groupId == gid }.map(\.id)
         }
         return stripped
+    }
+}
+
+extension DuplicateRetentionPlanner {
+    enum Disposition: String, CaseIterable, Sendable {
+        case leave = "保持原位，不处理"
+        case move = "移入重复保留区"
+        case delete = "删除"
+    }
+
+    struct CheckProgress: Sendable, Equatable {
+        let total: Int
+        var bytes: Int64?
+        var checked = 0
+    }
+
+    private static func withDigest(_ file: CloudEntry, parent: String, drive: any CloudDrive) async throws -> CloudEntry {
+        if ContentDigest.normalize(algorithm: file.hashAlgorithm, hash: file.contentHash) != nil { return file }
+        try Task.checkCancellation()
+        guard drive.capabilities.supportsUploadedEntryLookup,
+              let info = try await drive.uploadedEntry(fileId: file.fileId, parentId: parent, name: file.fileName),
+              !info.isDir, info.fileId == file.fileId, info.parentFileId == parent,
+              info.fileName == file.fileName, info.size == file.size,
+              ContentDigest.normalize(algorithm: info.hashAlgorithm, hash: info.contentHash) != nil else {
+            throw DriveError.invalidInput("网盘未提供完整文件哈希，无法核实。可手动核对路径并保留一份，其他副本留在原位。")
+        }
+        return info
+    }
+
+    struct Review: Sendable {
+        typealias ID = PreviewWorkspaceScope.Work.ID
+        let account: String
+        let binding: String
+        let trash: TrashSupport
+        fileprivate struct Item: Sendable {
+            let entry: CloudEntry
+            let path: String?
+        }
+        fileprivate let videos: [ID: [Item]]
+        let extras: [ID: String]
+        let bytes: Int64
+        var count: Int { videos.values.first?.count ?? 0 }
+
+        func scheduling(_ choice: Disposition, keeping keeper: ID, in plan: ScrapePlan) throws -> ScrapePlan {
+            guard choice != .leave else { return plan }
+            let stale = DriveError.invalidInput("副本或保留来源已变化，请重新核实")
+            guard plan.accountId == account, plan.scanBinding == binding, plan.id == keeper.plan,
+                  let i = plan.groups.firstIndex(where: { $0.id == keeper.group }),
+                  let primary = videos[keeper], !primary.isEmpty, videos.count > 1,
+                  choice != .delete || trash != .none else { throw stale }
+            let local = PreviewVersions.pendingActionsByGroup(in: plan)[keeper.group] ?? []
+            let current = PreviewVersions.videoActions(local)
+            let metadata = Dictionary(uniqueKeysWithValues: current.compactMap { action in action.fileId.map { ($0, action) } })
+            guard Set(metadata.keys) == Set(primary.map(\.entry.fileId)),
+                  !local.contains(where: { $0.duplicateEvidence != nil }) else { throw stale }
+            let selected = local.contains { $0.selected && PlanSelection.executable($0) }
+            var additions: [PlanAction] = []
+            var known = Set(plan.actions.compactMap(\.fileId))
+            for (id, others) in videos where id != keeper {
+                for (keep, copy) in zip(primary, others) {
+                    guard let meta = metadata[keep.entry.fileId], meta.parentId == keep.entry.parentFileId,
+                          meta.oldName == keep.entry.fileName, known.insert(copy.entry.fileId).inserted else { throw stale }
+                    var action = retentionAction(meta: meta, accountId: account, primary: keep.entry,
+                        candidate: copy.entry, note: "执行时复核主本和副本后" + choice.rawValue, selected: selected,
+                        kind: choice == .delete ? reviewedDelete : reviewedMove)
+                    action.folderPath = copy.path
+                    if choice == .delete { action.destLabel = trash.rawValue }
+                    additions.append(action)
+                }
+            }
+            var result = plan
+            result.actions += additions
+            result.groups[i].actionIds += additions.map(\.id)
+            return result
+        }
+    }
+
+    /// 仅核对本次待整理的视频。按目录取一次清单，有摘要时不读单文件，不下载视频。
+    static func review(_ copies: PreviewWorkspaceScope.DuplicateSet, sources: [String: ScrapePlan],
+                       drive: any CloudDrive, progress: @Sendable (CheckProgress) async -> Void) async throws -> Review {
+        let stale = DriveError.invalidInput("扫描记录与当前文件不一致，请重新扫描")
+        guard copies.files.isEmpty, copies.ids.count >= 2, Set(copies.ids).count == copies.ids.count,
+              !drive.approvalBinding.isEmpty else { throw stale }
+        var inputs: [(id: Review.ID, group: PlanGroup, files: [PlanAction])] = []
+        var ids = Set<String>()
+        var parents = Set<String>()
+        for id in copies.ids {
+            try Task.checkCancellation()
+            guard let plan = sources[id.plan], plan.id == id.plan, plan.accountId == drive.accountId,
+                  plan.provider == drive.kind.rawValue, plan.scanBinding == drive.approvalBinding,
+                  let group = plan.groups.first(where: { $0.id == id.group }) else { throw stale }
+            let submitted = Set(plan.submittedActionIds ?? [])
+            let submittedFiles = plan.submittedSourceIds
+            let files = PreviewVersions.videoActions(plan.actions.filter {
+                $0.groupId == id.group && !$0.isSurplusEpisode && !submitted.contains($0.id)
+            })
+            guard !files.isEmpty, files.count == (inputs.first?.files.count ?? files.count) else { throw stale }
+            for file in files {
+                guard let fid = file.fileId, !fid.isEmpty, let parent = file.parentId, !file.done,
+                      file.kind == "file", file.op != "unmatched", !submittedFiles.contains(fid), ids.insert(fid).inserted else { throw stale }
+                parents.insert(parent)
+            }
+            inputs.append((id, group, files))
+        }
+        let count = inputs[0].files.count
+        await progress(.init(total: count))
+        var live: [String: CloudEntry] = [:]
+        var sizes: [Int64: Int] = [:]
+        var bytes: Int64 = 0
+        for parent in parents {
+            try Task.checkCancellation()
+            for file in try await drive.list(folderId: parent) where ids.contains(file.fileId) {
+                guard !file.isDir, file.size > 0, file.parentFileId == nil || file.parentFileId == parent,
+                      live[file.fileId] == nil else { throw stale }
+                live[file.fileId] = CloudEntry(fileId: file.fileId, fileName: file.fileName, isDir: false, size: file.size,
+                    parentFileId: parent, etag: file.etag, contentHash: file.contentHash, hashAlgorithm: file.hashAlgorithm)
+            }
+        }
+        guard live.count == ids.count else { throw stale }
+        var snapshots: [String: CloudEntry] = [:]
+        var extras: [Review.ID: String] = [:]
+        for (index, input) in inputs.enumerated() {
+            var histogram: [Int64: Int] = [:]
+            let localIDs = Set(input.files.compactMap(\.fileId))
+            var subtitle = false, nfo = false
+            for parent in Set(input.files.compactMap(\.parentId)) {
+                for item in sources[input.id.plan]?.scanListings?[parent] ?? [] {
+                    if localIDs.contains(item.fileId) {
+                        guard snapshots.updateValue(item, forKey: item.fileId) == nil else { throw stale }
+                    } else if !item.isDir {
+                        subtitle = subtitle || MediaParser.isSubtitle(item.fileName)
+                        nfo = nfo || item.fileName.lowercased().hasSuffix(".nfo")
+                    }
+                }
+            }
+            if subtitle || nfo {
+                extras[input.id] = "扫描目录含" + (subtitle && nfo ? "字幕和 NFO" : subtitle ? "字幕" : " NFO")
+            }
+            for action in input.files {
+                guard let id = action.fileId, let file = live[id], file.parentFileId == action.parentId,
+                      file.fileName == action.oldName else { throw stale }
+                if let saved = snapshots[id] {
+                    guard !saved.isDir, saved.fileName == file.fileName, saved.size <= 0 || saved.size == file.size,
+                          saved.parentFileId == nil || saved.parentFileId == action.parentId else { throw stale }
+                }
+                histogram[file.size, default: 0] += 1
+                if index == 0 {
+                    guard bytes <= Int64.max - file.size else { throw stale }
+                    bytes += file.size
+                }
+            }
+            if index == 0 { sizes = histogram }
+            guard sizes == histogram else { throw DriveError.invalidInput("两份视频的大小不同，请核对文件后重新扫描") }
+        }
+        await progress(.init(total: count, bytes: bytes))
+        var ordered: [Review.ID: [Review.Item]] = [:]
+        var lastUpdate = ContinuousClock.now
+        // 同步推进每个来源。按内容键配对，目录返回顺序和重名文件都不影响重数。
+        var keys: [VideoKey] = []
+        var buckets = Array(repeating: [VideoKey: [Review.Item]](), count: inputs.count)
+        for offset in 0..<count {
+            for (index, input) in inputs.enumerated() {
+                try Task.checkCancellation()
+                let action = input.files[offset]
+                guard let id = action.fileId, let item = live[id], let parent = item.parentFileId else { throw stale }
+                let full = try await withDigest(item, parent: parent, drive: drive)
+                if let saved = snapshots[id], ContentDigest.normalize(algorithm: saved.hashAlgorithm, hash: saved.contentHash) != nil,
+                   !ContentDigest.isSameContent(saved, full) { throw stale }
+                guard let key = videoKey(full, action: action, group: input.group) else { throw stale }
+                if index == 0 { keys.append(key) }
+                buckets[index][key, default: []].append(.init(entry: full, path: action.folderPath ?? input.group.folderPath))
+            }
+            if lastUpdate.duration(to: .now) >= .milliseconds(100) {
+                await progress(.init(total: count, bytes: bytes, checked: offset + 1))
+                lastUpdate = .now
+            }
+        }
+        for (index, input) in inputs.enumerated() {
+            try Task.checkCancellation()
+            ordered[input.id] = try keys.map { key in
+                guard let item = buckets[index][key]?.popLast() else {
+                    throw DriveError.invalidInput("文件哈希或季集信息不一致，无法确认相同。其他副本将留在原位。")
+                }
+                return item
+            }
+        }
+        try Task.checkCancellation()
+        await progress(.init(total: count, bytes: bytes, checked: count))
+        return Review(account: drive.accountId, binding: drive.approvalBinding, trash: drive.trashSupport,
+                      videos: ordered, extras: extras, bytes: bytes)
+    }
+
+    static let reviewedMove = "reviewed_duplicate_move"
+    static let reviewedDelete = "reviewed_duplicate_delete"
+}
+
+extension DuplicateRetentionPlanner {
+    /// 仅通过核实弹窗二次确认生成。每次写入前重新核对两端，未知结果不得自动重发。
+    static func deleteVerifiedCopy(action: PlanAction, ops: ReversibleTransaction, remap: IdRemap,
+                                   prior: [ReversibleWalRecord]) async throws {
+        let drive = ops.drive
+        guard action.op == "delete", action.kind == reviewedDelete, action.blocked == nil,
+              drive.trashSupport != .none, action.destLabel == drive.trashSupport.rawValue,
+              let saved = action.duplicateEvidence, saved.candidate.fileId == action.fileId,
+              saved.candidate.parentFileId == action.parentId, saved.candidate.fileName == action.oldName,
+              !prior.contains(where: { $0.actionId == action.id && $0.state != "not_applied" }) else {
+            throw DriveError.invalidInput("删除条件已变化或该操作已提交，未再次删除")
+        }
+        let evidence = try saved.located(drive: drive, remap: remap, history: prior + ops.wal.rows(taskId: ops.taskId).reversed())
+        guard evidence.candidate == saved.candidate, let parent = evidence.candidate.parentFileId else {
+            throw DriveError.invalidInput("待删除副本的位置已变化，请重新核实")
+        }
+        let file = try await evidence.verifiedCopy(drive: drive)
+        guard !file.isDir, file.fileId != drive.rootId,
+              !drive.kind.idsArePaths || WebDavDrive.strongIfMatch(file.etag) != nil else {
+            throw DriveError.invalidInput("无法安全删除此副本，已留在原位")
+        }
+        try Task.checkCancellation()
+        let row = try ops.wal.prepare(taskId: ops.taskId, accountId: drive.accountId, actionId: action.id,
+            operation: reviewedDelete, before: .from(file, parent: parent), after: nil)
+        if ops.cancellationCheck() || Task.isCancelled {
+            try ops.wal.change(row, state: "not_applied")
+            throw CancellationError()
+        }
+        do {
+            _ = try await drive.trashRetainedFile(file)
+            try ops.wal.change(row, state: "applied")
+        } catch {
+            try? ops.wal.change(row, state: "uncertain", error: error.localizedDescription)
+            throw error
+        }
     }
 }

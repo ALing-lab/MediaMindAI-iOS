@@ -50,7 +50,7 @@ public enum PlanSelection {
 
     /// 删除多余文件夹前必须先完成的移动（把视频/字幕从这个文件夹移走）。
     public static func deleteNeeds(_ del: PlanAction, all: [PlanAction]) -> [PlanAction] {
-        guard del.op == "delete", let delFileId = del.fileId else { return [] }
+        guard del.op == "delete", del.kind != DuplicateRetentionPlanner.reviewedDelete, let delFileId = del.fileId else { return [] }
         let delPrefix = "/" + delFileId.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/"
         return all.filter { m in
             guard m.op == "move", m.kind != "cleanup" else { return false }

@@ -131,26 +131,24 @@ extension PlanGroup {
 extension ScrapePlan {
     func manualMatchSource(for group: PlanGroup, restrictedTo ids: Set<String>? = nil) -> ManualMatchSource {
         let eligible = manualMatchActions(groupId: group.id).filter { ids?.contains($0.id) ?? true }
-        var sampleAction: PlanAction?
-        var sampleName: String?
-        for action in eligible {
-            let name: String?
-            if action.op == "move" {
-                // A move may already carry the planned rename. Only the scan records its source name.
-                name = action.parentId.flatMap { parent in
-                    scanListings?[parent]?.first { !$0.isDir && $0.fileId == action.fileId }?.fileName
-                }
-            } else {
-                name = action.oldName
-            }
-            if let name, !name.isEmpty {
-                sampleAction = action
-                sampleName = name
-                break
+        let names = manualSourceNames(for: eligible)
+        let sample = names.firstIndex { !$0.isEmpty }.map { eligible[$0] }
+        let folder = manualSourceFolder(for: group, sample: sample ?? eligible.first)
+        return ManualMatchSource(id: group.id, folderName: folder.name, folderPath: folder.path, names: names)
+    }
+
+    // 移动动作可能携带计划名，识别依据和手动识别都只使用扫描快照中的原名。
+    func manualSourceNames(for files: [PlanAction]) -> [String] {
+        let parents = Set(files.lazy.filter { $0.op == "move" }.compactMap(\.parentId))
+        var originals: [String: String] = [:]
+        for parent in parents {
+            for entry in scanListings?[parent] ?? [] where !entry.isDir {
+                originals[entry.fileId] = entry.fileName
             }
         }
-        let folder = manualSourceFolder(for: group, sample: sampleAction ?? eligible.first)
-        return ManualMatchSource(id: group.id, folderName: folder.name, folderPath: folder.path, sampleName: sampleName)
+        return files.map { action in
+            action.op == "move" ? (action.fileId.flatMap { originals[$0] } ?? "") : action.oldName
+        }
     }
 
     func manualSourceFolder(for group: PlanGroup, sample action: PlanAction?) -> (name: String, path: String) {
@@ -202,7 +200,9 @@ enum ManualExternalID: Equatable {
 }
 
 /// 原名称中的线索仅用于人工核对，不参与候选排序或执行门禁。
-public struct ManualMatchSource: Identifiable {
+public struct ManualMatchSource: Identifiable, Sendable {
+    let folderName: String
+    let names: [String]
     public let id: String
     let folderPath: String
     let sampleName: String?
@@ -210,6 +210,13 @@ public struct ManualMatchSource: Identifiable {
     let file: NameClues?
 
     init(id: String, folderName: String, folderPath: String, sampleName: String?) {
+        self.init(id: id, folderName: folderName, folderPath: folderPath, names: sampleName.map { [$0] } ?? [])
+    }
+
+    init(id: String, folderName: String, folderPath: String, names: [String]) {
+        let sampleName = names.first { !$0.isEmpty }
+        self.folderName = folderName
+        self.names = names
         self.id = id
         self.folderPath = folderPath.isEmpty ? folderName : folderPath
         self.sampleName = sampleName
@@ -217,12 +224,12 @@ public struct ManualMatchSource: Identifiable {
         self.file = sampleName.map(NameClues.init)
     }
 
-    struct Comparison {
+    struct Comparison: Sendable {
         let text: String
         let differs: Bool
     }
 
-    struct NameClues {
+    struct NameClues: Sendable {
         let parsed: ParsedMedia
         let episodeLabel: String?
         let tmdb: (kind: String?, id: Int)?
@@ -292,6 +299,8 @@ struct ManualMatchFacts: Sendable {
     let episodes: Set<Int>
     let fileCount: Int
     let inferredFromNumbers: Bool
+    let titleFromFolder: Bool
+    let seasonFromFile: Bool
     let chapter: SeasonChapter?
     var season: Int? { seasons.count == 1 ? seasons.first : nil }
     var mixed: Bool { seasons.count > 1 }
@@ -306,18 +315,21 @@ struct ManualMatchFacts: Sendable {
         let tvContext = sourceKind == "tv" || parsed.episode != nil
         let folderSeason = tvContext ? folderHint.number : MediaParser.seasonFromName(directory)
         var foundSeasons = Set<Int>(), foundEpisodes = Set<Int>()
+        var fileSeasonFound = false
         // 同集多版本只算一集，连集文件按实际覆盖的集号计算。
         for name in names {
             if Task.isCancelled { break }
+            let number: Int?
             if let range = EpisodeRangeParser.parse(name), range.airDate == nil {
-                let number = range.season ?? InstallmentHint(MediaParser.parse(name)).number ?? folderSeason
-                if let number { foundSeasons.insert(number) }
+                number = range.season ?? InstallmentHint(MediaParser.parse(name)).number
                 foundEpisodes.formUnion(range.episodes)
             } else {
                 let item = name == names.first ? parsed : MediaParser.parse(name)
-                if let number = item.season ?? (tvContext ? InstallmentHint(item).number : nil) ?? folderSeason { foundSeasons.insert(number) }
+                number = item.season ?? (tvContext ? InstallmentHint(item).number : nil)
                 if let episode = item.episode { foundEpisodes.insert(episode) }
             }
+            if number != nil { fileSeasonFound = true }
+            if let season = number ?? folderSeason { foundSeasons.insert(season) }
         }
         if foundSeasons.isEmpty, let folderSeason { foundSeasons.insert(folderSeason) }
         let tagged = ExternalIdExtractor.fromName(names.first ?? "").tmdbKind ?? ExternalIdExtractor.fromName(folder).tmdbKind
@@ -340,6 +352,8 @@ struct ManualMatchFacts: Sendable {
         let useFolder = !folderTitle.isEmpty && !ScannerTreeEngine.isCategoryDir(folder)
             && (!numbered.isEmpty || fileTitle.isEmpty || (tv && folderTitle.range(of: #"\p{Han}"#, options: .regularExpression) != nil
                 && fileTitle.range(of: #"\p{Han}"#, options: .regularExpression) == nil))
+        titleFromFolder = useFolder
+        seasonFromFile = fileSeasonFound
         title = useFolder ? folderTitle : fileTitle
     }
 
@@ -385,6 +399,65 @@ struct ManualMatchFacts: Sendable {
     func rankedMovies(_ matches: [MatchInfo]) -> [MatchInfo] {
         guard let year else { return matches }
         return matches.filter { Int($0.year) == year } + matches.filter { Int($0.year) != year }
+    }
+}
+
+/// 只解释原始文件，不用候选作品的年份或默认季号补全缺失线索。
+struct ManualMatchEvidence: Sendable {
+    struct Row: Sendable {
+        let label: String
+        let origin: String
+        let value: String?
+    }
+
+    let rows: [Row]
+    let notes: [ManualMatchSource.Comparison]
+    let names: [String]
+    var examples: [String] {
+        guard names.count > 3 else { return names }
+        return [names[0], names[1], names[names.count - 1]]
+    }
+
+    init(source: ManualMatchSource, kind: String, candidate: MatchInfo? = nil) {
+        func notes(_ clues: ManualMatchSource.NameClues, origin: String) -> [ManualMatchSource.Comparison] {
+            clues.compared(with: candidate).compactMap { row in
+                guard row.differs || clues.tmdb != nil || clues.externalReferences.contains(where: { $0.text == row.text }) else { return nil }
+                return .init(text: "\(origin) · \(row.text)", differs: row.differs)
+            }
+        }
+        self.notes = notes(source.folder, origin: "文件夹名") + (source.file.map { notes($0, origin: "文件名") } ?? [])
+        let facts = ManualMatchFacts(folder: source.folderName, files: source.names, sourceKind: kind)
+        names = source.names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        let show = facts.kind == "tv"
+        var result = [
+            Row(label: show ? "剧名" : "片名",
+                origin: facts.title.isEmpty ? "未识别" : facts.titleFromFolder ? "来自文件夹名" : "来自文件名",
+                value: facts.title.isEmpty ? nil : facts.title),
+            Row(label: "年份", origin: facts.year == nil ? "未找到" : source.file?.parsed.year != nil ? "来自文件名" : "来自文件夹名",
+                value: facts.year.map(String.init))
+        ]
+        if show {
+            let episodes = facts.episodes
+            let range: String?
+            if episodes.isEmpty {
+                range = nil
+            } else if facts.mixed {
+                range = "多季"
+            } else if let first = episodes.min(), let last = episodes.max() {
+                let start = String(format: "%02d", first)
+                let end = String(format: "%02d", last)
+                let status = last - first + 1 == episodes.count ? "连续" : "不连续"
+                range = first == last ? start : "\(start)–\(end) · \(status)"
+            } else {
+                range = nil
+            }
+            result.append(Row(label: "集号", origin: range == nil ? "文件名中未见" :
+                                facts.inferredFromNumbers ? "来自文件名开头" : "来自文件名", value: range))
+            result.append(Row(label: "季号", origin: facts.seasons.isEmpty ? "文件名中未见" :
+                                facts.seasonFromFile ? "来自文件名" : "来自文件夹名",
+                              value: facts.mixed ? "多季" : facts.season.map { $0 == 0 ? "特别篇" : "第 \($0) 季" }))
+        }
+        rows = result
     }
 }
 

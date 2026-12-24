@@ -56,7 +56,7 @@ enum ArchiveScanStatus: Codable, Hashable, Sendable {
 }
 
 public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
-    public let id: String
+    public private(set) var id: String
     public var kind: String // "movie" | "tv" | "collection" | "unmatched"
     public var tmdbId: Int?
     public var collectionId: Int?
@@ -85,11 +85,29 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
     public var originalLanguage: String?
     public var titleTranslations: [String: String]?
     var archiveScanStatus: ArchiveScanStatus? = nil
+    /// 仅供整理计划展示，来自核实过的归档作品目录。旧计划没有此快照。
+    var archivedSeasonFolders: [Int: String]?
+    /// 多季共用的只读来源。folderId 留空，禁止对共用父目录安排整目录操作。
+    var sharedSeasonRootId: String?
+
+    func seasonPart(_ number: Int, actions: [PlanAction], keepingID: String? = nil) -> PlanGroup {
+        var part = self
+        part.id = keepingID ?? "season-\(number)-\(id)"
+        part.sharedSeasonRootId = folderId ?? sharedSeasonRootId
+        part.folderId = nil
+        part.folderNewName = nil
+        part.actionIds = actions.map(\.id)
+        if part.matchedSeason?.number != number { part.matchedSeason = nil }
+        return part
+    }
+
     var episodeResolution: EpisodeConflictReview.Resolution? = nil
     var versionSuspendedActions: [String]? = nil
     var versionExcludedVideos: [String]? = nil
     // 仅记录确认时的版本摘要，实际选择仍由整理操作决定。
     var confirmedVersionPages: [String: String]?
+    // 只控制整张卡是否参与本次整理，不改变各版本绑定的文件和素材。
+    var versionWorkDeselected: Bool?
     var mergedTVRoots: [PlanRoot]?
     // 主卡的置信度属于主目录，重扫时仅向已确认的副目录回放手动匹配。
     var manuallyMatchedTVFolders: [String]?
@@ -169,8 +187,8 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
         case folderId, folderName, folderNewName, rating, confidence, note, warn, actionIds
         case policyOverride, sourceRootId, confirmRequired, confirmReasons
         case episodeStrategy, episodeGroupId, episodeGroupName, folderPath, genreIds, originalTitle, originalLanguage, titleTranslations
-        case archiveScanStatus, episodeResolution, mergedTVRoots, manuallyMatchedTVFolders, folderInstallment
-        case versionExcludedVideos, versionSuspendedActions, confirmedVersionPages
+        case archiveScanStatus, archivedSeasonFolders, sharedSeasonRootId, episodeResolution, mergedTVRoots, manuallyMatchedTVFolders, folderInstallment
+        case versionExcludedVideos, versionSuspendedActions, confirmedVersionPages, versionWorkDeselected
         case matchedSeason, verifiedSeasonDirectory
     }
 
@@ -209,9 +227,12 @@ public struct PlanGroup: Identifiable, Codable, Hashable, Sendable {
         self.verifiedSeasonDirectory = try c.decodeIfPresent(Int.self, forKey: .verifiedSeasonDirectory)
         self.manuallyMatchedTVFolders = try c.decodeIfPresent([String].self, forKey: .manuallyMatchedTVFolders)
         self.mergedTVRoots = try c.decodeIfPresent([PlanRoot].self, forKey: .mergedTVRoots)
+        self.versionWorkDeselected = try c.decodeIfPresent(Bool.self, forKey: .versionWorkDeselected)
         self.confirmedVersionPages = try c.decodeIfPresent([String: String].self, forKey: .confirmedVersionPages)
         self.versionExcludedVideos = try c.decodeIfPresent([String].self, forKey: .versionExcludedVideos)
         self.versionSuspendedActions = try c.decodeIfPresent([String].self, forKey: .versionSuspendedActions)
+        self.sharedSeasonRootId = try c.decodeIfPresent(String.self, forKey: .sharedSeasonRootId)
+        self.archivedSeasonFolders = try c.decodeIfPresent([Int: String].self, forKey: .archivedSeasonFolders)
         self.archiveScanStatus = try c.decodeIfPresent(ArchiveScanStatus.self, forKey: .archiveScanStatus)
         self.episodeResolution = try c.decodeIfPresent(EpisodeConflictReview.Resolution.self, forKey: .episodeResolution)
     }
@@ -299,7 +320,7 @@ public struct PlanAction: Identifiable, Codable, Hashable, Sendable {
         op == "delete" || op == "trash" || kind == "cleanup" || (kind == "folder" && ["rename", "move"].contains(op)) ||
             kind == AdaptiveDirectoryPlanner.kindAdaptiveMove || kind == LibraryDestination.kind
     }
-    var isRetentionMove: Bool { op == "move" && (isSurplusEpisode || kind == DuplicateRetentionPlanner.kindRetentionDuplicate) }
+    var isRetentionMove: Bool { op == "move" && (isSurplusEpisode || kind == DuplicateRetentionPlanner.kindRetentionDuplicate || kind == DuplicateRetentionPlanner.reviewedMove) }
     /// 增量归档绑定的源视频。字幕、分集素材、跳过项均使用同一标识，旧计划为 nil。
     public var archiveVideoId: String?
     public var duplicateEvidence: DuplicateRetentionPlanner.Evidence?
@@ -488,6 +509,13 @@ public struct ScrapePlan: Identifiable, Codable, Equatable, Sendable {
     var hasConfiguredArchiveTarget: Bool {
         guard let defaults = policySnapshot?.defaults.applying(taskPolicy) else { return false }
         return defaults.hasArchiveTarget(for: accountId)
+    }
+
+    /// 切换归档目录只影响新计划。已经选定的目录以扫描快照为准。
+    func previousArchiveTarget(ifDifferentFrom current: ArchiveTargetDirectory?) -> ArchiveTargetDirectory? {
+        guard let current, let defaults = policySnapshot?.defaults.applying(taskPolicy),
+              defaults.hasArchiveTarget(for: accountId), defaults.adaptiveTargetDirId != current.folderId else { return nil }
+        return ArchiveTargetDirectory(folderId: defaults.adaptiveTargetDirId, displayPath: defaults.adaptiveTargetDirPath)
     }
 
     func archiveTargetWasCleared(_ currentTarget: ArchiveTargetDirectory?) -> Bool {
@@ -919,6 +947,32 @@ public enum TaskRunHistory {
             .sorted { $0.startedAt == $1.startedAt ? $0.id > $1.id : $0.startedAt > $1.startedAt }
     }
 
+    /// 已完成列表按一次快照建立会话和重试索引。旧任务只展示本次记录，次数仍统计完整重试链。
+    struct CompletedIndex {
+        private var sessions: [String: [TaskRun]] = [:]
+        private var counts: [LineageKey: Int] = [:]
+        private let runs: [TaskRun]
+
+        init(_ runs: [TaskRun]) {
+            self.runs = runs
+            for run in runs {
+                if let session = run.executionSessionId { sessions[session, default: []].append(run) }
+                let key = LineageKey(accountId: run.accountId, planId: run.planId, rootId: rootId(of: run, in: runs))
+                counts[key, default: 0] += 1
+            }
+        }
+
+        func members(of run: TaskRun) -> [TaskRun] {
+            guard let session = run.executionSessionId else { return [run] }
+            return (sessions[session] ?? []).sorted { $0.startedAt == $1.startedAt ? $0.id > $1.id : $0.startedAt > $1.startedAt }
+        }
+
+        func attemptCount(of run: TaskRun) -> Int {
+            let key = LineageKey(accountId: run.accountId, planId: run.planId, rootId: rootId(of: run, in: runs))
+            return counts[key] ?? 0
+        }
+    }
+
     public static func representatives(in runs: [TaskRun]) -> [TaskRun] {
         var seen = Set<LineageKey>()
         return runs.sorted { $0.startedAt == $1.startedAt ? $0.id > $1.id : $0.startedAt > $1.startedAt }.filter { run in
@@ -954,8 +1008,15 @@ public final class PlanAndTaskStore {
         return store
     }()
 
-    public private(set) var plans: [ScrapePlan] = []
-    public private(set) var tasks: [TaskRun] = []
+    public private(set) var plans: [ScrapePlan] = [] {
+        didSet { pendingCache.removeAll() }
+    }
+    public private(set) var tasks: [TaskRun] = [] {
+        didSet { pendingCache.removeAll() }
+    }
+    // 只缓存当前存档的只读投影。队列是另一个可观察对象，命中时也要读取它。
+    @ObservationIgnored private var pendingCache: [String: (original: ScrapePlan, value: ScrapePlan?)] = [:]
+    @ObservationIgnored private var projectedQueue: [QueuedTaskItem] = []
     public private(set) var organizedFolderKeys: Set<String> = []
 
     private let baseDir: URL
@@ -1094,10 +1155,14 @@ public final class PlanAndTaskStore {
         let reserved = reservedActionIds(planId: plan.id)
         copy.submittedActionIds = reserved.sorted()
         let pending = remainingGroupIds(in: plan, reserved: reserved)
-        copy.groups = plan.groups.filter { pending.contains($0.id) }
+        if pending.count != plan.groups.count { copy.groups = plan.groups.filter { pending.contains($0.id) } }
         // 第一次明确编辑／执行恢复后的计划会持久化 pending，避免识别成功后再次消失。
         if plan.reviewDisposition == "started", !pending.isEmpty { copy.reviewDisposition = "pending" }
-        for index in copy.actions.indices where reserved.contains(copy.actions[index].id) { copy.actions[index].selected = false }
+        if !reserved.isEmpty {
+            for index in copy.actions.indices where copy.actions[index].selected && reserved.contains(copy.actions[index].id) {
+                copy.actions[index].selected = false
+            }
+        }
         return copy
     }
 
@@ -1167,14 +1232,32 @@ public final class PlanAndTaskStore {
     }
 
     private func pendingEntry(_ plan: ScrapePlan) -> ScrapePlan? {
+        let runs = tasks
+        let queue = TaskQueue.shared.items
+        if projectedQueue != queue {
+            pendingCache.removeAll()
+            projectedQueue = queue
+        }
+        if let cached = pendingCache[plan.id], cached.original == plan { return cached.value }
+        let value = projectEntry(plan, runs: runs, queue: queue)
+        pendingCache[plan.id] = (plan, value)
+        return value
+    }
+
+    private func projectEntry(_ plan: ScrapePlan, runs: [TaskRun], queue: [QueuedTaskItem]) -> ScrapePlan? {
         guard plan.reviewDisposition != "cancelled",
-              !TaskQueue.shared.items.contains(where: { $0.planId == plan.id && $0.executionSessionId == nil }) else { return nil }
-        for task in tasks where task.planId == plan.id && task.executionSessionId == nil {
+              !queue.contains(where: { $0.planId == plan.id && $0.executionSessionId == nil }) else { return nil }
+        for task in runs where task.planId == plan.id && task.executionSessionId == nil {
             if task.status == "running" || task.status == "paused" { return nil }
             if plan.reviewDisposition == nil && !task.hasNoEffectiveOperations { return nil }
         }
         let projected = pendingProjection(plan)
         return projected.groups.isEmpty ? nil : projected
+    }
+
+    func discardPreviewCache() {
+        pendingCache.removeAll()
+        projectedQueue.removeAll()
     }
 
     public var pendingPlans: [ScrapePlan] { plans.compactMap(pendingEntry) }
@@ -1513,9 +1596,13 @@ struct TaskResult {
         }
 
         init(_ actions: [PlanAction]) {
-            self.init(total: actions.count,
-                      success: actions.filter(TaskResult.actionSucceeded).count,
-                      failed: actions.filter { $0.error != nil && !$0.done }.count)
+            var succeeded = 0
+            var failures = 0
+            for action in actions {
+                if TaskResult.actionSucceeded(action) { succeeded += 1 }
+                if action.error != nil && !action.done { failures += 1 }
+            }
+            self.init(total: actions.count, success: succeeded, failed: failures)
         }
     }
 
@@ -1557,17 +1644,22 @@ struct TaskResult {
         var title: String { group.title.isEmpty ? group.folderName : group.title }
     }
 
-    // 执行记录内的动作顺序固定。只缓存索引，每次仍从当前快照读取状态和文件名。
+    // 展开、收起和查看日志共享最近一次分组，操作或作品有变化立即从新快照取值。
     final class WorkOrder {
         private var scope: [String] = []
         private var actionIDs: [String] = []
         private var order: [(group: String, indices: [Int])] = []
+        private var last: (groups: [PlanGroup], actions: [PlanAction], works: [Work])?
 
         func works(for run: TaskRun) -> [Work] {
             guard let plan = run.executionSnapshot, plan.accountId == run.accountId,
                   plan.id == run.planId, plan.provider == run.provider else { return [] }
             let key = [run.accountId, run.planId, run.id]
-            if key != scope || !plan.actions.lazy.map(\.id).elementsEqual(actionIDs) {
+            if let last, scope == key, last.actions == plan.actions, last.groups == plan.groups {
+                return last.works
+            }
+            if key != scope || !plan.actions.lazy.map(\.id).elementsEqual(actionIDs)
+                || last?.actions.lazy.map(\.groupId).elementsEqual(plan.actions.lazy.map(\.groupId)) != true {
                 scope = key
                 actionIDs = plan.actions.map(\.id)
                 let actions = Dictionary(plan.actions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -1586,10 +1678,12 @@ struct TaskResult {
                 }
             }
             let groups = Dictionary(plan.groups.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            return order.compactMap { entry in
+            let works: [Work] = order.compactMap { entry in
                 guard let group = groups[entry.group], group.kind != "unmatched" else { return nil }
                 return Work(group: group, actions: entry.indices.map { plan.actions[$0] })
             }
+            last = (plan.groups, plan.actions, works)
+            return works
         }
     }
 

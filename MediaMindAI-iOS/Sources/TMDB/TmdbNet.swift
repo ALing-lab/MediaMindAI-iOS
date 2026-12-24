@@ -1,5 +1,8 @@
 import Foundation
 import CryptoKit
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// 1:1 复刻自 Android `TmdbNet.kt`：
 /// TMDB 网络配置（API/图片地址规范化、禁止明文 http API 拦截、官方 CDN + 自定义镜像 + 公共镜像自动回退、图片魔数校验防劫持）。
@@ -373,6 +376,49 @@ public actor TmdbImageLoader {
     public static let shared = TmdbImageLoader()
 
     private static let maxMemEntries = 128
+    private static let maxMemBytes = 16 * 1024 * 1024
+    private var memBytes = 0
+    #if canImport(UIKit)
+    private final class Thumbnail {
+        let image: UIImage
+        let data: Data
+        init(_ image: UIImage, _ data: Data) { self.image = image; self.data = data }
+    }
+
+    private let thumbnails: NSCache<NSString, Thumbnail> = {
+        let cache = NSCache<NSString, Thumbnail>()
+        cache.countLimit = 64
+        cache.totalCostLimit = 12 * 1024 * 1024
+        return cache
+    }()
+    private var generation = 0
+
+    // 在图片加载器内准备显示副本。命中小图和大图时分别核对数据，不能用小图冒充已升级的大图。
+    func preparedImage(_ data: Data, url: String, pixels: CGSize? = nil) async -> UIImage? {
+        guard !Task.isCancelled else { return nil }
+        let key = "\(Int(pixels?.width ?? 0))x\(Int(pixels?.height ?? 0)):\(url)" as NSString
+        if let hit = thumbnails.object(forKey: key), hit.data == data { return hit.image }
+        guard let raw = UIImage(data: data) else { return nil }
+        let version = generation
+        let image: UIImage
+        if let pixels, raw.size.width > 0, raw.size.height > 0,
+           pixels.width < raw.size.width, pixels.height < raw.size.height {
+            let scale = max(pixels.width / raw.size.width, pixels.height / raw.size.height)
+            let target = CGSize(width: ceil(raw.size.width * scale), height: ceil(raw.size.height * scale))
+            image = await raw.byPreparingThumbnail(ofSize: target) ?? raw
+        } else {
+            image = await raw.byPreparingForDisplay() ?? raw
+        }
+        guard !Task.isCancelled else { return nil }
+        if version == generation, let cg = image.cgImage {
+            let cost = cg.bytesPerRow * cg.height + data.count
+            if cost <= 2 * 1024 * 1024 {
+                thumbnails.setObject(Thumbnail(image, data), forKey: key, cost: cost)
+            }
+        }
+        return image
+    }
+    #endif
     private static let maxDiskAgeSec: TimeInterval = 14 * 86_400
 
     private var mem: [String: (data: Data, access: UInt64)] = [:]
@@ -390,13 +436,15 @@ public actor TmdbImageLoader {
     }
 
     public func cachedData(for urlString: String) -> Data? {
-        let key = Self.cacheKey(for: urlString)
-        if var hit = mem[key] {
+        // 热路径不生成磁盘文件名。对齐原缓存的首尾空白处理。
+        let clean = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if var hit = mem[clean] {
             accessCounter &+= 1
             hit.access = accessCounter
-            mem[key] = hit
+            mem[clean] = hit
             return hit.data
         }
+        let key = Self.cacheKey(for: clean)
         let file = cacheDir.appendingPathComponent("thumb_\(key).img")
         if let mtime = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970,
            Date().timeIntervalSince1970 - mtime > Self.maxDiskAgeSec {
@@ -406,14 +454,14 @@ public actor TmdbImageLoader {
         guard let data = try? Data(contentsOf: file), TmdbNet.looksLikeImage(data) else {
             return nil
         }
-        putMem(key: key, data: data)
+        putMem(key: clean, data: data)
         return data
     }
 
     public func store(data: Data, for urlString: String) {
         guard TmdbNet.looksLikeImage(data) else { return }
         let key = Self.cacheKey(for: urlString)
-        putMem(key: key, data: data)
+        putMem(key: urlString.trimmingCharacters(in: .whitespacesAndNewlines), data: data)
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
         let file = cacheDir.appendingPathComponent("thumb_\(key).img")
         try? data.write(to: file, options: .atomic)
@@ -422,10 +470,19 @@ public actor TmdbImageLoader {
     public func load(urlString: String, bypassCache: Bool = false) async -> Data? {
         let clean = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return nil }
-        let key = Self.cacheKey(for: clean)
-
+        let key = clean
         if !bypassCache, let cached = cachedData(for: clean) {
             return cached
+        }
+        // 执行阶段旧缓存存的是原始图片。预加载和详情读取同一文件，不再拷贝到 thumb 目录。
+        if !bypassCache, !clean.contains("/t/p/w92/"), !clean.contains("/t/p/w185/"), !clean.contains("/t/p/w342/") {
+            let file = cacheDir.appendingPathComponent("\(Self.cacheKey(for: clean)).\(ImageBytes.safeExt(url: clean))")
+            if let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+               size > 0, size <= ImageBytes.maxBytes,
+               let data = try? Data(contentsOf: file), ImageBytes.looksLikeImage(data) {
+                putMem(key: clean, data: data)
+                return data
+            }
         }
         let waiterId = UUID()
         if !bypassCache, var existing = inFlight[key] {
@@ -488,13 +545,18 @@ public actor TmdbImageLoader {
 
     public func clearMemoryCache() {
         mem.removeAll()
+        memBytes = 0
+        #if canImport(UIKit)
+        generation &+= 1
+        thumbnails.removeAllObjects()
+        #endif
     }
 
     @discardableResult
     public func clearCache(includingArtwork: Bool = false) -> Bool {
         for entry in inFlight.values { entry.task.cancel() }
         inFlight.removeAll()
-        mem.removeAll()
+        clearMemoryCache()
         return AppDirs.clearFiles(in: cacheDir) { file in
             file.lastPathComponent.hasPrefix("thumb_") || (includingArtwork && ImageBytes.isCachedArtwork(file))
         }
@@ -502,11 +564,14 @@ public actor TmdbImageLoader {
 
     private func putMem(key: String, data: Data) {
         accessCounter &+= 1
+        memBytes -= mem.removeValue(forKey: key)?.data.count ?? 0
+        guard data.count <= Self.maxMemBytes else { return }
         mem[key] = (data, accessCounter)
-        if mem.count > Self.maxMemEntries {
-            if let oldest = mem.min(by: { $0.value.access < $1.value.access })?.key {
-                mem.removeValue(forKey: oldest)
-            }
+        memBytes += data.count
+        while mem.count > Self.maxMemEntries || memBytes > Self.maxMemBytes {
+            guard let oldest = mem.min(by: { $0.value.access < $1.value.access }) else { break }
+            mem.removeValue(forKey: oldest.key)
+            memBytes -= oldest.value.data.count
         }
     }
 }

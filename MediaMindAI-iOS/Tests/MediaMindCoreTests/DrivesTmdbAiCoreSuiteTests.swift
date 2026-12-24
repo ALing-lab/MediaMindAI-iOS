@@ -1012,6 +1012,23 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
         XCTAssertTrue(TmdbProductionRegions.displayNames(in: notAnID, expectedID: 1, presentation: .expanded).isEmpty)
     }
 
+    func testDetailPreviewUsesOnlyNumberedSeasonPostersFromMatchingShow() throws {
+        let data = Data(#"""
+        {"id":139797,"poster_path":"/show.jpg","production_countries":[{"iso_3166_1":"CN"}],
+         "seasons":[{"season_number":2,"poster_path":"/second.jpg"},null,
+                    {"season_number":0,"poster_path":"/special.jpg"},
+                    {"season_number":1,"poster_path":"/first.jpg"},
+                    {"season_number":3,"poster_path":""},{"season_number":4,"poster_path":null},
+                    {"season_number":true,"poster_path":"/wrong.jpg"}]}
+        """#.utf8)
+        let preview = try XCTUnwrap(TmdbProductionRegions.preview(in: data, expectedID: 139797))
+        XCTAssertEqual(preview.expanded, ["中国大陆"])
+        XCTAssertEqual(preview.seasonPosters, [0: "/special.jpg", 1: "/first.jpg", 2: "/second.jpg"])
+        XCTAssertNil(TmdbProductionRegions.preview(in: data, expectedID: 139798))
+        let missing = Data(#"{"id":139797,"poster_path":"/show.jpg","seasons":[{"season_number":1}]}"#.utf8)
+        XCTAssertTrue(try XCTUnwrap(TmdbProductionRegions.preview(in: missing, expectedID: 139797)).seasonPosters.isEmpty)
+    }
+
     func testDetailProductionCacheSeparatesCutsAndMediaTypeAndKeepsExpiry() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -1030,7 +1047,7 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
         try seed(path: "/movie/1381967", json: #"{"id":1381967,"production_countries":[{"iso_3166_1":"TW"}]}"#)
         try seed(path: "/movie/535167", json: #"{"id":535167,"production_countries":[{"iso_3166_1":"CN"}]}"#)
         try seed(path: "/movie/74", json: #"{"id":74,"production_countries":[{"iso_3166_1":"CN"},{"iso_3166_1":"HK"},{"iso_3166_1":"US"}]}"#)
-        try seed(path: "/tv/1381967", json: #"{"id":1381967,"production_countries":[{"iso_3166_1":"HK"}]}"#)
+        try seed(path: "/tv/1381967", json: #"{"id":1381967,"production_countries":[{"iso_3166_1":"HK"}],"seasons":[{"season_number":1,"poster_path":"/one.jpg"}]}"#)
         try seed(path: "/movie/145", json: #"{"id":145,"production_countries":[{"iso_3166_1":"CN"}]}"#, expired: true)
         // 影视库卡片用同样的 compact 缓存读法，不从另一条历史记录或同号电影补资料。
         try seed(path: "/tv/252774", json: #"{"id":252774,"production_countries":[{"iso_3166_1":"CN"},{"iso_3166_1":"HK"}]}"#)
@@ -1056,6 +1073,16 @@ final class DrivesTmdbAiCoreSuiteTests: XCTestCase {
         let coldLibraryTV = await client.cachedProductionRegions(kind: "tv", id: 279388, presentation: .compact)
         XCTAssertEqual(warmLibraryTV, ["中国"])
         XCTAssertTrue(coldLibraryTV.isEmpty)
+        XCTAssertNil(client.memoryDetailPreview(kind: "movie", id: 145))
+        XCTAssertNil(client.memoryDetailPreview(kind: "tv", id: 279388))
+        XCTAssertEqual(client.memoryDetailPreview(kind: "tv", id: 252774)?.expanded, ["中国大陆", "中国香港"])
+        XCTAssertEqual(client.memoryDetailPreview(kind: "tv", id: 1381967)?.seasonPosters[1], "/one.jpg")
+        XCTAssertNil(client.memoryDetailPreview(kind: "movie", id: 1381967)?.seasonPosters[1])
+        await client.clearMemoryCache()
+        XCTAssertNil(client.memoryDetailPreview(kind: "tv", id: 1381967))
+        let restored = await client.cachedDetailPreview(kind: "tv", id: 1381967)
+        XCTAssertEqual(restored?.seasonPosters[1], "/one.jpg")
+        XCTAssertEqual(restored?.expanded, ["中国香港"])
     }
 
     func testTmdbNetAndPacerAndConnectHelp() async throws {

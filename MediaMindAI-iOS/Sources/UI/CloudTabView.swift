@@ -22,6 +22,7 @@ final class ScanPoster {
             self?.canEnter = true
         }
         request = Task { [weak self] in
+            guard !Task.isCancelled else { return }
             await Self.slots.acquire()
             let poster = await Self.load(path, size: size, event: event)
             await Self.slots.release()
@@ -49,8 +50,8 @@ final class ScanPoster {
             } else {
                 bytes = await loader.load(urlString: url.absoluteString)
             }
-            guard !Task.isCancelled, let bytes, let raw = UIImage(data: bytes) else { return nil }
-            return await raw.byPreparingForDisplay() ?? raw
+            guard !Task.isCancelled, let bytes else { return nil }
+            return await loader.preparedImage(bytes, url: url.absoluteString)
         }
         if let event, event.incoming.kind == "tv", let season = event.season {
             let meta = await TmdbClient.shared.seasonMeta(tvId: event.incoming.tmdbID, season: season)
@@ -64,9 +65,17 @@ final class ScanPoster {
     }
 }
 
-struct ScanMergeNotice {
+/// 只有可见卡片实际接收合并动画才需要季海报或电影详情。多窗口共用一次加载。
+@MainActor
+final class ScanMergeNotice {
     let event: Scanner.MergeEvent
-    let thumbnail: ScanPoster
+    private let size: CardPosterSize
+    private(set) lazy var thumbnail = ScanPoster(path: event.poster, size: size, event: event)
+
+    init(event: Scanner.MergeEvent, size: CardPosterSize) {
+        self.event = event
+        self.size = size
+    }
 }
 
 /// Each scan is independent of its presentation and keeps only provisional work metadata.
@@ -81,6 +90,7 @@ final class BackgroundScanSession: Identifiable {
     weak var window: NSObject?
     private(set) var progressText = "正在连接网盘…"
     private(set) var progress: [ScanStageProgress.Stage: ScanStageProgress] = [:]
+    private(set) var isChecking = false
     fileprivate let pauseGate = ScanPauseGate()
     fileprivate enum State { case running, paused, cancelling, complete, dismissed }
     fileprivate var state = State.running
@@ -124,10 +134,9 @@ final class BackgroundScanSession: Identifiable {
             publishLiveCounts()
         }
         // 合并提示仅供预览页的原卡播放，不插入扫描列表。
-        let thumbnail = ScanPoster(path: event.poster, size: thumbnailSize, event: event)
         let notice = Scanner.MergeEvent(target: target, incoming: event.incoming, title: event.title,
                                         poster: event.poster, detail: event.detail, season: event.season, isVersion: event.isVersion)
-        mergeEvents.send(.init(event: notice, thumbnail: thumbnail))
+        mergeEvents.send(.init(event: notice, size: thumbnailSize))
     }
 
     @ObservationIgnored private var seen = Set<Scanner.RecognizedWork.Source>()
@@ -150,6 +159,7 @@ final class BackgroundScanSession: Identifiable {
     fileprivate func updateRows(_ rows: [Scanner.LiveResult]) {
         guard state == .running, !Task.isCancelled else { return }
         var recent = recentArrivals
+        var changed = false
         for row in rows {
             let key = seriesTargets[row.identity] ?? row.identity
             let known = titles.contains(key) || liveSummary.hasResult(for: key)
@@ -168,13 +178,17 @@ final class BackgroundScanSession: Identifiable {
                 .filter { !$0.isEmpty }.joined(separator: " · ")
             arrival.status = counts.needsReview ? "待确认" : (counts.ready ? "可整理" : "已识别")
             if let index {
+                let old = recent[index]
+                guard old.subtitle != arrival.subtitle || old.status != arrival.status ||
+                        old.title != arrival.title || old.badge != arrival.badge else { continue }
                 recent[index] = arrival
             } else {
                 recent.append(arrival)
                 if recent.count > ScanArrival.limit { recent.removeFirst() }
             }
+            changed = true
         }
-        recentArrivals = recent
+        if changed { recentArrivals = recent }
         publishLiveCounts()
     }
 
@@ -253,6 +267,7 @@ final class BackgroundScanSession: Identifiable {
     fileprivate func update(_ value: ScanStageProgress) {
         guard state == .running, !Task.isCancelled, progress[value.stage] != value else { return }
         progress[value.stage] = value
+        if value.stage == .checking && !isChecking { isChecking = true }
         let text: String
         switch value.stage {
         case .reading:
@@ -475,21 +490,25 @@ struct FavoriteCloudFolder: Identifiable, Codable, Hashable {
     let pathLabel: String
 }
 
-private enum CloudFavoritesStore {
+@MainActor @Observable
+private final class CloudFavoritesStore {
+    static let shared = CloudFavoritesStore()
+    var folders = CloudFavoritesStore.load() {
+        didSet {
+            if let data = try? JSONEncoder().encode(folders) {
+                UserDefaults.standard.set(data, forKey: Self.key)
+            }
+        }
+    }
+
     private static let key = "cloud_favorite_folders_v1"
 
-    static func load() -> [FavoriteCloudFolder] {
+    private static func load() -> [FavoriteCloudFolder] {
         guard let data = UserDefaults.standard.data(forKey: key),
               let list = try? JSONDecoder().decode([FavoriteCloudFolder].self, from: data) else {
             return []
         }
         return list
-    }
-
-    static func save(_ list: [FavoriteCloudFolder]) {
-        if let data = try? JSONEncoder().encode(list) {
-            UserDefaults.standard.set(data, forKey: key)
-        }
     }
 }
 
@@ -507,7 +526,6 @@ struct CloudDirectoryRequest {
     let account: DriveAccount
     let favorite: FavoriteCloudFolder?
     var archiveSelection: ArchiveDirectorySelection? = nil
-    let onFavoritesChanged: () -> Void
 }
 
 private struct OpenCloudDirectoryKey: EnvironmentKey {
@@ -527,16 +545,32 @@ private struct CloudFolderLocation: Hashable {
     var favorite: FavoriteCloudFolder? = nil
 }
 
+/// 归档捷径会核实每级路径并读到目标内容。上级页已挂载时也应使用这次读取，
+/// 而普通上滑、回退和取消手势不改变版本，不触发额外的云盘请求。
+@MainActor @Observable
+final class CloudDirectoryReads {
+    private var revisions: [String: Int] = [:]
+    @ObservationIgnored private var entries: [String: [CloudEntry]] = [:]
+
+    func revision(_ id: String) -> Int { revisions[id] ?? 0 }
+    func take(_ id: String) -> [CloudEntry]? { entries.removeValue(forKey: id) }
+    func provide(_ listing: [CloudEntry], for id: String) {
+        entries[id] = listing
+        revisions[id, default: 0] += 1
+    }
+}
+
 /// 手机和宽屏布局共用同一组目录页面。路径包含根目录，
 /// 从收藏直达子目录时可以先退回账号根目录。
 struct CloudFolderRoute: Hashable {
     private final class Session {
         let request: CloudDirectoryRequest
         let binding: String
-        var preloaded: [String: [CloudEntry]] = [:]
+        let reads: CloudDirectoryReads
 
         @MainActor init(_ request: CloudDirectoryRequest) {
             self.request = request
+            reads = CloudDirectoryReads()
             binding = AccountStore.shared.approvalBinding(for: request.account.id)
         }
     }
@@ -553,7 +587,7 @@ struct CloudFolderRoute: Hashable {
         hasher.combine(trail.last)
     }
 
-    private static func routes(_ trail: [CloudFolderLocation], in session: Session) -> [Self] {
+    private static func routes(_ trail: ArraySlice<CloudFolderLocation>, in session: Session) -> [Self] {
         trail.indices.map { Self(session: session, trail: trail[...$0]) }
     }
 
@@ -563,7 +597,7 @@ struct CloudFolderRoute: Hashable {
         if let fav = request.favorite, fav.folderId != account.provider.rootId {
             trail.append(.init(id: fav.folderId, name: fav.folderName, favorite: fav))
         }
-        return routes(trail, in: Session(request))
+        return routes(trail[...], in: Session(request))
     }
 
     @MainActor
@@ -571,14 +605,13 @@ struct CloudFolderRoute: Hashable {
         let request = session.request
         return CloudDirectoryBrowserView(window: request.window, account: request.account, binding: session.binding, pathStack: Array(trail),
             archiveSelection: request.archiveSelection, close: close,
-            onFavoritesChanged: request.onFavoritesChanged,
-            browse: { navigate(Self.routes($0, in: session)) },
-            takePreloaded: { session.preloaded.removeValue(forKey: $0) },
+            browse: { navigate(Self.routes($0[...], in: session)) },
+            reads: session.reads,
             openResolved: { route in
                 guard let root = trail.first, let target = route.path.last else { return }
-                session.preloaded[target.id] = route.entries
+                session.reads.provide(route.entries, for: target.id)
                 let children = route.path.dropFirst().map { CloudFolderLocation(id: $0.id, name: $0.name) }
-                navigate(Self.routes([root] + children, in: session))
+                navigate(Self.routes(([root] + children)[...], in: session))
             })
     }
 }
@@ -587,7 +620,7 @@ extension CloudFolderRoute {
     typealias Navigate = (Self, [Self]) -> Void
 
     func back(using navigate: Navigate) {
-        navigate(self, Self.routes(Array(trail.dropLast()), in: session))
+        navigate(self, Self.routes(trail.dropLast(), in: session))
     }
 
     // 云盘主页只响应轻点。上级菜单严格使用本次浏览的目录路径。
@@ -598,7 +631,7 @@ extension CloudFolderRoute {
     func returnTo(_ index: Int?, using navigate: Navigate) {
         guard let index else { navigate(self, []); return }
         guard trail.dropLast().indices.contains(index) else { return }
-        navigate(self, Self.routes(Array(trail.prefix(index + 1)), in: session))
+        navigate(self, Self.routes(trail.prefix(index + 1), in: session))
     }
 
     @MainActor
@@ -792,7 +825,7 @@ struct CloudTabView: View {
 
     @State private var store = AccountStore.shared
     @State private var activeTab: SourceTab = .devices
-    @State private var favorites: [FavoriteCloudFolder] = CloudFavoritesStore.load()
+    private let favorites = CloudFavoritesStore.shared
     @State private var showAddAccount = false
     @State private var reloginTarget: DriveAccount? = nil
     @State private var deleteTarget: (account: DriveAccount, binding: String)?
@@ -856,8 +889,7 @@ struct CloudTabView: View {
                 guard store.get(id: acct.id) == acct, store.approvalBinding(for: acct.id) == target.binding else { return }
                 pingingAccounts.remove(acct.id)
                 store.remove(id: acct.id)
-                favorites.removeAll { $0.accountId == acct.id }
-                CloudFavoritesStore.save(favorites)
+                favorites.folders.removeAll { $0.accountId == acct.id }
                 pingStatusByAccount.removeValue(forKey: acct.id)
             }
             Button("取消", role: .cancel) {}
@@ -880,17 +912,12 @@ struct CloudTabView: View {
         } message: {
             Text("用于区分多个云盘账号，仅在本地显示。")
         }
-        .onAppear {
-            favorites = CloudFavoritesStore.load()
-        }
     }
 
     private func open(account: DriveAccount, favorite: FavoriteCloudFolder?) {
         AppHaptics.navigationRowOpened()
         store.activeAccountId = account.id
-        let request = CloudDirectoryRequest(account: account, favorite: favorite) {
-            favorites = CloudFavoritesStore.load()
-        }
+        let request = CloudDirectoryRequest(account: account, favorite: favorite)
         openDirectory(request)
     }
 
@@ -1020,7 +1047,7 @@ struct CloudTabView: View {
     private var favoritesSection: some View {
         VStack(spacing: 12) {
             let accounts = Dictionary(store.accounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            let validFavs = favorites.filter { accounts[$0.accountId] != nil }
+            let validFavs = favorites.folders.filter { accounts[$0.accountId] != nil }
             if validFavs.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "star")
@@ -1073,8 +1100,7 @@ struct CloudTabView: View {
 
                             Button {
                                 AppHaptics.selectionChanged()
-                                favorites.removeAll { $0.id == fav.id }
-                                CloudFavoritesStore.save(favorites)
+                                favorites.folders.removeAll { $0.id == fav.id }
                             } label: {
                                 Image(systemName: "star.fill")
                                     .foregroundStyle(MMTheme.accent)
@@ -1200,6 +1226,34 @@ enum DirectoryListMotion {
     }
 }
 
+/// 一次排序建立目录索引。切换归档目录时，绝大多数层级可以直接复用原数组。
+struct CloudDirectoryListing: Sendable {
+    let entries: [CloudEntry]
+    private let folders: [String: Int]
+
+    init(_ entries: [CloudEntry] = []) {
+        self.entries = entries
+        var index: [String: Int] = [:]
+        for (i, entry) in entries.enumerated() where entry.isDir { index[entry.fileId] = i }
+        folders = index
+    }
+
+    nonisolated static func sorted(_ values: [CloudEntry], foldersOnly: Bool, excluding sourceId: String?) async -> Self {
+        let candidates = foldersOnly ? values.filter { $0.isDir && $0.fileId != sourceId } : values
+        return Self(candidates.sorted { a, b in
+            if a.isDir != b.isDir { return a.isDir && !b.isDir }
+            return a.fileName.localizedStandardCompare(b.fileName) == .orderedAscending
+        })
+    }
+
+    func folder(_ id: String) -> CloudEntry? { folders[id].map { entries[$0] } }
+
+    func visible(hiding id: String?) -> [CloudEntry] {
+        guard let id, folders[id] != nil else { return entries }
+        return entries.filter { !$0.isDir || $0.fileId != id }
+    }
+}
+
 private struct CloudDirectoryBrowserView: View {
     let window: NSObject?
     let account: DriveAccount
@@ -1207,22 +1261,21 @@ private struct CloudDirectoryBrowserView: View {
     let pathStack: [CloudFolderLocation]
     let archiveSelection: ArchiveDirectorySelection?
     let close: () -> Void
-    let onFavoritesChanged: () -> Void
     let browse: ([CloudFolderLocation]) -> Void
-    let takePreloaded: (String) -> [CloudEntry]?
+    let reads: CloudDirectoryReads
     let openResolved: (ArchiveFolderRoute) -> Void
     @ReduceDecorativeMotion private var reduceMotion
     private var rowAnimation: Animation? { reduceMotion ? nil : .smooth(duration: 0.26) }
 
     @State private var store = AccountStore.shared
-    @State private var entries: [CloudEntry] = []
+    @State private var listing = CloudDirectoryListing()
     @State private var visibleEntries: [CloudEntry] = []
     @State private var selectedIds: Set<String> = []
     @State private var lastNonemptySelectionCount = 1
     @State private var loading = true
     @State private var errorMsg: String?
     @State private var loadEpoch = 0
-    @State private var favorites: [FavoriteCloudFolder] = CloudFavoritesStore.load()
+    private let favorites = CloudFavoritesStore.shared
     @State private var settings = AppSettings.shared
     @State private var archivePrompt: ArchivePrompt?
     @State private var archiveChoices: [ArchiveTargetDirectory] = []
@@ -1275,7 +1328,7 @@ private struct CloudDirectoryBrowserView: View {
 
     private var isCurrentFavorited: Bool {
         let cur = currentFolder
-        return favorites.contains { $0.accountId == account.id && $0.folderId == cur.id }
+        return favorites.folders.contains { $0.accountId == account.id && $0.folderId == cur.id }
     }
 
     var body: some View {
@@ -1323,10 +1376,11 @@ private struct CloudDirectoryBrowserView: View {
         .softTopScrollEdge()
         .navigationTitle(currentFolder.name)
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: usableArchiveTarget?.folderId, initial: true) { _, id in
+        .onChange(of: usableArchiveTarget?.folderId) { old, id in
+            guard archiveSelection == nil,
+                  old.flatMap(listing.folder) != nil || id.flatMap(listing.folder) != nil else { return }
             withAnimation(rowAnimation) {
-                if archiveSelection != nil { return }
-                visibleEntries = Self.visibleFoldersAndFiles(entries, hiding: id)
+                visibleEntries = listing.visible(hiding: id)
                 if let id { selectedIds.remove(id) }
             }
         }
@@ -1387,9 +1441,9 @@ private struct CloudDirectoryBrowserView: View {
                 .disabled(isOpeningArchive || loading)
             }
         }
-        .task {
-            favorites = CloudFavoritesStore.load()
-            await loadCurrent(preloaded: takePreloaded(currentFolder.id))
+        .task(id: reads.revision(currentFolder.id)) {
+            guard !Task.isCancelled else { return }
+            await loadCurrent(preloaded: reads.take(currentFolder.id))
         }
 
         .task(id: archiveOpenRequest) {
@@ -1458,11 +1512,6 @@ private struct CloudDirectoryBrowserView: View {
         .padding(.horizontal, DirectoryRowLayout.sideInset)
     }
 
-    private static func visibleFoldersAndFiles(_ entries: [CloudEntry], hiding id: String?) -> [CloudEntry] {
-        guard let id else { return entries }
-        return entries.filter { !$0.isDir || $0.fileId != id }
-    }
-
     @ViewBuilder
     private var directoryList: some View {
         directoryRows.refreshable { if !loading && !isOpeningArchive { await loadCurrent() } }
@@ -1480,10 +1529,17 @@ private struct CloudDirectoryBrowserView: View {
                     .listRowSeparator(.hidden)
             } else {
                 ForEach(visibleEntries) { entry in
-                    Group {
-                        if entry.isDir { folderRow(entry) } else { entryLabel(entry) }
-                    }
-                    .modifier(DirectoryRowLayout(isSelected: entry.isDir && selectedIds.contains(entry.fileId)))
+                    let selected = entry.isDir && selectedIds.contains(entry.fileId)
+                    DirectoryEntryRow(entry: entry, isSelected: selected, isOpeningArchive: isOpeningArchive,
+                                      restricted: archiveSelection != nil && archivePickerTarget(folder: entry).isInDuplicateRetentionZone,
+                                      open: { browse(pathStack + [.init(id: entry.fileId, name: entry.fileName)]) },
+                                      toggle: {
+                        if selectedIds.contains(entry.fileId) { selectedIds.remove(entry.fileId) }
+                        else if archiveSelection != nil { selectedIds = [entry.fileId] }
+                        else { selectedIds.insert(entry.fileId) }
+                    })
+                    .equatable()
+                    .modifier(DirectoryRowLayout(isSelected: selected))
                 }
             }
         }
@@ -1528,7 +1584,7 @@ private struct CloudDirectoryBrowserView: View {
     private var pickerTarget: ArchiveTargetDirectory? {
         guard archiveSelection != nil else { return nil }
         if let id = selectedIds.first {
-            guard let folder = visibleEntries.first(where: { $0.fileId == id && $0.isDir }) else { return nil }
+            guard let folder = listing.folder(id) else { return nil }
             return archivePickerTarget(folder: folder)
         }
         return archivePickerTarget(folder: nil)
@@ -1566,10 +1622,7 @@ private struct CloudDirectoryBrowserView: View {
             Button {
                 if let archiveSelection {
                     guard let target, archiveSelection.allows(target) else { return }
-                    guard store.get(id: account.id) != nil else {
-                        archivePrompt = .unavailable("找不到对应的云盘账号")
-                        return
-                    }
+                    guard canSaveArchiveTarget() else { return }
                     let previous = archiveTarget
                     archiveSelection.choose(target)
                     archiveTargetFeedback(previous: previous)
@@ -1715,76 +1768,93 @@ private struct CloudDirectoryBrowserView: View {
     }
 
 
-    private func folderRow(_ entry: CloudEntry) -> some View {
-        let isSelected = selectedIds.contains(entry.fileId)
-        let restricted = archiveSelection != nil && archivePickerTarget(folder: entry).isInDuplicateRetentionZone
-        return HStack(spacing: 0) {
-            Button {
-                browse(pathStack + [.init(id: entry.fileId, name: entry.fileName)])
-                AppHaptics.navigationRowOpened()
-            } label: {
-                entryLabel(entry)
-            }
-            .buttonStyle(.plain)
+    // 每项固定生成一行，List 可按需构建。回调只访问当前层固定的路由和实时的选择状态。
+    private struct DirectoryEntryRow: View, Equatable {
+        let entry: CloudEntry
+        let isSelected: Bool
+        let isOpeningArchive: Bool
+        let restricted: Bool
+        let open: () -> Void
+        let toggle: () -> Void
+        @Environment(\.colorScheme) private var colorScheme
+        @ReduceDecorativeMotion private var reduceMotion
 
-            Button {
-                AppHaptics.selectionChanged()
-                if isSelected { selectedIds.remove(entry.fileId) }
-                else if archiveSelection != nil { selectedIds = [entry.fileId] }
-                else { selectedIds.insert(entry.fileId) }
-            } label: {
-                ZStack {
-                    if restricted {
-                        Image(systemName: "lock").foregroundStyle(.secondary)
-                    } else {
-                        Circle().strokeBorder(Color(uiColor: .secondaryLabel), lineWidth: 1.5)
-                        Circle().fill(colorScheme == .dark ? Color.white : .black)
-                            .opacity(isSelected ? 1 : 0)
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(colorScheme == .dark ? Color.black : .white)
-                            .scaleEffect(isSelected || reduceMotion ? 1 : 0.62)
-                            .opacity(isSelected ? 1 : 0)
+        nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.entry == rhs.entry && lhs.isSelected == rhs.isSelected &&
+                lhs.isOpeningArchive == rhs.isOpeningArchive && lhs.restricted == rhs.restricted
+        }
+
+        var body: some View {
+            if entry.isDir { folderRow } else { entryLabel(entry) }
+        }
+
+        private var folderRow: some View {
+            HStack(spacing: 0) {
+                Button {
+                    open()
+                    AppHaptics.navigationRowOpened()
+                } label: {
+                    entryLabel(entry)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    AppHaptics.selectionChanged()
+                    toggle()
+                } label: {
+                    ZStack {
+                        if restricted {
+                            Image(systemName: "lock").foregroundStyle(.secondary)
+                        } else {
+                            Circle().strokeBorder(Color(uiColor: .secondaryLabel), lineWidth: 1.5)
+                            Circle().fill(colorScheme == .dark ? Color.white : .black)
+                                .opacity(isSelected ? 1 : 0)
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(colorScheme == .dark ? Color.black : .white)
+                                .scaleEffect(isSelected || reduceMotion ? 1 : 0.62)
+                                .opacity(isSelected ? 1 : 0)
+                        }
+                    }
+                    .frame(width: 18, height: 18)
+                    .frame(width: DirectoryRowLayout.columnWidth, height: DirectoryRowLayout.minimumHeight)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isSelected ? "取消勾选 \(entry.fileName)" : "勾选 \(entry.fileName)")
+                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+            }
+            .animation(reduceMotion ? nil : .smooth(duration: 0.18), value: isSelected)
+            .disabled(isOpeningArchive || restricted)
+            .accessibilityHint(restricted ? ArchiveTargetDirectory.duplicateRetentionRestriction : "")
+        }
+
+        private func entryLabel(_ entry: CloudEntry) -> some View {
+            HStack(spacing: DirectoryRowLayout.iconToTextSpacing) {
+                if entry.isDir {
+                    DirectoryFolderIcon()
+                        .frame(width: DirectoryRowLayout.columnWidth)
+                } else {
+                    Image(systemName: MediaParser.isVideo(entry.fileName) ? "film" : "doc")
+                        .font(.system(size: 16))
+                        .foregroundStyle(Color(uiColor: .secondaryLabel))
+                        .frame(width: DirectoryRowLayout.columnWidth)
+                        .accessibilityHidden(true)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.fileName)
+                        .font(.subheadline)
+                        .lineLimit(2)
+                    if !entry.isDir && entry.size > 0 {
+                        Text(AppDirs.formatSize(entry.size))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                 }
-                .frame(width: 18, height: 18)
-                .frame(width: DirectoryRowLayout.columnWidth, height: DirectoryRowLayout.minimumHeight)
+                Spacer(minLength: 4)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(isSelected ? "取消勾选 \(entry.fileName)" : "勾选 \(entry.fileName)")
-            .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: DirectoryRowLayout.minimumHeight, alignment: .leading)
         }
-        .animation(reduceMotion ? nil : .smooth(duration: 0.18), value: isSelected)
-        .disabled(isOpeningArchive || restricted)
-        .accessibilityHint(restricted ? ArchiveTargetDirectory.duplicateRetentionRestriction : "")
-    }
-
-    private func entryLabel(_ entry: CloudEntry) -> some View {
-        HStack(spacing: DirectoryRowLayout.iconToTextSpacing) {
-            if entry.isDir {
-                DirectoryFolderIcon()
-                    .frame(width: DirectoryRowLayout.columnWidth)
-            } else {
-                Image(systemName: MediaParser.isVideo(entry.fileName) ? "film" : "doc")
-                    .font(.system(size: 16))
-                    .foregroundStyle(Color(uiColor: .secondaryLabel))
-                    .frame(width: DirectoryRowLayout.columnWidth)
-                    .accessibilityHidden(true)
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(entry.fileName)
-                    .font(.subheadline)
-                    .lineLimit(2)
-                if !entry.isDir && entry.size > 0 {
-                    Text(AppDirs.formatSize(entry.size))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            Spacer(minLength: 4)
-        }
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity, minHeight: DirectoryRowLayout.minimumHeight, alignment: .leading)
     }
 
     private func requestArchiveSetup() {
@@ -1849,9 +1919,17 @@ private struct CloudDirectoryBrowserView: View {
         return names + pathStack.dropFirst(2).map(\.name)
     }
 
+    private func canSaveArchiveTarget() -> Bool {
+        guard store.get(id: account.id) != nil, store.approvalBinding(for: account.id) == binding else {
+            archivePrompt = .unavailable("网盘登录或连接地址已变化，请退出并重新打开目录")
+            return false
+        }
+        return true
+    }
+
     @discardableResult
     private func saveArchiveTarget(_ target: ArchiveTargetDirectory?) -> Bool {
-        guard store.get(id: account.id) != nil else { return false }
+        guard canSaveArchiveTarget() else { return false }
         guard target?.isInDuplicateRetentionZone != true else {
             archivePrompt = .restricted
             return false
@@ -1873,12 +1951,19 @@ private struct CloudDirectoryBrowserView: View {
 
     private func openArchiveTarget(_ target: ArchiveTargetDirectory) async {
         defer { if archiveOpenRequest == target { archiveOpenRequest = nil } }
-        guard let connectedAccount = store.get(id: account.id) else { return }
+        guard let connectedAccount = store.get(id: account.id), store.approvalBinding(for: account.id) == binding else {
+            archivePrompt = .openFailed("网盘登录或连接地址已变化，请退出并重新打开目录")
+            return
+        }
         do {
             let drive = try store.buildDrive(for: connectedAccount)
             let result = try await ArchiveFolderRoute.read(target, drive: drive, rootName: connectedAccount.label)
             try Task.checkCancellation()
             guard archiveTarget == target, store.get(id: account.id) == connectedAccount else { return }
+            guard store.approvalBinding(for: account.id) == binding else {
+                archivePrompt = .openFailed("网盘登录或连接地址已变化，请退出并重新打开目录")
+                return
+            }
             openResolved(result)
         } catch {
             guard !Task.isCancelled, archiveTarget == target else { return }
@@ -1890,10 +1975,10 @@ private struct CloudDirectoryBrowserView: View {
     private func toggleFavoriteCurrent() {
         AppHaptics.selectionChanged()
         let cur = currentFolder
-        if let idx = favorites.firstIndex(where: { $0.accountId == account.id && $0.folderId == cur.id }) {
-            favorites.remove(at: idx)
+        if let idx = favorites.folders.firstIndex(where: { $0.accountId == account.id && $0.folderId == cur.id }) {
+            favorites.folders.remove(at: idx)
         } else {
-            favorites.append(FavoriteCloudFolder(
+            favorites.folders.append(FavoriteCloudFolder(
                 accountId: account.id,
                 provider: account.provider,
                 accountLabel: account.label,
@@ -1901,16 +1986,6 @@ private struct CloudDirectoryBrowserView: View {
                 folderName: cur.name,
                 pathLabel: currentFolderComponents.map { ([account.label] + $0).joined(separator: " / ") } ?? currentPathLabel
             ))
-        }
-        CloudFavoritesStore.save(favorites)
-        onFavoritesChanged()
-    }
-
-    nonisolated private static func sortedEntries(_ values: [CloudEntry], foldersOnly: Bool, excluding sourceId: String?) async -> [CloudEntry] {
-        let candidates = foldersOnly ? values.filter { $0.isDir && $0.fileId != sourceId } : values
-        return candidates.sorted { a, b in
-            if a.isDir != b.isDir { return a.isDir && !b.isDir }
-            return a.fileName.localizedStandardCompare(b.fileName) == .orderedAscending
         }
     }
 
@@ -1932,16 +2007,17 @@ private struct CloudDirectoryBrowserView: View {
                 list = try await drive.list(folderId: currentFolder.id)
             }
             guard !Task.isCancelled, epoch == loadEpoch else { return }
-            let sorted = await Self.sortedEntries(list, foldersOnly: archiveSelection != nil,
-                                                  excluding: archiveSelection?.sourceId)
+            let sorted = await CloudDirectoryListing.sorted(list, foldersOnly: archiveSelection != nil,
+                                                            excluding: archiveSelection?.sourceId)
             guard !Task.isCancelled, epoch == loadEpoch else { return }
             guard store.approvalBinding(for: account.id) == binding else {
                 throw DriveError.invalidInput("网盘登录或连接地址已变化，请退出并重新打开目录")
             }
-            entries = sorted
-            visibleEntries = archiveSelection == nil ? Self.visibleFoldersAndFiles(sorted, hiding: usableArchiveTarget?.folderId) : sorted
+            let hidden = archiveSelection == nil ? usableArchiveTarget?.folderId : nil
+            listing = sorted
+            visibleEntries = sorted.visible(hiding: hidden)
             if !selectedIds.isEmpty {
-                selectedIds.formIntersection(visibleEntries.lazy.filter(\.isDir).map(\.fileId))
+                selectedIds = selectedIds.filter { $0 != hidden && sorted.folder($0) != nil }
             }
         } catch {
             guard !Task.isCancelled, epoch == loadEpoch, !(error is CancellationError),
@@ -2196,16 +2272,25 @@ private struct ScanProgressLine: View {
                 Capsule().fill(Color.primary.opacity(0.08))
                     .overlay(alignment: .leading) {
                         if indeterminate {
-                            ScanProgressSweep(width: bar.size.width, start: sweepStart, animate: animate)
-                                .transition(.identity)
+                            if animate {
+                                ScanProgressLight(mode: .sweep(sweepStart))
+                                    .transition(.identity)
+                            } else {
+                                Capsule().fill(MMTheme.accent).frame(width: bar.size.width * 0.35)
+                                    .frame(width: bar.size.width)
+                                    .transition(.identity)
+                            }
                         } else {
                             let fill = fraction
                             let verifiesSourcesOrPlan = progress?.stage == .recognizing || progress?.stage == .checking
-                            ScanProgressBarFill(
-                                showsGlow: active && animate && verifiesSourcesOrPlan && fill > 0 && fill < 1
-                            )
-                            .frame(width: bar.size.width * fill)
-                            .animation(animate ? .smooth(duration: 0.18) : nil, value: fill)
+                            Capsule().fill(MMTheme.accent)
+                                .overlay {
+                                    if active && animate && verifiesSourcesOrPlan && fill > 0 && fill < 1 {
+                                        ScanProgressLight(mode: .glow).clipShape(Capsule()).transition(.identity)
+                                    }
+                                }
+                                .frame(width: bar.size.width * fill)
+                                .animation(animate ? .smooth(duration: 0.18) : nil, value: fill)
                         }
                     }
             }
@@ -2239,63 +2324,81 @@ private struct ScanSessionProgress: View {
     }
 }
 
-/// 未知总量时共用展开时刻，后加入的识别行和读取行保持同步，计数变化不重启动画。
-private struct ScanProgressSweep: View {
-    let width: CGFloat
-    let start: CFTimeInterval
-    let animate: Bool
-    @Environment(\.layoutDirection) private var layoutDirection
+/// 未知总量的往返滑块、已知总量的高光共用合成层。计数变化不再逐帧构建视图。
+private struct ScanProgressLight: UIViewRepresentable {
+    enum Mode: Equatable { case sweep(CFTimeInterval), glow }
+    let mode: Mode
 
-    var body: some View {
-        let length = width * 0.35
-        let travel = (width - length) * (layoutDirection == .leftToRight ? 1 : -1)
-        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !animate)) { _ in
-            let phase = ((CACurrentMediaTime() - start) / 1.4).truncatingRemainder(dividingBy: 2)
-            let position = animate ? UnitCurve.easeInOut.value(at: 1 - abs(phase - 1)) : 0.5
-            Capsule().fill(MMTheme.accent)
-                .offset(x: travel * CGFloat(position))
-                .transaction { $0.animation = nil }
-        }
-        .frame(width: length)
+    func makeUIView(context: Context) -> Track { Track() }
+    func updateUIView(_ track: Track, context: Context) {
+        track.configure(mode: mode, rtl: context.environment.layoutDirection == .rightToLeft)
     }
-}
 
-/// 已知总量时，高光仅在这段橙色填充的实际尺寸中活动。
-private struct ScanProgressBarFill: View {
-    let showsGlow: Bool
-    @Environment(\.layoutDirection) private var layoutDirection
+    final class Track: UIView {
+        private let light = CAGradientLayer()
+        private var mode: Mode?
+        private var rtl = false
+        private var renderedSize: CGSize = .zero
 
-    private static let glow = LinearGradient(
-        colors: [MMTheme.accent.opacity(0), MMTheme.accent,
-                 Color(red: 1, green: 0xB3 / 255.0, blue: 0x60 / 255.0),
-                 MMTheme.accent, MMTheme.accent.opacity(0)],
-        startPoint: .leading, endPoint: .trailing
-    )
+        func configure(mode: Mode, rtl: Bool) {
+            guard self.mode != mode || self.rtl != rtl else { return }
+            self.mode = mode
+            self.rtl = rtl
+            isUserInteractionEnabled = false
+            if light.superlayer == nil { layer.addSublayer(light) }
+            renderedSize = .zero
+            setNeedsLayout()
+        }
 
-    var body: some View {
-        Capsule().fill(MMTheme.accent)
-            .overlay {
-                if showsGlow {
-                    GeometryReader { fill in
-                        let width = fill.size.width
-                        if width > 0 {
-                            let glowWidth = width * 0.36
-                            let direction: CGFloat = layoutDirection == .leftToRight ? 1 : -1
-                            // 单调时钟只更新高光相位；最新填充宽度由该胶囊自身提供。
-                            TimelineView(.animation(minimumInterval: 1.0 / 30)) { _ in
-                                let travel = CACurrentMediaTime() / 1.4
-                                let phase = CGFloat(travel.truncatingRemainder(dividingBy: 1))
-                                Self.glow.frame(width: glowWidth)
-                                    .offset(x: direction * (width + glowWidth) * (phase - 0.5))
-                                    .frame(width: width, height: fill.size.height)
-                                    .transaction { $0.animation = nil }
-                            }
-                        }
-                    }
-                    .clipShape(Capsule())
-                    .transition(.identity)
-                }
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            renderedSize = .zero
+            if window == nil { light.removeAnimation(forKey: "travel") }
+            else { setNeedsLayout() }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard let mode, window != nil, renderedSize != bounds.size else { return }
+            renderedSize = bounds.size
+            guard !bounds.isEmpty else { light.removeAnimation(forKey: "travel"); return }
+            let width = bounds.width
+            let glow = mode == .glow
+            let length = width * (glow ? 0.36 : 0.35)
+            let start = (glow ? -length : length) / 2
+            let animation = CABasicAnimation(keyPath: "position.x")
+            animation.duration = 1.4
+            animation.repeatCount = .infinity
+            animation.fromValue = rtl ? width - start : start
+            animation.toValue = rtl ? start : width - start
+            let accent = UIColor(MMTheme.accent).cgColor
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            light.bounds = CGRect(x: 0, y: 0, width: length, height: bounds.height)
+            light.position = CGPoint(x: width / 2, y: bounds.midY)
+            light.cornerRadius = glow ? 0 : min(length, bounds.height) / 2
+            switch mode {
+            case .sweep(let origin):
+                light.colors = nil
+                light.backgroundColor = accent
+                animation.autoreverses = true
+                animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                // 后加入的识别行沿用读取行的起始时刻，保持相位同步。
+                animation.beginTime = light.convertTime(origin, from: nil)
+            case .glow:
+                light.backgroundColor = nil
+                light.startPoint = CGPoint(x: 0, y: 0.5)
+                light.endPoint = CGPoint(x: 1, y: 0.5)
+                let transparent = UIColor.clear.cgColor
+                let highlight = UIColor(red: 1, green: 179 / 255, blue: 96 / 255, alpha: 1).cgColor
+                light.colors = [transparent, accent, highlight, accent, transparent]
+                animation.timingFunction = CAMediaTimingFunction(name: .linear)
+                let now = CACurrentMediaTime()
+                animation.beginTime = light.convertTime(now - now.truncatingRemainder(dividingBy: animation.duration), from: nil)
             }
+            light.add(animation, forKey: "travel")
+            CATransaction.commit()
+        }
     }
 }
 
@@ -2438,7 +2541,7 @@ private struct ScanWorkStream: View {
                     RoundedRectangle(cornerRadius: 4).fill(ScanInk.divider).frame(maxWidth: 76, maxHeight: 10)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                ScanPill(text: session.isPaused ? "已暂停" : (session.progress[.checking] != nil ? "核对中…" : "识别中…"))
+                ScanPill(text: session.isPaused ? "已暂停" : (session.isChecking ? "核对中…" : "识别中…"))
             }
             .padding(.horizontal, 14).padding(.vertical, 8)
             .background(ScanInk.surface, in: RoundedRectangle(cornerRadius: 16))
@@ -2660,43 +2763,37 @@ struct ScanSessionLayout {
     }
 }
 
-private struct ScanSessionBody: View {
+private struct ScanSessionMetrics: View {
     let session: BackgroundScanSession
-    let size: CGSize
-    let multiple: Bool
-    let preview: () -> Void
-    let open: (ScanCompletionReport.Item) -> Void
-    @ReduceDecorativeMotion private var reduceMotion
-    @ScaledMetric(relativeTo: .subheadline) private var summaryHeight: CGFloat = 48
-    @State private var expanded = false
 
-    private var title: String {
-        if session.isComplete { return "扫描完成" }
-        if session.isCancelling || session.isDismissed { return "正在取消扫描" }
-        return session.isPaused ? "扫描已暂停" : "正在扫描"
-    }
-
-    private var metrics: some View {
+    var body: some View {
         let counts = session.report.map {
             (recognized: $0.recognized, ready: $0.ready, pending: $0.pending)
         } ?? session.liveCounts
         return ScanMetrics(recognized: counts.recognized, ready: counts.ready, pending: counts.pending)
             .padding(.top, ScanSessionLayout.metricsGap)
     }
+}
+
+/// 高频计数只刷新标题下的摘要和展开的进度行。作品列表和海报不订阅进度。
+private struct ScanSessionSummary: View {
+    let session: BackgroundScanSession
+    @Binding var expanded: Bool
+    @ReduceDecorativeMotion private var reduceMotion
 
     private var progressLabel: String {
-        let stage: ScanStageProgress.Stage = session.progress[.checking] != nil ? .checking :
+        let stage: ScanStageProgress.Stage = session.isChecking ? .checking :
             (session.progress[.reading]?.isComplete == true ? .recognizing : .reading)
         let progress = session.progress[stage]
         let name = stage == .reading ? "读取目录" : (stage == .recognizing ? "识别片源" : "核对计划")
         let count = progress?.completed ?? 0
         let unit = stage == .reading ? "个" : (stage == .recognizing ? "项" : "步")
         let number = progress?.total.map { "\(count) / \($0)" } ?? "\(count) \(unit)"
-        return "已识别 \(session.works.count) 部 · \(name) \(number)"
+        return "已识别 \(session.liveCounts.recognized) 部 · \(name) \(number)"
     }
 
     @ViewBuilder
-    private var summary: some View {
+    var body: some View {
         if session.isComplete {
             VStack(spacing: 8) {
                 Text(session.report?.summary ?? session.progressText)
@@ -2723,6 +2820,23 @@ private struct ScanSessionBody: View {
             .accessibilityHint("展开或收起目录与进度明细")
         }
     }
+}
+
+private struct ScanSessionBody: View {
+    let session: BackgroundScanSession
+    let size: CGSize
+    let multiple: Bool
+    let preview: () -> Void
+    let open: (ScanCompletionReport.Item) -> Void
+    @ReduceDecorativeMotion private var reduceMotion
+    @ScaledMetric(relativeTo: .subheadline) private var summaryHeight: CGFloat = 48
+    @State private var expanded = false
+
+    private var title: String {
+        if session.isComplete { return "扫描完成" }
+        if session.isCancelling || session.isDismissed { return "正在取消扫描" }
+        return session.isPaused ? "扫描已暂停" : "正在扫描"
+    }
 
     var body: some View {
         let enabled = !session.isCancelling && !session.isDismissed
@@ -2744,8 +2858,8 @@ private struct ScanSessionBody: View {
                 .accessibilityAddTraits(.isHeader).padding(.top, 22).padding(.bottom, 4)
             // 进度、报告加载和最终结果共用顶部布局，列表长度不参与定位。
             if enabled {
-                summary.frame(minHeight: max(48, summaryHeight))
-                if session.report?.attention.isEmpty != true { metrics }
+                ScanSessionSummary(session: session, expanded: $expanded).frame(minHeight: max(48, summaryHeight))
+                if session.report?.attention.isEmpty != true { ScanSessionMetrics(session: session) }
             }
             if let report = session.report {
                 ScanResultDetails(report: report, width: size.width, open: open)

@@ -307,7 +307,8 @@ public enum SeriesMerger {
         let indices = Dictionary(grouping: plan.actions.indices) { plan.actions[$0].groupId }
         let reserved = Set(plan.submittedActionIds ?? [])
         func eligible(_ group: PlanGroup) -> Bool {
-            guard !group.confirmRequired, group.confidence != "低", group.warn == nil, group.folderId?.isEmpty != true,
+            guard group.policyOverride?.mergeSeries != false, group.policyOverride?.mergeTvSeries != false,
+                  !group.confirmRequired, group.confidence != "低", group.warn == nil, group.folderId?.isEmpty != true,
                   ManualConfirmation.evaluateGroup(group, actions: [], checkYear: group.confidence != "手动").isEmpty else { return false }
             return (indices[group.id] ?? []).allSatisfy { i in
                 let a = plan.actions[i]
@@ -365,16 +366,64 @@ public enum SeriesMerger {
         return ranks.sorted { $0.1 < $1.1 }.map { $0.0 }
     }
 
+    /// 一个源目录中也可能有几个目标季。先完成集序映射，再分配各季专属动作。
+    /// 父目录及整剧素材是共享的，不能随着其中一张卡改名、搬走或清理。
+    static func separateSeasonPlans(in plan: ScrapePlan) -> ScrapePlan {
+        let candidates = Set(plan.groups.lazy.filter {
+            $0.kind == "tv" && $0.folderId != nil && $0.standaloneSeason == nil &&
+                !$0.needsManualMatchReview && !plan.mergesSeries(for: $0)
+        }.map(\.id))
+        guard !candidates.isEmpty else { return plan }
+        let reserved = Set(plan.submittedActionIds ?? [])
+        let local = Dictionary(grouping: plan.actions.filter { candidates.contains($0.groupId) }, by: \.groupId)
+        var groups: [PlanGroup] = []
+        var owners: [String: String] = [:]
+        var replaced = Set<String>()
+        for group in plan.groups {
+            guard let rows = local[group.id], !rows.contains(where: {
+                $0.done || reserved.contains($0.id) || $0.op == "unmatched" || $0.archiveVideoId != nil ||
+                    $0.isSurplusEpisode || $0.kind == LibraryDestination.kind || AdaptiveDirectoryPlanner.isManagedArchiveAction($0)
+            }) else { groups.append(group); continue }
+            let files = rows.filter { $0.kind == "file" }
+            let seasons = Set(files.compactMap(\.season))
+            guard seasons.count > 1, files.allSatisfy({ $0.season != nil }),
+                  !rows.contains(where: { ["subtitle", "companion"].contains($0.kind) && $0.season == nil })
+            else { groups.append(group); continue }
+
+            let perSeason = Dictionary(grouping: rows, by: \.season)
+            for (index, number) in seasons.sorted().enumerated() {
+                let specific = perSeason[number] ?? []
+                let part = group.seasonPart(number, actions: specific, keepingID: index == 0 ? group.id : nil)
+                groups.append(part)
+                for row in specific { owners[row.id] = part.id }
+            }
+            replaced.insert(group.id)
+        }
+        guard !replaced.isEmpty else { return plan }
+        var result = plan
+        result.groups = groups
+        result.actions = plan.actions.compactMap { action in
+            guard replaced.contains(action.groupId) else { return action }
+            guard let owner = owners[action.id] else { return nil }
+            var copy = action
+            copy.groupId = owner
+            return copy
+        }
+        return result
+    }
+
     /// 分别归档时先区分季号，同一季的多个来源再按稳定顺序编号。
     static func separateSuffixes(in plan: ScrapePlan) -> [String: String] {
-        let tv = plan.groups.filter { $0.kind == "tv" && ($0.tmdbId ?? 0) > 0 && $0.folderId != nil && $0.standaloneSeason == nil }
-        let groups = Dictionary(grouping: tv, by: \.tmdbId).values.filter { $0.count > 1 }
+        let tv = plan.groups.filter { $0.kind == "tv" && ($0.tmdbId ?? 0) > 0 && ($0.folderId != nil || $0.sharedSeasonRootId != nil) }
+        let groups = Dictionary(grouping: tv, by: \.tmdbId).values.filter { $0.count > 1 || $0.first?.sharedSeasonRootId != nil }
         guard !groups.isEmpty else { return [:] }
         let local = Dictionary(grouping: PreviewVersions.videoActions(plan.actions), by: \.groupId)
         var names: [String: String] = [:]
         for shows in groups {
             let seasons = Dictionary(grouping: shows) { show in
-                Set((local[show.id] ?? []).compactMap(\.season)).sorted().map { String(format: "S%02d", $0) }.joined(separator: "-")
+                var numbers = Set((local[show.id] ?? []).compactMap { show.episodeGroupId == nil ? $0.metadataSeason ?? $0.season : $0.season })
+                if numbers.isEmpty, let single = show.standaloneSeason { numbers.insert(single) }
+                return numbers.sorted().map { String(format: "S%02d", $0) }.joined(separator: "-")
             }
             for (season, list) in seasons where !season.isEmpty {
                 let ordered = orderedShows(list, videos: list.flatMap { local[$0.id] ?? [] })

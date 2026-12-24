@@ -88,6 +88,12 @@ enum SwipeLanding {
         return horizontal > 0 ? index < count - 1 : index > 0
     }
 
+    static func season(index: Int, count: Int, startX: CGFloat, horizontal: CGFloat, vertical: CGFloat) -> Int? {
+        guard startX >= 24, abs(horizontal) > 40, abs(horizontal) > abs(vertical) * 1.2 else { return nil }
+        let target = index + (horizontal > 0 ? 1 : -1)
+        return (0..<count).contains(target) ? target : nil
+    }
+
     static func pageStep(travel: CGFloat, width: CGFloat, speed: CGFloat) -> Int {
         guard width > 0 else { return 0 }
         let flick = abs(speed) >= 350 && travel * speed > 0 && abs(travel) >= 18

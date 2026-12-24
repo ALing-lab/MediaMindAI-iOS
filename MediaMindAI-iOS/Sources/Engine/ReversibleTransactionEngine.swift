@@ -156,6 +156,10 @@ public struct ReversibleWalRecord: Identifiable, Codable, Hashable, Sendable {
     public let actionId: String
     public let operation: String
     public let sequence: Int
+    var participatesInUndo: Bool {
+        operation != "undo_stash" && !(operation == DuplicateRetentionPlanner.reviewedDelete && state == "applied")
+    }
+
     public var state: String // "prepared" | "applied" | "skipped" | "not_applied" | "uncertain" | "undo_prepared" | "reverted" | "preserved" | "substituted" | "substitution_output" | "conflict"
     public var before: RemoteSnapshot?
     public var after: RemoteSnapshot?
@@ -284,6 +288,16 @@ public final class ReversibleWalStore: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         let states: Set<String> = ["prepared", "uncertain", "undo_prepared"]
         return records.contains { $0.taskId == taskId && states.contains($0.state) }
+    }
+
+    /// 仅供历史列表显示可撤销标记，不为每张卡重复复制并排序整个日志。
+    func rollbackableTaskIDs() -> Set<String> {
+        lock.lock(); defer { lock.unlock() }
+        var ids = Set<String>()
+        for row in records where row.state == "applied" && row.participatesInUndo {
+            ids.insert(row.taskId)
+        }
+        return ids
     }
 
     public func rows(taskId: String) -> [ReversibleWalRecord] {
@@ -1256,7 +1270,7 @@ public final class ReversibleTransaction: @unchecked Sendable {
     ) async throws {
         try await auditBackups(substitutionActions: substitutionActions, acceptedSubstitutions: acceptedSubstitutions)
         let ignoreStates: Set<String> = ["skipped", "not_applied", "substitution_output"]
-        let rows = wal.rows(taskId: taskId).filter { $0.operation != "undo_stash" && !ignoreStates.contains($0.state) }
+        let rows = wal.rows(taskId: taskId).filter { $0.participatesInUndo && !ignoreStates.contains($0.state) }
         guard rows.allSatisfy({ $0.accountId == drive.accountId }) else {
             throw DriveError.invalidInput("撤销账号不匹配")
         }

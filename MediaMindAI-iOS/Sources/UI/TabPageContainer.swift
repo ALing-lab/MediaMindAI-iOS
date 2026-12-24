@@ -12,6 +12,17 @@ enum TabPageMotion {
         return CGFloat(1 - (1 + t) * exp(-t))
     }
 
+    // 同一条弹簧曲线交给系统插值。推入、返回和中途回弹都从手指停下的位置开始。
+    private static let fractions: [CGFloat] = {
+        let count = Int(ceil(duration * 120))
+        return (0...count).map { springFraction(after: duration * Double($0) / Double(count)) }
+    }()
+
+    static func travel(from start: CGFloat, to target: CGFloat, size: CGSize, scale: CGFloat)
+        -> [(home: CGFloat, page: CGFloat, aligned: Bool)] {
+        fractions.map { frame(size: size, progress: start + (target - start) * $0, displayScale: scale) }
+    }
+
     static func cornerRadius(size: CGSize, systemRadius: CGFloat, roundedPhone: Bool) -> CGFloat {
         let shortSide = max(0, min(size.width, size.height))
         if systemRadius.isFinite, systemRadius > 0 {
@@ -92,8 +103,9 @@ struct TabPageContainer: UIViewControllerRepresentable {
             }
         }
         private var direction = DirectorySwipeDirection()
-        private let movement = MediaPageMovement()
-        private var isAnimating: Bool { movement.position != nil }
+        private var transitionID: UUID?
+        private var isAnimating: Bool { transitionID != nil }
+        private static let transitionKey = "media.navigation"
         private var lastWidth: CGFloat = 0
         private var rootVisible = false
         private var atFirst = false
@@ -187,8 +199,8 @@ struct TabPageContainer: UIViewControllerRepresentable {
             var next = state.first.map { [Level.detail($0)] } ?? []
             next.append(contentsOf: state.directories.map(Level.folder))
             if state.showsScan { next.append(.scan) }
-            if next != levels && isAnimating {
-                movement.reset()
+            if isAnimating && (next != levels || reduceMotion) {
+                cancelTransition()
                 settle(popping ? 0 : 1)
             }
             if next.isEmpty {
@@ -292,7 +304,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
             guard page != nil else { return }
             backPan.isEnabled = false
             backPan.isEnabled = true
-            movement.reset()
+            cancelTransition()
             settle(popping ? 0 : 1)
         }
 
@@ -301,9 +313,13 @@ struct TabPageContainer: UIViewControllerRepresentable {
                                             displayScale: traitCollection.displayScale)
             UIView.performWithoutAnimation {
                 // 子页始终保持完整圆角。底色和位移在同一帧提交，不改变 TabView。
-                pageBacking.isHidden = !frame.aligned
-                background.view.transform = CGAffineTransform(translationX: frame.home, y: 0)
-                page?.view.transform = CGAffineTransform(translationX: frame.page, y: 0)
+                if pageBacking.isHidden == frame.aligned { pageBacking.isHidden = !frame.aligned }
+                if background.view.transform.tx != frame.home {
+                    background.view.transform = CGAffineTransform(translationX: frame.home, y: 0)
+                }
+                if page?.view.transform.tx != frame.page {
+                    page?.view.transform = CGAffineTransform(translationX: frame.page, y: 0)
+                }
             }
         }
 
@@ -313,16 +329,54 @@ struct TabPageContainer: UIViewControllerRepresentable {
             let width = view.bounds.width
             let start = 1 - page.view.transform.tx / max(width, 1)
             page.view.isUserInteractionEnabled = false
-            movement.settle(from: start, to: target,
-                            animated: !reduceMotion && view.window != nil && width > 0,
-                            timing: .tabPage,
-                            onFrame: { [weak self] value in self?.setProgress(value) },
-                            completion: { [weak self] in self?.settle(target) })
+            guard !reduceMotion, view.window != nil, width > 0, abs(target - start) > 0.001 else {
+                settle(target)
+                return
+            }
+
+            let frames = TabPageMotion.travel(from: start, to: target, size: viewport.bounds.size,
+                                               scale: traitCollection.displayScale)
+            let id = UUID()
+            transitionID = id
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            CATransaction.setCompletionBlock { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.transitionID == id else { return }
+                    self.transitionID = nil
+                    self.settle(target)
+                }
+            }
+            setProgress(target)
+            let slide = CAKeyframeAnimation(keyPath: "transform.translation.x")
+            slide.duration = TabPageMotion.duration
+            slide.values = frames.map { NSNumber(value: Double($0.home)) }
+            background.view.layer.add(slide, forKey: Self.transitionKey)
+            slide.values = frames.map { NSNumber(value: Double($0.page)) }
+            page.view.layer.add(slide, forKey: Self.transitionKey)
+
+            // 只在页面对齐时遮住下层的圆角。结束前保持终点，不让返回动画闪白。
+            let cover = CAKeyframeAnimation(keyPath: "opacity")
+            cover.duration = slide.duration
+            cover.calculationMode = .discrete
+            cover.values = frames.map { NSNumber(value: $0.aligned ? 1 : 0) }
+            pageBacking.isHidden = false
+            pageBacking.layer.opacity = target == 1 ? 1 : 0
+            pageBacking.layer.add(cover, forKey: Self.transitionKey)
+            CATransaction.commit()
+        }
+
+        private func cancelTransition() {
+            transitionID = nil
+            background.view.layer.removeAnimation(forKey: Self.transitionKey)
+            page?.view.layer.removeAnimation(forKey: Self.transitionKey)
+            pageBacking.layer.removeAnimation(forKey: Self.transitionKey)
         }
 
         private func settle(_ target: CGFloat) {
             setProgress(target)
             finishTransition()
+            UIView.performWithoutAnimation { pageBacking.layer.opacity = 1 }
         }
 
         private var canGoBack: Bool {
@@ -331,12 +385,11 @@ struct TabPageContainer: UIViewControllerRepresentable {
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             guard canGoBack, let page else { return false }
-            if usesDirectorySwipe { return true }
             edgeStart = touch.location(in: view).x <= view.safeAreaInsets.left + 24
             if edgeStart { return true }
 
             // 屏幕边缘优先返回；内容区保留开关、分段、策略分页及预览横滑。
-            guard !touch.startsInControl else { return false }
+            if !usesDirectorySwipe && touch.startsInControl { return false }
             var hit = touch.view
             while let current = hit, current !== page.view {
                 if let scroll = current as? UIScrollView,

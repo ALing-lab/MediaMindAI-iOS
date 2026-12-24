@@ -284,6 +284,10 @@ struct InstallmentHint {
            let mapped = chapter.season(in: seasons, show: show, year: year) { return mapped }
         if explicit { return number }
         if let number, matches(show) { return number }
+        if let names = bilingual, let ordinal = names.ordinal, seasons.contains(where: { $0.number == ordinal }),
+           [show.title, show.originalTitle ?? "", show.titleTranslations?["zh"] ?? ""].contains(where: names.matchesChinese) {
+            return ordinal
+        }
         if let named = namedSeason(in: seasons, show: show) { return named }
         guard inferYear, let year, year != Int(show.year) else { return nil }
         let hits = seasons.filter { $0.number > 0 && $0.year == year }
@@ -292,8 +296,108 @@ struct InstallmentHint {
 }
 
 extension InstallmentHint {
+    /// 只拆明确的汉字与拉丁字母双标题。分隔符可省略，不把片名中的数字或单个字母当成译名。
+    struct BilingualTitle {
+        let chinese: String
+        let english: String
+        let ordinal: Int?
+
+        private static let pattern = try! NSRegularExpression(
+            pattern: #"^(?:([\p{Han}0-9 ·：:-]+?)\s*([A-Za-z][A-Za-z0-9 &'’:-]*)|([A-Za-z][A-Za-z0-9 &'’:-]*?)\s*([\p{Han}][\p{Han}0-9 ·：:-]*))$"#)
+
+        init?(_ title: String, season: Int?) {
+            let text = title as NSString
+            guard let m = Self.pattern.firstMatch(in: title, range: NSRange(location: 0, length: text.length)) else { return nil }
+            let forward = m.range(at: 1).location != NSNotFound
+            var zh = text.substring(with: m.range(at: forward ? 1 : 4)).trimmingCharacters(in: punctuation)
+            let en = text.substring(with: m.range(at: forward ? 2 : 3)).trimmingCharacters(in: punctuation)
+            var installment: Int?
+            if let suffix = InstallmentHint.suffix.firstMatch(in: zh, range: NSRange(zh.startIndex..., in: zh)),
+               let range = Range(suffix.range, in: zh) {
+                let index = suffix.range(at: 1).location == NSNotFound ? 2 : 1
+                let token = (zh as NSString).substring(with: suffix.range(at: index))
+                let head = zh[..<range.lowerBound].trimmingCharacters(in: punctuation)
+                if head.count >= 2, head.last?.isNumber != true,
+                   let value = Int(token) ?? MediaParser.parseChineseCardinal(token), season == nil || season == value {
+                    zh = head
+                    installment = value
+                }
+            }
+            guard zh.filter({ $0.isLetter }).count >= 2, en.filter({ $0.isLetter }).count >= 3,
+                  !FolderContextResolver.isGenericContainer(zh) else { return nil }
+            chinese = TitleDeobfuscator.traditionalToSimplified(zh)
+            english = en
+            ordinal = installment
+        }
+
+        func matchesChinese(_ name: String) -> Bool {
+            InstallmentHint.key(TitleDeobfuscator.traditionalToSimplified(name)) == InstallmentHint.key(chinese)
+        }
+    }
+
+    var bilingual: BilingualTitle? {
+        guard chapter == nil, TmdbClient.hasCjk(base) else { return nil }
+        return BilingualTitle(base, season: number)
+    }
+
+    /// 文件名和目录名指向同一个中文标题时，优先采用季号和年份更完整的来源。
+    static func bilingualSource(_ parsed: [ParsedMedia]) -> (index: Int, hint: InstallmentHint)? {
+        var best: (index: Int, hint: InstallmentHint, title: String, rank: Int)?
+        for (index, part) in parsed.enumerated() {
+            if part.tmdbId != nil || part.imdbId != nil || part.tvdbId != nil { return nil }
+            let hint = InstallmentHint(part)
+            guard let names = hint.bilingual else { continue }
+            let rank = (hint.number != nil || names.ordinal != nil ? 2 : 0) + (hint.year == nil ? 0 : 1)
+            if let best, best.title != names.chinese || best.rank >= rank { continue }
+            best = (index, hint, names.chinese, rank)
+        }
+        return best.map { ($0.index, $0.hint) }
+    }
+
+    /// 同名外文剧即使有同年同季，也不能只凭英文名通过。中文季名可由该季的官方名称佐证。
+    private func verifiedBilingual(_ names: BilingualTitle, provider: any ScannerTmdbProvider,
+                                   search: (String) async -> [MatchInfo]) async -> MatchInfo? {
+        let english = Self.key(names.english)
+        var checked = Set<Int>()
+        for query in [names.chinese, names.english] {
+            guard await ScanPauseGate.canContinue() else { return nil }
+            let candidates = await search(query)
+            var matches: [(hit: MatchInfo, both: Bool)] = []
+            for var hit in candidates.prefix(5) where hit.kind == "tv" {
+                guard await ScanPauseGate.canContinue() else { return nil }
+                let titles = [hit.title, hit.originalTitle ?? ""]
+                var chineseMatch = titles.contains(where: names.matchesChinese)
+                var englishMatch = titles.contains { Self.key($0) == english }
+                // 中文检索的模糊命中不逐一请求译名。英文候选没有中文证据时再查官方译名。
+                guard chineseMatch || query == names.english, checked.insert(hit.id).inserted else { continue }
+                if !chineseMatch {
+                    var translations = hit.titleTranslations ?? [:]
+                    if translations.isEmpty { translations = await provider.titleTranslations(kind: "tv", id: hit.id) }
+                    chineseMatch = names.matchesChinese(translations["zh"] ?? "")
+                    englishMatch = englishMatch || Self.key(translations["en"] ?? "") == english
+                    guard chineseMatch || englishMatch else { continue }
+                    hit.titleTranslations = translations
+                }
+                let rows = await provider.seasons(showId: hit.id)
+                let selected = season(in: rows, show: hit)
+                let row = rows.first { $0.number == selected }
+                if (number != nil || names.ordinal != nil) && row == nil { continue }
+                if let year, Int(hit.year) != year, row?.year != year { continue }
+                guard chineseMatch || (englishMatch && names.matchesChinese(row?.name ?? "")) else { continue }
+                matches.append((hit, englishMatch))
+            }
+            if matches.count == 1 { return matches[0].hit }
+            if matches.count > 1 {
+                let exact = matches.filter(\.both)
+                return exact.count == 1 ? exact[0].hit : nil
+            }
+        }
+        return nil
+    }
+
     /// 用整剧名或中英别名检索，不能把分季年份当成整剧首播年的硬筛选。
     var showQueries: [String] {
+        if let bilingual { return [bilingual.chinese, bilingual.english] }
         if let chapter { return [chapter.series + "·" + chapter.label, chapter.specialTitle, chapter.series] }
         let parts = TmdbClient.splitQuery(base)
         var queries = parts.count > 1 ? Array(parts.dropFirst().reversed()) : parts
@@ -308,6 +412,7 @@ extension InstallmentHint {
     }
 
     func verifiedShow(provider: any ScannerTmdbProvider, search: (String) async -> [MatchInfo]) async -> MatchInfo? {
+        if let bilingual { return await verifiedBilingual(bilingual, provider: provider, search: search) }
         guard number != nil || year != nil || base.contains(where: { "·：:之".contains($0) }) else { return nil }
         for query in showQueries.prefix(3) {
             guard await ScanPauseGate.canContinue() else { return nil }

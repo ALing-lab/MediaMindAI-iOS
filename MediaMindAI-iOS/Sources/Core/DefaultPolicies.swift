@@ -664,7 +664,9 @@ public enum PolicyResolver {
         var out = plan
         let reserved = Set(plan.submittedActionIds ?? [])
         let fullFileSeparator = plan.policySnapshot?.fullFileSeparator == true
-        let suffixes = SeriesMerger.separateSuffixes(in: plan)
+        let suffixes = replanOrganization ? SeriesMerger.separateSuffixes(in: plan) : [:]
+        // 本循环只就地改写，级联关闭也保留操作的数量和顺序。分集素材在循环结束后统一追加。
+        let indices = Dictionary(grouping: plan.actions.indices, by: { plan.actions[$0].groupId })
         for gIdx in out.groups.indices {
             let group = out.groups[gIdx]
             guard groupIds?.contains(group.id) ?? true else { continue }
@@ -673,32 +675,35 @@ public enum PolicyResolver {
             let isCollection = group.kind == "collection"
             let eff = resolve(isTv: isTv, global: global, task: out.taskPolicy, film: group.policyOverride)
             let fileOpts = eff.naming.fileOptions()
-            let retained: Set<String> = group.episodeResolution == nil ? [] : Set(out.actions.lazy
-                .filter { $0.groupId == group.id }.compactMap { $0.duplicateEvidence?.candidate.fileId })
+            let positions = indices[group.id] ?? []
+            let local = positions.map { out.actions[$0] }
+            let retained: Set<String> = group.episodeResolution == nil ? [] : Set(local.compactMap { $0.duplicateEvidence?.candidate.fileId })
             let titles = eff.naming.titles(for: group)
-            let wasSelected = groupIds == nil || (!group.confirmRequired && plan.actions.contains {
-                $0.groupId == group.id && $0.selected && $0.op != "delete" && $0.kind != "cleanup"
-                    && PlanSelection.executable($0) && !reserved.contains($0.id)
+            let wasSelected = groupIds == nil || (!group.confirmRequired && positions.contains { index in
+                let action = plan.actions[index]
+                return action.selected && action.op != "delete" && action.kind != "cleanup"
+                    && PlanSelection.executable(action) && !reserved.contains(action.id)
             })
 
-            let hasCollectionMkdir = out.actions.contains(where: {
-                $0.groupId == group.id && $0.op == "mkdir" && $0.mediaKind == "collection"
+            let hasCollectionMkdir = replanOrganization && local.contains(where: {
+                $0.op == "mkdir" && $0.mediaKind == "collection"
             })
             let targetFolder: String = {
-                if out.actions.contains(where: { $0.groupId == group.id && $0.archiveVideoId != nil }) {
+                guard replanOrganization else { return group.folderName }
+                if local.contains(where: { $0.archiveVideoId != nil }) {
                     return group.folderName
                 }
                 if group.standaloneSeason != nil {
-                    return out.actions.first {
-                        $0.groupId == group.id && $0.op == "rename" && $0.kind == "folder"
+                    return local.first {
+                        $0.op == "rename" && $0.kind == "folder"
                             && $0.fileId == group.folderId && $0.season != nil && eff.seasonFolders
                     }?.newName ?? group.folderName
                 }
                 if isCollection {
                     // 合卡保留了第一部的目录，逐部归档时不能把它重命名为合集。
                     if group.collectionId != nil && !hasCollectionMkdir {
-                        return out.actions.first {
-                            $0.groupId == group.id && $0.kind == "folder" && $0.op == "rename"
+                        return local.first {
+                            $0.kind == "folder" && $0.op == "rename"
                                 && $0.fileId == group.folderId && $0.mediaKind == "movie"
                         }?.newName ?? group.folderName
                     }
@@ -711,7 +716,7 @@ public enum PolicyResolver {
                 return base + (eff.mergeTvSeries ? "" : suffixes[group.id] ?? "")
             }()
             if replanOrganization {
-                let moveFiles = isTv && out.actions.contains { $0.groupId == group.id && $0.protectsSourceTree }
+                let moveFiles = isTv && local.contains { $0.protectsSourceTree }
                 out.groups[gIdx].folderNewName = (!moveFiles && eff.organizeEnabled && eff.renameFolders && targetFolder != group.folderName) ? targetFolder : nil
             }
 
@@ -719,7 +724,7 @@ public enum PolicyResolver {
             var videoTargets: [String: PlanAction] = [:]
             var disabledMkdirIds: [String] = []
             var disabledSeasonIds: [String] = []
-            for aIdx in out.actions.indices where out.actions[aIdx].groupId == group.id && !out.actions[aIdx].done && !reserved.contains(out.actions[aIdx].id) {
+            for aIdx in positions where !out.actions[aIdx].done && !reserved.contains(out.actions[aIdx].id) {
                 let act = out.actions[aIdx]
                 if group.episodeResolution?.permits(act) == false ||
                     (act.kind == "file" && act.fileId.map(retained.contains) == true) {

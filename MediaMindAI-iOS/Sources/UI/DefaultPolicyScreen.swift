@@ -155,24 +155,9 @@ public struct DefaultPolicyScreen: View {
 
         Section("实时命名预览") {
             PolicyMediaPager(isTV: $organizeIsTv, tvFirst: true, namingPreferences: $namingPreferencesAreTV) { isTv in
-                let prefs = isTv ? currentPolicies.tvNaming : currentPolicies.movieNaming
-                let posterAsset = isTv ? "NamingPreviewFirstFrost" : "NamingPreviewWanderingEarth"
-                VStack(spacing: 12) {
-                    NamingPreviewShowcaseCard(
-                        categoryLabel: (isTv ? "剧集" : "电影") + "文件夹命名示例",
-                        posterAsset: posterAsset,
-                        before: prefs.previewFolder(isTv: isTv, renameFolders: false),
-                        after: prefs.previewFolder(isTv: isTv, renameFolders: currentPolicies.renameFolders),
-                        isFolder: true
-                    )
-                    NamingPreviewShowcaseCard(
-                        categoryLabel: (isTv ? "剧集" : "电影") + "文件命名示例",
-                        posterAsset: posterAsset,
-                        before: prefs.previewFile(isTv: isTv, renameFiles: false),
-                        after: prefs.previewFile(isTv: isTv, renameFiles: currentPolicies.renameFiles, fullFileSeparator: true),
-                        isFolder: false
-                    )
-                }
+                NamingExamples(isTv: isTv, prefs: isTv ? currentPolicies.tvNaming : currentPolicies.movieNaming,
+                               renameFolders: currentPolicies.renameFolders, renameFiles: currentPolicies.renameFiles)
+                    .equatable()
             }
             .listRowInsets(EdgeInsets())
         }
@@ -195,7 +180,7 @@ public struct DefaultPolicyScreen: View {
                         let picker = ArchiveDirectorySelection(sourceId: nil) { target in
                             settings.setArchiveTarget(target, for: account.id)
                         }
-                        openCloudDirectory(.init(account: account, favorite: nil, archiveSelection: picker, onFavoritesChanged: {}))
+                        openCloudDirectory(.init(account: account, favorite: nil, archiveSelection: picker))
                     } else {
                         destinationAccount = account
                     }
@@ -326,6 +311,14 @@ public struct DefaultPolicyScreen: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 20)
+                        Divider().padding(.horizontal, 20).padding(.vertical, 8)
+                        Toggle("预加载海报", isOn: $settings.preloadArtwork)
+                            .padding(.horizontal, 20)
+                        Text("按整理计划的清晰度预下载可整理作品的图片素材。扫描或执行任务时暂停，可能消耗流量和本机空间。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 20)
                     }
                 } page: { isTV, reveal in
                     VStack(spacing: 0) {
@@ -354,22 +347,16 @@ public struct DefaultPolicyScreen: View {
         }
     }
 
-    private func primaryMaterialCard(_ isTV: Bool, reveal: CGFloat) -> some View {
+    private func primaryMaterialCard(_ isTV: Bool, reveal: PolicyPosition) -> some View {
         materialCard(isTV ? "剧素材" : "电影素材") {
             artworkOptions(isTv: isTV, reveal: reveal)
         }
     }
 
-    private func revealedMaterialRows<Rows: View>(progress: CGFloat, active: Bool,
+    private func revealedMaterialRows<Rows: View>(progress: PolicyPosition, active: Bool,
+                                                   movie: CGFloat = 0, tv: CGFloat = 1,
                                                    @ViewBuilder rows: () -> Rows) -> some View {
-        MaterialPageLayout(progress: progress) {
-            Color.clear.frame(height: 0)
-            rows()
-        }
-        .clipped()
-        .contentShape(.interaction, Rectangle())
-        .allowsHitTesting(active && progress > 0)
-        .accessibilityHidden(!active || progress < 1)
+        rows().modifier(MaterialReveal(position: progress, active: active, movie: movie, tv: tv))
     }
 
     private var seriesMaterialCards: some View {
@@ -411,14 +398,13 @@ public struct DefaultPolicyScreen: View {
     }
 
     @ViewBuilder
-    private func artworkOptions(isTv: Bool, reveal: CGFloat) -> some View {
+    private func artworkOptions(isTv: Bool, reveal: PolicyPosition) -> some View {
         let media = isTv ? policiesBinding.tv : policiesBinding.movie
         materialToggle(isTv ? "剧 NFO" : "电影 NFO", isOn: media.nfo)
         // Only this row varies in height when movie and series have different NFO settings.
         let movieHeight: CGFloat = currentPolicies.movie.nfo ? 1 : 0
         let seriesHeight: CGFloat = currentPolicies.tv.nfo ? 1 : 0
-        let fraction = movieHeight + (seriesHeight - movieHeight) * reveal
-        revealedMaterialRows(progress: fraction, active: media.wrappedValue.nfo) {
+        revealedMaterialRows(progress: reveal, active: media.wrappedValue.nfo, movie: movieHeight, tv: seriesHeight) {
             VStack(spacing: 0) {
                 Divider()
                 nfoFieldsButton(isEpisode: false, isTv: isTv)
@@ -510,7 +496,7 @@ public struct DefaultPolicyScreen: View {
         } header: {
             Text("同系列归并")
         } footer: {
-            Text("同系列电影始终合卡。开启后，各部先在原处整理，再归入首部所在目录下的合集文件夹。设置归档目录后，整套合集一起归档。关闭后，各部独立整理和归档。\n同一剧集始终合卡。开启归并后，各季统一整理到归档目录。未设置归档目录时，优先归并到第一季所在的作品目录。关闭后各来源分别整理。更改后请重新扫描。")
+            Text("开启电影归并后，同系列电影合为一张卡，各部先在原处整理，再归入首部所在目录下的合集文件夹。设置归档目录后，整套合集一起归档。关闭后，各部独立显示、整理和归档。\n开启剧集归并后，同一剧集的各季合为一张卡，统一整理到归档目录。未设置归档目录时，优先归并到第一季所在的作品目录。关闭后，各季独立显示和整理。同一目录按季集策略或 TMDB 剧集组的目标季分卡。更改后请重新扫描。")
         }
     }
 
@@ -581,6 +567,7 @@ public struct DefaultPolicyScreen: View {
             settings.policies.adaptiveTargetAccountId = nil
             settings.policies.autoMoveConfirmedDuplicates = false
         case .scrape:
+            settings.preloadArtwork = false
             settings.policies.scrapeEnabled = initial.scrapeEnabled
             settings.policies.fullScrape = initial.fullScrape
             settings.policies.imageQuality = initial.imageQuality
@@ -730,6 +717,34 @@ extension PlanGroup {
     }
 }
 
+/// 文件名解析只依赖对应媒体的命名选项，与横滑位置和其他设置无关。
+private struct NamingExamples: View, Equatable {
+    let isTv: Bool
+    let prefs: MediaNamingPrefs
+    let renameFolders: Bool
+    let renameFiles: Bool
+
+    var body: some View {
+        let posterAsset = isTv ? "NamingPreviewFirstFrost" : "NamingPreviewWanderingEarth"
+        VStack(spacing: 12) {
+            NamingPreviewShowcaseCard(
+                categoryLabel: (isTv ? "剧集" : "电影") + "文件夹命名示例",
+                posterAsset: posterAsset,
+                before: prefs.previewFolder(isTv: isTv, renameFolders: false),
+                after: prefs.previewFolder(isTv: isTv, renameFolders: renameFolders),
+                isFolder: true
+            )
+            NamingPreviewShowcaseCard(
+                categoryLabel: (isTv ? "剧集" : "电影") + "文件命名示例",
+                posterAsset: posterAsset,
+                before: prefs.previewFile(isTv: isTv, renameFiles: false),
+                after: prefs.previewFile(isTv: isTv, renameFiles: renameFiles, fullFileSeparator: true),
+                isFolder: false
+            )
+        }
+    }
+}
+
 /// 本地海报旁显示原名称和按当前规则生成的名称。
 private struct NamingPreviewShowcaseCard: View {
     let categoryLabel: String
@@ -803,8 +818,7 @@ public struct LibraryDestinationSheet: View {
     public var body: some View {
         if let account = AccountStore.shared.get(id: accountId) {
             let picker = ArchiveDirectorySelection(sourceId: sourceId) { onChoose($0.folderId, $0.displayPath) }
-            CloudFolderNavigation(request: .init(account: account, favorite: nil, archiveSelection: picker,
-                                                  onFavoritesChanged: {})) { dismiss() }
+            CloudFolderNavigation(request: .init(account: account, favorite: nil, archiveSelection: picker)) { dismiss() }
         } else {
             ContentUnavailableView {
                 Label("找不到对应的云盘账号", systemImage: "folder")
@@ -941,15 +955,15 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
     let tvFirst: Bool
     let namingPreferences: Binding<Bool>?
     @ViewBuilder let header: () -> Header
-    @ViewBuilder let page: (Bool, CGFloat) -> Page
-    @Environment(\.layoutDirection) private var direction
+    @ViewBuilder let page: (Bool, PolicyPosition) -> Page
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var movement = MediaPageMovement()
     @State private var dragOrigin: Bool?
     @State private var heldThumb: CGFloat?
+    @State private var movingTV: Bool?
 
     init(isTV: Binding<Bool>, tvFirst: Bool, namingPreferences: Binding<Bool>? = nil, @ViewBuilder header: @escaping () -> Header,
-         @ViewBuilder page: @escaping (Bool, CGFloat) -> Page) {
+         @ViewBuilder page: @escaping (Bool, PolicyPosition) -> Page) {
         _isTV = isTV
         self.tvFirst = tvFirst
         self.namingPreferences = namingPreferences
@@ -980,15 +994,15 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
                 .background(Color(uiColor: .secondarySystemGroupedBackground),
                             in: RoundedRectangle(cornerRadius: 18))
 
-                page(tv(at: progress), tvFirst ? 1 - progress : progress)
+                page(movingTV ?? isTV, position)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
-                    .allowsHitTesting(movement.position == nil)
-                    .accessibilityHidden(tv(at: progress) != isTV)
+                    .allowsHitTesting(movingTV == nil)
+                    .accessibilityHidden((movingTV ?? isTV) != isTV)
             } else {
                 typeControl
                 Divider()
-                previewPages(at: progress)
+                previewPages
                     .background {
                         // Only the examples own card paging. A drag starting on the
                         // segmented control stays there even if it crosses the divider.
@@ -1007,21 +1021,24 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
     private func resetInteraction() {
         heldThumb = nil
         movement.reset()
+        movingTV = nil
         dragOrigin = nil
         if let namingPreferences, namingPreferences.wrappedValue != isTV {
             namingPreferences.wrappedValue = isTV
         }
     }
 
-    private func previewPages(at position: CGFloat) -> some View {
+    private var position: PolicyPosition {
+        PolicyPosition(movement: movement, resting: index(for: isTV), tvFirst: tvFirst)
+    }
+
+    private var previewPages: some View {
         ZStack(alignment: .topLeading) {
             ForEach(pageOrder, id: \.self) { tv in
-                let distance = (index(for: tv) - position) * (direction == .rightToLeft ? -1 : 1)
-                VStack(spacing: 0) { page(tv, tv ? 1 : 0) }
+                VStack(spacing: 0) { page(tv, position) }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
-                    .modifier(PreviewPageOffset(distance: reduceMotion ? 0 : distance))
-                    .opacity(reduceMotion ? Double(1 - abs(distance)) : 1)
+                    .modifier(NamingPagePosition(position: position, index: index(for: tv)))
                     .allowsHitTesting(false)
                     .accessibilityHidden(tv != isTV)
             }
@@ -1081,7 +1098,19 @@ private struct PolicyMediaPager<Header: View, Page: View>: View {
         let start = progress
         dragOrigin = nil
         isTV = tv
-        movement.settle(from: start, to: index(for: tv), animated: !reduceMotion, timing: timing, completion: completion)
+        if hasMaterialCards {
+            // 开关只在越过中点时改绑。高度由两个局部裁剪区跟手变化。
+            movingTV = self.tv(at: start)
+            movement.settle(from: start, to: index(for: tv), animated: !reduceMotion, timing: timing, onFrame: { value in
+                let next = self.tv(at: value)
+                if movingTV != next { movingTV = next }
+            }) {
+                movingTV = nil
+                completion?()
+            }
+        } else {
+            movement.settle(from: start, to: index(for: tv), animated: !reduceMotion, timing: timing, completion: completion)
+        }
         showNamingPreferences(for: tv)
     }
 }
@@ -1094,14 +1123,13 @@ final class MediaPageMovement {
     private(set) var position: CGFloat?
     @ObservationIgnored private var link: CADisplayLink?
     enum Timing {
-        case resultTap, snap, materialCards, tabPage
+        case resultTap, snap, materialCards
 
         var duration: CFTimeInterval {
             switch self {
             case .resultTap: return 0.32
             case .snap: return 0.28
             case .materialCards: return 0.44
-            case .tabPage: return TabPageMotion.duration
             }
         }
 
@@ -1113,8 +1141,6 @@ final class MediaPageMovement {
             case .resultTap, .materialCards:
                 let t = CGFloat(elapsed / duration)
                 return t * t * (3 - 2 * t)
-            case .tabPage:
-                return TabPageMotion.springFraction(after: elapsed)
             }
         }
     }
@@ -1203,25 +1229,41 @@ private struct PreviewPageOffset: GeometryEffect {
     }
 }
 
-/// Size the form row from both pages at the current width. Keep their top edges
-/// aligned as the season and episode cards enter or leave the available space.
-private struct MaterialPageLayout: Layout {
-    let progress: CGFloat
+// 将逐帧观察限定在位移和裁剪层，避免重建示例、表单及原生开关。
+private struct PolicyPosition {
+    let movement: MediaPageMovement
+    let resting: CGFloat
+    let tvFirst: Bool
+    @MainActor var value: CGFloat { movement.position ?? resting }
+}
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard let first = subviews.first, let last = subviews.last else { return .zero }
-        let pageProposal = ProposedViewSize(width: proposal.width, height: nil)
-        let firstSize = first.sizeThatFits(pageProposal)
-        let lastSize = last.sizeThatFits(pageProposal)
-        let fraction = min(1, max(0, progress))
-        return CGSize(width: proposal.width ?? max(firstSize.width, lastSize.width),
-                      height: firstSize.height + (lastSize.height - firstSize.height) * fraction)
+private struct NamingPagePosition: ViewModifier {
+    let position: PolicyPosition
+    let index: CGFloat
+    @Environment(\.layoutDirection) private var direction
+    @ReduceDecorativeMotion private var reduceMotion
+
+    func body(content: Content) -> some View {
+        let distance = (index - position.value) * (direction == .rightToLeft ? -1 : 1)
+        content
+            .modifier(PreviewPageOffset(distance: reduceMotion ? 0 : distance))
+            .opacity(reduceMotion ? Double(1 - abs(distance)) : 1)
     }
+}
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        for page in subviews {
-            page.place(at: CGPoint(x: bounds.midX, y: bounds.minY), anchor: .top,
-                       proposal: ProposedViewSize(width: bounds.width, height: nil))
-        }
+private struct MaterialReveal: ViewModifier {
+    let position: PolicyPosition
+    let active: Bool
+    let movie: CGFloat
+    let tv: CGFloat
+
+    func body(content: Content) -> some View {
+        let fraction = position.tvFirst ? 1 - position.value : position.value
+        let progress = movie == tv ? movie : movie + (tv - movie) * fraction
+        EpisodeDetailReveal(progress: progress) { content }
+            .clipped()
+            .contentShape(.interaction, Rectangle())
+            .allowsHitTesting(active && progress > 0)
+            .accessibilityHidden(!active || progress < 1)
     }
 }

@@ -201,6 +201,7 @@ public enum AdaptiveDirectoryPlanner {
             let gid = stripped.groups[i].id
             stripped.groups[i].actionIds = baseActions.filter { $0.groupId == gid }.map(\.id)
             stripped.groups[i].archiveScanStatus = nil
+            stripped.groups[i].archivedSeasonFolders = nil
             if stripped.groups[i].standaloneSeason != nil && !baseActions.contains(where: {
                 $0.groupId == gid && $0.kind == "folder" && $0.op == "rename"
             }) {
@@ -529,8 +530,8 @@ public enum AdaptiveDirectoryPlanner {
             }
 
             guard (g.kind == "movie" || g.kind == "tv"), g.tmdbId != nil else { continue }
-            let separateFiles = g.kind == "tv" && actions.contains(where: \.protectsSourceTree)
-            let folderId = g.folderId ?? drive.rootId
+            let separateFiles = g.kind == "tv" && (g.sharedSeasonRootId != nil || actions.contains(where: \.protectsSourceTree))
+            let folderId = g.folderId ?? g.sharedSeasonRootId ?? drive.rootId
             guard separateFiles || folderId != drive.rootId else {
                 stripped.groups[groupIndex].archiveScanStatus = .skipped("缺少独立作品目录")
                 continue
@@ -658,6 +659,13 @@ public enum AdaptiveDirectoryPlanner {
                         continue
                     }
                     existingShow = show
+                    var folders: [Int: String] = [:]
+                    for entry in contents where entry.isDir {
+                        if let number = ScannerTreeEngine.seasonOfDir(entry.fileName) {
+                            folders[number] = entry.fileName
+                        }
+                    }
+                    stripped.groups[groupIndex].archivedSeasonFolders = folders
                     // 缺少的独立季沿用整季移动。已存在的季及整部作品均按文件补缺。
                     let needsMerge = g.standaloneSeason.map { season in
                         parent != show.fileId && contents.contains {
@@ -689,6 +697,7 @@ public enum AdaptiveDirectoryPlanner {
             if let season = g.standaloneSeason {
                 let effective = PolicyResolver.resolve(isTv: true, global: policies, task: plan.taskPolicy, film: g.policyOverride)
                 let title = StandardNaming.folderName(title: effective.naming.titles(for: g).folder, year: g.year, tmdbId: g.tmdbId, prefs: effective.naming, installment: g.folderInstallment)
+                    + (effective.mergeTvSeries ? "" : separateSuffixes[g.id] ?? "")
                 func skip(_ reason: String) {
                     stripped.groups[groupIndex].archiveScanStatus = .skipped(reason)
                     newFlags.append("自适应目录：「\(title) / \(g.folderName)」\(reason)，已留在原地")
@@ -954,7 +963,9 @@ extension ScrapePlan {
             guard !excluded.isEmpty else { continue }
             let links = PreviewWorkspaceScope.VersionOption.linked(PreviewVersions.videoActions(local), in: local)
             for action in local {
-                if links[action.id].map(excluded.contains) == true {
+                if let evidence = action.duplicateEvidence, excluded.contains(evidence.primary.fileId) {
+                    held.insert(action.id)
+                } else if links[action.id].map(excluded.contains) == true {
                     held.insert(action.id)
                 } else if action.affectsSourceFolder, !action.isRetentionMove,
                           versionArchiveVideos(in: action, group: group.id).contains(where: {

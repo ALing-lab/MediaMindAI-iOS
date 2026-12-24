@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -63,6 +64,11 @@ public struct AppRootView: View {
         let request = scanManager.policyRequest(in: windowToken)
         let failure = scanManager.failure(in: windowToken)
         mainContent
+        .background { PreviewArtworkPreloader() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            PlanAndTaskStore.shared.discardPreviewCache()
+            Task { await TmdbImageLoader.shared.clearMemoryCache() }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { ExecutionEngine.shared.checkpointProgress() }
         }
@@ -312,5 +318,49 @@ public struct AppRootView: View {
                 selectMainTab(.tasks)
             }
         }
+    }
+}
+
+/// 独立观察预览队列，避免进度变化触发整个导航栈更新。
+private struct PreviewArtworkPreloader: View {
+    @Environment(\.scenePhase) private var phase
+    @State private var expired = false
+
+    private var request: ArtworkPreload? {
+        let settings = AppSettings.shared
+        guard !expired, settings.preloadArtwork, settings.policies.scrapeEnabled,
+              !BackgroundScanManager.shared.isScanning else { return nil }
+        let engine = ExecutionEngine.shared
+        guard !engine.isRunning, !engine.isRollingBack, !engine.isCancellingSession else { return nil }
+        return ArtworkPreload(plans: PlanAndTaskStore.shared.pendingPlans, defaults: settings.policies)
+    }
+
+    var body: some View {
+        let work = request
+        Color.clear.frame(width: 0, height: 0)
+            .onChange(of: phase) { _, next in
+                if next == .active { expired = false }
+            }
+            .task(id: work, priority: .background) { @MainActor in
+                guard let work else { return }
+                // 合并连续的扫描保存或批量编辑。新扫描和执行开始会立即取消旧任务。
+                do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                guard !work.plans.isEmpty else {
+                    await ArtworkFetcher.shared.preload(work)
+                    return
+                }
+                let lease = BackgroundTaskManager()
+                let worker = Task(priority: .background) { await ArtworkFetcher.shared.preload(work) }
+                lease.begin(name: "MediaMindArtworkPreload") {
+                    worker.cancel()
+                    self.expired = true
+                }
+                defer { lease.end() }
+                await withTaskCancellationHandler {
+                    await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
+            }
     }
 }

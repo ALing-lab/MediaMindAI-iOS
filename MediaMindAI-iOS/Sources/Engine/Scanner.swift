@@ -72,9 +72,15 @@ public struct RealScannerTmdbProvider: ScannerTmdbProvider {
         if let fixedId, let hit = await tmdb.tvDetails(id: fixedId) {
             return (hit, 0)
         }
+        let sources = names.map { MediaParser.parse($0) }
+        // 文件名可能比目录多一个中文名。双语证据冲突时必须留待确认，不能再由单语重试抢先选中同名剧。
+        if let (index, hint) = InstallmentHint.bilingualSource(sources) {
+            let hit = await hint.verifiedShow(provider: self, search: { await tmdb.searchTv(query: $0) })
+            return (hit, hit == nil ? -1 : index)
+        }
         for (idx, raw) in names.enumerated() {
             guard await ScanPauseGate.canContinue() else { return (nil, -1) }
-            let parsed = MediaParser.parse(raw)
+            let parsed = sources[idx]
             // 先执行无 AI 的常规解析 + TMDB 检索；仅在最后一个候选名允许触发一次 AI 兜底，避免多候选名重复扣预算
             let allowAi = (idx == names.count - 1)
             if let hit = await HybridRecognitionOrchestrator.resolve(
@@ -387,7 +393,7 @@ public enum Scanner {
         let rememberHistory = AppSettings.shared.rememberHistory
         let effMoviePrefs = PolicyResolver.resolve(isTv: false, global: global, task: taskPolicy).naming
         let effTvPrefs = PolicyResolver.resolve(isTv: true, global: global, task: taskPolicy).naming
-        let defaultTvStrategy = EpisodeStrategy(rawValue: global.episodeStrategy) ?? .original
+        let defaultTvStrategy = EpisodeStrategy(rawValue: taskPolicy?.episodeStrategy ?? global.episodeStrategy) ?? .original
         return try await StandardNaming.withPlanNaming(movie: effMoviePrefs, tv: effTvPrefs,
             fullFileSeparator: captured.fullFileSeparator == true) {
         let fullScrape = taskPolicy?.fullScrape ?? global.fullScrape
@@ -426,6 +432,9 @@ public enum Scanner {
             }
         }
 
+        let mergeEnabled = taskPolicy?.mergeSeries ?? global.mergeSeries
+        let mergeMovies = taskPolicy?.mergeMovieSeries ?? global.mergeMovieSeries
+        let mergeTv = taskPolicy?.mergeTvSeries ?? global.mergeTvSeries
         var merges = PreviewVersions.LiveMerges()
         var groupCursor = 0, actionCursor = 0
         if onMerge != nil {
@@ -435,7 +444,7 @@ public enum Scanner {
                 let pending = PreviewVersions.pendingActionsByGroup(in: peer).values.flatMap { $0 }
                 // 跨计划只种入同作品的版本与季信息。系列归并遵循当前计划的范围。
                 _ = merges.ingest(groups: peer.groups, actions: pending, listings: peer.scanListings ?? [:],
-                                  movies: false, tv: true)
+                                  movies: false, tv: mergeEnabled && mergeTv)
             }
         }
         func didProcess(_ count: Int) async throws {
@@ -446,7 +455,7 @@ public enum Scanner {
                 actionCursor = actions.count
                 let listings = await (drive as? ScanSnapshotDrive)?.captured().listings ?? [:]
                 let events = merges.ingest(groups: batchGroups, actions: batchActions, listings: listings,
-                                           movies: true, tv: true)
+                                           movies: mergeEnabled && mergeMovies, tv: mergeEnabled && mergeTv)
                 if let onMerge {
                     for event in events { try await ScanPauseGate.publish(event, to: onMerge) }
                 }
@@ -694,10 +703,8 @@ public enum Scanner {
         )
 
         plan.policySnapshot = captured
-        let mergeEnabled = taskPolicy?.mergeSeries ?? global.mergeSeries
-        let mergeMovies = taskPolicy?.mergeMovieSeries ?? global.mergeMovieSeries
-        let mergeTv = taskPolicy?.mergeTvSeries ?? global.mergeTvSeries
         let appendTag = (taskPolicy?.movieNaming ?? global.movieNaming).folderTmdbEnabled
+        plan = SeriesMerger.separateSeasonPlans(in: plan)
         plan = try await complementingEpisodes(plan, provider: provider, drive: drive)
         plan = await numberingFolders(plan, provider: provider, global: global)
         if let snapshot = drive as? ScanSnapshotDrive { plan.scanListings = await snapshot.captured().listings }
@@ -832,9 +839,23 @@ public enum Scanner {
     private static func applyingScanSwitches(to plan: ScrapePlan, global: DefaultPolicies,
                                              actionIds: Set<String>? = nil) -> ScrapePlan {
         var disableIds: [String] = []
+        // 同一批次共用电影、剧集的默认策略，只有设置过作品策略的组需要单独解析。
+        let movie = PolicyResolver.resolve(isTv: false, global: global, task: plan.taskPolicy)
+        let series = PolicyResolver.resolve(isTv: true, global: global, task: plan.taskPolicy)
+        var policies: [String: EffectivePolicy] = [:]
+        for group in plan.groups where policies[group.id] == nil {
+            let isTV = group.kind == "tv"
+            policies[group.id] = group.policyOverride.map {
+                PolicyResolver.resolve(isTv: isTV, global: global, task: plan.taskPolicy, film: $0)
+            } ?? (isTV ? series : movie)
+        }
+        var current: String?
+        var eff = movie
         for a in plan.actions where (actionIds?.contains(a.id) ?? true) {
-            let grp = plan.groups.first(where: { $0.id == a.groupId })
-            let eff = PolicyResolver.resolve(isTv: grp?.kind == "tv", global: global, task: plan.taskPolicy, film: grp?.policyOverride)
+            if current != a.groupId {
+                current = a.groupId
+                eff = policies[a.groupId] ?? movie
+            }
             if a.op == "rename" && a.kind == "file" && (!eff.organizeEnabled || !eff.renameFiles) {
                 disableIds.append(a.id)
             } else if a.op == "rename" && a.kind == "folder" && (!eff.organizeEnabled || !eff.renameFolders) {
@@ -1113,7 +1134,7 @@ public enum Scanner {
                                      provider: any ScannerTmdbProvider, planAdaptiveArchive: Bool) async -> ScrapePlan {
         let policy = global.applying(original.taskPolicy)
         let show = info.kind == "tv" && replaced?.folderId != nil ? info.id : nil
-        var result = updated
+        var result = SeriesMerger.separateSeasonPlans(in: updated)
         let currentIDs = Set(updated.actions.map(\.id))
         let changed = Set(original.actions.filter {
             ($0.kind == "file" || $0.op == "unmatched") && !currentIDs.contains($0.id)

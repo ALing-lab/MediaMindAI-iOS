@@ -312,6 +312,116 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
     }
 
     @MainActor
+    func testPendingViewRefreshesForQueueAttemptsAndEditsWithSameIDs() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PlanAndTaskStore(storageURL: dir)
+        let seed = makeSamplePlan()
+        var plan = ScrapePlan(id: UUID().uuidString, accountId: seed.accountId, provider: seed.provider, createdAt: Date(),
+                              roots: seed.roots, groups: seed.groups, actions: seed.actions, flags: [])
+        store.savePlan(plan)
+        let original = try XCTUnwrap(store.pendingPlan(id: plan.id))
+        XCTAssertEqual(original, store.pendingPlans.first)
+        store.discardPreviewCache()
+        XCTAssertEqual(original, store.pendingPlans.first)
+        let queued = TaskQueue.shared.enqueue(plan: plan)
+        defer { TaskQueue.shared.remove(id: queued.id) }
+        XCTAssertTrue(store.pendingPlans.isEmpty)
+        try TaskQueue.shared.withdraw(id: queued.id)
+        XCTAssertEqual(original, store.pendingPlan(id: plan.id))
+
+        plan.actions[0].newName = "新片名.mkv"
+        store.savePlan(plan)
+        XCTAssertEqual(store.pendingPlans.first?.actions.first?.newName, "新片名.mkv")
+        XCTAssertThrowsError(try store.saveEditedPlan(original, original: original))
+        var run = TaskRun(id: "running", planId: plan.id, accountId: plan.accountId, provider: plan.provider,
+                          sourceLabel: "", status: "running", total: 2, completed: 0, succeeded: 0, failed: 0,
+                          message: "", startedAt: Date(), finishedAt: nil, errors: [])
+        run.executionSnapshot = plan
+        store.saveTask(run)
+        XCTAssertNil(store.pendingPlan(id: plan.id))
+        let index = TaskResult.WorkOrder()
+        let first = index.works(for: run)
+        XCTAssertEqual(index.works(for: run).first?.actions, first.first?.actions)
+        run.executionSnapshot?.actions[0].done = true
+        XCTAssertEqual(index.works(for: run).first?.actions.first { $0.id == plan.actions[0].id }?.done, true)
+        run.executionSnapshot?.actions[0].groupId = "other"
+        XCTAssertEqual(index.works(for: run).first?.actions.map(\.id), [plan.actions[1].id])
+    }
+
+    func testHistoryIndexKeepsSessionOrderAndRetryScope() {
+        func run(_ id: String, account: String, session: String?, parent: String? = nil) -> TaskRun {
+            var run = TaskRun(id: id, planId: "p", accountId: account, provider: "mock", sourceLabel: "",
+                              status: "done", total: 1, completed: 1, succeeded: 1, failed: 0, message: "",
+                              startedAt: Date(timeIntervalSince1970: 10), finishedAt: nil, errors: [])
+            run.executionSessionId = session
+            run.retryOfRunId = parent
+            return run
+        }
+        let history = [run("a", account: "1", session: "s"), run("b", account: "2", session: "s"),
+                       run("c", account: "1", session: "next", parent: "a"),
+                       run("old", account: "2", session: nil, parent: "b")]
+        let index = TaskRunHistory.CompletedIndex(history)
+        for task in history {
+            let expected = task.executionSessionId == nil ? [task] : TaskRunHistory.sessionRuns(for: task, in: history)
+            XCTAssertEqual(index.members(of: task).map(\.id), expected.map(\.id))
+            XCTAssertEqual(index.attemptCount(of: task), TaskRunHistory.attempts(for: task, in: history).count)
+        }
+    }
+
+    func testVisibleSelectionTracksFiltersAndExcludesSubmittedActions() {
+        var plan = makeSamplePlan()
+        func selection(_ query: String = "") -> PreviewWorkspaceScope.Results.VisibleSelection {
+            let result = PreviewWorkspaceScope.Results([plan])
+            return result.visibleSelection(in: result.sections(manual: false, category: nil, query: query))
+        }
+        XCTAssertFalse(selection().canSelect)
+        XCTAssertTrue(selection().canClear)
+        XCTAssertFalse(selection("不存在的片名").hasActions)
+        XCTAssertEqual(selection("不存在的片名").hiddenCount, 1)
+        plan.actions[1].selected = false
+        XCTAssertTrue(selection().canSelect)
+        XCTAssertTrue(selection().canClear)
+        plan.submittedActionIds = [plan.actions[0].id]
+        XCTAssertTrue(selection().canSelect)
+        XCTAssertFalse(selection().canClear)
+    }
+
+    func testDetailAssetIndexIgnoresSeasonPostersAndDisabledImages() {
+        let seed = makeSamplePlan().actions[1]
+        let season = PlanAction(id: "season", op: "artwork", groupId: "g1", fileId: nil, parentId: "f1",
+                                oldName: "", newName: "season02-poster.jpg", destParentId: nil, destRef: nil,
+                                kind: "image", mediaKind: "tv", tmdbId: 1, season: 2, episode: nil,
+                                artworkUrl: nil, selected: true, done: false, error: nil, note: nil)
+        var disabled = seed
+        disabled.enabled = false
+        disabled.newName = "backdrop.jpg"
+        var fanart = seed
+        fanart.newName = "FanArt.jpg"
+        let assets = WorkDetailInput.BaseAssets([season, disabled, fanart, seed])
+        XCTAssertEqual(assets.poster, seed)
+        XCTAssertEqual(assets.fanart, [fanart])
+        XCTAssertNil(WorkDetailInput.BaseAssets([season]).poster)
+        XCTAssertFalse(WorkDetailInput.BaseAssets([season]).hasMainArtwork)
+    }
+
+    func testPreviewSourceIndexPreservesNestedPathsAndExplicitRoots() throws {
+        let seed = makeSamplePlan()
+        var group = try XCTUnwrap(seed.groups.first)
+        let roots = [PlanRoot(folderId: "/影视", name: "电影"), PlanRoot(folderId: "/影视/动漫", name: "动漫")]
+        let plan = ScrapePlan(id: "multi", accountId: seed.accountId, provider: seed.provider, createdAt: Date(),
+                              roots: roots, groups: [group], actions: seed.actions, flags: [])
+        group.folderId = "/影视/动漫/作品"
+        XCTAssertEqual(PreviewSectionGrouping.source(plan: plan, group: group), roots.last)
+        group.sourceRootId = roots[0].folderId
+        XCTAssertEqual(PreviewSectionGrouping.source(plan: plan, group: group), roots.first)
+        group.sourceRootId = nil
+        group.folderId = "/影视库/作品"
+        XCTAssertNil(PreviewSectionGrouping.source(plan: plan, group: group))
+        XCTAssertEqual(PreviewSectionGrouping.source(plan: seed, group: group), seed.roots.first)
+    }
+
+    @MainActor
     func testSinglePlanAndAccountUseTheSamePendingRulesAsTaskList() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -1914,6 +2024,9 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             tmdbProvider: provider, preflightTmdb: false)
         let frozenDirectory = try XCTUnwrap(frozen.actions.first { $0.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir })
         XCTAssertEqual(frozen.policySnapshot?.defaults.adaptiveTargetDirId, "library-A")
+        XCTAssertEqual(frozen.previousArchiveTarget(ifDifferentFrom: AppSettings.shared.archiveTargets[drive.accountId])?.displayPath, "/A")
+        XCTAssertNil(other.previousArchiveTarget(ifDifferentFrom: AppSettings.shared.archiveTargets[drive.accountId]))
+        XCTAssertNil(frozen.previousArchiveTarget(ifDifferentFrom: nil))
         XCTAssertEqual(frozenDirectory.parentId, "library-A")
         XCTAssertEqual(frozenDirectory.id, oldDirectory.id)
         let movie = try XCTUnwrap(frozen.groups.first { $0.tmdbId == 27205 })
@@ -2492,6 +2605,17 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let plan = await AdaptiveDirectoryPlanner.apply(plan: raw, policies: seasonLibrary, drive: MockScrapeDrive(tree: tree))
         XCTAssertEqual(plan.actions.first { $0.op == "move" }?.destParentId, "target")
         XCTAssertFalse(plan.actions.contains { $0.op == "mkdir" })
+        let group = try XCTUnwrap(plan.groups.first)
+        let input = WorkDetailInput(primary: .init(id: .init(plan: plan.id, group: group.id), plan: plan),
+            related: [], group: group, imageQuality: .original, posterURL: nil)
+        let snapshot = await input.prepare()
+        XCTAssertEqual(snapshot?.folderPlan.title, "将合并到已有剧集")
+        XCTAssertEqual(snapshot?.folderPlan.name, varietyDirectory)
+        XCTAssertEqual(snapshot?.folderPlan.rows.map(\.name), ["Season 01", "Season 03"])
+        XCTAssertEqual(snapshot?.folderPlan.rows.map(\.highlighted), [false, true])
+        XCTAssertEqual(snapshot?.pages.first?.headerTitle, "第 3 季")
+        XCTAssertEqual(snapshot?.pages.first?.firstEpisodeFileCount, 1)
+        XCTAssertEqual(snapshot?.pages.first?.episodeCount, 10)
         for duplicate in ["Season 3", "Season 03", "S03", "第三季"] {
             tree["target"] = [archiveDir("other", duplicate, "target")]
             tree["other"] = VarietyFixture().clips
@@ -2575,6 +2699,15 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertEqual(plan.actions.filter { $0.op == "mkdir" }.map(\.newName), ["剧集", varietyDirectory])
         let off = PlanSelection.set(plan: plan, ids: [moves[0].id], on: false)
         XCTAssertEqual(off.actions.filter { $0.op == "mkdir" && $0.selected }.count, 2)
+
+        var disabled = seasonLibrary
+        disabled.mergeTvSeries = false
+        raw.policySnapshot = .init(defaults: disabled, nfoFields: NfoFieldSelection())
+        let independent = await AdaptiveDirectoryPlanner.apply(plan: raw, policies: disabled, drive: VarietyFixture().drive([]))
+        let separate = independent.actions.filter { $0.op == "move" }
+        XCTAssertEqual(Set(separate.compactMap(\.destRef)).count, 2)
+        XCTAssertEqual(Set(separate.compactMap(\.fileId)), ["season", "s4"])
+        XCTAssertEqual(PreviewWorkspaceScope.cards(in: [independent]).count, 2)
     }
 
     @MainActor
@@ -3672,6 +3805,51 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
     }
 
     @MainActor
+    func testBilingualUnderTheSkinNeverAutoSelectsAnEnglishNamesake() async throws {
+        let folder = "【高清剧集网发布 www.BPHDTV.com】猎罪图鉴[60帧率版本][全20集][国语配音+中文字幕].Under.the.Skin.S01.2022.2160p.WEB-DL.H265.60fps.DDP5.1-ColorTV"
+        let namesake = MatchInfo(kind: "tv", id: 888, title: "另一部剧", year: "2022", originalTitle: "Under the Skin")
+        let right = MatchInfo(kind: "tv", id: 139797, title: "猎罪图鉴", year: "2022")
+        let rows = [ManualSeason(number: 1, year: 2022, count: 20), ManualSeason(number: 2, year: 2024, count: 28)]
+        let provider = MockScannerTmdb(movies: [:], shows: [:], seasonCounts: [:], seasonRows: rows)
+        for raw in [folder, "猎罪图鉴.Under.The.Skin.S01E01.2022.mkv",
+                    "猎罪图鉴Under.The.Skin.S01E01.2022.mkv", "Under.The.Skin.猎罪图鉴.S01E01.2022.mkv",
+                    "猎罪图鉴2.Under.The.Skin.S02.2024.2160p.WEB-DL"] {
+            let hint = InstallmentHint(MediaParser.parse(raw))
+            XCTAssertEqual(hint.showQueries.map { $0.lowercased() }, ["猎罪图鉴", "under the skin"], raw)
+            var searches: [String] = []
+            let hit = await hint.verifiedShow(provider: provider) { query in
+                searches.append(query)
+                return query == "猎罪图鉴" ? [namesake, right] : [namesake]
+            }
+            XCTAssertEqual(hit?.id, right.id, raw)
+            XCTAssertEqual(searches, ["猎罪图鉴"])
+            let rejected = await hint.verifiedShow(provider: provider) { _ in [namesake] }
+            XCTAssertNil(rejected, raw)
+        }
+        let first = InstallmentHint(MediaParser.parse(folder))
+        let sample = MediaParser.parse("猎罪图鉴.Under.The.Skin.S01E01.2022.mkv")
+        XCTAssertEqual(InstallmentHint.bilingualSource([MediaParser.parse("Under.The.Skin"), sample])?.index, 1)
+        XCTAssertEqual(InstallmentHint.bilingualSource([MediaParser.parse("猎罪图鉴.Under.The.Skin"), sample])?.index, 1)
+        XCTAssertNil(InstallmentHint.bilingualSource([MediaParser.parse("猎罪图鉴 {tv-tmdb-139797}"), sample]))
+        let second = InstallmentHint(MediaParser.parse("猎罪图鉴2.Under.The.Skin.2024.2160p"))
+        XCTAssertEqual(second.season(in: rows, show: right), 2)
+        var translated = provider
+        translated.translations = ["zh": "猎罪图鉴", "en": "Under the Skin"]
+        let english = MatchInfo(kind: "tv", id: 139797, title: "Under the Skin", year: "2022")
+        let alias = await first.verifiedShow(provider: translated) { $0 == "猎罪图鉴" ? [] : [english] }
+        XCTAssertEqual(alias?.id, right.id)
+        let noSeason = MockScannerTmdb(movies: [:], shows: [:], seasonCounts: [:], seasonRows: [rows[1]])
+        let missing = await first.verifiedShow(provider: noSeason) { _ in [right] }
+        XCTAssertNil(missing)
+        let otherYear = InstallmentHint(MediaParser.parse("猎罪图鉴.Under.The.Skin.S01E01.2025.mkv"))
+        let conflict = await otherYear.verifiedShow(provider: provider) { _ in [right] }
+        XCTAssertNil(conflict)
+        let duplicateTitle = MatchInfo(kind: "tv", id: 777, title: "猎罪图鉴", year: "2022")
+        let ambiguous = await first.verifiedShow(provider: provider) { _ in [duplicateTitle, right] }
+        XCTAssertNil(ambiguous)
+    }
+
+    @MainActor
     func testBilingualSeasonAliasUsesOfficialTranslationAndShowYear() async throws {
         let folder = "【高清剧集网发布 www.PTHDTV.com】伍六七之记忆碎片[全10集][国语配音+中文字幕].Scissor.Seven.S05.2018.2160p.WEB-DL.H265.EDR.AAC-ColorTV"
         let hit = MatchInfo(kind: "tv", id: 79141, title: "刺客伍六七", year: "2018")
@@ -4496,12 +4674,12 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         peer.scanBinding = "other-login"
         let separate = await ScanCompletionReport.build(for: films, peers: [peer], grouped: false)
         XCTAssertTrue(separate.allClear)
-        XCTAssertEqual(separate.recognized, 1)
-        XCTAssertEqual(separate.summary, "1 部全部可直接整理")
-        let card = try XCTUnwrap(PreviewWorkspaceScope.cards(in: [films]).first)
-        XCTAssertEqual(card.sources.count, 3)
-        XCTAssertEqual(separate.covers.map(\.poster), [card.primary.group.posterPath])
-        XCTAssertEqual(separate.covers.map(\.id.group), [card.id.group])
+        XCTAssertEqual(separate.recognized, 3)
+        XCTAssertEqual(separate.summary, "3 部全部可直接整理")
+        let cards = PreviewWorkspaceScope.cards(in: [films])
+        XCTAssertEqual(cards.map { $0.sources.count }, [1, 1, 1])
+        XCTAssertEqual(separate.covers.map(\.poster), cards.map { $0.primary.group.posterPath })
+        XCTAssertEqual(separate.covers.map(\.id.group), cards.map { $0.id.group })
     }
 
     @MainActor
@@ -4562,7 +4740,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             let result = try await Scanner.replanTargetGroups(plan: original, targets: [.init(key: source.id, actionIds: [old.id])],
                 info: corrected, drive: drive, tmdbProvider: provider)
             XCTAssertFalse(result.flags.contains { $0.contains("批量识别未完成") })
-            XCTAssertEqual(PreviewWorkspaceScope.cards(in: [result]).count, 2)
+            XCTAssertEqual(PreviewWorkspaceScope.cards(in: [result]).count, merge ? 2 : 3)
             XCTAssertFalse(result.groups.contains { $0.tmdbId == source.tmdbId })
             XCTAssertEqual(result.groups.first { $0.tmdbId == corrected.id }?.folderId, "m0")
             XCTAssertFalse(result.actions.contains { $0.tmdbId == source.tmdbId })
@@ -4741,9 +4919,10 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             let groups = plan.groups.filter { $0.kind != "unmatched" }
             XCTAssertEqual(groups.count, 3)
             let cards = PreviewWorkspaceScope.cards(in: [plan])
-            XCTAssertEqual(cards.count, 1)
-            XCTAssertEqual(cards.first?.primary.group.kind, "collection")
-            XCTAssertEqual(cards.first?.sources.count, 3)
+            XCTAssertEqual(cards.count, merge ? 1 : 3)
+            XCTAssertEqual(cards.first?.primary.group.kind, merge ? "collection" : "movie")
+            XCTAssertEqual(cards.first?.sources.count, merge ? 3 : 1)
+            XCTAssertEqual(PreviewWorkspaceScope.Results([plan]).readyCards.count, cards.count)
             let moves = plan.actions.filter { $0.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove }
             let members = plan.actions.filter(\.isMovieCollectionMemberMove)
             let categories = plan.actions.filter { $0.kind == AdaptiveDirectoryPlanner.kindCategoryMkdir }
@@ -4763,6 +4942,18 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
                 XCTAssertTrue(members.allSatisfy { $0.destRef == mk.id && $0.parentId == "series" })
                 XCTAssertEqual(moves.map(\.sourceDirectoryRef), [mk.id])
                 XCTAssertEqual(paths, ["/测试用归档目录/电影/" + mk.newName])
+                let card = try XCTUnwrap(cards.first)
+                let related = card.sources.filter { $0.id != card.id }.map { WorkDetailInput.Source(id: $0.id, plan: plan) }
+                let input = WorkDetailInput(primary: .init(id: card.id, plan: plan), related: related,
+                    group: card.primary.group, imageQuality: .standard, posterURL: nil)
+                let snapshot = await input.prepare()
+                XCTAssertEqual(snapshot?.collectionArchive?.wholeCollectionPaths, paths)
+                XCTAssertEqual(snapshot?.folderPlan.name, mk.newName)
+                XCTAssertEqual(snapshot?.folderPlan.rows.count, 3)
+                var cleared = input
+                cleared.showManagedArchive = false
+                let hidden = await cleared.prepare()
+                XCTAssertEqual(hidden?.collectionArchive?.hasDestinations, false)
                 let deps = PlanSelection.dependencies(try XCTUnwrap(moves.first), all: plan.actions)
                 XCTAssertEqual(Set(deps.map(\.id)), Set([mk.id] + categories.map(\.id)))
             } else {
@@ -4962,7 +5153,8 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         }
         func collectionPosterOf(movieId: Int, collectionId: Int) async -> String? { nil }
         func seasonCounts(showId: Int) async -> [Int: Int] { seasonCounts[showId] ?? [:] }
-        func episodeGroupMap(groupId: String) async -> [EpisodeMapping.Episode: EpisodeMapping.Episode] { [:] }
+        var groupMapping: [EpisodeMapping.Episode: EpisodeMapping.Episode] = [:]
+        func episodeGroupMap(groupId: String) async -> [EpisodeMapping.Episode: EpisodeMapping.Episode] { groupMapping }
     }
 
     // MARK: - 1. PlanStore 原子读写、绑定键与安全校验
@@ -5686,6 +5878,10 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             let snapshot = try await detail(candidate)
             XCTAssertEqual(snapshot.fileCount, 63)
             XCTAssertEqual(snapshot.selectedFileCount, 0)
+            XCTAssertTrue(snapshot.needsVersionSelection(for: page))
+            XCTAssertEqual(snapshot.pageIDs, [page])
+            XCTAssertTrue(snapshot.pages[0].episodes.isEmpty)
+            XCTAssertEqual(snapshot.pages[0].episodeCount, 0)
             let review = try XCTUnwrap(snapshot.reviews[page])
             XCTAssertFalse(review.canConfirm)
             XCTAssertTrue(review.visibleRows(expanded: false, confirmed: false).isEmpty)
@@ -5706,6 +5902,12 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let chosen = first.toggled(in: reloaded, options: empty.versions)
         let newDetail = try await detail(chosen)
         XCTAssertEqual(newDetail.selectedFileCount, first.fileCount)
+        XCTAssertFalse(newDetail.needsVersionSelection(for: page))
+        let rows = try XCTUnwrap(newDetail.pages.first)
+        XCTAssertEqual(rows.episodes.count, first.fileCount)
+        XCTAssertEqual(Set(rows.episodes.map(\.oldFileName)), first.videoIDs)
+        XCTAssertEqual(rows.episodeCount, first.episodes.count)
+        XCTAssertEqual(rows.firstEpisodeFileCount, 1)
         XCTAssertNil(PreviewWorkspaceScope.emptyVersionSelection(in: [chosen], included: [id]))
         XCTAssertEqual(Set(ExecutionEngine.executableActionIds(plan: chosen)), first.actions)
     }
@@ -5734,12 +5936,15 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         plan.actions[1].selected = false
         plan.actions[0].selected = false
         let unselected = await input(plan).prepare()
-        XCTAssertEqual(unselected?.pages.first?.episodes.first?.newFileName, first.oldName)
+        XCTAssertEqual(unselected?.pages.first?.episodes.map(\.newFileName), [other.newName])
+        XCTAssertEqual(unselected?.pages.first?.episodes.map(\.id), [other.id])
         XCTAssertEqual(unselected?.versions.filter(\.selected).count, 1)
         plan.submittedActionIds = [other.id]
         let remaining = await input(plan).prepare()
         XCTAssertEqual(remaining?.fileCount, 1)
         XCTAssertEqual(remaining?.pages.first?.episodes.map(\.id), [first.id])
+        XCTAssertEqual(remaining?.pages.first?.episodes.first?.newFileName, first.oldName)
+        XCTAssertEqual(remaining?.needsVersionSelection(for: "season-1"), false)
     }
 
     func testSeasonPreviewIndexesOnlyRequestedEpisodesAndKeepsFirstMatch() {
@@ -6270,7 +6475,184 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertNil(series.first?.season)
     }
 
-    func testDuplicateFoldersWaitForOneDecisionWhileVersionsRemainExecutable() async throws {
+    func testDuplicateDirectoryDetailsIsolateAAndA1WithoutHidingActualVersions() async throws {
+        let digest = String(repeating: "a", count: 32)
+        for tv in [false, true] {
+            let a = sourceDraft("A", hash: digest, season: tv ? 1 : nil, episode: tv ? 1 : nil)
+            for hash in [digest, nil, String(repeating: "b", count: 32)] {
+                let a1 = sourceDraft("A1", hash: hash, season: tv ? 1 : nil, episode: tv ? 1 : nil)
+                let plans = [a, a1]
+                let card = try XCTUnwrap(PreviewWorkspaceScope.cards(in: plans).first)
+                let review = try await mergedCardInfo(plans)
+                let duplicate = hash == nil || hash == digest
+                XCTAssertEqual(!review.duplicateSets.isEmpty, duplicate)
+                for selected in card.sources {
+                    XCTAssertEqual(card.detailSources(for: selected, review: nil, comparingCopy: false), [selected])
+                    XCTAssertEqual(card.detailSources(for: selected, review: review, comparingCopy: true), [selected])
+                    let sources = card.detailSources(for: selected, review: review, comparingCopy: false)
+                    XCTAssertEqual(sources.count, duplicate ? 1 : 2)
+                    let inputs = try sources.map { work in
+                        WorkDetailInput.Source(id: work.id, plan: try XCTUnwrap(plans.first { $0.id == work.id.plan }))
+                    }
+                    let result = await WorkDetailInput(primary: inputs[0], related: Array(inputs.dropFirst()),
+                        group: sources[0].group, imageQuality: .standard, posterURL: nil).prepare()
+                    let detail = try XCTUnwrap(result)
+                    XCTAssertEqual(detail.fileCount, duplicate ? 1 : 2)
+                    XCTAssertEqual(detail.reviews.isEmpty, duplicate)
+                    if duplicate {
+                        XCTAssertEqual(detail.input.primary.id, selected.id)
+                        XCTAssertEqual(detail.actions.compactMap(\.fileId), [selected.id.plan + "/file"])
+                    }
+                }
+            }
+        }
+    }
+
+    private actor CopyCheckDrive: CloudDrive {
+        let accountId = "cloud"
+        let approvalBinding = "same-endpoint"
+        let kind = ProviderKind.p123
+        let capabilities = DriveCapabilities(supportsUploadedEntryLookup: true)
+        let trashSupport: TrashSupport
+        var listing: [String: [CloudEntry]] = [:]
+        var reads = 0
+        var lookups = 0
+        var removed: [String] = []
+        var fallback: CloudEntry?
+
+        init(_ support: TrashSupport = .recycle) { trashSupport = support }
+        func install(_ plan: ScrapePlan) { listing[plan.id] = plan.scanListings?[plan.id] }
+        func supply(_ info: CloudEntry) { fallback = info }
+        func list(folderId: String) async throws -> [CloudEntry] {
+            reads += 1
+            return listing[folderId] ?? []
+        }
+        func uploadedEntry(fileId: String, parentId: String, name: String) async throws -> CloudEntry? {
+            lookups += 1
+            return fallback
+        }
+        func trash(fileId: String) async throws -> String { removed.append(fileId); return fileId }
+        func rename(fileId: String, newName: String) async throws -> String { throw DriveError.invalidInput("rename") }
+        func mkdir(parentId: String, name: String) async throws -> String { throw DriveError.invalidInput("mkdir") }
+        func move(fileId: String, destParentId: String) async throws -> String { throw DriveError.invalidInput("move") }
+        func upload(parentId: String, name: String, data: Data) async throws -> UploadReceipt { throw DriveError.invalidInput("upload") }
+    }
+
+    func testOnDemandReviewOnlyReadsEachDirectoryOnceAndPairsReorderedVideos() async throws {
+        let drive = CopyCheckDrive()
+        func season(_ dir: String, reversed: Bool) -> ScrapePlan {
+            var plan = sourceDraft(dir, season: 1, episode: 1)
+            var entries: [CloudEntry] = []
+            var actions: [PlanAction] = []
+            for n in 1...63 {
+                let name = "E\(n).mkv"
+                let id = dir + "/" + name
+                let hash = String(format: "%032x", n)
+                entries.append(CloudEntry(fileId: id, fileName: name, isDir: false, size: 900, parentFileId: dir,
+                                          contentHash: hash, hashAlgorithm: "MD5"))
+                actions.append(PlanAction(id: name, op: "rename", groupId: plan.groups[0].id, fileId: id, parentId: dir,
+                    oldName: name, newName: "Title " + name, destParentId: nil, destRef: nil, kind: "file",
+                    mediaKind: "tv", tmdbId: plan.groups[0].tmdbId, season: 1, episode: n, artworkUrl: nil,
+                    selected: true, done: false, error: nil, note: nil))
+            }
+            plan.scanListings = [dir: entries]
+            plan.actions = reversed ? Array(actions.reversed()) : actions
+            plan.groups[0].actionIds = actions.map(\.id)
+            return plan
+        }
+        let a = season("A", reversed: false), b = season("A1", reversed: true)
+        await drive.install(a)
+        await drive.install(b)
+        let raw = PreviewWorkspaceScope.Results([a, b])
+        let info = try await mergedCardInfo([a, b])
+        let copies = try XCTUnwrap(info.duplicateSets.first)
+        let checked = try await DuplicateRetentionPlanner.review(copies, sources: raw.sources, drive: drive) { _ in }
+        let reads = await drive.reads, lookups = await drive.lookups
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(lookups, 0)
+        XCTAssertEqual(checked.count, 63)
+        XCTAssertEqual(checked.bytes, 63 * 900)
+        for keeper in copies.ids {
+            let edits = try raw.keeping(keeper, in: copies)
+            let result = try XCTUnwrap(edits.first { $0.1.id == keeper.plan }?.1)
+            XCTAssertEqual(try checked.scheduling(.leave, keeping: keeper, in: result), result)
+            let moved = try checked.scheduling(.move, keeping: keeper, in: result)
+            let moves = moved.actions.filter(\.isRetentionMove)
+            XCTAssertEqual(moves.count, 63)
+            XCTAssertTrue(moves.allSatisfy { $0.duplicateEvidence?.primary.parentFileId == keeper.plan &&
+                $0.parentId != keeper.plan && $0.duplicateEvidence?.primary.fileName == $0.oldName })
+            XCTAssertTrue(ExecutionEngine.reviewedActionIds(plan: moved, included: []).isEmpty)
+            XCTAssertEqual(ExecutionEngine.reviewedActionIds(plan: moved, included: [keeper]).count, 126)
+            var partial = moved
+            partial.groups[0].versionExcludedVideos = [keeper.plan + "/E2.mkv"]
+            XCTAssertEqual(ExecutionEngine.reviewedActionIds(plan: partial, included: [keeper]).count, 124)
+        }
+    }
+
+    func testSuspectedReviewFailsClosedAndRechecksBothFilesBeforeDelete() async throws {
+        let hash = String(repeating: "a", count: 32)
+        let a = sourceDraft("A", hash: hash), b = sourceDraft("B")
+        let drive = CopyCheckDrive()
+        await drive.install(a)
+        await drive.install(b)
+        let raw = PreviewWorkspaceScope.Results([a, b])
+        let info = try await mergedCardInfo([a, b])
+        let copies = try XCTUnwrap(info.duplicateSets.first)
+        let keeper = try XCTUnwrap(copies.ids.first { $0.plan == "A" })
+        XCTAssertFalse(copies.verified)
+        do {
+            _ = try await DuplicateRetentionPlanner.review(copies, sources: raw.sources, drive: drive) { _ in }
+            XCTFail("缺少完整哈希不能判定相同")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("哈希")) }
+        let confirmed = sourceDraft("B", hash: hash)
+        let changed = sourceDraft("B", hash: String(repeating: "b", count: 32))
+        await drive.install(changed)
+        do {
+            _ = try await DuplicateRetentionPlanner.review(copies, sources: raw.sources, drive: drive) { _ in }
+            XCTFail("同大小不同内容不能判定相同")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("不一致")) }
+        await drive.install(b)
+        let entry = try XCTUnwrap(confirmed.scanListings?["B"]?.first)
+        await drive.supply(entry)
+        let review = try await DuplicateRetentionPlanner.review(copies, sources: raw.sources, drive: drive) { _ in }
+        let plan = try review.scheduling(.delete, keeping: keeper, in: a)
+        let action = try XCTUnwrap(plan.actions.last)
+        XCTAssertEqual(action.kind, DuplicateRetentionPlanner.reviewedDelete)
+        var excluded = plan
+        excluded.groups[0].versionExcludedVideos = ["A/file"]
+        XCTAssertTrue(ExecutionEngine.reviewedActionIds(plan: excluded, included: [keeper]).isEmpty)
+        XCTAssertEqual(ExecutionEngine.reviewedActionIds(plan: plan, included: [keeper]).count, 2)
+        XCTAssertTrue(ExecutionEngine.reviewedActionIds(plan: plan, included: []).isEmpty)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let wal = ReversibleWalStore(storageURL: url)
+        let ops = ReversibleTransaction(taskId: "review", drive: drive, wal: wal)
+        func execute() async throws {
+            try await DuplicateRetentionPlanner.deleteVerifiedCopy(action: action, ops: ops, remap: IdRemap(pathMode: false), prior: [])
+        }
+        await drive.install(changed)
+        do { try await execute(); XCTFail("副本变更后不得删除") } catch {}
+        await drive.install(b)
+        await drive.install(sourceDraft("A", hash: String(repeating: "b", count: 32)))
+        do { try await execute(); XCTFail("主本变更后不得删除") } catch {}
+        let untouched = await drive.removed
+        XCTAssertTrue(untouched.isEmpty)
+        await drive.install(a)
+        try await execute()
+        do { try await execute(); XCTFail("同一删除记录不能再发送") } catch {}
+        let deleted = await drive.removed
+        XCTAssertEqual(deleted, ["B/file"])
+        XCTAssertTrue(wal.rollbackableTaskIDs().isEmpty)
+        XCTAssertEqual(wal.rows(taskId: "review").first?.state, "applied")
+        let restricted = CopyCheckDrive(.none)
+        await restricted.install(a)
+        await restricted.install(confirmed)
+        let limited = try await DuplicateRetentionPlanner.review(copies, sources: raw.sources, drive: restricted) { _ in }
+        XCTAssertThrowsError(try limited.scheduling(.delete, keeping: keeper, in: a))
+        XCTAssertNoThrow(try limited.scheduling(.move, keeping: keeper, in: a))
+    }
+
+    func testDuplicateFoldersWaitForOneDecisionAndVersionsRequireConfirmation() async throws {
         let digest = String(repeating: "a", count: 32)
         let a = sourceDraft("A", hash: digest)
         for other in [sourceDraft("备份/A 的副本", hash: digest), sourceDraft("下载/A")] {
@@ -6300,8 +6682,23 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
             let info = try await mergedCardInfo([a,other])
             let page = raw.reviewing([raw.readyCards[0].id: info])
             XCTAssertEqual(page.readyCards.count, 1)
-            XCTAssertEqual(page.selected.count, 2)
+            XCTAssertTrue(page.selected.isEmpty)
             XCTAssertTrue(page.manualCards.isEmpty)
+            var confirmed = a
+            confirmed.groups[0].confirmedVersionPages = ["movie-single": DetailVersionReview(info.options).stamp]
+            let next = PreviewWorkspaceScope.Results([confirmed, other])
+            let reviewed = next.reviewing([next.readyCards[0].id: info])
+            XCTAssertEqual(reviewed.selected.count, 2)
+            XCTAssertEqual(reviewed.selectedCardCount, 1)
+            let edits = reviewed.selectionEdits(false, ids: reviewed.selected)
+            XCTAssertEqual(edits.count, 1)
+            let off = try XCTUnwrap(edits.first?.1)
+            XCTAssertEqual(off.actions, confirmed.actions)
+            let restored = try JSONDecoder().decode(ScrapePlan.self, from: JSONEncoder().encode(off))
+            let excluded = PreviewWorkspaceScope.Results([restored, other]).reviewing([next.readyCards[0].id: info])
+            XCTAssertTrue(excluded.selected.isEmpty)
+            XCTAssertTrue(ExecutionEngine.reviewedActionIds(plan: other, included: excluded.selected).isEmpty)
+            XCTAssertEqual(excluded.selectionEdits(true, ids: reviewed.selected).first?.1, confirmed)
         }
     }
 
@@ -6404,8 +6801,8 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
                                                       tmdbProvider: movies, preflightTmdb: false)
             XCTAssertEqual(plan.policySnapshot?.defaults.seriesMergeMode, mode)
             XCTAssertEqual(plan.groups.count, 3)
-            XCTAssertEqual(PreviewWorkspaceScope.cards(in: [plan]).count, 1)
             let enabled = mode == .both || mode == .movies
+            XCTAssertEqual(PreviewWorkspaceScope.cards(in: [plan]).count, enabled ? 1 : 3)
             XCTAssertEqual(plan.actions.filter(\.isMovieCollectionMemberMove).count, enabled ? 3 : 0)
             XCTAssertEqual(plan.actions.filter { $0.op == "mkdir" && $0.mediaKind == "collection" }.count, enabled ? 1 : 0)
             XCTAssertFalse(plan.groups.contains(where: \.needsManualMatchReview))
@@ -6450,6 +6847,125 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testSeparateAnimeSeasonsInSharedSourceKeepOnlyTheirOwnOperations() async throws {
+        let show = MatchInfo(kind: "tv", id: 12345, title: "星际动画", year: "2026", genreIds: [16])
+        let tmdb = MockScannerTmdb(movies: [:], shows: [show.title: show], seasonCounts: [show.id: [1: 2, 2: 2]])
+        let root = PlanRoot(folderId: "shared", name: "星际动画 {tv-tmdb-12345}", parentId: "0")
+        for strategy: EpisodeStrategy in [.original, .splitSequential, .splitAbsolute] {
+            var policy = seasonLibrary
+            policy.episodeStrategy = strategy.rawValue
+            policy.mergeTvSeries = false
+            var files: [CloudEntry] = []
+            for episode in 1...4 {
+                let code = strategy == .original && episode > 2 ? "S02E0\(episode - 2)" : "S01E0\(episode)"
+                let name = "星际动画.\(code)"
+                files.append(CloudEntry(fileId: "v\(episode)", fileName: name + ".mkv", isDir: false, size: 1024, parentFileId: "shared"))
+                files.append(CloudEntry(fileId: "s\(episode)", fileName: name + ".zh.srt", isDir: false, size: 50, parentFileId: "shared"))
+            }
+            let drive = MockScrapeDrive(tree: ["shared": files, "library": []])
+            let plan = try await Scanner.scan(roots: [root], drive: drive, tmdbProvider: tmdb,
+                globalPolicies: policy, planAdaptiveArchive: false, persistResult: false)
+            XCTAssertEqual(PreviewWorkspaceScope.cards(in: [plan]).count, 2, strategy.rawValue)
+            XCTAssertEqual(PreviewWorkspaceScope.Results([plan]).readyCards.count, 2)
+            XCTAssertTrue(plan.groups.allSatisfy { $0.folderId == nil && $0.sharedSeasonRootId == "shared" })
+            XCTAssertFalse(plan.actions.contains { $0.fileId == "shared" })
+            let second = try XCTUnwrap(plan.groups.last)
+            let local = plan.actions.filter { $0.groupId == second.id }
+            XCTAssertEqual(Set(local.compactMap(\.fileId)), ["v3", "v4", "s3", "s4"])
+            XCTAssertEqual(Set(local.compactMap(\.season)), [2])
+            XCTAssertEqual(Set(PreviewVersions.videoActions(local).compactMap(\.episode)), strategy == .splitAbsolute ? [3, 4] : [1, 2])
+            let edited = try await Scanner.replanGroup(plan: plan, groupId: second.id, info: show, drive: drive,
+                strategy: strategy, tmdbProvider: tmdb, planAdaptiveArchive: false)
+            XCTAssertEqual(Set(edited.actions.filter { $0.groupId == second.id }.compactMap(\.fileId)), ["v3", "v4", "s3", "s4"])
+            XCTAssertEqual(edited.actions.filter { $0.groupId != second.id }, plan.actions.filter { $0.groupId != second.id })
+            let archived = await AdaptiveDirectoryPlanner.apply(plan: plan, policies: policy, drive: drive)
+            let moves = archived.actions.filter { $0.kind == "file" && $0.op == "move" && $0.archiveVideoId != nil }
+            XCTAssertEqual(Set(moves.compactMap(\.fileId)), ["v1","v2","v3","v4"], "\(archived.flags)")
+            XCTAssertEqual(Set(moves.compactMap { $0.destLabel.map(DrivePaths.parentOf) }).count, 2)
+            XCTAssertFalse(archived.actions.contains { $0.fileId == "shared" })
+            XCTAssertTrue(ConflictDetector.detect(in: archived.actions).isEmpty)
+        }
+    }
+
+    func testDetailParentsHideWorkFolderOnlyInDetail() {
+        XCTAssertEqual(LibraryDestination.detailArchiveParent("/媒体库/剧集/猎罪图鉴 (2022) {tmdb-139797}", tv: true), "/媒体库/剧集")
+        XCTAssertEqual(LibraryDestination.detailArchiveParent("媒体库/剧集/猎罪图鉴/Season 02", tv: true), "/媒体库/剧集")
+        XCTAssertEqual(LibraryDestination.detailArchiveParent("/媒体库/电影/系列", tv: false), "/媒体库/电影")
+        XCTAssertEqual(LibraryDestination.detailArchiveParent("/媒体库/电影/Season 02", tv: false), "/媒体库/电影")
+        XCTAssertEqual(LibraryDestination.detailArchiveParent("/作品", tv: false), "/")
+    }
+
+    @MainActor
+    func testCustomAnimeGroupSplitsByTargetSeasonWithoutLosingMetadata() async throws {
+        let show = MatchInfo(kind: "tv", id: 12345, title: "动画剧集", year: "2026", genreIds: [16])
+        var provider = MockScannerTmdb(movies: [:], shows: [show.title: show], seasonCounts: [show.id: [1: 4]])
+        provider.groupMapping = [
+            .init(season: 1, episode: 3): .init(season: 2, episode: 1),
+            .init(season: 1, episode: 4): .init(season: 2, episode: 2)
+        ]
+        let root = PlanRoot(folderId: "show", name: "动画剧集 {tv-tmdb-12345}", parentId: "0")
+        let files = (1...4).map { ep in
+            CloudEntry(fileId: "clip\(ep)", fileName: "动画剧集.S01E0\(ep).mkv", isDir: false, size: 1024, parentFileId: "show")
+        }
+        let drive = MockScrapeDrive(tree: ["show": files])
+        for merge in [false, true] {
+            var defaults = DefaultPolicies()
+            defaults.mergeTvSeries = merge
+            let plan = try await Scanner.scan(roots: [root], drive: drive, tmdbProvider: provider, globalPolicies: defaults,
+                planAdaptiveArchive: false, persistResult: false)
+            let first = try XCTUnwrap(plan.groups.first)
+            let edited = try await Scanner.replanGroup(plan: plan, groupId: first.id, info: show, drive: drive,
+                episodeGroupId: "anime", episodeGroupName: "分篇", tmdbProvider: provider, planAdaptiveArchive: false)
+            let videos = PreviewVersions.videoActions(edited.actions)
+            XCTAssertEqual(Set(videos.compactMap(\.season)), [1, 2])
+            XCTAssertEqual(Set(videos.compactMap(\.metadataSeason)), [1])
+            XCTAssertEqual(Set(videos.compactMap(\.metadataEpisode)), [1, 2, 3, 4])
+            XCTAssertEqual(PreviewWorkspaceScope.cards(in: [edited]).count, merge ? 1 : 2)
+            if !merge {
+                let data = await PreviewWorkspaceScope.CardSource(plan: edited, grouped: true).details()
+                let labels = edited.groups.map { group in
+                    PreviewWorkspaceScope.CardHeading(title: group.title, year: group.year, poster: nil,
+                        kind: group.kind, info: data[group.id], metadata: nil).title
+                }
+                XCTAssertEqual(labels, ["动画剧集 第 1 季", "动画剧集 第 2 季"])
+            }
+            XCTAssertEqual(edited.groups.first?.id, first.id)
+            XCTAssertTrue(edited.groups.allSatisfy { $0.episodeGroupId == "anime" })
+            if !merge {
+                XCTAssertEqual(Set(SeriesMerger.separateSuffixes(in: edited).values), [" - S01", " - S02"])
+            }
+        }
+    }
+
+    func testAnimeCardIdentityUsesBroadcastSeasonAndRespectsEpisodeStrategy() {
+        func draft(_ folder: String, broadcast: Int, strategy: EpisodeStrategy, merge: Bool) -> ScrapePlan {
+            var plan = sourceDraft(folder, season: 1, episode: 1)
+            plan.groups[0].episodeStrategy = strategy.rawValue
+            plan.taskPolicy = PolicyOverride(mergeTvSeries: merge)
+            let target = strategy == .merge ? 1 : broadcast
+            plan.actions = [previewVideo(folder + ".mkv", season: target, episode: 1, metadataSeason: broadcast)]
+            return plan
+        }
+        for strategy: EpisodeStrategy in [.original, .merge, .splitAbsolute, .splitSequential] {
+            let first = draft("first", broadcast: 1, strategy: strategy, merge: false)
+            let second = draft("second", broadcast: 2, strategy: strategy, merge: false)
+            let version = draft("alt", broadcast: 2, strategy: strategy, merge: false)
+            let special = draft("special", broadcast: 0, strategy: strategy, merge: false)
+            let cards = PreviewWorkspaceScope.cards(in: [first, second, version, special])
+            XCTAssertEqual(cards.map { $0.sources.count }, [1, 2, 1], strategy.rawValue)
+            var enabled = [first, second]
+            for i in enabled.indices { enabled[i].taskPolicy = PolicyOverride(mergeTvSeries: true) }
+            XCTAssertEqual(PreviewWorkspaceScope.cards(in: enabled).count, 1)
+            enabled[1].groups[0].episodeGroupId = "custom"
+            XCTAssertEqual(PreviewWorkspaceScope.cards(in: enabled).count, 2)
+            enabled[0].groups[0].episodeGroupId = "custom"
+            XCTAssertEqual(PreviewWorkspaceScope.cards(in: enabled).count, 1)
+            enabled[0].groups[0].policyOverride = PolicyOverride(mergeSeries: false)
+            XCTAssertEqual(PreviewWorkspaceScope.cards(in: enabled).count, 2)
+        }
+    }
+
     func testComplementDefaultsAndGroupingAreIndependent() throws {
         let legacy = try JSONDecoder().decode(DefaultPolicies.self, from: Data("{}".utf8))
         XCTAssertTrue(legacy.episodeFileComplement)
@@ -6470,7 +6986,7 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
     }
 
     @MainActor
-    func testShowCardDoesNotDependOnArchiveSwitchAndFirstSeasonWins() async throws {
+    func testShowCardsFollowMergePolicyWithOrWithoutArchive() async throws {
         let fixture = GuangyaArchiveFixture()
         let show = MatchInfo(kind: "tv", id: 12345, title: "B剧", year: "2026")
         let tmdb = MockScannerTmdb(movies: [:], shows: [show.title: show], seasonCounts: [show.id: [1: 1, 2: 1]])
@@ -6500,7 +7016,8 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
                 settings.policies.mergeTvSeries = merge
                 let plan = try await ScanPlanUpdater.scan(roots: roots, drive: fixture.drive(tree, accountId: account),
                     store: store, tmdbProvider: tmdb, preflightTmdb: false)
-                XCTAssertEqual(PreviewWorkspaceScope.cards(in: [plan]).count, 1)
+                XCTAssertEqual(PreviewWorkspaceScope.cards(in: [plan]).count, merge ? 1 : 2)
+                XCTAssertEqual(PreviewWorkspaceScope.Results([plan]).readyCards.count, merge ? 1 : 2)
                 XCTAssertEqual(plan.groups.count, merge ? 1 : 2)
                 XCTAssertTrue(ConflictDetector.detect(in: plan.actions).isEmpty)
                 XCTAssertTrue(plan.groups.compactMap(\.archiveScanStatus).isEmpty)
@@ -6703,6 +7220,8 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertEqual(detail?.fileCount, 63)
         XCTAssertEqual(detail?.pages.first?.episodes.count, 63)
         XCTAssertEqual(detail?.pages.first?.metadataRequests, [1: Set(1...22)])
+        XCTAssertEqual(detail?.requests.first, detail?.pages.first?.metadataRequests)
+        XCTAssertEqual(detail?.pageIDs, detail?.pages.map(\.id))
         XCTAssertEqual(detail?.versions.reduce(0) { $0 + $1.fileCount }, 63)
         var pending = previewVideo("Unknown.S01E08.mkv", season: 1, episode: 8, op: "unmatched")
         pending.blocked = "命名冲突：目标名已被占用"
@@ -6928,7 +7447,352 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         XCTAssertTrue(off[group.id]?.multipleVersions == true)
         let groups = PreviewWorkspaceScope.Results([plan])
         XCTAssertTrue(groups.reviewing([:]).selected.isEmpty)
-        XCTAssertEqual(groups.reviewing([groups.readyCards[0].id:info]).selectedCardCount, 1)
+        let id = groups.readyCards[0].id
+        let pending = groups.reviewing([id: info])
+        XCTAssertEqual(pending.selectedCardCount, 0)
+        XCTAssertTrue(pending.selectionEdits(true, ids: [id]).isEmpty)
+        plan.groups[0].confirmedVersionPages = ["season-1": DetailVersionReview(info.options).stamp]
+        let reviewed = PreviewWorkspaceScope.Results([plan]).reviewing([id: info])
+        XCTAssertEqual(reviewed.selectedCardCount, 1)
+        let optedOut = try XCTUnwrap(reviewed.selectionEdits(false, ids: [id]).first?.1)
+        XCTAssertEqual(optedOut.actions, plan.actions)
+        XCTAssertEqual(optedOut.groups[0].confirmedVersionPages, plan.groups[0].confirmedVersionPages)
+        let unchecked = PreviewWorkspaceScope.Results([optedOut]).reviewing([id: info])
+        XCTAssertEqual(unchecked.selectedCardCount, 0)
+        let visible = unchecked.visibleSelection(in: unchecked.sections(manual: false, category: nil, query: ""))
+        XCTAssertTrue(visible.canSelect)
+        XCTAssertFalse(visible.canClear)
+        XCTAssertEqual(unchecked.selectionEdits(true, ids: [id]).first?.1, plan)
+        let edited = row.toggled(in: plan, options: info.options)
+        let newInfo = try await mergedCardInfo([edited])
+        XCTAssertTrue(PreviewWorkspaceScope.Results([edited]).reviewing([id: newInfo]).selected.isEmpty)
+    }
+
+    func testMovieBatchSelectionIsScopedByFilmAndRetainsSingleVersions() async throws {
+        typealias Scope = PreviewWorkspaceScope
+        var plan = sourceDraft("films")
+        plan.groups[0].kind = "collection"
+        plan.groups[0].collectionId = 42
+        plan.actions = (1...3).flatMap { film in
+            (film == 3 ? ["1080p"] : ["1080p","2160p"]).map { version in
+                let file = "Movie\(film).\(version).mkv"
+                return PlanAction(id: file, op: "rename", groupId: "g1", fileId: file, parentId: "films",
+                    oldName: file, newName: file, destParentId: nil, destRef: nil, kind: "file", mediaKind: "movie",
+                    tmdbId: film, season: nil, episode: nil, artworkUrl: nil, selected: true, done: false, error: nil, note: nil)
+            }
+        }
+        plan.groups[0].actionIds = plan.actions.map(\.id)
+        let card = try XCTUnwrap(Scope.cards(in: [plan]).first)
+        let info = try await mergedCardInfo([plan])
+        let pages = Dictionary(grouping: info.options, by: \.pageID).filter { $0.value.count > 1 }
+        XCTAssertEqual(Set(pages.keys), ["movie-tmdb-1","movie-tmdb-2"])
+        let first = "movie-tmdb-1"
+        plan.groups[0].confirmedVersionPages = [first: DetailVersionReview(try XCTUnwrap(pages[first])).stamp]
+        let partial = Scope.Results([plan]).reviewing([card.id: info])
+        XCTAssertEqual(partial.selectedCardCount, 1)
+        XCTAssertEqual(partial.pendingVersionMessages.count, 1)
+        XCTAssertEqual(partial.versions[card.id]?.canBatch, false)
+        XCTAssertTrue(partial.versions[card.id]?.confirmedRows("movie-tmdb-2").isEmpty == true)
+        plan.groups[0].confirmedVersionPages = pages.mapValues { DetailVersionReview($0).stamp }
+        let state = Scope.CardVersions(info.options, stamps: plan.groups[0].confirmedVersionPages)
+        XCTAssertTrue(state.ready)
+        XCTAssertEqual(state.batchLabel, "全部保留")
+        let quality = try XCTUnwrap(state.commonLabels.first { $0.contains("1080p") })
+        let batch = try state.choosing(.batch(label: quality), card: card, plans: [plan.id: plan])
+        let edited = try XCTUnwrap(batch.edits.first?.1)
+        XCTAssertEqual(edited.actions.filter(\.selected).count, 3)
+        let uniform = Scope.CardVersions(batch.rows, stamps: edited.groups[0].confirmedVersionPages)
+        XCTAssertTrue(uniform.ready)
+        XCTAssertEqual(uniform.batchLabel, quality)
+        let reloaded = try await mergedCardInfo([edited])
+        XCTAssertEqual(reloaded.options.map(\.id), batch.rows.map(\.id))
+        XCTAssertEqual(reloaded.options.map(\.selected), batch.rows.map(\.selected))
+        XCTAssertEqual(reloaded.options.map(\.actions), batch.rows.map(\.actions))
+        let other = try XCTUnwrap(uniform.multiple["movie-tmdb-1"]?.first { !$0.selected })
+        let change = try uniform.choosing(.film(page: other.pageID, option: other.id), card: card, plans: [edited.id: edited])
+        let custom = try XCTUnwrap(change.edits.first?.1)
+        XCTAssertEqual(Set(custom.actions.filter(\.selected).map(\.id)), ["Movie1.2160p.mkv","Movie2.1080p.mkv","Movie3.1080p.mkv"])
+        let mixed = Scope.CardVersions(change.rows, stamps: custom.groups[0].confirmedVersionPages)
+        XCTAssertTrue(mixed.ready)
+        XCTAssertEqual(mixed.batchLabel, "自定义")
+        let restored = try mixed.choosing(.batch(label: nil), card: card, plans: [custom.id: custom])
+        XCTAssertEqual(restored.edits.first?.1.actions.filter(\.selected).count, 5)
+        XCTAssertThrowsError(try mixed.choosing(.batch(label: "unknown"), card: card, plans: [custom.id: custom]))
+    }
+
+    func testSeasonCardUsesOnlyConfirmedPagesAndKeepsOtherSeasonIndependent() async throws {
+        for count in [1, 2, 3, 4, 6, 10] {
+            var plan = sourceDraft("seasons", season: 1, episode: 1)
+            let multi = min(count, 4)
+            plan.actions = (1...count).flatMap { season in
+                (season == multi ? ["1080p", "2160p"] : ["1080p"]).map { spec in
+                    previewVideo("Show.S0\(season)E01.\(spec).mkv", season: season, episode: 1)
+                }
+            }
+            plan.groups[0].actionIds = plan.actions.map(\.id)
+            let info = try await mergedCardInfo([plan])
+            let page = "season-\(multi)"
+            let rows = info.options.filter { $0.pageID == page }
+            XCTAssertEqual(rows.count, 2)
+            let unconfirmed = PreviewWorkspaceScope.CardVersions(info.options, stamps: nil)
+            XCTAssertEqual(Set(unconfirmed.multiple.keys), [page])
+            XCTAssertTrue(unconfirmed.confirmedRows(page).isEmpty)
+            let state = PreviewWorkspaceScope.CardVersions(info.options, stamps: [page: DetailVersionReview(rows).stamp])
+            XCTAssertTrue(state.ready)
+            XCTAssertEqual(state.confirmedRows(page).count, 2)
+            XCTAssertTrue(state.confirmedRows("season-0").isEmpty)
+            var changed = info.options
+            changed[changed.firstIndex { $0.pageID == page }!].selected = false
+            XCTAssertFalse(PreviewWorkspaceScope.CardVersions(changed, stamps: [page: DetailVersionReview(rows).stamp]).ready)
+        }
+    }
+
+    private func pendingImage(_ name: String = "poster.jpg", media: String = "movie", season: Int? = nil,
+                              episode: Int? = nil, kind: String = "image", url: String? = nil) -> PlanAction {
+        PlanAction(id: UUID().uuidString, op: "artwork", groupId: "g1", fileId: nil, parentId: "folder",
+                   oldName: "", newName: name, destParentId: nil, destRef: nil, kind: kind, mediaKind: media,
+                   tmdbId: 27205, season: season, episode: episode, artworkUrl: url, selected: false,
+                   done: false, error: nil, note: nil, artworkUrlQuality: url == nil ? nil : .standard)
+    }
+
+    func testPreloadSwitchIsLocalAndOptIn() throws {
+        let name = "preload-tests-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let settings = AppSettings(defaults: defaults)
+        XCTAssertFalse(settings.preloadArtwork)
+        let policy = settings.policies
+        settings.preloadArtwork = true
+        XCTAssertTrue(AppSettings(defaults: defaults).preloadArtwork)
+        XCTAssertEqual(settings.policies, policy)
+        settings.preloadArtwork = false
+        XCTAssertFalse(AppSettings(defaults: defaults).preloadArtwork)
+    }
+
+    func testPreloadFollowsPendingArtworkAndEffectiveQuality() {
+        var plan = sourceDraft("tv", season: 1, episode: 1)
+        let poster = pendingImage(media: "tv", url: "https://image.tmdb.org/t/p/w780/show.jpg")
+        let season = pendingImage("season01-poster.jpg", media: "tv", season: 1)
+        let thumb = pendingImage("foo-thumb.jpg", media: "tv", season: 1, episode: 2)
+        var existing = pendingImage("season02-poster.jpg", media: "tv", season: 2)
+        existing.artworkScanState = .init(alreadyPresent: true)
+        var disabled = pendingImage("season03-poster.jpg", media: "tv", season: 3)
+        disabled.enabled = false
+        var done = pendingImage("season04-poster.jpg", media: "tv", season: 4)
+        done.done = true
+        var blocked = pendingImage("season05-poster.jpg", media: "tv", season: 5)
+        blocked.blocked = "冲突"
+        plan.actions += [thumb, season, existing, disabled, done, blocked, poster,
+                         pendingImage("tvshow.nfo", media: "tv", kind: "tvshow_nfo"),
+                         pendingImage("fanart.jpg", media: "tv"), pendingImage("backdrop.jpg", media: "tv"),
+                         pendingImage("clearlogo.png", media: "tv", kind: "clearlogo")]
+        var global = DefaultPolicies()
+        global.imageQuality = .original
+        func jobs() -> [ArtworkPreload.Item] {
+            ArtworkPreload(plans: [plan, plan], defaults: global).items()
+        }
+        XCTAssertEqual(jobs().map(\.action.id), [poster.id, season.id])
+        XCTAssertEqual(jobs().first?.key.url, poster.artworkUrl)
+        plan.submittedActionIds = [poster.id]
+        XCTAssertEqual(jobs().map(\.action.id), [season.id])
+        plan.submittedActionIds = nil
+        plan.taskPolicy = .init(imageQuality: .compact, downloadFanart: true, downloadClearlogo: true, downloadEpisodeThumb: true)
+        XCTAssertEqual(jobs().map(\.key.role), ["poster", "season", "backdrop", "logo", "thumb"])
+        XCTAssertTrue(jobs().allSatisfy { $0.key.quality == .compact && $0.key.url == nil })
+        plan.groups[0].policyOverride = .init(imageQuality: .original, seasonPoster: false)
+        XCTAssertEqual(jobs().map(\.key.role), ["poster", "backdrop", "logo", "thumb"])
+        XCTAssertTrue(jobs().allSatisfy { $0.key.quality == .original })
+        plan.groups[0].confirmRequired = true
+        XCTAssertTrue(jobs().isEmpty)
+        plan.groups[0].confirmRequired = false
+        plan.groups[0].policyOverride = .init(scrapeEnabled: false)
+        XCTAssertTrue(jobs().isEmpty)
+    }
+
+    func testPreloadWaitsUntilDuplicateChoiceIsResolved() async throws {
+        let digest = String(repeating: "c", count: 32)
+        var a = sourceDraft("A", hash: digest)
+        var a1 = sourceDraft("A1", hash: digest)
+        a.actions.append(pendingImage())
+        a1.actions.append(pendingImage())
+        let pending = await ArtworkPreload(plans: [a, a1], defaults: DefaultPolicies()).readyItems()
+        XCTAssertTrue(pending.isEmpty)
+        let chosen = await ArtworkPreload(plans: [a1], defaults: DefaultPolicies()).readyItems()
+        XCTAssertEqual(chosen.map(\.action.id), [a1.actions.last?.id].compactMap { $0 })
+    }
+
+    func testPreloadUsesExactUploadBytesAcrossCacheReopen() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let images = TmdbImageLoader(cacheDir: dir)
+        let poster = "https://image.tmdb.org/t/p/w780/film.jpg"
+        let original = Data([255, 216, 255, 224] + Array(repeating: UInt8(90), count: 32))
+        let small = Data([255, 216, 255, 224] + Array(repeating: UInt8(11), count: 24))
+        await images.store(data: original, for: poster)
+        await images.store(data: small, for: poster.replacingOccurrences(of: "w780", with: "w185"))
+        var plan = sourceDraft("film")
+        let action = pendingImage(url: poster)
+        plan.actions.append(action)
+        let request = ArtworkPreload(plans: [plan], defaults: DefaultPolicies())
+        let preloader = ArtworkFetcher(cacheDir: dir)
+        await preloader.preload(request)
+        let fetcher = ArtworkFetcher(cacheDir: dir)
+        let bytes = try await fetcher.contentFor(action: action, config: nil)
+        XCTAssertEqual(bytes, original)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path).count, 2)
+        let other = "https://image.tmdb.org/t/p/original/movie.jpg"
+        try original.write(to: dir.appendingPathComponent(TmdbImageLoader.cacheKey(for: other) + ".jpg"))
+        let detail = await images.load(urlString: other)
+        XCTAssertEqual(detail, original)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path).count, 3)
+    }
+
+    func testPageMenuKeepsSpecialSeasonAndMovieFallbackLabels() {
+        let special = WorkPageTab(label: "特别篇", episodes: 8, versionCount: 2)
+        XCTAssertEqual(special.menuTitle(), "特别篇 · 8 集 · 2 版")
+        let movie = WorkPageTab(label: "第 3 项", episodes: nil, versionCount: 0)
+        XCTAssertEqual(movie.menuTitle(movieTitle: "第 3 项"), "第 3 项")
+        XCTAssertEqual(movie.menuTitle(movieTitle: "海上钢琴师"), "第 3 项 · 海上钢琴师")
+        XCTAssertEqual(movie.menuTitle(movieTitle: ""), "第 3 项")
+    }
+
+    func testDetailVersionCardOnlyBelongsToOneSeasonOrMovie() async throws {
+        for kind in ["tv", "collection"] {
+            let tv = kind == "tv"
+            var plan = sourceDraft("mixed")
+            plan.groups[0].kind = kind
+            plan.actions = (1...6).flatMap { (part: Int) in
+                (part == 4 ? ["1080p","2160p"] : ["1080p"]).map { spec in
+                    previewVideo("Film.S0\(part)E01.\(spec).mkv", id: tv ? 42 : part,
+                                 season: tv ? part : nil, episode: tv ? 1 : nil)
+                }
+            }
+            plan.groups[0].actionIds = plan.actions.map(\.id)
+            let id = PreviewWorkspaceScope.Work.ID(plan: plan.id, group: "g1")
+            let input = WorkDetailInput(primary: .init(id: id, plan: plan), related: [], group: plan.groups[0],
+                                        imageQuality: .standard, posterURL: nil)
+            let detail = await input.prepare()
+            let snapshot = try XCTUnwrap(detail)
+            let multi = tv ? "season-4" : "movie-tmdb-4"
+            XCTAssertEqual(snapshot.pageIDs.count, 6)
+            XCTAssertEqual(Array(snapshot.reviews.keys), [multi])
+            XCTAssertEqual(snapshot.tabs.map(\.label), snapshot.pages.map(\.tabTitle))
+            for (index, tab) in snapshot.tabs.enumerated() {
+                let isMulti = snapshot.pageIDs[index] == multi
+                let suffix = isMulti ? " · 2 版" : ""
+                XCTAssertEqual(tab.versionCount, isMulti ? 2 : 0)
+                XCTAssertEqual(tab.episodes, tv ? 1 : nil)
+                let subtitle = tv ? "1 集" : "测试电影"
+                XCTAssertEqual(tab.menuTitle(movieTitle: "测试电影"), "\(tab.label) · \(subtitle)\(suffix)")
+            }
+            for page in snapshot.pageIDs + snapshot.pageIDs.reversed() {
+                XCTAssertEqual(snapshot.reviews[page]?.rows.count, page == multi ? 2 : nil)
+                XCTAssertFalse(snapshot.needsVersionSelection(for: page))
+            }
+            XCTAssertEqual(snapshot.selectedFileCount, 7)
+        }
+    }
+
+    func testEverySeasonHasItsOwnConfirmedVersionAndIndependentPreview() async throws {
+        var plan = sourceDraft("full", season: 1, episode: 1)
+        plan.actions = (1...6).flatMap { (season: Int) in
+            ["1080p","2160p"].map { spec in
+                previewVideo("Show.S0\(season)E01.\(spec).mkv", season: season, episode: 1)
+            }
+        }
+        plan.groups[0].actionIds = plan.actions.map(\.id)
+        let info = try await mergedCardInfo([plan])
+        let id = try XCTUnwrap(PreviewWorkspaceScope.cards(in: [plan]).first?.id)
+        let input = WorkDetailInput(primary: .init(id: id, plan: plan), related: [], group: plan.groups[0],
+                                    imageQuality: .standard, posterURL: nil)
+        let snapshot = await input.prepare()
+        let stamps = try XCTUnwrap(snapshot?.reviews.mapValues(\.stamp))
+        XCTAssertEqual(stamps.count, 6)
+        plan.groups[0].confirmedVersionPages = stamps
+        let reviewed = PreviewWorkspaceScope.Results([plan]).reviewing([id: info])
+        XCTAssertEqual(reviewed.selectedCardCount, 1)
+        XCTAssertTrue(reviewed.pendingVersionMessages.isEmpty)
+        let options = try XCTUnwrap(reviewed.versions[id])
+        for season in 1...6 {
+            let rows = options.confirmedRows("season-\(season)")
+            XCTAssertEqual(rows.count, 2)
+            XCTAssertTrue(rows.allSatisfy { $0.season == season })
+        }
+    }
+
+    func testLegacyEpisodeVersionsKeepTheSeasonSelectorWhenOnlyNamesHaveNumbers() async throws {
+        var plan = sourceDraft("legacy", season: 2, episode: 1)
+        plan.actions = ["1080p", "2160p"].map { spec in
+            previewVideo("Show.S02E01.\(spec).mkv", episode: 1)
+        }
+        let source = WorkDetailInput.Source(id: .init(plan: plan.id, group: "g1"), plan: plan)
+        let snapshot = await WorkDetailInput(primary: source, related: [], group: plan.groups[0],
+                                             imageQuality: .standard, posterURL: nil).prepare()
+        XCTAssertEqual(snapshot?.pageIDs, ["season-2"])
+        XCTAssertEqual(snapshot?.reviews["season-2"]?.rows.count, 2)
+    }
+
+    func testEmptyVersionPageCanSwitchAndRestoreWithoutAffectingSiblings() async throws {
+        for kind in ["tv", "collection"] {
+            var plan = sourceDraft("versions")
+            plan.groups[0].kind = kind
+            let tv = kind == "tv"
+            plan.actions = [1, 2].flatMap { (part: Int) in
+                ["1080p", "2160p"].map { spec in
+                    previewVideo("Title.S0\(part)E01.\(spec).mkv", id: tv ? 42 : part,
+                                 season: tv ? part : nil, episode: tv ? 1 : nil)
+                }
+            }
+            plan.groups[0].actionIds = plan.actions.map(\.id)
+            let pageID = tv ? "season-1" : "movie-tmdb-1"
+            let sibling = tv ? "season-2" : "movie-tmdb-2"
+            func read(_ draft: ScrapePlan) async throws -> WorkDetailInput.Snapshot {
+                let source = WorkDetailInput.Source(id: .init(plan: draft.id, group: "g1"), plan: draft)
+                let result = await WorkDetailInput(primary: source, related: [], group: draft.groups[0],
+                                                   imageQuality: .standard, posterURL: nil).prepare()
+                return try XCTUnwrap(result)
+            }
+            var state = try await read(plan)
+            let order = state.pageIDs
+            for target in [1, 0, 1, 2] {
+                let pick = target > (state.reviews[pageID]?.selected.count ?? 0)
+                let row = try XCTUnwrap(state.versions.first { $0.pageID == pageID && $0.selected != pick })
+                plan = row.toggled(in: plan, options: state.versions)
+                state = try await read(plan)
+                XCTAssertEqual(state.pageIDs, order)
+                XCTAssertEqual(state.tabs.map(\.versionCount), [2, 2])
+                let index = try XCTUnwrap(order.firstIndex(of: pageID))
+                XCTAssertEqual(state.tabs[index].episodes, tv ? min(target, 1) : nil)
+                XCTAssertEqual(state.fileCount, 4)
+                XCTAssertEqual(state.selectedFileCount, 2 + target)
+                XCTAssertEqual(state.needsVersionSelection(for: pageID), target == 0)
+                XCTAssertFalse(state.needsVersionSelection(for: sibling))
+                XCTAssertEqual(state.pages.first { $0.id == pageID }?.episodes.count, target)
+                XCTAssertEqual(state.pages.first { $0.id == sibling }?.episodes.count, 2)
+            }
+        }
+    }
+
+    func testSingleFilmSizingAndVersionConfirmationAcrossScans() async throws {
+        let a = sourceDraft("A", name: "Film.1080p.mkv", bytes: 2_000_000_000)
+        let b = sourceDraft("B", name: "Film.2160p.mkv", bytes: 6_000_000_000)
+        let info = try await mergedCardInfo([a, b])
+        let card = try XCTUnwrap(PreviewWorkspaceScope.cards(in: [a, b]).first)
+        let single = "movie-single"
+        var plan = a
+        plan.groups[0].confirmedVersionPages = [single: DetailVersionReview(info.options).stamp]
+        let state = PreviewWorkspaceScope.CardVersions(info.options, stamps: plan.groups[0].confirmedVersionPages)
+        let option = try XCTUnwrap(state.confirmedRows(single).first { $0.work.plan == b.id })
+        XCTAssertEqual(option.sizeLabel, "6.00 GB")
+        XCTAssertFalse(state.canBatch)
+        let change = try state.choosing(.film(page: single, option: option.id), card: card, plans: [a.id: plan, b.id: b])
+        let next = try XCTUnwrap(change.edits.first { $0.0.id == plan.id }?.1)
+        let fresh = try await mergedCardInfo([next,b])
+        let result = PreviewWorkspaceScope.Results([next,b]).reviewing([card.id: fresh])
+        XCTAssertEqual(result.selected.map(\.plan), [b.id])
+        XCTAssertEqual(result.selectedCardCount, 1)
+        XCTAssertEqual(ExecutionEngine.reviewedActionIds(plan: b, included: result.selected), ["video"])
+        XCTAssertTrue(ExecutionEngine.reviewedActionIds(plan: next, included: result.selected).isEmpty)
     }
 
     func testPartialVersionArchivesOnlyChosenVideosAndCompanions() throws {
@@ -6996,6 +7860,8 @@ final class ScrapeAndScannerSuiteTests: XCTestCase {
         let original = sourceDraft("A", name: "Show.S01E01.mkv", season: 1, episode: 1)
         var toggled = original
         toggled.actions[0].selected = false
+        toggled.groups[0].versionWorkDeselected = true
+        toggled.groups[0].confirmedVersionPages = ["season-1": "stamp"]
         let inventory = PreviewWorkspaceScope.CardSource(plan: original, grouped: true).ignoringSelection()
         XCTAssertEqual(inventory, PreviewWorkspaceScope.CardSource(plan: toggled, grouped: true).ignoringSelection())
         toggled.actions[0].blocked = "待核实"

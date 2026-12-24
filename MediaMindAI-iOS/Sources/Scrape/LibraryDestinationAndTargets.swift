@@ -11,6 +11,15 @@ public enum LibraryDestination {
         var id: String { path }
     }
 
+    /// 作品目录已在上方目录树显示，详情页只展示其父目录。保留原始路径供执行和核实。
+    static func detailArchiveParent(_ path: String, tv: Bool) -> String {
+        let parent = DrivePaths.parentOf(path)
+        if tv && ScannerTreeEngine.seasonOfDir(DrivePaths.nameOf(path)) != nil {
+            return DrivePaths.parentOf(parent)
+        }
+        return parent
+    }
+
     struct CardPreview {
         let paths: [String]
         let status: String?
@@ -73,6 +82,7 @@ public enum LibraryDestination {
     struct CollectionArchivePreview {
         var byMovie: [Int: FilmArchivePreview] = [:]
         var unassignedDestinations: [PreviewDestination] = []
+        var wholeCollectionPaths = Set<String>()
         var unassignedIssues: [String] = []
         var incrementalChanges = (additions: 0, skipped: 0)
         var requiresGroupConfirmation = false
@@ -140,7 +150,12 @@ public enum LibraryDestination {
                 && (verifiedAccount == nil || $0.archiveTargetAccountId != verifiedAccount)))
         }
         var owners: [String: ArchivePreviewOwner] = [:]
+        let directories = Set(scoped.lazy.filter { $0.op == "mkdir" && $0.mediaKind == "collection" && $0.enabled }.map(\.id))
         let destinations = previewDestinations(for: group, actions: scoped) { path, action in
+            if action.kind == AdaptiveDirectoryPlanner.kindAdaptiveMove, action.mediaKind == "collection",
+               let directory = action.sourceDirectoryRef, directories.contains(directory) {
+                result.wholeCollectionPaths.insert(path)
+            }
             if lacksIncrementalBinding(action) { result.pendingPaths.insert(path) }
             let owner = movieID(for: action).map(ArchivePreviewOwner.movie) ?? .unassigned
             // Identical paths with competing or unproven origins stay in the collection overview.
@@ -434,11 +449,31 @@ public enum EpisodeAssets {
         guard let group = plan.groups.first(where: { $0.id == groupId }) else {
             throw DriveError.invalidInput("影片已不在计划中")
         }
+        let positions = plan.actions.indices.filter { plan.actions[$0].groupId == groupId }
+        let edit = try changes(group: group, actions: positions.map { plan.actions[$0] },
+                               reserved: Set(plan.submittedActionIds ?? []), nfo: nfo,
+                               thumbnails: thumbnails, fullScrape: fullScrape)
+        var result = plan
+        let removed = Set(edit.replaced.map { positions[$0] })
+        result.actions = plan.actions.indices.compactMap { removed.contains($0) ? nil : plan.actions[$0] } + edit.added
+        for i in result.groups.indices where result.groups[i].id == groupId {
+            result.groups[i].actionIds = edit.ids
+        }
+        return result
+    }
+
+    private struct Edit {
+        let replaced: [Int]
+        let added: [PlanAction]
+        let ids: [String]
+    }
+
+    private static func changes(group: PlanGroup, actions groupActions: [PlanAction], reserved: Set<String>,
+                                nfo: Bool, thumbnails: Bool, fullScrape: Bool) throws -> Edit {
         guard group.kind == "tv", let tmdbId = group.tmdbId else {
             throw DriveError.invalidInput("请先匹配剧集信息")
         }
-        let reserved = Set(plan.submittedActionIds ?? [])
-        let groupActions = plan.actions.filter { $0.groupId == groupId }
+        let groupId = group.id
         func sourceMove(_ file: PlanAction, includeHistory: Bool = false) -> PlanAction? {
             groupActions.first {
                 $0.fileId == file.fileId && $0.op == "move" && $0.kind == "file"
@@ -470,29 +505,41 @@ public enum EpisodeAssets {
         }
         func frozen(_ action: PlanAction) -> Bool {
             if action.done || reserved.contains(action.id) { return true }
+            guard !frozenSources.isEmpty else { return false }
             // 分集素材没有 fileId，按源文件两个已知名字识别其历史侧车，不能重新规划已提交范围。
             return groupActions.contains { file in
                 guard file.kind == "file", file.fileId.map({ frozenSources.contains($0) }) == true else { return false }
                 return sameSource(action, file)
             }
         }
-        let existing = groupActions.filter { isSidecar($0) && !frozen($0) }
+        var replaced: [Int] = []
+        var preserved: [PlanAction] = []
+        var ids: [String] = []
+        for (index, action) in groupActions.enumerated() {
+            if isSidecar(action) {
+                if !frozen(action) { replaced.append(index); continue }
+                preserved.append(action)
+            }
+            ids.append(action.id)
+        }
+        let existing = replaced.map { groupActions[$0] }
         let fileActs = groupActions.filter {
             $0.kind == "file" && $0.fileId != nil && !frozenSources.contains($0.fileId ?? "") && !retainedSources.contains($0.fileId ?? "")
                 && !$0.done && !reserved.contains($0.id) && ["rename", "skip", "move"].contains($0.op)
                 && $0.season != nil && ($0.episode ?? 0) > 0
         }
+        let actionsByFile = Dictionary(grouping: fileActs, by: \.fileId)
         var seenFiles = Set<String>()
         let candidates = fileActs.compactMap { action -> PlanAction? in
             guard let id = action.fileId, seenFiles.insert(id).inserted else { return nil }
-            let sameFile = fileActs.filter { $0.fileId == id }
+            let sameFile = actionsByFile[id] ?? []
             return sameFile.first(where: { $0.op == "rename" }) ?? sameFile.first(where: { $0.op == "skip" }) ?? action
         }
         guard !candidates.isEmpty || (!nfo && !thumbnails) || !retainedSources.isEmpty else {
             throw DriveError.invalidInput("没有可识别的未提交单集，请先纠错或重新扫描")
         }
 
-        var output = plan.actions.filter { !($0.groupId == groupId && isSidecar($0)) || frozen($0) }
+        var added: [PlanAction] = []
         var usedExisting = Set<String>()
         for file in candidates {
             let move = sourceMove(file)
@@ -514,9 +561,12 @@ public enum EpisodeAssets {
                 if let old { usedExisting.insert(old.id) }
                 if !enabled && old == nil { continue }
                 // 同名的多版本视频共用同一路径的侧车，不生成两条互相覆盖的上传。
-                if output.contains(where: { $0.groupId == groupId && isSidecar($0) && $0.newName.caseInsensitiveCompare(targetName) == .orderedSame && $0.parentId == parent && $0.destRef == move?.destRef }) { continue }
+                func matches(_ a: PlanAction) -> Bool {
+                    a.parentId == parent && a.destRef == move?.destRef && a.newName.caseInsensitiveCompare(targetName) == .orderedSame
+                }
+                if preserved.contains(where: matches) || added.contains(where: matches) { continue }
                 let sourceSelected = (file.op == "skip" || !file.enabled || file.selected) && (move?.selected ?? true)
-                output.append(PlanAction(
+                added.append(PlanAction(
                     id: old?.id ?? stableId,
                     op: "artwork",
                     groupId: groupId,
@@ -546,26 +596,37 @@ public enum EpisodeAssets {
                 ))
             }
         }
-        var out = plan
-        out.actions = output
-        for i in out.groups.indices where out.groups[i].id == groupId {
-            out.groups[i].actionIds = output.filter { $0.groupId == groupId }.map(\.id)
-        }
-        return out
+        return Edit(replaced: replaced, added: added, ids: ids + added.map(\.id))
     }
 
-    /// 扫描、策略调整与手动识别共用的分集素材生成入口；没有分集编号时不猜测。
+    /// 各作品只查看自己的操作。保留项保持原顺序，新增项按作品顺序追加，与逐部 configure 一致。
     public static func applyingPolicies(to plan: ScrapePlan, global: DefaultPolicies, groupIds: Set<String>? = nil) -> ScrapePlan {
-        var result = plan
-        for group in plan.groups where group.kind == "tv" && group.tmdbId != nil && (groupIds?.contains(group.id) ?? true) {
-            guard group.episodeResolution?.onlyLabel == nil else { continue }
-            let effective = PolicyResolver.resolve(isTv: true, global: global, task: plan.taskPolicy, film: group.policyOverride)
-            if let updated = try? configure(plan: result, groupId: group.id,
-                nfo: effective.scrapeEnabled && effective.episodeNfo,
-                thumbnails: effective.scrapeEnabled && effective.downloadEpisodeThumb, fullScrape: effective.fullScrape) {
-                result = updated
-            }
+        let eligible = plan.groups.indices.filter { index in
+            let group = plan.groups[index]
+            return group.kind == "tv" && group.tmdbId != nil && group.episodeResolution?.onlyLabel == nil &&
+                (groupIds?.contains(group.id) ?? true)
         }
+        guard !eligible.isEmpty else { return plan }
+        let indices = Dictionary(grouping: plan.actions.indices, by: { plan.actions[$0].groupId })
+        let reserved = Set(plan.submittedActionIds ?? [])
+        var result = plan
+        var removed = Set<Int>()
+        var added: [PlanAction] = []
+        for index in eligible {
+            let group = plan.groups[index]
+            let positions = indices[group.id] ?? []
+            let effective = PolicyResolver.resolve(isTv: true, global: global, task: plan.taskPolicy, film: group.policyOverride)
+            guard let edit = try? changes(group: group, actions: positions.map { plan.actions[$0] }, reserved: reserved,
+                nfo: effective.scrapeEnabled && effective.episodeNfo,
+                thumbnails: effective.scrapeEnabled && effective.downloadEpisodeThumb, fullScrape: effective.fullScrape) else { continue }
+            removed.formUnion(edit.replaced.map { positions[$0] })
+            added.append(contentsOf: edit.added)
+            result.groups[index].actionIds = edit.ids
+        }
+        if !removed.isEmpty {
+            result.actions = plan.actions.indices.compactMap { removed.contains($0) ? nil : plan.actions[$0] }
+        }
+        result.actions.append(contentsOf: added)
         return result
     }
 
