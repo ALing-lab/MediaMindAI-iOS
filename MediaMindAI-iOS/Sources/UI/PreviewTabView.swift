@@ -3905,7 +3905,9 @@ private struct MediaGroupCardRow: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                ManualMatchSourceView(group: group, actions: actions, source: reviewSource)
+                ManualMatchSourceView(group: group, actions: actions) { @Sendable [source = reviewSource] in
+                    source()
+                }
                 if buckets.count > 1, let activeSeason {
                     seasonSelector(buckets, current: activeSeason)
                 }
