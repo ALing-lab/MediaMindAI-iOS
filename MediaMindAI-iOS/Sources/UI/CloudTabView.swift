@@ -723,7 +723,7 @@ struct CloudFolderNavigation: View {
     }
 
     var body: some View {
-        TabPageContainer(home: AnyView(Color(uiColor: .systemBackground)), first: nil, atFirst: false,
+        TabPageContainer(home: AnyView(ScanInk.background.ignoresSafeArea()), first: nil, atFirst: false,
                          onBack: close, makePage: { _, _ in AnyView(EmptyView()) },
                          directories: path) { route, next in
             guard path.last == route else { return }
@@ -795,6 +795,7 @@ struct CloudHelpSheet: View {
                 }
             }
             .softTopScrollEdge()
+            .secondaryPageBackground()
             .navigationTitle("帮助")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1369,7 +1370,7 @@ private struct CloudDirectoryBrowserView: View {
             }
             directoryList
         }
-        .background(Color(uiColor: .systemBackground))
+        .background(ScanInk.background.ignoresSafeArea())
         .safeAreaInset(edge: .bottom, spacing: 0) {
             directoryActionBar
         }
@@ -1563,7 +1564,7 @@ private struct CloudDirectoryBrowserView: View {
                 .listRowInsets(EdgeInsets(top: 0, leading: Self.sideInset, bottom: 0, trailing: Self.sideInset))
                 .listRowSeparator(.hidden)
                 .listRowBackground(
-                    Color(uiColor: .systemBackground).overlay {
+                    ScanInk.background.overlay {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.065))
                             .padding(.vertical, 3)
@@ -2400,29 +2401,6 @@ private struct ScanProgressLight: UIViewRepresentable {
             CATransaction.commit()
         }
     }
-}
-
-private enum ScanInk {
-    static func color(_ dark: Int, _ light: Int) -> Color {
-        Color(uiColor: UIColor { traits in
-            let hex = traits.userInterfaceStyle == .dark ? dark : light
-            return UIColor(red: CGFloat(hex >> 16) / 255, green: CGFloat(hex >> 8 & 255) / 255,
-                           blue: CGFloat(hex & 255) / 255, alpha: 1)
-        })
-    }
-    static let background = color(0x0E0D0D, 0xF4F2F0)
-    static let foreground = color(0xF5F2EF, 0x1C1917)
-    static let secondary = color(0xA39E99, 0x6B6560)
-    static let control = color(0x1F1D1C, 0xE9E5E1)
-    static let surface = color(0x1A1817, 0xFFFFFF)
-    static let divider = color(0x2A2725, 0xEEEAE6)
-    static let orange = color(0xF28C38, 0xF28C38)
-    static let green = color(0x7FD99A, 0x1A6E36)
-    static let greenFill = color(0x1F3D2A, 0xDFF3E3)
-    static let blue = color(0x8FB6DB, 0x3E6A94)
-    static let blueFill = color(0x22313F, 0xE4EDF6)
-    static let violet = color(0xCFA9E8, 0x7A479A)
-    static let violetFill = color(0x33243F, 0xE9DDF2)
 }
 
 private struct ScanCover: View {

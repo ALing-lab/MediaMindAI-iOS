@@ -135,7 +135,7 @@ public struct MediaDetailView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
                 }
-                .background(Color(.systemGroupedBackground))
+                .background(ScanInk.background.ignoresSafeArea())
                 .softTopScrollEdge()
                 .onChange(of: "\(planId)|\(g.id)|\(g.kind)|\(g.tmdbId ?? 0)") { _, _ in
                     seasons.removeAll()

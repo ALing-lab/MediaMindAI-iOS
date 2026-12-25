@@ -149,6 +149,7 @@ public struct TmdbSettingsView: View {
             if field != nil { AppHaptics.navigationRowOpened() }
         }
         .softTopScrollEdge()
+        .secondaryPageBackground()
         .navigationTitle("TMDB 网络")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -252,10 +253,11 @@ public struct DiagnosticLogView: View {
         }
         .bottomFloatingSearch(text: $searchQuery, prompt: "按标签或关键字搜索日志")
         .softTopScrollEdge()
+        .secondaryPageBackground()
         .navigationTitle("诊断日志")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
+            PageToolbarItem(placement: .topBarTrailing) {
                 Button(exporting ? "正在导出…" : "导出并复制") { exporting = true }.disabled(exporting)
                 ConfirmedButton("清空", message: "删除本机诊断日志，保留崩溃报告。") {
                     Task {
@@ -377,6 +379,7 @@ public struct StorageCacheView: View {
         }
         .measureStorage(revision: revision)
         .softTopScrollEdge()
+        .secondaryPageBackground()
         .navigationTitle("存储与缓存")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -444,6 +447,7 @@ public struct HistoryManageView: View {
                                             .textSelection(.enabled)
                                             .padding()
                                     }
+                                    .secondaryPageBackground()
                                     .navigationTitle("原始目录")
                                     .navigationBarTitleDisplayMode(.inline)
                                 } label: {
@@ -470,11 +474,12 @@ public struct HistoryManageView: View {
             }
         }
         .softTopScrollEdge()
+        .secondaryPageBackground()
         .navigationTitle("历史记忆")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if !store.runs.isEmpty || !store.records.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) {
+                PageToolbarItem(placement: .topBarTrailing) {
                     ConfirmedButton("清空", question: "清空全部历史记忆？",
                                     message: "删除本机的整理记忆与目录索引，保留任务记录和云端文件。") {
                         store.clear()
@@ -607,19 +612,14 @@ public struct AboutView: View {
                 aboutPortrait = size.height > size.width
             }
         }
-        .background {
-            ZStack(alignment: .top) {
-                Color(.systemGroupedBackground).ignoresSafeArea()
-                TopAmbientGlow()
-            }
-        }
         .softTopScrollEdge()
+        .secondaryPageBackground()
         .navigationTitle("关于")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(aboutPortrait && aboutAtTop ? Visibility.hidden : Visibility.automatic,
             for: .navigationBar)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            PageToolbarItem(placement: .topBarTrailing, compact: true) {
                 Button { checking = true } label: {
                     if checking { ProgressView() }
                     else { Image(systemName: "arrow.triangle.2.circlepath") }
@@ -731,6 +731,7 @@ private struct AboutLicenseView: View {
             .padding()
         }
         .softTopScrollEdge()
+        .secondaryPageBackground()
         .navigationTitle("开源协议").navigationBarTitleDisplayMode(.inline)
     }
 
@@ -774,6 +775,7 @@ private struct AboutPrivacyView: View {
             .padding(24)
         }
         .softTopScrollEdge()
+        .secondaryPageBackground()
         .navigationTitle("隐私政策").navigationBarTitleDisplayMode(.inline)
     }
 

@@ -1893,3 +1893,59 @@ struct WorkCardSurface: ViewModifier {
     }
 }
 
+enum ScanInk {
+    static func color(_ dark: Int, _ light: Int) -> Color {
+        Color(uiColor: UIColor { traits in
+            let hex = traits.userInterfaceStyle == .dark ? dark : light
+            return UIColor(red: CGFloat(hex >> 16) / 255, green: CGFloat(hex >> 8 & 255) / 255,
+                           blue: CGFloat(hex & 255) / 255, alpha: 1)
+        })
+    }
+    static let background = color(0x0E0D0D, 0xF4F2F0)
+    static let foreground = color(0xF5F2EF, 0x1C1917)
+    static let secondary = color(0xA39E99, 0x6B6560)
+    static let control = color(0x1F1D1C, 0xE9E5E1)
+    static let surface = color(0x1A1817, 0xFFFFFF)
+    static let divider = color(0x2A2725, 0xEEEAE6)
+    static let orange = color(0xF28C38, 0xF28C38)
+    static let green = color(0x7FD99A, 0x1A6E36)
+    static let greenFill = color(0x1F3D2A, 0xDFF3E3)
+    static let blue = color(0x8FB6DB, 0x3E6A94)
+    static let blueFill = color(0x22313F, 0xE4EDF6)
+    static let violet = color(0xCFA9E8, 0x7A479A)
+    static let violetFill = color(0x33243F, 0xE9DDF2)
+}
+
+extension View {
+    func secondaryPageBackground() -> some View {
+        scrollContentBackground(.hidden)
+            .background(ScanInk.background.ignoresSafeArea())
+    }
+}
+
+struct PageToolbarItem<Content: View>: ToolbarContent {
+    let placement: ToolbarItemPlacement
+    var compact = false
+    @ViewBuilder let content: () -> Content
+
+    private var surface: some View {
+        HStack(spacing: 12) { content() }
+            .buttonStyle(.borderless)
+            .padding(.horizontal, compact ? 0 : 12)
+            .frame(minWidth: 44, minHeight: 44)
+            .background(ScanInk.control, in: Capsule())
+    }
+
+    @ToolbarContentBuilder var body: some ToolbarContent {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            ToolbarItem(placement: placement) { surface }
+                .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: placement) { surface }
+        }
+        #else
+        ToolbarItem(placement: placement) { surface }
+        #endif
+    }
+}

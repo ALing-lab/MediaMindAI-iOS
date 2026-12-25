@@ -155,6 +155,7 @@ public struct TaskItemsView: View {
         }
         .bottomFloatingSearch(text: $query, prompt: "搜索文件名")
         .softTopScrollEdge()
+        .secondaryPageBackground()
         .navigationTitle(work.map { $0.title.isEmpty ? $0.folderName : $0.title } ?? "任务操作明细")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
@@ -175,7 +176,7 @@ public struct TaskItemsView: View {
         .toolbar {
             if canRetry, let current, ExecutionEngine.shared.liveRun(id: current.id) == nil,
                !ExecutionEngine.shared.isAutomaticallyVerifying(runId: current.id) {
-                ToolbarItem(placement: .topBarTrailing) {
+                PageToolbarItem(placement: .topBarTrailing) {
                     Button("重试选中 (\(activeSelection.count))") {
                         pendingRetry = RetryRequest(attempt: current, ids: activeSelection)
                     }

@@ -39,6 +39,7 @@ public struct AddAccountSheet: View {
                 }
             }
             .softTopScrollEdge()
+            .secondaryPageBackground()
             .navigationTitle("添加云盘账号")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -188,6 +189,7 @@ public struct GuangyaLoginView: View {
             }
         }
         .softTopScrollEdge()
+        .secondaryPageBackground()
         .navigationTitle("光鸭云盘登录")
         .navigationBarTitleDisplayMode(.inline)
         .viewRequest($sending, perform: requestSms)
@@ -326,6 +328,7 @@ public struct Pan123LoginView: View {
         .disabled(busy)
         .viewRequest($busy, perform: loginPassword)
         .softTopScrollEdge()
+        .secondaryPageBackground()
         .navigationTitle("123 云盘登录")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -463,6 +466,7 @@ public struct WebDavLoginView: View {
         .disabled(busy)
         .viewRequest($busy, perform: connect)
         .softTopScrollEdge()
+        .secondaryPageBackground()
         .navigationTitle("WebDAV 配置")
         .navigationBarTitleDisplayMode(.inline)
         .alert(

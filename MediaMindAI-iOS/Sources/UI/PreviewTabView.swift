@@ -179,8 +179,8 @@ private struct PreviewFilteredWorkspace: View {
         }
         .background { workspaceBackdrop(extendsUnderBars: true) }
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) { sourceFilter(sources, selected: filter) }
-            ToolbarItem(placement: .topBarTrailing) {
+            PageToolbarItem(placement: .topBarLeading) { sourceFilter(sources, selected: filter) }
+            PageToolbarItem(placement: .topBarTrailing, compact: true) {
                 Button {
                     $grid.withSelectionFeedback(AppHaptics.selectionChanged).wrappedValue.toggle()
                 } label: {
@@ -1453,10 +1453,7 @@ struct PreviewTabView: View {
     }
 
     private var previewBackground: some View {
-        ZStack(alignment: .top) {
-            Color(.systemGroupedBackground).ignoresSafeArea()
-            TopAmbientGlow()
-        }
+        ScanInk.background.ignoresSafeArea()
     }
 
     var body: some View {
@@ -1599,7 +1596,7 @@ struct PreviewTabView: View {
     private var previewBarBackground: some View {
         Group {
             if reduceTransparency {
-                Color(uiColor: .systemGroupedBackground)
+                ScanInk.background
             } else {
                 Rectangle().fill(.ultraThinMaterial)
             }
@@ -1803,7 +1800,7 @@ struct PreviewTabView: View {
         .tint(Color(uiColor: .label))
         .toolbar(.hidden, for: .navigationBar)
         .navigationBarBackButtonHidden()
-        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .background(ScanInk.background.ignoresSafeArea())
         .accessibilityAction(.escape) { goBack(nil) }
         .background { DetailBackSwipe().allowsHitTesting(false).accessibilityHidden(true) }
     }
@@ -1848,7 +1845,7 @@ struct PreviewTabView: View {
                         parents: [MainTab.preview.homeTitle, Self.resultsTitle],
                         hint: "长按并滑动选择返回层级", go: goBack)
                         .frame(width: 44, height: 44)
-                        .background(Color(.secondarySystemGroupedBackground), in: Circle())
+                        .background(ScanInk.control, in: Circle())
                     Spacer()
                     Button {
                         let members = PreviewWorkspaceScope.works(in: drafts).filter {
@@ -1861,14 +1858,14 @@ struct PreviewTabView: View {
                             .foregroundStyle(MMTheme.accent)
                             .padding(.horizontal, 12)
                             .frame(minHeight: 44)
-                            .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                            .background(ScanInk.control, in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 16)
             .frame(minHeight: 52)
-            .background(Color(.systemGroupedBackground))
+            .background(ScanInk.background)
         }
 
     }
@@ -3038,29 +3035,11 @@ private struct DetailBackSwipe: UIViewControllerRepresentable {
 }
 
 private struct PreviewNavigationButtonSurface: ViewModifier {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
     func body(content: Content) -> some View {
-        glassSurface(for: content.font(.system(size: 19, weight: .semibold))
-            .frame(width: 44, height: 44))
+        content.font(.system(size: 19, weight: .semibold))
+            .frame(width: 44, height: 44)
+            .background(ScanInk.control, in: Circle())
             .contentShape(Circle())
-    }
-
-    @ViewBuilder
-    private func glassSurface<V: View>(for content: V) -> some View {
-        if reduceTransparency {
-            content.background(Color(uiColor: .secondarySystemBackground), in: Circle())
-        } else {
-            #if compiler(>=6.2)
-            if #available(iOS 26.0, *) {
-                content.glassEffect(.regular.interactive(), in: .circle)
-            } else {
-                content.background(.ultraThinMaterial, in: Circle())
-            }
-            #else
-            content.background(.ultraThinMaterial, in: Circle())
-            #endif
-        }
     }
 }
 

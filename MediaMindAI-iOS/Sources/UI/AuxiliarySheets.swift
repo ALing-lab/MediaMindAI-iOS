@@ -68,6 +68,7 @@ public struct LicensesView: View {
                             .padding()
                     }
                     .softTopScrollEdge()
+                    .secondaryPageBackground()
                     .navigationTitle("libphonenumber 许可")
                     .navigationBarTitleDisplayMode(.inline)
                 }
@@ -80,6 +81,7 @@ public struct LicensesView: View {
             }
         }
         .softTopScrollEdge()
+        .secondaryPageBackground()
         .navigationTitle("开源许可与组件声明")
         .navigationBarTitleDisplayMode(.inline)
     }

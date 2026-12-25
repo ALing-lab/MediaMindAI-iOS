@@ -252,11 +252,12 @@ private struct RetentionZoneView: View {
         }
         .onAppear { engineRecords = RetentionZoneEngine.shared.retainedRecords() }
         .softTopScrollEdge()
+        .secondaryPageBackground()
         .navigationTitle("保留区")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if !store.items.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) {
+                PageToolbarItem(placement: .topBarTrailing) {
                     ConfirmedButton("清空手动暂存记录", question: "清空所有账号的手动暂存记录？",
                                     message: "云端文件仍会保留，清空后无法在这里查看或还原这些文件。") { store.clear() }
                         .disabled(busyId != nil)
@@ -483,6 +484,7 @@ private struct AiDiagnosticsAndRulesView: View {
             }
         }
         .softTopScrollEdge()
+        .secondaryPageBackground()
         .navigationTitle("AI 规则与诊断")
         .navigationBarTitleDisplayMode(.inline)
         .task {
@@ -578,18 +580,18 @@ private struct DistilledRulesLibraryView: View {
                 }
             }
         }
-        .background(Color(.systemGroupedBackground))
         .bottomFloatingSearch(
             text: $searchQuery,
             prompt: "搜索原始片名、目标片名或 TMDB ID",
             visible: !rules.isEmpty
         )
         .softTopScrollEdge()
+        .secondaryPageBackground()
         .navigationTitle("本地蒸馏规则库")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if !rules.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) {
+                PageToolbarItem(placement: .topBarTrailing) {
                     ConfirmedButton("清空", question: "清空全部蒸馏规则？",
                                     message: "将删除当前已沉淀的 \(rules.count) 条本地规则，后续扫描遇到对应混淆片名时会重新识别。") {
                         Task {
@@ -759,6 +761,7 @@ private struct AiSettingsView: View {
         }
         .onChange(of: scenePhase) { _, phase in if phase != .active { saveKey() } }
         .onDisappear { saveKey() }
+        .secondaryPageBackground()
         .navigationTitle("AI 智能识别")
         .navigationBarTitleDisplayMode(.inline)
         .task {

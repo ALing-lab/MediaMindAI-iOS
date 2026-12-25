@@ -241,11 +241,13 @@ public struct AppRootView: View {
                 destination(first)
                     .toolbar {
                         if !showingPreview {
-                            ToolbarItem(placement: .topBarLeading) {
+                            PageToolbarItem(placement: .topBarLeading, compact: true) {
                                 Button(action: returnHome) {
                                     Image(systemName: "chevron.backward")
                                         .fontWeight(.semibold)
                                         .foregroundStyle(Color(uiColor: .label))
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Circle())
                                 }
                                 .accessibilityLabel("返回" + selectedTab.homeTitle)
                             }

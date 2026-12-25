@@ -273,12 +273,7 @@ public struct CompletedTaskDetailScreen: View {
         let works = workOrder.works(for: run)
         let sharedCount = (matchingPlan?.actions.count ?? 0) - works.reduce(0) { $0 + $1.actions.count }
         ZStack(alignment: .top) {
-            TaskRedesignTheme.page.ignoresSafeArea()
-            LinearGradient(colors: [result.state == .interrupted ? TaskRedesignTheme.interruptedGlow : TaskRedesignTheme.detailGlow,
-                                    TaskRedesignTheme.page], startPoint: .top, endPoint: .bottom)
-                .frame(height: 230)
-                .ignoresSafeArea(edges: .top)
-                .accessibilityHidden(true)
+            ScanInk.background.ignoresSafeArea()
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
@@ -1269,8 +1264,6 @@ enum TaskRedesignTheme {
     static let text = color(0x1C1C1E, 0xF4F4F6)
     static let secondary = color(0x636366, 0xBBBBBF)
     static let border = color(0xD1D1D6, 0x595960)
-    static let detailGlow = color(0xF3E8C5, 0x38301F)
-    static let interruptedGlow = color(0xF6E3DA, 0x392622)
     static let centerGlow = color(0xF1E0D0, 0x352B24)
     static let orange = color(0xF29A4A)
     static let orangeInk = color(0x2A1400)

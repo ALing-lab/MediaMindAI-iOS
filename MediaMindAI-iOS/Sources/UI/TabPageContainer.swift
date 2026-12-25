@@ -148,7 +148,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
             // 完全重合时，子页抗锯齿像素的底色应取自子页，不能透出主页的图标。
             pageBacking.frame = viewport.bounds
             pageBacking.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            pageBacking.backgroundColor = .systemBackground
+            pageBacking.backgroundColor = UIColor(ScanInk.background)
             pageBacking.isUserInteractionEnabled = false
             pageBacking.isHidden = true
             viewport.addSubview(pageBacking)
@@ -175,7 +175,7 @@ struct TabPageContainer: UIViewControllerRepresentable {
         private func mount(_ host: UIHostingController<AnyView>) {
             addChild(host)
             let surface = host.view!
-            surface.backgroundColor = .systemBackground
+            surface.backgroundColor = host === home ? .systemBackground : UIColor(ScanInk.background)
             surface.translatesAutoresizingMaskIntoConstraints = false
             viewport.addSubview(surface)
             NSLayoutConstraint.activate([

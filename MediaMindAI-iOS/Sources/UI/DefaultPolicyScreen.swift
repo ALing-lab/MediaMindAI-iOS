@@ -111,13 +111,14 @@ public struct DefaultPolicyScreen: View {
                                 .frame(maxWidth: .infinity, alignment: .center)
                         }
                     }
+                    .scrollContentBackground(.hidden)
                     // Form owns the row insertions and moves the footer and reset button with them.
                     .animation(reduceMotion ? nil : .smooth(duration: 0.28),
                                value: page == .organize ? namingRowVisibility : [])
                 }
             }
         }
-        .background(Color(uiColor: .systemGroupedBackground))
+        .background(ScanInk.background.ignoresSafeArea())
         .softTopScrollEdge()
         .navigationTitle(category.title)
         .navigationBarTitleDisplayMode(.inline)
@@ -314,7 +315,8 @@ public struct DefaultPolicyScreen: View {
                         Divider().padding(.horizontal, 20).padding(.vertical, 8)
                         Toggle("预加载海报", isOn: $settings.preloadArtwork)
                             .padding(.horizontal, 20)
-                        Text("按整理计划的清晰度预下载可整理作品的图片素材。扫描或执行任务时暂停，可能消耗流量和本机空间。")
+                        Text("扫描后按所选清晰度缓存海报等已启用的图片，打开详情更快。会占用流量和存储空间，扫描或执行任务时暂停。")
+                            .padding(.top, 6)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -680,10 +682,11 @@ struct FilmPolicyScreen: View {
             }
         }
         .softTopScrollEdge()
+        .secondaryPageBackground()
         .navigationTitle("作品设置")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
+            PageToolbarItem(placement: .confirmationAction) {
                 Button("完成") { dismiss() }
             }
         }

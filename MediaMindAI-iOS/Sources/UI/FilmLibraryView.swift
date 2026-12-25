@@ -140,13 +140,13 @@ public struct FilmLibraryView: View {
                 }
             }
         }
-        .background(Color(.systemGroupedBackground))
         .bottomFloatingSearch(
             text: $search,
             prompt: "搜索片名、年份或 TMDB ID",
             visible: !completedRecords.isEmpty
         )
         .softTopScrollEdge()
+        .secondaryPageBackground()
         .navigationTitle("影视库总览")
         .navigationBarTitleDisplayMode(.inline)
         .task(id: versionSources) {
@@ -268,12 +268,13 @@ public struct CrashReportView: View {
             }
         }
         .softTopScrollEdge()
+        .secondaryPageBackground()
         .navigationTitle("崩溃日志")
         .alert("崩溃报告未能删除，请稍后重试。", isPresented: $clearFailed) { Button("好") {} }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if let report {
-                ToolbarItemGroup(placement: .topBarTrailing) {
+                PageToolbarItem(placement: .topBarTrailing) {
                     Button(copied ? "已复制" : "复制") {
                         #if canImport(UIKit)
                         UIPasteboard.general.string = report
